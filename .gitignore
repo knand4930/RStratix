@@ -18,6 +18,10 @@ compile_commands.json
 _CPack_Packages/
 packaging/arch/src/
 packaging/arch/pkg/
+# ...except the published downloads in dist/<version>/ (committed so users can download them)
+!dist/**/*.deb
+!dist/**/*.rpm
+!dist/**/*.tar.gz
 
 # --- local node data, logs and runtime files
 data/

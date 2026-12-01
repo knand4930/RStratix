@@ -148,7 +148,7 @@ json::object parse_json_flag(const Args& a) {
 
 std::unique_ptr<client::Client> connect(const Args& a) {
   client::Options o;
-  auto server = a.get("server", std::getenv("RSTRATIX_SERVER") ? std::getenv("RSTRATIX_SERVER") : "127.0.0.1:4222");
+  auto server = a.get("server", std::getenv("RSTRATIX_SERVER") ? std::getenv("RSTRATIX_SERVER") : "127.0.0.1:7420");
   auto colon = server.rfind(':');
   o.host = server.substr(0, colon);
   if (colon != std::string::npos) o.port = static_cast<std::uint16_t>(std::stoi(server.substr(colon + 1)));

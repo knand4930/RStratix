@@ -2,7 +2,8 @@
 
 A messaging, task-distribution and event-streaming broker in C++23. RStratix puts the
 main messaging models of NATS JetStream, Kafka/Redpanda, Pulsar and RabbitMQ on a
-single routing core and storage engine:
+single routing core and storage engine, and ships as one small native package with a
+built-in web dashboard.
 
 | Model | What you get |
 |---|---|
@@ -20,39 +21,266 @@ persisted for replay and queued for workers.
 > tokens, users and RBAC; per-service authentication; multi-node membership and
 > management; logging; metrics; alerting; diagnostics. Native packages with systemd
 > integration. Replication, transactions, schema registry and compression are still on
-> the roadmap. [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status and
-> [docs/AUDIT.md](docs/AUDIT.md) lists what changed.
+> the roadmap. [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 
-## Quick start (native package + systemd)
+---
+
+## 1. Download
+
+Release files are in [`dist/v0.2.0/`](dist/v0.2.0/). Most users need **one file**:
+
+| File | For | Contains |
+|---|---|---|
+| [`rstratix_0.2.0_amd64.deb`](dist/v0.2.0/rstratix_0.2.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.2.0-linux-x86_64.tar.gz`](dist/v0.2.0/rstratix-0.2.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.2.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+
+Optional add-ons (small; install only if you want the feature):
+
+| File | Adds |
+|---|---|
+| [`rstratix-monitoring_0.2.0_all.deb`](dist/v0.2.0/rstratix-monitoring_0.2.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.2.0_all.deb`](dist/v0.2.0/rstratix-logging_0.2.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.2.0_amd64.deb`](dist/v0.2.0/rstratix-cluster-tools_0.2.0_amd64.deb) | `rstratix-bench` and a cluster configuration template |
+| [`rstratix-docker_0.2.0_all.deb`](dist/v0.2.0/rstratix-docker_0.2.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.2.0_all.deb`](dist/v0.2.0/rstratix-kubernetes_0.2.0_all.deb) | Kubernetes manifests and Helm chart |
+
+Download from the command line and verify:
 
 ```bash
-sudo apt install ./rstratix_0.2.0_amd64.deb        # core only: broker + tasks + storage + CLI
-sudo rstratix start                                 # systemctl start rstratix + health check
-sudo rstratix generate --token --data-dir /var/lib/rstratix
-sudo rstratix enable                                # start at boot
-rstratix status
-sudo apt install ./rstratix-dashboard_0.2.0_all.deb && sudo rstratix restart   # optional extras
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.2.0
+curl -LO $BASE/rstratix_0.2.0_amd64.deb
+curl -LO $BASE/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.2.0_amd64.deb: OK
 ```
 
-A minimal node idles at about 14 MiB RSS with 8 threads. See [docs/INSTALL.md](docs/INSTALL.md)
-for profiles, components, upgrades and measured sizing.
+**Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
+and OpenSSL 3. Nothing else: no JVM, no ZooKeeper, no external database. Windows and
+macOS are not supported (use Docker there).
 
-## Build from source
+## 2. Install
+
+### Debian / Ubuntu (recommended)
+
+```bash
+sudo apt install ./rstratix_0.2.0_amd64.deb
+```
+
+This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
+`/var/lib/rstratix` and the `rstratix` systemd service (installed but not started).
+
+### Any other Linux (tarball)
+
+```bash
+tar xzf rstratix-0.2.0-linux-x86_64.tar.gz
+cd rstratix-0.2.0
+sudo ./bin/rstratix install                         # interactive wizard
+# or non-interactive:
+sudo ./bin/rstratix install --profile minimal --enable --start
+# or without root, into your home directory:
+./bin/rstratix install --prefix ~/rstratix
+```
+
+Add `--dry-run` to see what would be installed. Add `--no-dashboard` to leave the web
+dashboard out.
+
+## 3. First start (5 minutes)
+
+```bash
+sudo rstratix start                                       # starts the service, waits until healthy
+sudo rstratix generate --token --data-dir /var/lib/rstratix
+sudo rstratix enable                                      # start automatically at boot
+rstratix status
+```
+
+`generate --token` creates your **administrator token**, prints it **once** and saves it
+for the CLI in `~/.config/rstratix/credentials.json` (mode 0600). Copy it somewhere
+safe. On first start the node writes a one-time bootstrap token to
+`/var/lib/rstratix/bootstrap.token`. `generate --token` uses it to create your token.
+Revoke it afterwards, as the command tells you.
+
+### Open the dashboard
+
+```bash
+rstratix dashboard open          # or browse to http://127.0.0.1:7480
+```
+
+Log in with the token from the previous step. The dashboard shows nodes, services,
+queues, streams, consumers, logs, metrics, alerts and tokens, and can start, stop and
+reconfigure services.
+
+**Dashboard on a remote server?** It listens only on `127.0.0.1` by default. The safest
+way to reach it is an SSH tunnel; you do not need to open any port:
+
+```bash
+ssh -L 7480:127.0.0.1:7480 user@your-server     # then browse to http://127.0.0.1:7480
+```
+
+### Send your first messages
+
+```bash
+export RSTRATIX_TOKEN='rsx_…'                    # the token from `generate --token`
+
+rsxctl sub 'orders.>' &                           # live subscriber
+rsxctl pub orders.eu.created '{"id":42}'
+
+rsxctl stream create orders --subjects 'orders.>' --partitions 3     # durable, replayable
+rsxctl stream read orders --from earliest
+
+rsxctl queue create jobs --dlq jobs-dead --max-deliveries 5          # task queue with retries
+rsxctl queue pub jobs '{"task":"resize","img":7}'
+rsxctl queue consume jobs
+```
+
+Run `rsxctl --help` and `rstratix --help` to see every command.
+
+## 4. Ports
+
+| Port | Protocol | Used for | Default bind |
+|---|---|---|---|
+| **7420** | TCP (binary protocol, optional TLS) | clients and SDKs: publish, subscribe, streams, queues, consumer groups; `rsxctl` | `127.0.0.1` |
+| **7480** | HTTP / WebSocket (optional TLS) | web dashboard `/`, REST management API `/api/v1/…`, health `/healthz`, Prometheus `/metrics` (with monitoring), WebSocket gateway `/ws`, node-to-node cluster RPC; `rstratix` CLI | `127.0.0.1` |
+| 7421 | TCP | optional dedicated task-worker listener (`rstratix component install task-engine`) | off |
+
+Every surface can have its own port and policy: `management_port`, `dashboard_port`,
+`monitoring_port`, `logging_port`, `websocket_port`, `task_port` and `broker_port`. Each
+has matching `_host`, `_allow` (IP allowlist) and `_tls` keys. Surfaces that share a
+port share one listener. See [docs/ADMIN.md](docs/ADMIN.md#5-listeners-and-ports).
+
+### Allowing other machines to connect
+
+Everything binds to loopback until you change it. To accept clients from your network,
+edit `/etc/rstratix/rstratix.conf`:
+
+```ini
+tcp_host  = 0.0.0.0          # client protocol (7420)
+http_host = 0.0.0.0          # dashboard / API (7480); keep on 127.0.0.1 if you use SSH tunnels
+auth_required = true         # default; exposed surfaces must require authentication
+broker_allow = 10.0.0.0/8    # optional IP allowlist
+```
+
+Then apply the change and open the firewall:
+
+```bash
+sudo rstratix config validate && sudo rstratix restart
+sudo ufw allow 7420/tcp                 # Ubuntu ufw
+sudo firewall-cmd --permanent --add-port=7420/tcp && sudo firewall-cmd --reload   # RHEL/Fedora
+```
+
+The node **refuses to start** if a surface is exposed without authentication, an IP
+allowlist or mutual TLS. This protects you from accidentally running an open broker on
+the internet. For TLS set `tls_cert` and `tls_key` (and `tls_ca` +
+`tls_verify_client=true` for mutual TLS).
+
+## 5. Everyday commands
+
+| Task | Command |
+|---|---|
+| start / stop / restart | `sudo rstratix start` · `stop` · `restart` (wraps `systemctl`) |
+| apply config edits without restart | `sudo rstratix reload` |
+| status and health | `rstratix status` · `rstratix health` |
+| edit configuration (interactive, validated, backed up) | `sudo rstratix config` |
+| logs | `rstratix logs --follow` · `journalctl -u rstratix -f` |
+| tokens | `rstratix token list` · `rstratix generate --token --name ci --role operations --ttl 30d` · `rstratix token revoke ID` |
+| users with passwords | `rstratix auth user add alice --role read_only` |
+| queues and streams | `rstratix queue list` · `rstratix stream list` · `rstratix consumer list` |
+| diagnose problems | `rstratix diagnostics` (each finding includes the cause and a fix) |
+| connect the CLI to another node | `rstratix login --server http://host:7480 --token -` |
+| turn optional features on/off | `rstratix component list` · `sudo rstratix component install monitoring` |
+
+## 6. Profiles and configuration
+
+The package starts with the lightweight **minimal** profile: broker, task queues,
+storage, management API and dashboard, all on loopback. An idle node uses about
+**14 MiB of RAM and 8 threads**. Choose another profile in `/etc/rstratix/rstratix.conf`
+(`profile = …`):
+
+| Profile | Use it for |
+|---|---|
+| `minimal` | small servers and development (default) |
+| `standard` | adds metrics, alerting and pipelines, using all CPU cores |
+| `full` | every feature on |
+| `cluster` / `production` | multi-node deployments (binds `0.0.0.0`, auth required, needs `cluster_secret`) |
+| `management` | a dedicated management node without client traffic |
+
+Settings are read in this order, later ones winning:
+
+1. profile;
+2. `/etc/rstratix/rstratix.conf`;
+3. `/etc/rstratix/conf.d/*.conf`;
+4. `RSTRATIX_*` environment variables;
+5. command-line flags.
+
+`rstratixd --help` lists every key. Limits default to `0` (unlimited).
+
+## 7. Files and directories
+
+| Path | Content |
+|---|---|
+| `/etc/rstratix/rstratix.conf` | main configuration (kept on upgrade) |
+| `/etc/rstratix/conf.d/` | drop-ins (`50-dashboard.conf`, plus one per optional package) |
+| `/var/lib/rstratix/` | message data, tokens, bootstrap token |
+| `/var/log/rstratix/` | log files (with the logging package; otherwise journald) |
+| `~/.config/rstratix/credentials.json` | your CLI login (mode 0600) |
+| `/usr/share/rstratix/dashboard/` | dashboard page |
+
+## 8. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `rstratix start` fails | `rstratix diagnostics` and `journalctl -u rstratix -n 50`; `rstratixd --check-config --config=/etc/rstratix/rstratix.conf` validates without starting |
+| `address already in use` | another program uses 7420/7480: `sudo ss -ltnp \| grep -E '7420\|7480'`, then set `tcp_port` / `http_port` |
+| `401 unauthenticated` in CLI or dashboard | run `rstratix generate --token` or `rstratix login`; check the token has not expired (`rstratix whoami`) |
+| `403 forbidden` | the token's role lacks the capability; create one with the right `--role` |
+| clients on other machines cannot connect | `tcp_host` is still `127.0.0.1`, or the firewall blocks 7420 (see [Ports](#4-ports)) |
+| node refuses config: "exposed without authentication" | keep `auth_required = true`, or add an `_allow` list or mutual TLS |
+| apt: `libc6 (>= 2.38)` not satisfiable | the distribution is too old: use a newer one or build from source |
+| lost the admin token | any other `super_admin` token can create a new one. If no active `super_admin` token is left (all revoked or expired), `sudo rstratix restart` writes a fresh one-time `/var/lib/rstratix/bootstrap.token`; then run `generate --token` again |
+
+## 9. Upgrade and uninstall
+
+```bash
+sudo apt install ./rstratix_<new-version>_amd64.deb    # upgrade; your config is kept
+sudo apt remove rstratix                               # remove program, keep config + data
+sudo apt purge rstratix                                # remove everything, including ALL message data
+sudo rstratix uninstall [--purge]                      # for tarball installs (asks before deleting)
+```
+
+## 10. Docker and Kubernetes (optional)
+
+```bash
+docker compose -f deploy/docker/docker-compose.yml up --build   # RStratix + Prometheus + Grafana
+helm install rstratix deploy/helm/rstratix                      # Kubernetes
+```
+
+The container publishes 7420 and 7480. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+## 11. Build from source
+
+Needs a C++23 compiler (GCC 14+), CMake 3.25+, Ninja and OpenSSL 3 headers. Boost 1.83+
+is used when installed; otherwise it is downloaded automatically.
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ./build/rstratix_tests                      # 89 tests
 ./build/rstratixd --profile=full --data_dir=./data
-./build/rsxctl stream create orders --subjects 'orders.>' --partitions 6
-./build/rsxctl pub orders.eu.created '{"id":42}' --key customer-7
+```
+
+Building release packages (the `.deb` files and the tarball in `dist/`):
+
+```bash
+cmake -S . -B build-pkg -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      -DRSTRATIX_STATIC_LIBSTDCXX=ON -DRSTRATIX_BUILD_TESTS=OFF
+cmake --build build-pkg && (cd build-pkg && cpack)
+cmake --build build-pkg --target binary-tarball
 ```
 
 ## Components
 
 | Binary / library | Purpose |
 |---|---|
-| `rstratixd` | broker daemon |
+| `rstratixd` | broker daemon (includes the web dashboard) |
 | `rstratix` | administration CLI: install, lifecycle, tokens, users, auth policies, cluster, services, logs, metrics, alerts, diagnostics |
 | `rsxctl` | messaging CLI: publish, subscribe, streams, queues, exchanges, groups, pipelines |
 | `rstratix-bench` | throughput and latency benchmark |
@@ -65,22 +293,24 @@ cmake --build build -j
 |---|---|
 | [docs/INSTALL.md](docs/INSTALL.md) | packages, systemd, profiles, components, upgrades, uninstall, measured sizing |
 | [docs/ADMIN.md](docs/ADMIN.md) | tokens, users, RBAC, per-service auth, listeners, CLI reference, logs, alerts, diagnostics |
-| [docs/AUDIT.md](docs/AUDIT.md) | defects found and fixed, what v0.2 added, what is still missing |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | configuration, security, deployment (Docker/Kubernetes), monitoring, backup, tuning |
+| [docs/API.md](docs/API.md) | HTTP REST API, WebSocket gateway, admin operations |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | binary wire protocol specification (port 7420) |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | system design, threading, storage, networking, clustering and replication design |
 | [docs/FEATURES.md](docs/FEATURES.md) | feature comparison with the five reference platforms, feature-to-module map, status |
-| [docs/PROTOCOL.md](docs/PROTOCOL.md) | binary wire protocol specification |
-| [docs/API.md](docs/API.md) | HTTP REST API, WebSocket gateway, admin operations |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | configuration, security, deployment (Docker/Kubernetes), monitoring, backup, tuning |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | extending RStratix: strategies, storage backends, auth providers, processors |
-| [docs/TESTING.md](docs/TESTING.md) | test suites, fault injection, benchmarks and how to compare with other brokers |
+| [docs/TESTING.md](docs/TESTING.md) | test suites, fault injection, benchmarks |
+| [docs/AUDIT.md](docs/AUDIT.md) | defects found and fixed, what v0.2 added, what is still missing |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | implementation phases |
 
 ## Design principles
 
+- **Secure by default.** Everything binds to loopback, authentication is required, and
+  the node refuses to expose an unauthenticated surface.
+- **Lightweight.** One process, about 14 MiB idle. Optional features cost nothing
+  unless installed.
 - **Configurable, not restrictive.** Every limit is a setting, and `0` means unlimited.
-  The only finite defaults are safeguards (the slow-consumer buffer, and a 64 KB cap on
-  frames sent before authentication), and those are documented and configurable too.
-- **Pluggable.** Partitioners, consumer-group assignors, retry/backoff, queue dispatch,
-  stream processors, storage backends and auth providers are named strategies. You can
-  replace them in-process or through `dlopen` plugins.
+- **Pluggable.** Partitioners, assignors, retry/backoff, queue dispatch, processors,
+  storage backends and auth providers are named strategies, replaceable in-process or
+  through `dlopen` plugins.
 - **No lock-in.** No external services are required; Prometheus and Grafana are optional.

@@ -1,6 +1,6 @@
 # HTTP, WebSocket and admin API
 
-Base URL `http://<host>:8222` (HTTPS when `tls_cert` is set). When authentication is
+Base URL `http://<host>:7480` (HTTPS when `tls_cert` is set). When authentication is
 enabled, send `Authorization: Bearer <token>` or HTTP Basic credentials. Browsers'
 WebSocket clients can pass `?token=` instead. Errors are returned as
 `{"error": "<code>", "message": "..."}` with these HTTP statuses: 400 invalid_argument,

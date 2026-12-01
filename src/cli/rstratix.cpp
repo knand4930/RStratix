@@ -3,7 +3,7 @@
 // Uses exactly the same HTTP management API as the web dashboard. Authenticate once
 // with an access token generated in the dashboard (Access -> Generate token):
 //
-//     rstratix login --server https://node-1:8222 --token -      (paste token, Enter)
+//     rstratix login --server https://node-1:7480 --token -      (paste token, Enter)
 //
 // The token is stored in ~/.config/rstratix/credentials.json (mode 0600) and never
 // printed again.
@@ -143,7 +143,7 @@ Profile profile(const Args& a) {
   Profile p;
   p.name = a.get("context", a.get("profile-name", std::getenv("RSTRATIX_CONTEXT") ? std::getenv("RSTRATIX_CONTEXT") : jsonu::str(creds, "current", "default")));
   auto prof = jsonu::obj(jsonu::obj(creds, "profiles"), p.name.c_str());
-  p.server = jsonu::str(prof, "server", "http://127.0.0.1:8222");
+  p.server = jsonu::str(prof, "server", "http://127.0.0.1:7480");
   p.token = jsonu::str(prof, "token");
   p.ca = jsonu::str(prof, "ca");
   p.insecure = jsonu::boolean(prof, "insecure");

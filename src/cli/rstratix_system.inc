@@ -125,7 +125,7 @@ struct Component {
 const std::vector<Component>& components() {
   static const std::vector<Component> c = {
       {"broker", "core broker, queues, streams, storage engine (always installed)", {}, true, "part of the core package"},
-      {"task-engine", "dedicated task-distribution listener (port 4223) with its own auth policy", {{"task_enabled", "true"}, {"task_port", "4223"}}},
+      {"task-engine", "dedicated task-distribution listener (port 7421) with its own auth policy", {{"task_enabled", "true"}, {"task_port", "7421"}}},
       {"management", "management API (used by the CLI and dashboard)", {{"management_enabled", "true"}}},
       {"dashboard", "web administration dashboard + WebSocket gateway", {{"dashboard_enabled", "true"}, {"websocket_enabled", "true"}}},
       {"monitoring", "Prometheus /metrics, monitoring API, alert engine", {{"monitoring_enabled", "true"}, {"alerts_enabled", "true"}, {"metrics_interval_ms", "2000"}, {"metrics_history", "900"}}},
@@ -158,7 +158,7 @@ Result<std::string> write_component(const std::string& confdir, const std::strin
   }
   if (comp == "cluster") {
     auto secret = a.get("secret");
-    if (secret.size() < 16) return err(Errc::invalid_argument, "cluster needs --secret (16+ chars, same on every node) and --seeds http://peer:8222,...");
+    if (secret.size() < 16) return err(Errc::invalid_argument, "cluster needs --secret (16+ chars, same on every node) and --seeds http://peer:7480,...");
     body += "cluster_secret = " + secret + "\ncluster_seeds = " + a.get("seeds") + "\n";
     if (a.has("node-id")) body += "node_id = " + a.get("node-id") + "\n";
     if (a.has("advertise")) body += "advertise_url = " + a.get("advertise") + "\n";
@@ -323,6 +323,8 @@ int cmd_install(const Args& a) {
   if (prof == "full")
     for (auto* c : {"management", "dashboard", "monitoring", "logging", "stream-engine"})
       if (std::find(comps.begin(), comps.end(), c) == comps.end()) comps.push_back(c);
+  // the dashboard is part of every install (as in the core package); opt out with --no-dashboard
+  if (!a.has("no-dashboard") && std::find(comps.begin(), comps.end(), "dashboard") == comps.end()) comps.push_back("dashboard");
   if (prof == "standard")
     for (auto* c : {"management", "monitoring"})
       if (std::find(comps.begin(), comps.end(), c) == comps.end()) comps.push_back(c);
@@ -432,7 +434,20 @@ int cmd_uninstall(const Args& a) {
     for (auto& c : a.all("component")) {
       auto p = dropin_path(confdir, c);
       if (!fs::exists(p)) die("component " + c + " is not installed (" + p + ")");
-      if (auto o = owning_package(p); !o.empty()) die(c + " was installed by package " + o.substr(4) + ": remove it with your package manager (e.g. sudo apt remove " + o.substr(4) + ")");
+      if (auto o = owning_package(p); !o.empty()) {
+        if (o.substr(4) == "rstratix") {  // shipped inside the core package (dashboard): disable, keep the conffile
+          std::cout << "Will disable " << c << " in " << p << " (the file belongs to the core package and is kept)\n";
+          if (!confirm("Proceed?", a)) return 1;
+          std::ofstream f(p, std::ios::trunc);
+          f << "# " << c << " disabled with `rstratix component remove " << c << "`; re-enable with `rstratix component install " << c << "`.\n"
+            << c << "_enabled = false\n";
+          if (c == "dashboard") f << "websocket_enabled = false\n";
+          if (!f) die("cannot write " + p);
+          std::cout << "disabled; apply with `rstratix restart`\n";
+          return 0;
+        }
+        die(c + " was installed by package " + o.substr(4) + ": remove it with your package manager (e.g. sudo apt remove " + o.substr(4) + ")");
+      }
       paths.push_back(p);
     }
     std::cout << "Will delete:\n";

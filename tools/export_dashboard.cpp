@@ -1,4 +1,4 @@
-// Writes the built-in dashboard page to a file (packaged as rstratix-dashboard).
+// Writes the built-in dashboard page to a file (shipped in the core package).
 #include <fstream>
 #include <iostream>
 

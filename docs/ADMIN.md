@@ -28,7 +28,7 @@ operation is authorized by capability, scoped by cluster and node, and audit-log
 rstratix generate --token [--name N] [--role admin|readonly|operations|...] [--ttl 30d]
 #   An existing CLI token triggers the menu: [1] use existing  [2] replace (new token
 #   stored, old revoked)  [3] additional token  [4] cancel;  --choice N for automation.
-rstratix login --server https://mgmt:8222 --token -      # paste a token generated in the dashboard
+rstratix login --server https://mgmt:7480 --token -      # paste a token generated in the dashboard
 rstratix auth token list|inspect|revoke|rotate ID [--grace 1h]   (also: rstratix token ...)
 rstratix logout [--revoke]
 ```

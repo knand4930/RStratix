@@ -4,4 +4,4 @@ scrape_configs:
   - job_name: rstratix
     metrics_path: /metrics
     static_configs:
-      - targets: ["rstratix:8222"]
+      - targets: ["rstratix:7480"]

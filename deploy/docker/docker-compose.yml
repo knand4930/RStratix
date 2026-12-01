@@ -1,13 +1,13 @@
 # Single RStratix node with Prometheus and Grafana.
 #   docker compose -f deploy/docker/docker-compose.yml up --build
-# Dashboard: http://localhost:8222   Grafana: http://localhost:3000 (admin/admin)
+# Dashboard: http://localhost:7480   Grafana: http://localhost:3000 (admin/admin)
 services:
   rstratix:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
     image: rstratix:0.1.0
-    ports: ["4222:4222", "8222:8222"]
+    ports: ["7420:7420", "7480:7480"]
     volumes: ["rstratix-data:/data"]
     environment:
       RSTRATIX_NODE_ID: node-1

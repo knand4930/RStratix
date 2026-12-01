@@ -45,9 +45,9 @@ struct Config {
   std::string node_id = "node-1";
   std::string data_dir = "./data";
   std::string tcp_host = "127.0.0.1";  // secure default: expose explicitly
-  std::uint16_t tcp_port = 4222;
+  std::uint16_t tcp_port = 7420;
   std::string http_host = "127.0.0.1";
-  std::uint16_t http_port = 8222;
+  std::uint16_t http_port = 7480;
   bool http_enabled = true;
   bool tcp_enabled = true;
   bool dashboard_enabled = true;
@@ -114,7 +114,7 @@ struct Config {
   bool log_files = true;
   bool alerts_enabled = true;
   bool pipelines_enabled = true;                   // false: stderr / journald only (no file sink, no duplicate logs)
-  std::string dashboard_file;              // serve the dashboard from this file (rstratix-dashboard package)
+  std::string dashboard_file;              // serve the dashboard from this file (installed by the core package)
   std::string config_file, config_dir;     // where this configuration was loaded from (for reload)
 
   // authentication bootstrap
@@ -133,7 +133,7 @@ struct Config {
   // cluster membership
   std::string cluster_name = "rstratix";
   std::string cluster_secret;              // shared HMAC secret; empty = standalone node
-  std::string cluster_seeds;               // comma list of peer HTTP URLs (http://host:8222)
+  std::string cluster_seeds;               // comma list of peer HTTP URLs (http://host:7480)
   std::string advertise_url;               // how peers reach this node; default http://<hostname>:<http_port>
   std::uint32_t heartbeat_interval_ms = 1000;
   std::uint32_t suspect_after_ms = 5000;

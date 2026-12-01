@@ -15,8 +15,8 @@ extraConfig: |
   # metrics_interval_ms = 2000
 
 ports:
-  broker: 4222
-  http: 8222
+  broker: 7420
+  http: 7480
 
 persistence:
   size: 20Gi

@@ -23,7 +23,7 @@ namespace rstratix::client {
 
 struct Options {
   std::string host = "127.0.0.1";
-  std::uint16_t port = 4222;
+  std::uint16_t port = 7420;
   std::string user, password, token, client_id;
   bool tls = false;
   std::string tls_ca, tls_cert, tls_key;  // cert/key for mutual TLS

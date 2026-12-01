@@ -145,7 +145,7 @@ const std::vector<Field>& fields() {
       str("disabled_services", &Config::disabled_services, false, "comma list of services not started at boot"),
       str("cluster_name", &Config::cluster_name, false, "cluster identifier (token cluster scope)"),
       str("cluster_secret", &Config::cluster_secret, false, "shared secret for node-to-node HMAC; empty = standalone"),
-      str("cluster_seeds", &Config::cluster_seeds, true, "comma list of peer URLs, e.g. http://node-2:8222"),
+      str("cluster_seeds", &Config::cluster_seeds, true, "comma list of peer URLs, e.g. http://node-2:7480"),
       str("advertise_url", &Config::advertise_url, false, "URL peers use to reach this node"),
       num("heartbeat_interval_ms", &Config::heartbeat_interval_ms, true, "cluster heartbeat period"),
       num("suspect_after_ms", &Config::suspect_after_ms, true, "mark a node suspect after this long without heartbeat"),

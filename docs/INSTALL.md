@@ -15,7 +15,7 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ```bash
 # Debian / Ubuntu / Mint
-sudo apt install ./rstratix_0.2.0_amd64.deb
+sudo apt install ./dist/v0.2.0/rstratix_0.2.0_amd64.deb   # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
 sudo dnf install ./rstratix-0.2.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
@@ -28,6 +28,7 @@ The core package `rstratix` installs only:
 | `/usr/bin/rstratixd`, `/usr/bin/rstratix`, `/usr/bin/rsxctl` | daemon, admin CLI, messaging CLI |
 | `/usr/lib/systemd/system/rstratix.service`, `rstratix@.service` | systemd units (not started or enabled automatically) |
 | `/etc/rstratix/rstratix.conf` | configuration (conffile: your edits survive upgrades) |
+| `/etc/rstratix/conf.d/50-dashboard.conf`, `/usr/share/rstratix/dashboard/` | web dashboard (on by default, loopback only; disable with `rstratix component remove dashboard`) |
 | `/usr/share/doc/rstratix/` | documentation |
 
 The install script creates the system user `rstratix` and the directories
@@ -41,7 +42,6 @@ one feature. Without them those features do not run and cost no memory or CPU.
 
 | Package | Adds |
 |---|---|
-| `rstratix-dashboard` | web dashboard page and WebSocket gateway (`50-dashboard.conf`) |
 | `rstratix-monitoring` | `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
 | `rstratix-logging` | structured log store with search, trace/request-id lookup, export and live tail; without it logs go to journald only |
 | `rstratix-cluster-tools` | `rstratix-bench` and a cluster configuration template |
@@ -103,7 +103,7 @@ A profile supplies starting values; every key can still be overridden.
 
 | Profile | Runs |
 |---|---|
-| `minimal` (package default) | broker, task queues, storage, management API on loopback; 2 I/O threads, 4 KB read buffers, journald logging. No dashboard, monitoring endpoint, log store, WebSocket, alerting or pipelines. |
+| `minimal` (package default) | broker, task queues, storage, management API on loopback; 2 I/O threads, 4 KB read buffers, journald logging. No monitoring endpoint, log store, WebSocket, alerting or pipelines. The dashboard comes from the `50-dashboard.conf` drop-in that the package and `rstratix install` add. |
 | `standard` | minimal + metrics endpoint, alerting, pipelines, all cores |
 | `full` | every surface (dashboard, monitoring, logging, WebSocket, pipelines) |
 | `cluster` | binds 0.0.0.0 with required auth; add `cluster_secret` and seeds |
@@ -144,7 +144,7 @@ cmake --build build && sudo cmake --install build --component core
 ```bash
 rstratix component list                       # what is enabled, and by what (profile, package, CLI)
 sudo rstratix component install dashboard     # writes conf.d/50-dashboard.conf, validates
-sudo rstratix component install cluster --secret "$SECRET" --seeds http://node-2:8222
+sudo rstratix component install cluster --secret "$SECRET" --seeds http://node-2:7480
 sudo rstratix component remove dashboard
 sudo rstratix restart
 ```
@@ -226,7 +226,7 @@ Measured on Ubuntu 26.04, i7-12700F, stripped release build, `minimal` profile:
 | idle node | **13.7 MiB RSS, 8 threads** (with the monitoring component: 15.5 MiB, 9 threads) |
 | per idle client connection (CONNECT + PING completed) | **≈ 8.8–9.5 KB** of server RSS (20,000 and 1,000 connections) |
 | memory returned after 20,000 connections closed | 191 MiB → 100 MiB with `malloc_trim` (unit also sets `MALLOC_ARENA_MAX=2`) |
-| package size | core `.deb` 7.3 MB (installed 23 MB); dashboard 36 KB; other components < 4 KB |
+| package size | core `.deb` 7.3 MB including the dashboard (installed 23 MB); other components < 4 KB |
 
 What this means for the targets:
 
@@ -239,6 +239,6 @@ What this means for the targets:
 - These are idle-connection numbers. Active traffic adds per-connection outbound
   buffering, which is bounded by `max_pending_bytes`.
 - Reproduce the measurements with
-  `rstratix-bench --only=connections --connections=N --server=host:4222 --server-pid=PID`.
+  `rstratix-bench --only=connections --connections=N --server=host:7420 --server-pid=PID`.
   One client IP can open only ~28k connections to one port (ephemeral port range), so use
   several client hosts for larger runs.

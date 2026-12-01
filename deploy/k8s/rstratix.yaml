@@ -21,8 +21,8 @@ data:
     data_dir           = /data
     tcp_host           = 0.0.0.0
     http_host          = 0.0.0.0
-    tcp_port           = 4222
-    http_port          = 8222
+    tcp_port           = 7420
+    http_port          = 7480
     fsync              = interval
     fsync_interval_ms  = 50
     max_pending_bytes  = 67108864
@@ -52,8 +52,8 @@ metadata:
 spec:
   selector: { app.kubernetes.io/name: rstratix }
   ports:
-    - { name: client, port: 4222, targetPort: client }
-    - { name: http, port: 8222, targetPort: http }
+    - { name: client, port: 7420, targetPort: client }
+    - { name: http, port: 7480, targetPort: http }
 ---
 apiVersion: v1
 kind: Service
@@ -64,7 +64,7 @@ spec:
   clusterIP: None
   selector: { app.kubernetes.io/name: rstratix }
   ports:
-    - { name: client, port: 4222 }
+    - { name: client, port: 7420 }
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -81,7 +81,7 @@ spec:
       labels: { app.kubernetes.io/name: rstratix }
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8222"
+        prometheus.io/port: "7480"
         prometheus.io/path: /metrics
     spec:
       terminationGracePeriodSeconds: 60
@@ -98,8 +98,8 @@ spec:
             - name: RSTRATIX_NODE_ID
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
           ports:
-            - { name: client, containerPort: 4222 }
-            - { name: http, containerPort: 8222 }
+            - { name: client, containerPort: 7420 }
+            - { name: http, containerPort: 7480 }
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 5

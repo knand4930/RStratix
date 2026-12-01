@@ -30,9 +30,9 @@ COPY --from=build /opt/rstratix/bin/ /usr/local/bin/
 COPY config/rstratix.conf /etc/rstratix/rstratix.conf
 USER rstratix
 VOLUME ["/data"]
-EXPOSE 4222 8222
+EXPOSE 7420 7480
 ENV RSTRATIX_DATA_DIR=/data
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s \
-  CMD curl -fsS http://127.0.0.1:8222/healthz || exit 1
+  CMD curl -fsS http://127.0.0.1:7480/healthz || exit 1
 ENTRYPOINT ["/usr/bin/tini", "--", "rstratixd"]
 CMD ["--config=/etc/rstratix/rstratix.conf"]
