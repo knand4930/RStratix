@@ -54,6 +54,7 @@ The same encoding is used on disk, inside CRC-framed records.
 | PUB_STREAM | 12 | `str stream, svarint partition (-1 = partitioner), msg` | `puback` |
 | PUB_QUEUE | 13 | `str queue, msg` | `puback` |
 | PUB_BATCH | 14 | `str stream, varint n, n × msg` | `varint n, n × (varint partition, varint offset, u8 duplicate)` |
+| PUB_QUEUE_BATCH | 15 | `str queue, varint n, n × msg` | `varint n, n × (u8 code, varint seq)`: per message, `code` 0 = enqueued (or a duplicate of `seq`), otherwise an error code (e.g. 4 limit_exceeded, 8 rejected) |
 | SUB | 20 | `str filter, str queue_group, varint max_msgs, varint sid` | – |
 | MSG (push) | 21 | – | `varint sid, msg` |
 | UNSUB | 22 | `varint sid` | – |
@@ -68,6 +69,7 @@ The same encoding is used on disk, inside CRC-framed records.
 | Q_PROGRESS | 46 | `str queue, varint tag` (resets the ack deadline) | – |
 | Q_GET | 47 | `str queue, varint max` | `varint n, n × deliver-body` |
 | Q_PREFETCH | 48 | `str queue, varint consumer_id, varint prefetch` | – |
+| Q_ACK_BATCH | 49 | `str queue, varint n, n × varint tag` | `varint acked` (unknown or already-settled tags are skipped) |
 | G_JOIN | 50 | JSON `{group, member_id?, client_id, streams[], session_timeout_ms, assignor, exclusive}` | JSON group state |
 | G_HEARTBEAT | 51 | JSON `{group, member_id}` | JSON group state |
 | G_LEAVE | 52 | JSON `{group, member_id}` | – |
@@ -94,3 +96,12 @@ commits for partitions they no longer own fail with `conflict`.
 - **Delivery tags** are unique per queue and are equal to the queue sequence number.
 - **Ordering.** A partition and a FIFO queue (per priority level) preserve publish
   order. Redelivered messages keep their original position.
+
+### Batching
+
+`PUB_QUEUE_BATCH` and `Q_ACK_BATCH` carry many jobs or acks in one frame. The broker
+handles each batch under one lock, with one store write (or one ack-journal write) and
+one durability wait. Each message still gets its own result: dedup, overflow policy and
+the node's `max_tasks` limit apply per message. Clients should accumulate briefly (for
+example 1 ms or 500 messages) and send one batch. This is the same trade-off as Kafka's
+`linger.ms`.

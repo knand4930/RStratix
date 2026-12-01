@@ -37,12 +37,43 @@ replication needs the cluster layer, and transactions need replication.
   `NOT_LEADER` redirects in the SDK.
 - Cluster-aware admin API, CLI and dashboard; rolling upgrades.
 
-## Phase 4: replication and HA
-- Multi-Raft per partition and per queue (quorum queues and mirroring); acks levels
-  `leader` and `quorum`.
-- Leader election with pre-vote and leases; automatic failover; replica catch-up and
-  learners; rebalancing by leadership transfer.
-- Jepsen-style fault tests: partitions, clock skew, disk-full, slow disk.
+## Phase 4: replication and HA (in progress)
+
+Done on `main` (built and tested, not yet connected to the data plane):
+
+- **Raft core** (`src/raft/raft.cpp`):
+  - leader election with pre-vote, check-quorum and a leader lease, so a stale leader
+    stops accepting writes;
+  - majority commit of current-term entries;
+  - batched, pipelined replication with fast conflict back-tracking;
+  - one-at-a-time membership changes, snapshots and leadership transfer.
+- **Durable Raft log, authenticated replication transport and group driver**
+  (`src/raft/{storage,transport,group}.cpp`):
+  - one fsync per batch of proposals;
+  - coalesced network writes;
+  - an HMAC-authenticated connection hello;
+  - automatic compaction and snapshot install;
+  - election, failover and commit-latency metrics.
+- **Tests:**
+  - deterministic simulation with message loss, reordering, partitions and crash/restart,
+    checking election safety and state-machine safety after every step;
+  - networked 3/4-node clusters on real disks: leader crash, failover, full restart,
+    torn log tails, authentication, snapshot catch-up, adding a voter.
+
+Next:
+
+- Streams on Raft: one group per partition, so partitions can have different leaders;
+  replicated segments and committed offsets; consumer-group offsets replicated.
+- Queues on Raft: replicated jobs, acks, retries, delays, priorities and DLQ. Only the
+  leader dispatches, and in-flight jobs are redelivered after a failover.
+- Replication factors 1/3/5 per stream and queue; ack levels `leader` and `quorum`.
+- Leader routing (`NOT_LEADER` with a leader hint) in the SDKs.
+- Cluster status APIs: leader/follower per group, replication lag, committed and
+  replicated offsets.
+- Dashboard view.
+- Multi-process fault-injection tests: leader crash under load, partitions, disk
+  failure, multiple failures, membership changes.
+- Replication benchmarks.
 
 ## Phase 5: transactions and exactly-once
 - Transaction coordinator; transactional producers with epochs; commit / abort

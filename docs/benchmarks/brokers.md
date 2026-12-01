@@ -10,7 +10,9 @@ through any particular application. The harness is `brokerbench`:
 - NATS through `async-nats` 0.49;
 - RStratix through its Rust client.
 
-Measured on 2026-12-01.
+Measured on 2026-12-01, before the CPU-per-message work that followed: up to 68% less broker
+CPU per job and new batch operations. The RStratix columns will be re-measured once the
+clients batch automatically.
 
 ## Setup
 

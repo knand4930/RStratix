@@ -17,11 +17,27 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.4.** Single-copy data plane: no replication yet. Full control plane:
+> **Status: v0.4 (latest release).** Single-copy data plane: no replication yet. Full control plane:
 > tokens, users and RBAC; per-service authentication; multi-node membership and
 > management; logging; metrics; alerting; diagnostics. Native packages with systemd
 > integration. Replication, transactions, schema registry and compression are still on
 > the roadmap. [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **On `main`, not yet in a release:**
+> - **Replication foundation (Raft).** It is built and tested but not yet connected to
+>   streams and queues, so data is still single-copy. It includes:
+>   - leader election with pre-vote and check-quorum (a stale leader stops accepting
+>     writes);
+>   - majority commit, membership changes and snapshots;
+>   - a crash-safe Raft log;
+>   - an authenticated, write-coalescing replication transport.
+>
+>   It is tested with deterministic crash/partition/loss simulations and real networked
+>   clusters (failover about 0.5 s at test settings). Next: streams and queues on Raft.
+>   See [docs/ROADMAP.md](docs/ROADMAP.md).
+> - **Less CPU per message.** Up to 68% less broker CPU per job and +41% job throughput,
+>   plus new batch publish and batch ack operations for queues
+>   ([docs/PROTOCOL.md](docs/PROTOCOL.md)).
 >
 > **New in v0.4:**
 > - Automatic resource management: detects capacity, sets safe limits, protects against
@@ -39,6 +55,23 @@ persisted for replay and queued for workers.
 > See [docs/ENGINEERING.md](docs/ENGINEERING.md).
 
 ---
+
+## How RStratix compares
+
+Measured on one machine against Kafka 4.4, Redpanda 26.3 and NATS 2.15, each through its
+standard client ([docs/benchmarks/brokers.md](docs/benchmarks/brokers.md)). Every broker
+delivered 100% of messages.
+
+| | Best here |
+|---|---|
+| Lowest latency with persistence (median 0.13–0.16 ms) | **RStratix** |
+| Smallest memory (about 30 MB) | **RStratix** (and NATS core) |
+| Built-in job queue: acks, retries, delays, priorities, dead letters | **RStratix** |
+| Throughput per CPU at very high volume | Kafka / Redpanda (batch-oriented); about 10× ahead of RStratix in that run |
+| Replication across nodes, maturity, ecosystem | Kafka / Redpanda / NATS today; RStratix replication is in progress |
+
+That comparison was measured before the CPU work on `main`; it will be re-run once
+client-side batching lands.
 
 ## 1. Download
 
@@ -318,6 +351,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/TESTING.md](docs/TESTING.md) | test suites, fault injection, benchmarks |
 | [docs/SCALING.md](docs/SCALING.md) | automatic resource limits, overload protection, autoscaling, consumer-scaling advice, sizing |
 | [docs/benchmarks/connections.md](docs/benchmarks/connections.md) | measured 10k → 1,000,000 concurrent connections: memory, CPU, latency |
+| [docs/benchmarks/brokers.md](docs/benchmarks/brokers.md) | RStratix vs Kafka vs Redpanda vs NATS: throughput, latency, CPU, memory |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | language strategy, blocking-I/O audit, group commit, execution pools, CRC32C and Fortran kernels, measured results |
 | [docs/AUDIT.md](docs/AUDIT.md) | defects found and fixed, what v0.2 added, what is still missing |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | implementation phases |
