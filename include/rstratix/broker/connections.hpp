@@ -31,17 +31,20 @@ class ConnectionRegistry {
                 std::string token_id, std::string tenant);
   void close(std::uint64_t id, std::string reason);
   void reject(const std::string& reason);  // refused before/at authentication
-  boost::json::array list(bool include_closed, std::int64_t idle_after_ms) const;
+  // limit 0 = all (beware: with a million connections the listing is ~1 GB of JSON)
+  boost::json::array list(bool include_closed, std::int64_t idle_after_ms, std::size_t limit = 0) const;
   std::shared_ptr<ConnectionStats> get(std::uint64_t id) const;
   struct Counts {
     std::uint64_t active = 0, idle = 0, closed_recent = 0, rejected_total = 0, opened_total = 0;
     std::map<std::string, std::uint64_t> by_tenant;
   };
-  Counts counts(std::int64_t idle_after_ms) const;
+  Counts counts(std::int64_t idle_after_ms) const;  // walks every connection: O(n)
+  std::uint64_t active() const { return active_.load(std::memory_order_relaxed); }  // O(1)
   std::map<std::string, std::uint64_t> reject_reasons() const;
 
  private:
   mutable std::mutex mu_;
+  std::atomic<std::uint64_t> active_{0};
   std::map<std::uint64_t, std::shared_ptr<ConnectionStats>> open_;
   std::deque<std::shared_ptr<ConnectionStats>> closed_;
   std::uint64_t rejected_ = 0, opened_ = 0;

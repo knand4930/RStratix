@@ -165,6 +165,17 @@ dialog .df{display:flex;justify-content:flex-end;gap:8px;padding:10px 18px 16px}
 .lvl.error,.lvl.critical,.lvl.fatal{color:var(--bad)}.lvl.warn{color:var(--warn)}.lvl.debug,.lvl.trace{color:var(--faint)}
 td.msgc{font-family:var(--mono);font-size:12px;max-width:640px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .logs td{padding:3px 8px}
+/* resources */
+.meter{display:block;height:8px;border-radius:4px;background:var(--sunk);border:1px solid var(--line);overflow:hidden;min-width:60px}
+.meter i{display:block;height:100%;background:var(--accent)}
+.meter.warn i{background:var(--warn)}.meter.bad i{background:var(--bad)}
+.ur{display:grid;grid-template-columns:minmax(120px,190px) 1fr 64px;gap:4px 12px;align-items:center;padding:4px 0}
+.ur>b{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
+.ur small{display:block;color:var(--faint);font-size:11.5px}
+.mcell{display:flex;gap:8px;align-items:center;min-width:150px}.mcell .meter{flex:1}.mcell span{font-variant-numeric:tabular-nums;min-width:48px;text-align:right}
+tr.wl td{background:var(--warn-bg)}
+.limed{display:inline-flex;gap:4px;align-items:center}
+.limed input{width:120px;padding:2px 6px;font-size:12px;font-family:var(--mono)}
 @media (max-width:820px){#app.on{grid-template-columns:1fr}#nav{position:static;height:auto;display:flex;flex-wrap:wrap;gap:2px;border-right:0;border-bottom:1px solid var(--line)}#nav .foot{display:none}#top{grid-column:1}.banner{grid-column:1}.g2{grid-template-columns:1fr}}
 </style></head><body>
 <div id="login" role="main"><form id="loginForm" autocomplete="off">
@@ -417,7 +428,7 @@ document.addEventListener("mousemove",e=>{lastMM={clientX:e.clientX,clientY:e.cl
 
 /* ================================================================ session & shell */
 const VIEWS={};
-const NAV=[["overview","Overview",["metrics.read"]],["cluster","Cluster & Nodes",["cluster.read","node.read"]],["services","Services",["service.read"]],
+const NAV=[["overview","Overview",["metrics.read"]],["cluster","Cluster & Nodes",["cluster.read","node.read"]],["resources","Resources",["metrics.read","node.read"]],["services","Services",["service.read"]],
   ["messaging","Messaging",["messaging.read","metrics.read"]],["logs","Logs",["logs.read"]],["alerts","Alerts",["alerts.read"]],
   ["diagnostics","Diagnostics",["diagnostics.run"]],["access","Access",[]],["config","Configuration",["config.read"]]];
 let cur=null,pollT=null,lastUpd=0,navCnt=0;
@@ -1043,6 +1054,174 @@ ACT.cfSave=async d=>{const v=$("#cf-in").value,old=CF.data.values[d.k];
   if(v===old){CF.edit=null;cfRender();return}
   if(!await confirmDo("Change configuration",`Set <code>${esc(d.k)}</code> on node <b>${esc(CF.data.node)}</b> from <code>${esc(old)}</code> to <code>${esc(v)}</code>? The change applies immediately.`,"Apply change",false))return;
   try{await put("/api/v1/config/"+enc(d.k),{value:v});CF.edit=null;toast(`${d.k} updated`);refreshNow()}catch(e){if(e.status!==401)info("Configuration change rejected",errHtml(e))}};
+
+)HTML"
+R"HTML(/* ================================================================ Resources */
+/* Resource, concurrency and auto-scaling management. /api/v1/metrics/resources is polled on every
+   refresh (KPIs, utilization, client-side history); the heavier documents are re-read every 5 s or
+   right after a change. Any endpoint may be missing (older node: 404) or forbidden (403). */
+let RS={hist:[],full:0,draft:{},res:null,sc:null,pr:null,di:null,mt:null,err:{}};
+const RS_KEYS={cores:"max_cores",memory:"max_memory",connections:"max_connections",workers:"max_workers",tasks:"max_tasks",blocking_threads:"exec_blocking_threads"};
+const RS_LABEL={cores:"CPU cores",memory:"Memory",connections:"Connections",workers:"Workers",tasks:"Pending tasks",blocking_threads:"Blocking threads"};
+const lvCls=s=>({ok:"ok",normal:"ok",open:"ok",allowed:"ok",elevated:"warn",delayed:"warn",reduced:"warn",frozen:"warn",critical:"bad",closed:"bad",rejecting:"bad"})[String(s??"").toLowerCase()]??cls(s);
+const lvPill=s=>s==null||s===""?`<span class="faint">&ndash;</span>`:pill(s,lvCls(s));
+const lvTxt=s=>({critical:"vbad",elevated:"vwarn"})[s]||"";
+const srcCls=s=>({auto:"ok",configured:"",unlimited:"warn"})[s]??"";
+function rsErr(e,what){
+  if(!e)return `<div class="empty">No data yet.</div>`;
+  if(e instanceof ApiError&&e.status===404)return `<div class="note">This node does not provide <code>${esc(what)}</code> (older version or feature not enabled).</div>`;
+  if(e instanceof ApiError&&e.status===403)return `<div class="note">Your access token is not allowed to read <code>${esc(what)}</code>.</div>`;
+  return errHtml(e)}
+function limFmt(n,v){if(v===null)return "unlimited";if(!isNum(v))return "&ndash;";return n==="memory"?bytes(v):n==="cores"?num(v,2):num(v)}
+/* horizontal bar: c = "", "ok", "warn" or "bad"; undefined picks a colour from the percentage */
+function meter(p,c){const w=isNum(p)?Math.max(0,Math.min(100,p)):0;if(c===undefined)c=isNum(p)?(p>=90?"bad":p>=75?"warn":""):"";
+  return `<span class="meter ${c}" role="img" aria-label="${isNum(p)?p.toFixed(1)+"%":"no data"}"><i style="width:${w}%"></i></span>`}
+const mcell=(p,c,txt)=>`<div class="mcell">${meter(p,c)}<span>${txt??pct(p)}</span></div>`;
+const lvMeter=l=>l==null||l===""?undefined:lvCls(l);
+function useRow(label,p,level,detail){return `<div class="ur"><span>${esc(label)}${detail?`<small>${detail}</small>`:""}</span>${meter(p,lvMeter(level))}<b>${pct(p)}</b></div>`}
+const rsU=()=>Object.assign({},RS.res?.usage||{},RS.mt?.usage||{});
+const rsP=()=>Object.assign({},RS.res?.pressure||{},RS.mt?.pressure||{});
+const rsAutoOn=()=>{const a=RS.res?.auto_scaling??RS.sc?.auto_scaling;return typeof a==="boolean"?a:null};
+VIEWS.resources={
+  mount(el){RS={hist:[],full:0,draft:{},res:null,sc:null,pr:null,di:null,mt:null,err:{}};const W=can("config.write");
+    el.innerHTML=`<div id="rs-kpi"></div>
+    <div class="grid g2">
+     <div class="card"><h3>Detected capacity</h3><div id="rs-det"></div></div>
+     <div class="card"><h3>Utilization</h3><div id="rs-use"></div></div>
+    </div>
+    <div class="card"><h3>Effective limits<span class="sp"></span><span id="rs-auto" class="nw"></span></h3>
+     <p class="small muted" style="margin:0 0 8px">${W?"Enter a number (memory accepts units such as <code>512MB</code> or <code>4GB</code>), <code>auto</code> to restore the automatic value or <code>unlimited</code> to remove the limit. Changes apply to this node immediately; the node rejects limits it cannot achieve.":"Read-only: changing limits requires the <code>config.write</code> capability."}</p>
+     <div id="rs-lim"></div></div>
+    <div class="grid g3">
+     <div class="card"><h3>CPU <span class="faint small" style="font-weight:400">last 60 samples</span></h3><div id="rs-ch-cpu"></div></div>
+     <div class="card"><h3>Memory <span class="faint small" style="font-weight:400">% of limit</span></h3><div id="rs-ch-mem"></div></div>
+     <div class="card"><h3>Connections</h3><div id="rs-ch-conn"></div></div>
+    </div>
+    <div class="card"><h3>Protection</h3><div id="rs-prot"></div></div>
+    <div class="card"><h3>Execution pools</h3><div id="rs-pools"></div></div>
+    <div class="card"><h3>Consumer scaling</h3><div id="rs-cons"></div></div>
+    <div class="card"><h3>Cluster distribution</h3><div id="rs-dist"></div></div>
+    <div class="card"><h3>Resource history <span class="faint small" style="font-weight:400">newest first, up to 50</span></h3><div id="rs-hist"></div></div>`;
+    el.addEventListener("input",e=>{const k=e.target.dataset&&e.target.dataset.rsk;if(k)RS.draft[k]=e.target.value});
+    el.addEventListener("keydown",e=>{const k=e.target.dataset&&e.target.dataset.rsk;
+      if(!k)return;if(e.key==="Enter"){e.preventDefault();rsApply(k,e.target.value)}else if(e.key==="Escape"){e.preventDefault();e.target.value="";delete RS.draft[k];e.target.blur()}})},
+  async poll(){const g=gen,full=Date.now()-RS.full>=5000;
+    const one=(k,p)=>get(p).then(v=>{RS[k]=v&&typeof v==="object"?v:null;RS.err[k]=null},e=>{RS[k]=null;RS.err[k]=e});
+    const jobs=[one("mt","/api/v1/metrics/resources")];
+    if(full){RS.full=Date.now();jobs.push(one("res","/api/v1/resources"),one("sc","/api/v1/scaling"),one("pr","/api/v1/protection"),one("di","/api/v1/distribution"))}
+    await Promise.allSettled(jobs);if(g!==gen)return;
+    rsSample(full);
+    await settle(fill("rs-kpi",async()=>rsKpis()),fill("rs-det",async()=>rsDetected()),fill("rs-use",async()=>rsUsage()),
+      fill("rs-auto",async()=>rsAutoCtl()),fill("rs-lim",async()=>rsLimits()),fill("rs-prot",async()=>rsProt()),
+      fill("rs-pools",async()=>rsPools()),fill("rs-cons",async()=>rsCons()),fill("rs-dist",async()=>rsDist()),fill("rs-hist",async()=>rsHist()));
+    if(g!==gen)return;
+    rsChart("rs-ch-cpu","cpu",[{label:"process CPU",c:"--s1",get:p=>p.cpu}],v=>pct(v));
+    rsChart("rs-ch-mem","mem",[{label:"memory",c:"--s1",get:p=>p.mem}],v=>pct(v));
+    rsChart("rs-ch-conn","conns",[{label:"connections",c:"--s2",get:p=>p.conns}],v=>num(v));
+  }};
+/* client-side history: one point per new /metrics/resources sample (or per full /resources read
+   when the lightweight endpoint is not available) */
+function rsSample(full){let t,u;
+  if(RS.mt?.usage){t=isNum(RS.mt.ts_ms)?RS.mt.ts_ms:Date.now();u=RS.mt.usage}
+  else if(full&&RS.res?.usage){t=Date.now();u=RS.res.usage}else return;
+  const last=RS.hist[RS.hist.length-1];if(last&&t<=last.ts_ms)return;
+  RS.hist.push({ts_ms:t,cpu:u.cpu_pct,mem:u.memory_pct,conns:u.connections});if(RS.hist.length>60)RS.hist.shift()}
+function rsChart(id,f,series,fmt){const el=document.getElementById(id);if(!el)return;
+  if(!RS.hist.some(p=>isNum(p[f]))){el.innerHTML=RS.hist.length||RS.err.mt&&RS.err.res?`<div class="empty">No data reported.</div>`:`<div class="empty">Collecting samples&hellip;</div>`;return}
+  chart(id,RS.hist,series.map(s=>({...s,get:p=>{const v=s.get(p);return isNum(v)?v:0}})),fmt)}
+function rsKpis(){const R=RS.res,U=rsU(),P=rsP(),L=R?.limits||{};
+  if(!R&&!RS.mt)return rsErr(RS.err.res||RS.err.mt,"/api/v1/resources");
+  const src=n=>L[n]?.source?pill(L[n].source,srcCls(L[n].source)):`<span class="faint">&ndash;</span>`;
+  const a=rsAutoOn(),dims=["memory","cpu","disk","fds","connections","network"].filter(k=>P[k]);
+  return `<div class="kpis">
+  <div class="kpi"><h4>Connections</h4><div class="row">${m("active",num(U.connections))}${m("effective max",limFmt("connections",L.connections?.value))}${m("of max",pct(U.connections_pct),lvTxt(P.connections))}</div><div class="sub">limit source ${src("connections")}</div></div>
+  <div class="kpi"><h4>Workers</h4><div class="row">${m("workers",num(U.workers))}${m("effective max",limFmt("workers",L.workers?.value))}</div><div class="sub">limit source ${src("workers")}</div></div>
+  <div class="kpi"><h4>Tasks</h4><div class="row">${m("pending",num(U.tasks_pending))}${m("effective max",limFmt("tasks",L.tasks?.value))}${m("of max",pct(U.tasks_pct))}</div><div class="sub">limit source ${src("tasks")}</div></div>
+  <div class="kpi"><h4>CPU</h4><div class="row">${m("process",pct(U.cpu_pct),lvTxt(P.cpu))}${m("cores limit",limFmt("cores",L.cores?.value))}</div><div class="sub">limit source ${src("cores")}</div></div>
+  <div class="kpi"><h4>Memory</h4><div class="row">${m("of limit",pct(U.memory_pct),lvTxt(P.memory))}${m("RSS",bytes(U.rss_bytes))}${m("limit",limFmt("memory",L.memory?.value))}</div><div class="sub">limit source ${src("memory")}</div></div>
+  <div class="kpi"><h4>Pressure</h4><div class="row">${m("overall",lvPill(P.overall))}${m("automatic scaling",a===null?"&ndash;":pill(a?"enabled":"disabled",a?"ok":"warn"))}</div>
+   <div class="sub">${dims.length?dims.map(k=>`${esc(k)} <span class="${lvTxt(P[k])}">${esc(P[k])}</span>`).join(" &middot; "):"&ndash;"}</div></div>
+  </div>`}
+function rsDetected(){if(!RS.res)return rsErr(RS.err.res,"/api/v1/resources");const D=RS.res.detected||{};
+  const none=`<span class="faint">none</span>`,psi=D.psi&&typeof D.psi==="object"?D.psi:null;
+  const spd=v=>isNum(v)&&v>0?(v>=1000?num(v/1000,1)+" Gb/s":num(v)+" Mb/s"):"speed unknown";
+  return kv(null,[["CPU cores",`${num(D.cores_online)} online &middot; ${num(D.cores_allowed)} allowed`],
+   ["CPU quota",isNum(D.cpu_quota_cores)?(D.cpu_quota_cores>0?num(D.cpu_quota_cores,2)+" cores":none):"&ndash;"],
+   ["Memory",`${bytes(D.memory_available)} available of ${bytes(D.memory_total)}`],
+   ["cgroup memory limit",isNum(D.cgroup_memory_max)?(D.cgroup_memory_max>0?bytes(D.cgroup_memory_max):none):"&ndash;"],
+   ["Disk",`${bytes(D.disk_available)} available of ${bytes(D.disk_total)}`],
+   ["File descriptors",`soft ${num(D.fd_soft)} &middot; hard ${num(D.fd_hard)} &middot; nr_open ${num(D.nr_open)}`],
+   ["Ephemeral ports",D.port_range?`<code>${esc(D.port_range)}</code>`:"&ndash;"],
+   ["Listen backlog (somaxconn)",num(D.somaxconn)],
+   ["Network links",Array.isArray(D.net_links)&&D.net_links.length?D.net_links.map(l=>`<span class="tag">${esc(l?.name)} ${spd(l?.speed_mbps)}</span>`).join(""):`<span class="faint">none detected</span>`],
+   ["Pressure stall (avg10)",psi?`cpu ${pct(psi.cpu,2)} &middot; memory ${pct(psi.memory,2)} &middot; io ${pct(psi.io,2)}`:`<span class="faint">not available</span>`]])}
+function rsUsage(){const U=rsU(),P=rsP(),L=RS.res?.limits||{};
+  if(!Object.keys(U).length)return rsErr(RS.err.mt||RS.err.res,"/api/v1/metrics/resources");
+  return useRow("Connections",U.connections_pct,P.connections,`${num(U.connections)} of ${limFmt("connections",L.connections?.value)}`)+
+   useRow("Memory",U.memory_pct,P.memory,`RSS ${bytes(U.rss_bytes)} of ${limFmt("memory",L.memory?.value)}`)+
+   useRow("File descriptors",U.fds_pct,P.fds,`${num(U.fds_used)} open`)+
+   useRow("Pending tasks",U.tasks_pct,undefined,`${num(U.tasks_pending)} of ${limFmt("tasks",L.tasks?.value)}`)+
+   useRow("CPU",U.cpu_pct,P.cpu,`cores limit ${limFmt("cores",L.cores?.value)}`)+
+   useRow("Disk used",U.disk_used_pct,P.disk,"")+
+   `<h3 style="margin:12px 0 6px">Throughput</h3>`+kv(null,[["Network",`in ${bps(U.net_in_bps)} &middot; out ${bps(U.net_out_bps)}`],["Disk",`read ${bps(U.disk_read_bps)} &middot; write ${bps(U.disk_write_bps)}`],["Workers",num(U.workers)]])}
+function rsAutoCtl(){const a=rsAutoOn();if(a===null)return "";
+  return `<span class="small muted" style="font-weight:400">Automatic scaling</span> ${pill(a?"enabled":"disabled",a?"ok":"warn")}${can("config.write")?" "+btn(a?"Disable":"Enable","rsAutoScale",{v:a?"false":"true"},a?"danger":"primary"):""}`}
+function rsLimits(){if(!RS.res)return rsErr(RS.err.res,"/api/v1/resources");
+  const L=RS.res.limits&&typeof RS.res.limits==="object"?RS.res.limits:{},W=can("config.write");
+  const names=[...Object.keys(RS_KEYS).filter(n=>n in L),...Object.keys(L).filter(n=>!(n in RS_KEYS))];
+  const dash=`<span class="faint">&ndash;</span>`;
+  return table([["Limit",n=>`<b>${esc(RS_LABEL[n]||n)}</b>${RS_KEYS[n]?`<div class="faint small mono">${esc(RS_KEYS[n])}</div>`:""}`],
+    ["Effective",n=>limFmt(n,L[n]?.value),"n nw"],
+    ["Configured",n=>L[n]?.configured==null?dash:limFmt(n,L[n].configured),"n nw"],
+    ["Source",n=>L[n]?.source?pill(L[n].source,srcCls(L[n].source)):dash],
+    ["Reason",n=>L[n]?.reason?esc(L[n].reason):dash],
+    ["Warning",n=>L[n]?.warning?`<span class="vwarn">${esc(L[n].warning)}</span>`:dash],
+    ...(W?[["Change",n=>RS_KEYS[n]?rsEditor(n):"","acts"]]:[])],names,{row:n=>L[n]?.warning?' class="wl"':"",empty:"The node reported no limits."})}
+function rsEditor(n){const k=RS_KEYS[n];
+  return `<span class="limed"><input data-rsk="${k}" value="${esc(RS.draft[k]??"")}" placeholder="${n==="memory"?"e.g. 4GB":"e.g. 1000"}" title="A value, auto or unlimited" aria-label="New value for ${esc(k)}" spellcheck="false" autocomplete="off">${btn("Apply","rsApply",{k},"primary")}${btn("Auto","rsAuto",{k})}</span>`}
+async function rsApply(k,v){v=String(v??"").trim();if(!v){toast("Enter a value, auto or unlimited first");return}
+  try{await put("/api/v1/config/"+enc(k),{value:v});delete RS.draft[k];
+    const i=document.querySelector(`input[data-rsk="${k}"]`);if(i){i.value="";i.blur()}
+    toast(`${k} set to ${v}`);RS.full=0;refreshNow()}
+  catch(e){if(e.status!==401)info("Change rejected",errHtml(e))}}
+ACT.rsApply=d=>{const i=document.querySelector(`input[data-rsk="${d.k}"]`);rsApply(d.k,i?i.value:RS.draft[d.k])};
+ACT.rsAuto=d=>rsApply(d.k,"auto");
+ACT.rsAutoScale=async d=>{const on=d.v==="true";
+  if(!await confirmDo(on?"Enable automatic scaling":"Disable automatic scaling",on?"Let this node derive its limits, execution pools and consumer counts from the detected capacity and adjust them at runtime?":"Stop adjusting limits, execution pools and consumer counts automatically on this node?",on?"Enable":"Disable",!on))return;
+  rsApply("resources_auto_scaling",d.v)};
+function rsProt(){const p=RS.pr;if(!p)return rsErr(RS.err.pr,"/api/v1/protection");
+  const D=Object.entries(p.dimensions&&typeof p.dimensions==="object"?p.dimensions:{}),A=p.actions||{},C=p.counters||{};
+  return `<div class="grid g3"><div>${kv(null,[["State",lvPill(p.state)],["Policy",p.policy?pill(p.policy,"plain"):"&ndash;"],...Object.entries(A).map(([k,v])=>[k.replace(/_/g," "),lvPill(v)])])}</div>
+   <div>${kv(null,Object.entries(C).map(([k,v])=>[k.replace(/_/g," "),`<span class="${isNum(v)&&v>0?"vwarn":""}">${num(v)}</span>`]))}</div></div>
+   <div style="margin-top:12px">${table([["Dimension",([k])=>esc(k)],["Level",([,d])=>lvPill(d?.level)],["Value",([,d])=>mcell(d?.value_pct,lvMeter(d?.level))],
+     ["Elevated at",([,d])=>pct(d?.high_pct,0),"n"],["Critical at",([,d])=>pct(d?.critical_pct,0),"n"]],D,{empty:"No protection dimensions reported."})}</div>`}
+function rsPools(){const s=RS.sc;if(!s)return rsErr(RS.err.sc,"/api/v1/scaling");
+  const P=Object.entries(s.pools&&typeof s.pools==="object"?s.pools:{}),T=Object.entries(s.thresholds&&typeof s.thresholds==="object"?s.thresholds:{});
+  return kv(null,[["Automatic scaling",typeof s.auto_scaling==="boolean"?pill(s.auto_scaling?"enabled":"disabled",s.auto_scaling?"ok":"warn"):"&ndash;"],
+    ["Evaluation interval",durMs(s.interval_ms)],["Cooldown",durMs(s.cooldown_ms)],["Hysteresis",pct(s.hysteresis_pct,0)],
+    ["Thresholds",T.length?T.map(([k,v])=>`<span class="tag">${esc(k.replace(/_/g," "))} ${isNum(v)?num(v,2):esc(v)}</span>`).join(""):`<span class="faint">&ndash;</span>`]])+
+   `<div style="margin-top:12px">${table([["Pool",([k])=>`<b>${esc(k)}</b>`],["Threads",([,p])=>num(p?.threads),"n"],["Min",([,p])=>num(p?.min_threads),"n"],["Max",([,p])=>num(p?.max_threads),"n"],
+     ["Queued",([,p])=>num(p?.queued),"n"],["Running",([,p])=>num(p?.running),"n"],["Completed",([,p])=>num(p?.completed),"n"],["Rejected",([,p])=>`<span class="${bad(p?.rejected)}">${num(p?.rejected)}</span>`,"n"]],P,{empty:"No execution pools reported."})}</div>`}
+function rsConsTable(c){return table([["Queue",x=>`<code>${esc(x?.queue)}</code>`],
+    ["Consumers",x=>`${num(x?.consumers)}${isNum(x?.desired)?` &rarr; <b class="${x.desired!==x?.consumers?"vwarn":""}">${num(x.desired)}</b>`:""}`,"n nw"],
+    ["Min / max",x=>`${num(x?.min)} / ${num(x?.max)}`,"n nw"],["Backlog",x=>num(x?.backlog),"n"],["Arrival/s",x=>rate(x?.arrival_ps),"n"],["Ack/s",x=>rate(x?.ack_ps),"n"],
+    ["Avg processing",x=>ms(x?.avg_processing_ms),"n nw"],["Utilization",x=>mcell(x?.utilization_pct)],["Reason",x=>x?.reason?esc(x.reason):`<span class="faint">&ndash;</span>`]],
+    c,{max:480,empty:"No queues with automatically scaled consumers."})}
+function rsCons(){const c=Array.isArray(RS.sc?.consumers)?RS.sc.consumers:Array.isArray(RS.di?.consumers)?RS.di.consumers:null;
+  if(c)return rsConsTable(c);return RS.sc?rsConsTable([]):rsErr(RS.err.sc,"/api/v1/scaling")}
+function rsDist(){const d=RS.di;if(!d)return rsErr(RS.err.di,"/api/v1/distribution");
+  const sc=s=>!isNum(s)?undefined:s<.2?"bad":s<.4?"warn":"";
+  return table([["Node",n=>`<b>${esc(n?.node_id)}</b>${n?.self?` <span class="tag">this node</span>`:""}`],["State",n=>n?.state?pill(n.state):"&ndash;"],
+    ["Capacity score",n=>mcell(isNum(n?.capacity_score)?n.capacity_score*100:null,sc(n?.capacity_score),isNum(n?.capacity_score)?num(n.capacity_score,2):"&ndash;")],
+    ["Connections",n=>`${num(n?.connections)} / ${n?.max_connections==null?"&ndash;":num(n.max_connections)}`,"n nw"],
+    ["CPU",n=>pct(n?.cpu_pct),"n"],["Memory",n=>pct(n?.memory_pct),"n"],["Pressure",n=>lvPill(n?.pressure)]],
+    Array.isArray(d.nodes)?d.nodes:[],{empty:"No nodes reported."})}
+function rsHist(){if(!RS.res&&!RS.sc)return rsErr(RS.err.res||RS.err.sc,"/api/v1/resources");
+  const a=[...(Array.isArray(RS.res?.history)?RS.res.history:[]),...(Array.isArray(RS.sc?.decisions)?RS.sc.decisions:[])].filter(x=>x&&typeof x==="object");
+  a.sort((x,y)=>(y.ts_ms||0)-(x.ts_ms||0));const seen=new Set(),out=[];
+  for(const x of a){const k=x.ts_ms+"|"+x.kind+"|"+x.message;if(seen.has(k))continue;seen.add(k);out.push(x);if(out.length>=50)break}
+  return table([["Time",x=>ts(x.ts_ms),"nw"],["Kind",x=>pill(x.kind||"event",{pressure:"warn",protection:"bad",scaling:"ok",limit:""}[x.kind]??"")],["Message",x=>esc(x.message)]],
+    out,{max:420,empty:"No resource events recorded since this node started."})}
 
 boot();
 </script></body></html>

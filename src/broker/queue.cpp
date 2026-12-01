@@ -143,7 +143,20 @@ Result<std::unique_ptr<Queue>> Queue::open(QueueConfig cfg, const std::filesyste
   return q;
 }
 
+void Queue::set_admission(std::shared_ptr<Admission> a) {
+  std::lock_guard lk(mu_);
+  if (adm_) return;
+  adm_ = std::move(a);
+  if (!adm_) return;
+  adm_->tasks.fetch_add(entries_.size(), std::memory_order_relaxed);  // recovered messages
+  adm_->workers.fetch_add(consumers_.size(), std::memory_order_relaxed);
+}
+
 Queue::~Queue() {
+  if (adm_) {
+    Admission::release(adm_->tasks, entries_.size());
+    Admission::release(adm_->workers, consumers_.size());
+  }
   if (ack_fd_ >= 0) {
     ::fdatasync(ack_fd_);
     if (ack_sync_) ack_sync_->set_fd(-1);
@@ -317,6 +330,7 @@ void Queue::remove_locked(std::uint64_t seq, Effects* fx, const char* reason) {
   bytes_ -= std::min<std::uint64_t>(bytes_, e.bytes);
   journal_remove_locked(seq);
   entries_.erase(it);
+  if (adm_) Admission::release(adm_->tasks);
 }
 
 Queue::Consumer* Queue::consumer_locked(std::uint64_t id) {
@@ -326,7 +340,12 @@ Queue::Consumer* Queue::consumer_locked(std::uint64_t id) {
 }
 
 void Queue::credit_ack_locked(const Entry& e, bool ok, bool timeout) {
-  if (ok && e.delivered_at_us) m_processing.observe_us(static_cast<std::uint64_t>(std::max<std::int64_t>(0, mono_us() - e.delivered_at_us)));
+  if (ok && e.delivered_at_us) {
+    auto us = static_cast<double>(std::max<std::int64_t>(0, mono_us() - e.delivered_at_us));
+    m_processing.observe_us(static_cast<std::uint64_t>(us));
+    proc_avg_us_ = proc_samples_ ? proc_avg_us_ * 0.9 + us * 0.1 : us;  // per-queue moving average (consumer scaling)
+    ++proc_samples_;
+  }
   if (ok) m_acked.inc();
   else if (timeout) m_timeouts.inc();
   else m_nacked.inc();
@@ -476,10 +495,16 @@ Result<std::uint64_t> Queue::publish(Message m) {
     if (cfg_.message_ttl_ms && !m.expires_at_ms) m.expires_at_ms = now + cfg_.message_ttl_ms;
     m.priority = std::min(m.priority, cfg_.max_priority);
     if (!m.timestamp_ms) m.timestamp_ms = now;
+    // Node-wide task admission (max_tasks): reserved before anything is stored, so the
+    // limit is never exceeded and a refused message was never accepted (nothing lost).
+    if (adm_ && !adm_->reserve_task())
+      return err(Errc::limit_exceeded, std::format("task limit reached ({} queued messages on this node, max_tasks); retry later or raise max_tasks",
+                                                   adm_->tasks.load()));
     try {
       if (store_) seq = store_->append(std::span<Message>(&m, 1));
       else m.offset = seq = next_seq_;
     } catch (const std::exception& e) {
+      if (adm_) Admission::release(adm_->tasks);
       return err(Errc::internal, std::string("queue append failed: ") + e.what());
     }
     next_seq_ = seq + 1;
@@ -507,6 +532,7 @@ done:
 }
 
 std::uint64_t Queue::add_consumer(std::uint64_t owner, std::uint32_t prefetch, DeliverFn fn) {
+  if (adm_ && !adm_->reserve_worker()) return 0;  // node-wide worker limit (max_workers)
   Effects fx;
   std::uint64_t id;
   {
@@ -534,6 +560,7 @@ bool Queue::remove_consumer(std::uint64_t cid) {
     while (removed_consumers_.size() > 256 || (!removed_consumers_.empty() && now_ms() - removed_consumers_.front().removed_at > 600'000))
       removed_consumers_.pop_front();
     consumers_.erase(it);
+    if (adm_) Admission::release(adm_->workers);
     std::vector<std::uint64_t> held;
     for (auto& [seq, e] : entries_)
       if (e.state == State::inflight && e.consumer == cid) held.push_back(seq);
@@ -796,6 +823,11 @@ void Queue::destroy() {
   if (ack_sync_) ack_sync_->set_fd(-1);
   if (ack_fd_ >= 0) ::close(ack_fd_), ack_fd_ = -1;
   if (store_) store_->destroy(), store_.reset();
+  if (adm_) {
+    Admission::release(adm_->tasks, entries_.size());
+    Admission::release(adm_->workers, consumers_.size());
+    adm_.reset();
+  }
   entries_.clear();
   ready_.clear();
   timers_.clear();
@@ -849,6 +881,14 @@ json::object Queue::info() const {
   o["unacked"] = inflight_n_;
   o["bytes"] = bytes_;
   o["consumers"] = consumers_.size();
+  std::uint64_t prefetch_total = 0;
+  bool unbounded = consumers_.empty();
+  for (auto& c : consumers_) {
+    if (!c.prefetch) unbounded = true;
+    prefetch_total += c.prefetch;
+  }
+  o["prefetch_total"] = unbounded ? 0 : prefetch_total;  // 0 = unbounded / no consumers
+  o["avg_processing_ms"] = proc_samples_ ? proc_avg_us_ / 1000.0 : 0.0;
   o["published"] = published_;
   o["delivered"] = delivered_;
   o["acked"] = acked_;

@@ -93,6 +93,7 @@ class SessionBase : public std::enable_shared_from_this<SessionBase> {
   virtual void close() = 0;
   virtual void close_with(std::string reason) = 0;
   virtual void revalidate() = 0;
+  virtual std::int64_t expires_at() const = 0;  // credential expiry (0 = none)
 };
 
 template <class Stream>
@@ -127,6 +128,8 @@ class Session final : public SessionBase {
       self->do_close();
     });
   }
+
+  std::int64_t expires_at() const override { return authed_ ? principal_.expires_at_ms : 0; }
 
   // Closes the session if its credentials were revoked or expired (token sessions).
   void revalidate() override {
@@ -246,7 +249,7 @@ class Session final : public SessionBase {
       }
       m_bytes_out.inc(n);
       if (conn_) conn_->bytes_out.fetch_add(n, std::memory_order_relaxed);
-      if (local.capacity() > (4u << 20)) std::string().swap(local);
+      if (local.capacity() > 4096) std::string().swap(local);  // idle sessions keep no write buffer
       else local.clear();
       {
         std::lock_guard lk(out_mu_);
@@ -267,17 +270,59 @@ class Session final : public SessionBase {
   void reply_json(std::uint32_t corr, const json::value& v) { reply_ok(corr, json::serialize(v)); }
 
   // ------------------------------------------------------------- inbound path
+  // Idle connections hold no read buffer ("zero-buffer read"): plain TCP sessions wait
+  // for readability, then drain the socket into a per-thread buffer and keep only the
+  // bytes of incomplete frames. Memory per idle connection is then independent of
+  // read_buffer_bytes. TLS sessions need a buffer owned by the TLS layer and keep one.
   awaitable<void> reader() {
     std::string in;
-    std::vector<char> tmp(srv_.limits().read_buffer.load());
-    for (;;) {
-      auto n = co_await stream_.async_read_some(asio::buffer(tmp), use_awaitable);
-      m_bytes_in.inc(n);
-      if (conn_) {
-        conn_->bytes_in.fetch_add(n, std::memory_order_relaxed);
-        conn_->last_activity.store(now_ms(), std::memory_order_relaxed);
+    if constexpr (std::is_same_v<Stream, tcp::socket>) {
+      stream_.non_blocking(true);
+      for (;;) {
+        co_await stream_.async_wait(tcp::socket::wait_read, use_awaitable);
+        for (;;) {
+          auto& buf = thread_read_buffer(srv_.limits().read_buffer.load());
+          boost::system::error_code ec;
+          auto n = stream_.read_some(asio::buffer(buf), ec);
+          if (ec == asio::error::would_block || ec == asio::error::try_again) break;
+          if (ec) throw boost::system::system_error(ec);
+          bool more = n == buf.size();  // filled the buffer: probably more queued
+          on_bytes_in(n);
+          in.append(buf.data(), n);  // copy out before any suspension reuses the buffer
+          if (!co_await consume(in)) co_return;
+          if (!more) break;
+        }
+        if (in.empty() && in.capacity() > 256) std::string().swap(in);
       }
-      in.append(tmp.data(), n);
+    } else {
+      std::vector<char> tmp(srv_.limits().read_buffer.load());
+      for (;;) {
+        auto n = co_await stream_.async_read_some(asio::buffer(tmp), use_awaitable);
+        on_bytes_in(n);
+        in.append(tmp.data(), n);
+        if (!co_await consume(in)) co_return;
+      }
+    }
+  }
+
+  static std::vector<char>& thread_read_buffer(std::size_t want) {
+    thread_local std::vector<char> buf;
+    want = std::max<std::size_t>(want, 4096);
+    if (buf.size() != want) buf.assign(want, 0);
+    return buf;
+  }
+
+  void on_bytes_in(std::size_t n) {
+    m_bytes_in.inc(n);
+    if (conn_) {
+      conn_->bytes_in.fetch_add(n, std::memory_order_relaxed);
+      conn_->last_activity.store(now_ms(), std::memory_order_relaxed);
+    }
+  }
+
+  // Parses and handles every complete frame in `in`; keeps the incomplete tail.
+  // Returns false when the connection must close.
+  awaitable<bool> consume(std::string& in) {
       std::size_t off = 0;
       for (;;) {
         std::string_view view(in);
@@ -289,19 +334,38 @@ class Session final : public SessionBase {
           else if (auto mp = srv_.limits().max_payload.load(); mp) limit = mp + (1u << 20);
           if (limit && len > limit) {
             reply_err(0, {Errc::limit_exceeded, "frame exceeds limit"});
-            co_return;
+            co_return false;
           }
         }
         proto::FrameView f;
         auto used = proto::parse_frame(view, f);
         if (!used) break;
         if (conn_) conn_->frames_in.fetch_add(1, std::memory_order_relaxed);
-        if (!co_await handle(f)) co_return;
+        if (!co_await handle(f)) co_return false;
         off += used;
-        if (closed_) co_return;
+        if (closed_) co_return false;
       }
       in.erase(0, off);
+      co_return true;
+  }
+
+  // Resource-pressure backpressure (gate set by the resource manager). While delayed,
+  // this producer's next frames are read later, so TCP flow control slows it down; while
+  // rejecting, publishes are refused with a retryable error. Nothing accepted is dropped.
+  awaitable<bool> admit_publish(std::uint32_t corr) {
+    auto& adm = b_.admission();
+    auto g = adm.publish.load(std::memory_order_relaxed);
+    if (g == PublishGate::accept) co_return true;
+    if (g == PublishGate::reject) {
+      adm.publishes_rejected.fetch_add(1, std::memory_order_relaxed);
+      reply_err(corr, {Errc::unavailable, "node is under resource pressure: publish refused, retry later"});
+      co_return false;
     }
+    adm.publishes_delayed.fetch_add(1, std::memory_order_relaxed);
+    asio::steady_timer t(stream_.get_executor());
+    t.expires_after(std::chrono::microseconds(adm.publish_delay_us.load(std::memory_order_relaxed)));
+    co_await t.async_wait(use_awaitable);
+    co_return true;
   }
 
   awaitable<void> throttle(std::uint64_t n) {
@@ -385,6 +449,7 @@ class Session final : public SessionBase {
 
       case Op::PUB: {
         co_await throttle(1);
+        if (!co_await admit_publish(f.corr)) break;
         auto m = decode_message(r);
         if (!P->can_publish(m.subject)) {
           deny(f.corr, "publish", m.subject);
@@ -409,6 +474,7 @@ class Session final : public SessionBase {
       }
       case Op::PUB_EXCHANGE: {
         co_await throttle(1);
+        if (!co_await admit_publish(f.corr)) break;
         auto ex = r.str();
         auto m = decode_message(r);
         if (!P->can_publish(ex.empty() ? m.subject : ex)) {
@@ -423,6 +489,7 @@ class Session final : public SessionBase {
       }
       case Op::PUB_STREAM: {
         co_await throttle(1);
+        if (!co_await admit_publish(f.corr)) break;
         auto st = r.str();
         auto part = r.svarint();
         auto m = decode_message(r);
@@ -444,6 +511,7 @@ class Session final : public SessionBase {
       }
       case Op::PUB_QUEUE: {
         co_await throttle(1);
+        if (!co_await admit_publish(f.corr)) break;
         auto qn = r.str();
         auto m = decode_message(r);
         if (!P->can_publish(qn)) {
@@ -465,6 +533,7 @@ class Session final : public SessionBase {
         auto st = r.str();
         auto n = r.varint();
         co_await throttle(n);
+        if (!co_await admit_publish(f.corr)) break;
         if (!P->can_publish(st)) {
           deny(f.corr, "publish", st);
           break;
@@ -612,6 +681,11 @@ class Session final : public SessionBase {
           proto::encode(w, proto::DeliverBody{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
           s->send(Op::DELIVER, 0, body, false);
         });
+        if (!cid) {
+          reply_err(f.corr, {Errc::limit_exceeded, std::format("worker limit reached on node {} ({} consumers, max_workers); retry later or use another node",
+                                                               b_.node_id(), b_.admission().workers.load())});
+          break;
+        }
         std::string body;
         Writer w(body);
         w.varint(cid);
@@ -830,6 +904,7 @@ class Session final : public SessionBase {
       return false;
     }
     principal_ = *res;
+    if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
     authed_ = true;
     b_.connections().identify(conn_, principal_.name, client_id_, principal_.token_id, principal_.tenant);
     log::audit(principal_.name, "connect", peer_, true, {{"method", principal_.method}, {"token_id", principal_.token_id}});
@@ -1011,13 +1086,26 @@ awaitable<void> TcpServer::refresh_loop() {
     co_await refresh_timer_.async_wait(asio::redirect_error(use_awaitable, ec));
     if (shutdown_) break;
     limits_.refresh(broker_.config());
+    // Re-validate sessions only when something can have invalidated them: a change of
+    // tokens/users/roles/policies (revision), or a token expiry coming due. With a
+    // million idle connections a blind per-second sweep would cost a core.
+    auto rev = revision_ ? revision_() : ++blind_rev_;
+    auto now = now_ms();
+    if (rev == last_revision_ && now < next_expiry_.load()) continue;
+    last_revision_ = rev;
     std::vector<std::shared_ptr<SessionBase>> live;
     {
       std::lock_guard lk(mu_);
+      live.reserve(sessions_.size());
       for (auto& [_, w] : sessions_)
         if (auto s = w.lock()) live.push_back(std::move(s));
     }
-    for (auto& s : live) s->revalidate();
+    std::int64_t next = std::numeric_limits<std::int64_t>::max();
+    for (auto& s : live) {
+      s->revalidate();
+      if (auto e = s->expires_at(); e > now) next = std::min(next, e);
+    }
+    next_expiry_ = next;
   }
 }
 
@@ -1058,9 +1146,29 @@ awaitable<void> TcpServer::accept_loop(std::shared_ptr<tcp::acceptor> acc) {
       sock.close(ec);
       continue;
     }
-    if (auto max = limits_.max_connections.load(); max && connections() >= max) {
-      broker_.connections().reject("max_connections");
-      log::emit(log::Level::warn, "listener", "connection rejected: max_connections reached", {{"limit", std::to_string(max)}});
+    // Admission: the listener's own limit, then the node-wide gate (effective
+    // max_connections and resource pressure, maintained by the resource manager).
+    auto& adm = broker_.admission();
+    bool listener_full = limits_.max_connections.load() && connections() >= limits_.max_connections.load();
+    if (listener_full) adm.connections_rejected.fetch_add(1, std::memory_order_relaxed);
+    if (listener_full || !adm.admit_connection(broker_.connections().active())) {
+      auto max = listener_full ? limits_.max_connections.load() : adm.max_connections.load();
+      std::string why = adm.connections_closed.load() && !listener_full
+                            ? "node " + broker_.node_id() + " is under resource pressure and not accepting new connections; retry later or connect to another node"
+                            : std::format("node {} is at its connection limit ({}); retry later or connect to another node", broker_.node_id(), max);
+      broker_.connections().reject(listener_full || !adm.connections_closed.load() ? "max_connections" : "resource pressure");
+      static std::atomic<std::int64_t> last_log{0};
+      if (auto now = now_ms(); now - last_log.load() >= 1000) {  // at most one line per second during a storm
+        last_log = now;
+        log::emit(log::Level::warn, "listener", "connection rejected", {{"reason", why}, {"open", std::to_string(broker_.connections().active())}});
+      }
+      std::string f;
+      Writer w(f);
+      proto::encode_error(w, Errc::unavailable, why);
+      std::string frame;
+      proto::append_frame(frame, Op::ERR, 0, f);
+      sock.non_blocking(true, ec);
+      asio::write(sock, asio::buffer(frame), ec);  // tiny frame on a fresh socket: fits the send buffer
       sock.close(ec);
       continue;
     }

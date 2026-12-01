@@ -242,13 +242,13 @@ void Broker::run_timers(std::int64_t now) {
   for (auto& s : streams()) s->tick(now);
 }
 
-void Broker::run_housekeeping(std::int64_t now) {
+void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {
   last_retention_ = now;
   groups_->expire(now);
   for (auto& s : streams()) {
     auto name = s->config().name;
     s->enforce_retention(now, [&](std::uint32_t p) { return groups_->min_committed(name, p); });
-    s->compact();
+    if (compact_streams) s->compact();  // deferred under resource pressure (CPU/disk heavy, optional)
   }
   std::vector<std::string> doomed;
   for (auto& q : queues()) {
@@ -513,6 +513,7 @@ void Broker::on_stream_append(const std::string& name, std::uint32_t p, std::uin
 
 // ------------------------------------------------------------------ queues
 void Broker::wire_queue(const std::shared_ptr<Queue>& q) {
+  q->set_admission(admission_);
   q->set_dead_letter([this](const QueueConfig& from, Message m, const std::string& reason) {
     dead_letter(from, std::move(m), reason);
   });

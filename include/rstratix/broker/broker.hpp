@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "rstratix/common/admission.hpp"
 #include "rstratix/broker/connections.hpp"
 #include "rstratix/broker/consumer_group.hpp"
 #include "rstratix/broker/errors.hpp"
@@ -47,7 +48,8 @@ class Broker {
   void stop();   // flushes everything; idempotent
 
   void run_timers(std::int64_t now_ms);        // queue timers, interval fsync
-  void run_housekeeping(std::int64_t now_ms);  // retention, compaction, expiry, metadata
+  // retention, compaction, expiry, metadata; stream compaction is skipped under resource pressure
+  void run_housekeeping(std::int64_t now_ms, bool compact_streams = true);
   bool run_pipelines_once();                   // true if any pipeline made progress
   void wait_pipeline_work(std::chrono::milliseconds max, std::stop_token st = {});
   void wake_pipelines();
@@ -95,6 +97,8 @@ class Broker {
   // -------- consumer groups & pipelines
   GroupCoordinator& groups() { return *groups_; }
   ConnectionRegistry& connections() { return connections_; }
+  // Node-wide admission gates and counters (set by the resource manager).
+  Admission& admission() { return *admission_; }
   std::vector<SubscriptionPtr> subscriptions() const { return subs_.all(); }
   Result<void> create_pipeline(const PipelineConfig& cfg);
   Result<void> delete_pipeline(const std::string& name);
@@ -145,6 +149,7 @@ class Broker {
   std::filesystem::path queue_dir(const std::string& n) const;
 
   std::string node_id_;
+  std::shared_ptr<Admission> admission_ = std::make_shared<Admission>();  // outlives queues (declared first)
   mutable std::mutex cfg_mu_;
   Config cfg_;
   std::unique_ptr<storage::MetaStore> meta_;

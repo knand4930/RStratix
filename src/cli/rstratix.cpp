@@ -398,6 +398,15 @@ Messaging
   consumer list | inspect ID       connection list | close ID
   group list | describe NAME
 
+Resources & scaling (automatic unless you set limits; `config set KEY auto|unlimited|VALUE`)
+  resources                        detected capacity, effective limits (+ why), usage, pressure
+  scaling status | enable | disable  control loop, worker pools, consumer-scaling advice, decisions
+  concurrency status               connections / workers / tasks vs limits, threads
+  workers status                   queue consumers vs limit and recommended counts
+  distribution status              cluster nodes by capacity (where new work should go)
+  protection status                pressure per dimension, admission gates, rejection counters
+  connections list                 open connections (first 1000; ?limit=N via the API)
+  e.g. rstratix config set concurrency.max_connections 200000 | resources.memory.max_memory 4GB | max_tasks auto
 Metrics & health
   metrics overview | throughput | latency | consumers | storage | replication | errors | tasks | connections | exec
   health                           (diagnostics summary for the node)
@@ -865,7 +874,120 @@ int main(int argc, char** argv) {
     }
     if (sub == "inspect") return print_json(api.call("GET", "/api/v1/consumers/" + q(arg(2, "consumer id")))), 0;
   }
-  if (cmd == "connection") {
+  // ------------------------------------------------ resources, scaling, protection
+  if (cmd == "resources" || cmd == "scaling" || cmd == "concurrency" || cmd == "workers" || cmd == "distribution" || cmd == "protection") {
+    auto pct_col = [](const json::value& v, const json::object&) { return v.is_number() ? std::format("{:.1f}%", v.to_number<double>()) : std::string("-"); };
+    auto lim_col = [](const json::value& v, const json::object&) { return v.is_null() ? std::string("unlimited") : scalar(v); };
+    auto limits_table = [&](const json::object& lim) {
+      json::array rows;
+      for (auto& [n, l] : lim) {
+        auto r = l.as_object();
+        r["name"] = n;
+        rows.push_back(std::move(r));
+      }
+      table(rows, {{"LIMIT", "name"}, {"EFFECTIVE", "value", lim_col}, {"SOURCE", "source"}, {"CONFIGURED", "configured"}, {"REASON", "reason"},
+                   {"WARNING", "warning"}}, a);
+    };
+    if (cmd == "scaling" && (sub == "enable" || sub == "disable")) {
+      auto v = api.call("PUT", "/api/v1/config/resources_auto_scaling", json::object{{"value", sub == "enable" ? "true" : "false"}});
+      std::cout << "automatic resource management " << (sub == "enable" ? "enabled" : "disabled")
+                << (sub == "disable" ? " (only limits you configured are enforced; pressure is still reported)" : "") << "\n";
+      return 0;
+    }
+    if (!sub.empty() && sub != "status" && sub != "list") die("usage: rstratix " + cmd + (cmd == "scaling" ? " status|enable|disable" : " [status]"));
+    if (cmd == "resources") {
+      auto v = api.call("GET", "/api/v1/resources");
+      if (want_json(a)) return print_json(v), 0;
+      auto& o = v.as_object();
+      std::cout << "Detected capacity\n";
+      kv(o["detected"], a, {{"Cores online / allowed", "cores_online"}, {"Cores allowed", "cores_allowed"}, {"CPU quota (cores)", "cpu_quota_cores"},
+                            {"Memory total", "memory_total"}, {"Memory available", "memory_available"}, {"cgroup memory max", "cgroup_memory_max"},
+                            {"Disk total", "disk_total"}, {"Disk available", "disk_available"}, {"File descriptors (soft)", "fd_soft"},
+                            {"File descriptors (hard)", "fd_hard"}, {"fs.nr_open", "nr_open"}, {"Ephemeral ports", "port_range"}, {"somaxconn", "somaxconn"}});
+      std::cout << "\nEffective limits (automatic scaling: " << scalar(o["auto_scaling"]) << ")\n";
+      limits_table(o["limits"].as_object());
+      std::cout << "\nUsage\n";
+      kv(o["usage"], a, {{"CPU % (of one core)", "cpu_pct"}, {"CPU % of core budget", "cpu_pct_of_budget"}, {"RSS bytes", "rss_bytes"},
+                         {"Memory % of budget", "memory_pct"}, {"Connections", "connections"}, {"Connections % of limit", "connections_pct"},
+                         {"Bytes per connection", "bytes_per_connection"}, {"File descriptors", "fds_used"}, {"Disk used %", "disk_used_pct"},
+                         {"Workers (consumers)", "workers"}, {"Tasks pending", "tasks_pending"}, {"Net in B/s", "net_in_bps"}, {"Net out B/s", "net_out_bps"}});
+      std::cout << "\nPressure\n";
+      kv(o["pressure"], a, {{"Overall", "overall"}, {"Memory", "memory"}, {"CPU", "cpu"}, {"Disk", "disk"}, {"File descriptors", "fds"},
+                            {"Connections", "connections"}, {"Network", "network"}});
+      return 0;
+    }
+    if (cmd == "scaling") {
+      auto v = api.call("GET", "/api/v1/scaling");
+      if (want_json(a)) return print_json(v), 0;
+      auto& o = v.as_object();
+      kv(v, a, {{"Automatic scaling", "auto_scaling"}, {"Control interval ms", "interval_ms"}, {"Cooldown ms", "cooldown_ms"},
+                {"Hysteresis %", "hysteresis_pct"}, {"Core budget", "core_budget"}, {"I/O threads", "io_threads"}});
+      json::array pools;
+      for (auto& [n, p] : o["pools"].as_object()) {
+        auto r = p.as_object();
+        r["pool"] = n;
+        pools.push_back(std::move(r));
+      }
+      std::cout << "\n";
+      table(pools, {{"POOL", "pool"}, {"THREADS", "threads"}, {"MIN", "min_threads"}, {"MAX", "max_threads"}, {"GROWTH", "growth"},
+                    {"QUEUED", "queued"}, {"RUNNING", "running"}, {"COMPLETED", "completed"}, {"REJECTED", "rejected"}}, a);
+      std::cout << "\nConsumer scaling (recommendations for your workers; also metric rstratix_queue_desired_consumers)\n";
+      table(o["consumers"], {{"QUEUE", "queue"}, {"CONSUMERS", "consumers"}, {"DESIRED", "desired"}, {"BACKLOG", "backlog"},
+                             {"IN/s", "arrival_ps"}, {"ACK/s", "ack_ps"}, {"PROC ms", "avg_processing_ms"}, {"UTIL", "utilization_pct", pct_col},
+                             {"REASON", "reason"}}, a, "(no queues)");
+      std::cout << "\nRecent decisions\n";
+      table(o["decisions"], {{"TIME", "ts_ms", time_col}, {"KIND", "kind"}, {"MESSAGE", "message"}}, a, "(none)");
+      return 0;
+    }
+    if (cmd == "concurrency") {
+      auto v = api.call("GET", "/api/v1/concurrency");
+      if (want_json(a)) return print_json(v), 0;
+      kv(v, a, {{"Automatic scaling", "auto_scaling"}, {"Connections active", "connections.active"}, {"Connections limit", "connections.limit.value"},
+                {"  source", "connections.limit.source"}, {"  reason", "connections.limit.reason"}, {"  warning", "connections.limit.warning"},
+                {"Bytes per connection", "connections.bytes_per_connection"}, {"Workers active", "workers.active"},
+                {"Workers limit", "workers.limit.value"}, {"Tasks pending", "tasks.pending"}, {"Tasks limit", "tasks.limit.value"},
+                {"Core budget", "cores.value"}, {"I/O threads", "io_threads"}, {"Blocking threads (max)", "blocking_threads.value"},
+                {"Pressure", "pressure.overall"}});
+      return 0;
+    }
+    if (cmd == "workers") {
+      auto v = api.call("GET", "/api/v1/workers");
+      if (want_json(a)) return print_json(v), 0;
+      kv(v, a, {{"Workers (queue consumers)", "workers"}, {"Limit", "limit.value"}, {"Source", "limit.source"}, {"Reason", "limit.reason"}});
+      std::cout << "\n";
+      table(v.as_object()["consumers"], {{"QUEUE", "queue"}, {"CONSUMERS", "consumers"}, {"DESIRED", "desired"}, {"BACKLOG", "backlog"},
+                                         {"UTIL", "utilization_pct", pct_col}, {"REASON", "reason"}}, a, "(no queues)");
+      return 0;
+    }
+    if (cmd == "distribution") {
+      auto v = api.call("GET", "/api/v1/distribution");
+      if (want_json(a)) return print_json(v), 0;
+      table(v.as_object()["nodes"], {{"NODE", "node_id"}, {"STATE", "state", colored}, {"SELF", "self"}, {"CAPACITY", "capacity_score"},
+                                     {"PRESSURE", "pressure", colored}, {"CONNECTIONS", "connections"}, {"MAX CONN", "max_connections", lim_col},
+                                     {"CPU %", "cpu_pct", pct_col}, {"MEM %", "memory_pct", pct_col}}, a);
+      std::cout << "\nstrategy: " << scalar(v.as_object()["strategy"]) << "\n";
+      return 0;
+    }
+    auto v = api.call("GET", "/api/v1/protection");  // protection
+    if (want_json(a)) return print_json(v), 0;
+    auto& o = v.as_object();
+    kv(v, a, {{"State", "state"}, {"Policy", "policy"}, {"New connections", "actions.connections"}, {"Publishing", "actions.publish"},
+              {"Publish delay ms", "actions.publish_delay_ms"}, {"Background work", "actions.background"}, {"Pool growth", "actions.blocking_pool_growth"},
+              {"Connections rejected", "counters.connections_rejected"}, {"Publishes delayed", "counters.publishes_delayed"},
+              {"Publishes rejected", "counters.publishes_rejected"}, {"Tasks rejected", "counters.tasks_rejected"},
+              {"Workers rejected", "counters.workers_rejected"}});
+    json::array dims;
+    for (auto& [n, d] : o["dimensions"].as_object()) {
+      auto r = d.as_object();
+      r["dimension"] = n;
+      dims.push_back(std::move(r));
+    }
+    std::cout << "\n";
+    table(dims, {{"DIMENSION", "dimension"}, {"LEVEL", "level", colored}, {"VALUE", "value_pct", pct_col}, {"ELEVATED AT", "high_pct", pct_col},
+                 {"CRITICAL AT", "critical_pct", pct_col}, {"NOTE", "note"}}, a);
+    return 0;
+  }
+  if (cmd == "connection" || cmd == "connections") {
     if (sub == "list" || sub.empty()) {
       table(api.call("GET", "/api/v1/connections"),
             {{"ID", "id"}, {"STATE", "state", colored}, {"CHANNEL", "channel"}, {"REMOTE", "remote"}, {"PRINCIPAL", "principal"},
@@ -1132,6 +1254,23 @@ int main(int argc, char** argv) {
     if (sub == "set") {
       auto v = api.call("PUT", "/api/v1/config/" + arg(2, "key"), json::object{{"value", arg(3, "value")}});
       std::cout << std::format("{} = {}\n", a.pos[2], scalar(v.as_object().contains("value") ? v.as_object()["value"] : json::value(a.pos[3])));
+      // Resource limits: show what is actually in effect, and why (a request may exceed
+      // what the machine allows, e.g. more connections than file descriptors).
+      static const std::map<std::string, std::string> limit_of = {
+          {"max_connections", "connections"}, {"max_workers", "workers"}, {"max_tasks", "tasks"}, {"max_cores", "cores"},
+          {"max_memory", "memory"}, {"exec_blocking_threads", "blocking_threads"}};
+      auto key = a.pos[2];
+      if (auto d = key.rfind('.'); d != std::string::npos) key = key.substr(d + 1);
+      if (key == "max_connections_per_node") key = "max_connections";
+      if (auto it = limit_of.find(key); it != limit_of.end()) {
+        auto r = api.call("GET", "/api/v1/resources");
+        if (auto* l = at(r.as_object(), "limits." + it->second); l && l->is_object()) {
+          auto& lo = l->as_object();
+          std::cout << std::format("effective {}: {} ({}) - {}\n", it->second, lo.at("value").is_null() ? std::string("unlimited") : scalar(lo.at("value")),
+                                   jsonu::str(lo, "source"), jsonu::str(lo, "reason"));
+          if (auto w = jsonu::str(lo, "warning"); !w.empty()) std::cout << "warning: " << w << "\n";
+        }
+      }
       return 0;
     }
     if (sub == "validate") {

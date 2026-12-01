@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <filesystem>
 
+#include "rstratix/node/resources.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
@@ -168,7 +169,8 @@ Member ClusterAgent::self_member() const {
                            {"uptime_s", static_cast<double>(now_ms() - rt_.started_at()) / 1000.0},
                            {"tcp_port", rt_.tcp_port()},
                            {"http_port", rt_.http_port()},
-                           {"hostname", get("system", "hostname")}};
+                           {"hostname", get("system", "hostname")},
+                           {"capacity", rt_.resources().capacity_summary()}};  // capacity-aware distribution
   m.view_hash = view_hash();
   return m;
 }

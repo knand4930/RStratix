@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <thread>
 
+#include "rstratix/node/resources.hpp"
 #include "rstratix/compute/engine.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/exec.hpp"
@@ -362,7 +363,8 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
   }
   if (op == "auth.sessions" || op == "connection.list") {
     if (auto r = need(who, op == "auth.sessions" ? cap::audit_read : cap::metrics_read); !r) return std::unexpected(r.error());
-    auto all = broker_->connections().list(jsonu::boolean(req, "include_closed", op == "connection.list"), cfg.idle_connection_ms);
+    auto all = broker_->connections().list(jsonu::boolean(req, "include_closed", op == "connection.list"), cfg.idle_connection_ms,
+                                           jsonu::num<std::size_t>(req, "limit", 1000));
     if (op == "connection.list") return json::value(std::move(all));
     json::array a;
     for (auto& c : all)
@@ -456,7 +458,7 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
                    {"load", json::array{sys.load1, sys.load5, sys.load15}}};
     if (op == "node.inspect") {
       o["metrics"] = sampler_->latest();
-      o["connections"] = broker_->connections().list(false, cfg.idle_connection_ms);
+      o["connections"] = broker_->connections().list(false, cfg.idle_connection_ms, 1000);
       json::object c;
       for (auto& [k, v] : cfg.dump()) c[k] = v;
       o["config"] = std::move(c);
@@ -616,6 +618,35 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
                                     {"file_bytes", s.file_bytes}, {"dir", o.dir}, {"ring_capacity", o.ring_capacity},
                                     {"retention_ms", o.retention_ms}, {"max_files", o.max_files}, {"last_seq", log::last_seq()},
                                     {"level", log::level_name(log::level())}, {"services", std::move(services)}});
+  }
+
+  // ------------------------------------------------------------- resources / scaling
+  if (op == "resources.status" || op == "scaling.status" || op == "protection.status" || op == "distribution.status" ||
+      op == "workers.status" || op == "concurrency.status" || op == "metrics.resources") {
+    if (auto r = need(who, cap::metrics_read); !r) return std::unexpected(r.error());
+    auto& rm = *resources_;
+    if (op == "resources.status") return json::value(rm.resources());
+    if (op == "scaling.status") return json::value(rm.scaling());
+    if (op == "protection.status") return json::value(rm.protection());
+    if (op == "distribution.status") return json::value(rm.distribution());
+    if (op == "metrics.resources") return json::value(rm.metrics());
+    auto res = rm.resources();
+    auto& lim = res["limits"].as_object();
+    auto& use = res["usage"].as_object();
+    if (op == "workers.status") {
+      auto sc = rm.scaling();
+      return json::value(json::object{{"workers", use["workers"]}, {"limit", lim["workers"]},
+                                      {"consumers", sc["consumers"]}, {"pools", sc["pools"]}});
+    }
+    return json::value(json::object{{"auto_scaling", res["auto_scaling"]},
+                                    {"connections", json::object{{"active", use["connections"]}, {"limit", lim["connections"]},
+                                                                 {"pct", use["connections_pct"]}, {"bytes_per_connection", use["bytes_per_connection"]}}},
+                                    {"workers", json::object{{"active", use["workers"]}, {"limit", lim["workers"]}}},
+                                    {"tasks", json::object{{"pending", use["tasks_pending"]}, {"limit", lim["tasks"]}}},
+                                    {"cores", lim["cores"]},
+                                    {"io_threads", io_thread_count()},
+                                    {"blocking_threads", lim["blocking_threads"]},
+                                    {"pressure", res["pressure"]}});
   }
 
   // ------------------------------------------------------------- metrics
@@ -1063,6 +1094,12 @@ std::optional<http::ApiReply> Runtime::handle_api(const http::ApiRequest& req, c
   else if (is("GET", 2, {"logs", "export"})) op = with_query({{"op", "logs.export"}}), download = true, download_name = "rstratix-logs.jsonl";
   else if (is("GET", 2, {"metrics", nullptr})) op = with_query({{"op", "metrics." + R[1]}});
   else if (is("GET", 1, {"consumers"})) op = with_query({{"op", "consumer.list"}});
+  else if (is("GET", 1, {"resources"})) op = {{"op", "resources.status"}};
+  else if (is("GET", 1, {"scaling"})) op = {{"op", "scaling.status"}};
+  else if (is("GET", 1, {"protection"})) op = {{"op", "protection.status"}};
+  else if (is("GET", 1, {"distribution"})) op = {{"op", "distribution.status"}};
+  else if (is("GET", 1, {"workers"})) op = {{"op", "workers.status"}};
+  else if (is("GET", 1, {"concurrency"})) op = {{"op", "concurrency.status"}};
   else if (is("GET", 2, {"consumers", nullptr})) op = with_query({{"op", "consumer.inspect"}, {"id", R[1]}});
   else if (is("GET", 1, {"connections"})) op = with_query({{"op", "connection.list"}});
   else if (is("DELETE", 2, {"connections", nullptr})) op = {{"op", "connection.close"}, {"id", std::stoull(R[1])}};

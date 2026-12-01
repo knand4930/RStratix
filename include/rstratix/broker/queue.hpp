@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "rstratix/common/admission.hpp"
 #include "rstratix/storage/sync.hpp"
 #include "rstratix/broker/dedup.hpp"
 #include "rstratix/broker/errors.hpp"
@@ -76,7 +77,10 @@ class Queue {
   void set_dead_letter(DeadLetterFn fn);
   Result<std::uint64_t> publish(Message m);
   // Push consumer with prefetch window (credit-based flow control). 0 = unlimited.
+  // Returns 0 when the node's worker limit (max_workers) is reached.
   std::uint64_t add_consumer(std::uint64_t owner, std::uint32_t prefetch, DeliverFn fn);
+  // Node-wide admission counters (tasks, workers); set once by the broker.
+  void set_admission(std::shared_ptr<Admission> a);
   bool remove_consumer(std::uint64_t consumer_id);
   void remove_owner(std::uint64_t owner);
   Result<void> set_prefetch(std::uint64_t consumer_id, std::uint32_t prefetch);
@@ -157,7 +161,10 @@ class Queue {
   storage::LogConfig defaults_;
   std::unique_ptr<storage::PartitionStore> store_;  // null for transient queues
   int ack_fd_ = -1;
-  std::shared_ptr<storage::SyncHandle> ack_sync_;  // group commit for the ack journal
+  std::shared_ptr<storage::SyncHandle> ack_sync_;
+  std::shared_ptr<Admission> adm_;
+  double proc_avg_us_ = 0;  // delivery-to-ack moving average
+  std::uint64_t proc_samples_ = 0;  // group commit for the ack journal
   bool ack_dirty_ = false;
   std::int64_t last_ack_sync_ = 0;
   std::unique_ptr<BackoffPolicy> backoff_;

@@ -100,6 +100,9 @@ struct IssuedToken {
 // Durable token / role store with authentication history. Thread-safe.
 class TokenStore {
  public:
+  // Advances on every token, role or user change (local or replicated). Listeners
+  // re-validate open sessions only when it moves (or a session's token expires).
+  std::int64_t revision() const { return revision_.load(std::memory_order_acquire); }
   TokenStore(std::filesystem::path file, std::string node_id, std::string cluster_name);
 
   Result<IssuedToken> create(const TokenSpec& spec, const std::string& created_by);
@@ -168,6 +171,7 @@ class TokenStore {
   Argon2Params argon_;
   void persist_user_locked(const UserRecord& u);
   std::int64_t clock_ = 0;
+  std::atomic<std::int64_t> revision_{0};  // mirrors clock_ for lock-free change detection
   std::deque<AuthEvent> history_;
   std::size_t history_cap_ = 10'000;
 };

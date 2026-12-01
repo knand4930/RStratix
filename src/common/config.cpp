@@ -1,3 +1,7 @@
+#include <type_traits>
+#include <map>
+#include <limits>
+#include <cstring>
 #include "rstratix/common/config.hpp"
 
 #include <algorithm>
@@ -35,9 +39,43 @@ std::string trim(std::string s) {
 namespace {
 
 template <class T>
-bool parse_num(const std::string& v, T& out) {
-  auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), out);
-  return ec == std::errc{} && p == v.data() + v.size();
+bool parse_num(const std::string& raw, T& out) {
+  // "auto" / "null" / "" = 0 (calculate automatically, or the key's documented meaning of
+  // 0); "unlimited" = the largest value; sizes accept binary units with a B suffix:
+  // KB/MB/GB/TB (= KiB/MiB/GiB/TiB, 1024-based like systemd).
+  std::string v;
+  for (char ch : raw)
+    if (ch != ' ' && ch != '\t' && ch != '_') v += ch;
+  std::string lower;
+  for (char ch : v) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (lower.empty() || lower == "auto" || lower == "null" || lower == "none" || lower == "~") return out = 0, true;
+  if (lower == "unlimited" || lower == "max") return out = std::numeric_limits<T>::max(), true;
+  std::uint64_t mult = 1;
+  for (auto [suf, m] : std::initializer_list<std::pair<const char*, std::uint64_t>>{
+           {"kib", 1ull << 10}, {"mib", 1ull << 20}, {"gib", 1ull << 30}, {"tib", 1ull << 40},
+           {"kb", 1ull << 10}, {"mb", 1ull << 20}, {"gb", 1ull << 30}, {"tb", 1ull << 40}, {"b", 1}})
+    if (lower.size() > std::strlen(suf) && lower.ends_with(suf)) {
+      mult = m;
+      v.resize(v.size() - std::strlen(suf));
+      break;
+    }
+  if constexpr (std::is_signed_v<T>) {
+    if (!v.empty() && v[0] == '-') {
+      long long neg = 0;
+      auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), neg);
+      if (ec != std::errc{} || p != v.data() + v.size() || mult != 1 || neg < static_cast<long long>(std::numeric_limits<T>::min())) return false;
+      out = static_cast<T>(neg);
+      return true;
+    }
+  }
+  std::uint64_t n = 0;
+  auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+  if (ec != std::errc{} || p != v.data() + v.size()) return false;
+  if (mult > 1 && n > std::numeric_limits<std::uint64_t>::max() / mult) return false;
+  n *= mult;
+  if (n > static_cast<std::uint64_t>(std::numeric_limits<T>::max())) return false;
+  out = static_cast<T>(n);
+  return true;
 }
 bool parse_bool(const std::string& v, bool& out) {
   if (v == "true" || v == "1" || v == "yes" || v == "on") return out = true, true;
@@ -94,7 +132,29 @@ const std::vector<Field>& fields() {
       str("compute_engine", &Config::compute_engine, true, "numeric kernels: auto|cpp|fortran (auto = fastest measured per kernel)"),
       str("crc32c_impl", &Config::crc32c_impl, true, "CRC32C kernel: auto|sw|hw1|hw3|asm3 (auto = fastest measured)"),
       num("tick_interval_ms", &Config::tick_interval_ms, false, "scheduler tick for delays/redelivery"),
-      num("max_connections", &Config::max_connections, true, "max client connections (0 = unlimited)"),
+      boolean("resources_auto_scaling", &Config::resources_auto_scaling, true, "automatic resource management: pools, admission gates, background work"),
+      num("max_cores", &Config::max_cores, true, "CPU cores this node may use (auto = detected cores / cgroup quota)"),
+      num("max_memory", &Config::max_memory, true, "memory budget, e.g. 4GB (auto = RAM or cgroup limit minus memory_reserve_pct)"),
+      num("max_connections", &Config::max_connections, true, "node-wide client connections (auto = what file descriptors and memory allow; unlimited = no cap)"),
+      num("max_workers", &Config::max_workers, true, "queue consumers on this node (auto = no fixed cap, protected by memory pressure)"),
+      num("max_tasks", &Config::max_tasks, true, "messages held by queues on this node (auto = no fixed cap, protected by memory/disk pressure)"),
+      num("resource_interval_ms", &Config::resource_interval_ms, true, "resource manager control-loop period"),
+      num("scaling_cooldown_ms", &Config::scaling_cooldown_ms, true, "minimum time between scaling or protection changes"),
+      num("scaling_hysteresis_pct", &Config::scaling_hysteresis_pct, true, "a pressure level clears only this many points below its threshold"),
+      num("memory_reserve_pct", &Config::memory_reserve_pct, true, "share of RAM the automatic memory budget leaves to the OS"),
+      num("memory_high_pct", &Config::memory_high_pct, true, "memory pressure: elevated at this % of the memory budget"),
+      num("memory_critical_pct", &Config::memory_critical_pct, true, "memory pressure: critical at this % of the memory budget"),
+      num("cpu_high_pct", &Config::cpu_high_pct, true, "CPU pressure: elevated at this % of the core budget"),
+      num("cpu_critical_pct", &Config::cpu_critical_pct, true, "CPU pressure: critical at this % of the core budget"),
+      num("disk_free_low_pct", &Config::disk_free_low_pct, true, "disk pressure: elevated when free space falls to this %"),
+      num("disk_free_critical_pct", &Config::disk_free_critical_pct, true, "disk pressure: critical when free space falls to this %"),
+      num("fd_high_pct", &Config::fd_high_pct, true, "descriptor pressure: elevated at this % of RLIMIT_NOFILE"),
+      num("fd_critical_pct", &Config::fd_critical_pct, true, "descriptor pressure: critical at this % of RLIMIT_NOFILE"),
+      num("connections_high_pct", &Config::connections_high_pct, true, "connection pressure: elevated at this % of the effective limit"),
+      str("overload_policy", &Config::overload_policy, true, "backpressure (delay producers, refuse when critical) | reject (refuse only when critical)"),
+      num("backpressure_delay_ms", &Config::backpressure_delay_ms, true, "pause per publish while pressure is elevated"),
+      num("consumers_min", &Config::consumers_min, true, "lower bound for consumer-scaling recommendations"),
+      num("consumers_max", &Config::consumers_max, true, "upper bound for consumer-scaling recommendations (0 = partitions / no bound)"),
       num("max_payload", &Config::max_payload, true, "max message payload bytes (0 = unlimited)"),
       num("max_pending_bytes", &Config::max_pending_bytes, true, "per-connection outbound buffer (0 = unlimited)"),
       str("slow_consumer_policy", &Config::slow_consumer_policy, true, "disconnect | drop when max_pending_bytes is hit"),
@@ -228,13 +288,43 @@ std::vector<Field> surface_fields() {
   return f;
 }
 
-const Field* find(const std::string& k) {
+// Dotted names mirror the structured (YAML-style) layout of the resource settings.
+const std::map<std::string, std::string>& aliases() {
+  static const std::map<std::string, std::string> a = {
+      {"resources.auto_scaling", "resources_auto_scaling"},
+      {"scaling.enabled", "resources_auto_scaling"},
+      {"distribution.auto_scale", "resources_auto_scaling"},
+      {"resources.distribution.auto_scale", "resources_auto_scaling"},
+      {"resources.cpu.max_cores", "max_cores"},
+      {"cpu.max_cores", "max_cores"},
+      {"resources.memory.max_memory", "max_memory"},
+      {"memory.max_memory", "max_memory"},
+      {"resources.concurrency.max_connections", "max_connections"},
+      {"concurrency.max_connections", "max_connections"},
+      {"resources.networking.max_connections_per_node", "max_connections"},
+      {"networking.max_connections_per_node", "max_connections"},
+      {"resources.concurrency.max_workers", "max_workers"},
+      {"concurrency.max_workers", "max_workers"},
+      {"resources.concurrency.max_tasks", "max_tasks"},
+      {"concurrency.max_tasks", "max_tasks"},
+  };
+  return a;
+}
+
+const Field* find(const std::string& key) {
+  auto k = key;
+  if (auto it = aliases().find(k); it != aliases().end()) k = it->second;
   for (auto& f : fields())
     if (f.info.name == k) return &f;
   return nullptr;
 }
 
 }  // namespace
+
+std::string Config::canonical_key(const std::string& key) {
+  auto it = aliases().find(key);
+  return it == aliases().end() ? key : it->second;
+}
 
 bool Config::set(const std::string& key, const std::string& v) {
   auto f = find(key);

@@ -1,0 +1,249 @@
+// Resource manager: detection, effective limits, admission control, pressure-driven
+// protection, pool autoscaling and the API/CLI contract.
+#include <atomic>
+#include <thread>
+
+#include "fixture.hpp"
+#include "node_fixture.hpp"
+#include "rstratix/common/exec.hpp"
+#include "rstratix/node/resources.hpp"
+#include "test.hpp"
+
+using namespace rstratix;
+namespace json = boost::json;
+
+namespace {
+void fast_loop(Config& c) {
+  c.auth_required = false;
+  c.resource_interval_ms = 50;
+  c.scaling_cooldown_ms = 100;
+}
+json::object get(TestNode& n, const std::string& path) {
+  auto [st, v] = n.api("GET", path);
+  if (st != 200) throw rtest::Failure(path + " -> HTTP " + std::to_string(st));
+  return v.as_object();
+}
+unsigned put(TestNode& n, const std::string& key, const std::string& value) {
+  return n.api("PUT", "/api/v1/config/" + key, {}, {{"value", value}}).first;
+}
+std::unique_ptr<client::Client> connect(TestNode& n) {
+  client::Options o;
+  o.port = n.rt->tcp_port();
+  auto c = client::Client::connect(o);
+  if (!c) throw rtest::Failure("connect: " + c.error().message);
+  return std::move(*c);
+}
+}  // namespace
+
+TEST("resources/config values: auto, null, unlimited, units, dotted aliases") {
+  Config c;
+  CHECK(c.set("max_memory", "4GB"));
+  CHECK_EQ(c.max_memory, 4ull << 30);
+  CHECK(c.set("resources.memory.max_memory", "512 MiB"));
+  CHECK_EQ(c.max_memory, 512ull << 20);
+  CHECK(c.set("concurrency.max_connections", "200_000"));
+  CHECK_EQ(c.max_connections, 200'000u);
+  CHECK(c.set("max_connections", "null"));
+  CHECK_EQ(c.max_connections, 0u);
+  CHECK(c.set("max_tasks", "unlimited"));
+  CHECK_EQ(c.max_tasks, std::numeric_limits<std::uint64_t>::max());
+  CHECK(c.set("max_workers", "auto"));
+  CHECK_EQ(c.max_workers, 0u);
+  CHECK(!c.set("max_connections", "1M"));  // count suffixes are refused (only byte units)
+  CHECK(!c.set("max_memory", "lots"));
+  CHECK_EQ(Config::canonical_key("networking.max_connections_per_node"), "max_connections");
+  c.memory_high_pct = 95;
+  c.memory_critical_pct = 90;
+  CHECK(!c.validate().ok());
+}
+
+TEST("resources/detection and effective limits with reasons and warnings") {
+  TestNode n(fast_loop);
+  auto r = get(n, "/api/v1/resources");
+  auto det = r["detected"].as_object();
+  CHECK(json::value_to<std::uint64_t>(det["cores_online"]) >= 1);
+  CHECK(json::value_to<std::uint64_t>(det["memory_total"]) > 0);
+  CHECK(json::value_to<std::uint64_t>(det["fd_soft"]) > 0);
+  auto lim = r["limits"].as_object();
+  for (auto* k : {"cores", "memory", "connections", "workers", "tasks", "blocking_threads"}) {
+    CHECK(lim.contains(k));
+    CHECK(!jsonu::str(lim[k].as_object(), "reason").empty());
+  }
+  CHECK_EQ(jsonu::str(lim["connections"].as_object(), "source"), "auto");
+  CHECK(lim["tasks"].as_object()["value"].is_null());  // automatic = no fixed cap
+  // a request beyond the descriptor limit is capped and explained
+  auto fds = json::value_to<std::uint64_t>(det["fd_soft"]);
+  CHECK_EQ(put(n, "concurrency.max_connections", std::to_string(fds * 4)), 200u);
+  auto c = get(n, "/api/v1/resources")["limits"].as_object()["connections"].as_object();
+  CHECK_EQ(jsonu::str(c, "source"), "configured");
+  CHECK(json::value_to<std::uint64_t>(c["value"]) < fds);
+  CHECK(jsonu::str(c, "warning").find("RLIMIT_NOFILE") != std::string::npos);
+  CHECK_EQ(put(n, "max_connections", "unlimited"), 200u);
+  CHECK(get(n, "/api/v1/resources")["limits"].as_object()["connections"].as_object()["value"].is_null());
+  CHECK_EQ(put(n, "max_connections", "auto"), 200u);
+  // invalid thresholds are rejected as a whole
+  CHECK(put(n, "memory_high_pct", "99") >= 400u);
+  // the API contract the dashboard relies on
+  for (auto* p : {"/api/v1/scaling", "/api/v1/protection", "/api/v1/distribution", "/api/v1/metrics/resources", "/api/v1/workers",
+                  "/api/v1/concurrency"})
+    (void)get(n, p);
+  auto sc = get(n, "/api/v1/scaling");
+  CHECK(sc.contains("pools") && sc.contains("consumers") && sc.contains("thresholds"));
+  auto pr = get(n, "/api/v1/protection");
+  CHECK(pr["dimensions"].as_object().contains("memory"));
+  CHECK(pr["actions"].as_object().contains("publish"));
+}
+
+TEST("resources/max_tasks and max_workers are exact admission limits") {
+  TestNode n([](Config& c) {
+    fast_loop(c);
+    c.max_tasks = 5;
+    c.max_workers = 2;
+  });
+  auto cl = connect(n);
+  REQUIRE_OK(cl->admin({{"op", "queue.create"}, {"config", {{"name", "a"}}}}));
+  REQUIRE_OK(cl->admin({{"op", "queue.create"}, {"config", {{"name", "b"}}}}));
+  Message m;
+  m.payload = "t";
+  int ok = 0, refused = 0;
+  for (int i = 0; i < 8; ++i) {
+    auto r = cl->publish_queue(i % 2 ? "a" : "b", m);  // limit is node-wide, across queues
+    if (r) ++ok;
+    else if (r.error().code == Errc::limit_exceeded) ++refused;
+  }
+  CHECK_EQ(ok, 5);
+  CHECK_EQ(refused, 3);
+  // completing a task frees capacity
+  auto got = REQUIRE_OK(cl->get("a", 1));
+  REQUIRE_OK(cl->ack("a", got.front().tag, false, true));
+  CHECK(cl->publish_queue("a", m).has_value());
+  CHECK(!cl->publish_queue("a", m).has_value());
+  // workers
+  auto w1 = cl->consume("a", 1, [](client::Delivery) {});
+  auto w2 = cl->consume("b", 1, [](client::Delivery) {});
+  auto w3 = cl->consume("b", 1, [](client::Delivery) {});
+  CHECK(w1.has_value() && w2.has_value());
+  CHECK(!w3.has_value());
+  if (!w3) CHECK(w3.error().message.find("worker limit") != std::string::npos);
+  REQUIRE_OK(cl->cancel("a", *w1));
+  CHECK(rtest::eventually([&] { return cl->consume("b", 1, [](client::Delivery) {}).has_value(); }));
+  auto pr = get(n, "/api/v1/protection")["counters"].as_object();
+  CHECK(json::value_to<std::uint64_t>(pr["tasks_rejected"]) >= 3);
+  CHECK(json::value_to<std::uint64_t>(pr["workers_rejected"]) >= 1);
+}
+
+TEST("resources/connection admission: limit reached -> clear error, room again after close") {
+  TestNode n([](Config& c) {
+    fast_loop(c);
+    c.max_connections = 3;
+  });
+  auto a = connect(n), b = connect(n), c = connect(n);
+  client::Options o;
+  o.port = n.rt->tcp_port();
+  auto d = client::Client::connect(o);
+  CHECK(!d.has_value());
+  c.reset();
+  CHECK(rtest::eventually([&] { return client::Client::connect(o).has_value(); }));
+  CHECK(json::value_to<std::uint64_t>(get(n, "/api/v1/protection")["counters"].as_object()["connections_rejected"]) >= 1);
+}
+
+TEST("resources/memory pressure: producers refused (retryable), connections closed, then recovery") {
+  TestNode n(fast_loop);
+  auto cl = connect(n);
+  REQUIRE_OK(cl->admin({{"op", "queue.create"}, {"config", {{"name", "q"}}}}));
+  Message m;
+  m.payload = "x";
+  REQUIRE_OK(cl->publish_queue("q", m));
+  // a budget far below the process' own memory: critical immediately
+  CHECK_EQ(put(n, "max_memory", "1MB"), 200u);
+  CHECK(rtest::eventually([&] { return jsonu::str(get(n, "/api/v1/protection"), "state") == "critical"; }));
+  auto r = cl->publish_queue("q", m);
+  CHECK(!r.has_value());
+  if (!r) CHECK(r.error().code == Errc::unavailable);
+  client::Options o;
+  o.port = n.rt->tcp_port();
+  CHECK(!client::Client::connect(o).has_value());
+  // the management API stays reachable, and consumers keep draining work
+  auto got = REQUIRE_OK(cl->get("q", 1));
+  CHECK_EQ(got.size(), 1u);
+  REQUIRE_OK(cl->ack("q", got.front().tag, false, true));
+  // capacity back: levels step down after the cooldown, admission reopens
+  CHECK_EQ(put(n, "max_memory", "auto"), 200u);
+  CHECK(rtest::eventually([&] { return jsonu::str(get(n, "/api/v1/protection"), "state") == "ok"; }, std::chrono::seconds(5)));
+  CHECK(cl->publish_queue("q", m).has_value());
+  CHECK(client::Client::connect(o).has_value());
+  bool saw = false;
+  for (auto& e : get(n, "/api/v1/resources")["history"].as_array())
+    saw |= jsonu::str(e.as_object(), "message").find("memory pressure ok -> ") != std::string::npos;
+  CHECK(saw);
+  // with automatic scaling off, pressure no longer gates (only configured limits apply)
+  CHECK_EQ(put(n, "max_memory", "1MB"), 200u);
+  CHECK_EQ(put(n, "resources_auto_scaling", "false"), 200u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  CHECK(cl->publish_queue("q", m).has_value());
+}
+
+TEST("resources/worker pools grow on demand within bounds and freeze under pressure") {
+  auto& r = exec::Router::instance();
+  r.stop();
+  CHECK(r.configure({4, 0, 1000, "", 0}));
+  std::atomic<int> running{0}, peak{0};
+  std::atomic<bool> release{false};
+  for (int i = 0; i < 10; ++i)
+    r.post("diagnostics", [&] {
+      auto now = ++running;
+      for (auto p = peak.load(); now > p && !peak.compare_exchange_weak(p, now);) {}
+      while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      --running;
+    });
+  CHECK(rtest::eventually([&] { return peak.load() == 4; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK_EQ(peak.load(), 4);  // never above the configured maximum
+  release = true;
+  CHECK(rtest::eventually([&] { return running.load() == 0; }));
+  r.stop();
+  CHECK(r.configure({4, 0, 1000, "", 0}));
+  r.set_growth_frozen(true);
+  release = false;
+  peak = 0;
+  for (int i = 0; i < 6; ++i)
+    r.post("diagnostics", [&] {
+      auto now = ++running;
+      for (auto p = peak.load(); now > p && !peak.compare_exchange_weak(p, now);) {}
+      while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      --running;
+    });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK_EQ(peak.load(), 1);  // frozen: the pool keeps its one thread, work stays queued (not lost)
+  r.set_growth_frozen(false);
+  release = true;
+  CHECK(rtest::eventually([&] { return running.load() == 0; }));
+  r.stop();
+  CHECK(r.configure({}));
+}
+
+TEST("resources/consumer-scaling advice follows backlog and processing time") {
+  TestNode n(fast_loop);
+  auto cl = connect(n);
+  REQUIRE_OK(cl->admin({{"op", "queue.create"}, {"config", {{"name", "jobs"}}}}));
+  Message m;
+  m.payload = "j";
+  for (int i = 0; i < 50; ++i) REQUIRE_OK(cl->publish_queue("jobs", m));
+  CHECK(rtest::eventually([&] {
+    for (auto& q : get(n, "/api/v1/scaling")["consumers"].as_array())
+      if (jsonu::str(q.as_object(), "queue") == "jobs" && json::value_to<std::uint64_t>(q.as_object().at("desired")) >= 1 &&
+          json::value_to<std::uint64_t>(q.as_object().at("backlog")) == 50)
+        return true;
+    return false;
+  }));
+  CHECK_EQ(put(n, "consumers_max", "3"), 200u);
+  CHECK_EQ(put(n, "consumers_min", "2"), 200u);
+  CHECK(rtest::eventually([&] {
+    for (auto& q : get(n, "/api/v1/scaling")["consumers"].as_array())
+      if (jsonu::str(q.as_object(), "queue") == "jobs") {
+        auto d = json::value_to<std::uint64_t>(q.as_object().at("desired"));
+        return d >= 2 && d <= 3;
+      }
+    return false;
+  }));
+}

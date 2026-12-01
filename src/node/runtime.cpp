@@ -1,3 +1,4 @@
+#include "rstratix/node/resources.hpp"
 #include "rstratix/compute/engine.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/exec.hpp"
@@ -174,6 +175,7 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
   refresh_policies();
   build_listeners();
   sampler_ = std::make_unique<MetricsSampler>(*this);
+  resources_ = std::make_unique<ResourceManager>(*this);
   cluster_ = std::make_unique<ClusterAgent>(*this);
   alerts_ = std::make_unique<AlertEngine>(*this);
   build_services();
@@ -294,7 +296,8 @@ void Runtime::set_draining(bool d) {
                                            : "node drain cancelled: accepting connections");
 }
 
-Result<void> Runtime::set_config(const std::string& key, const std::string& value, const std::string& actor) {
+Result<void> Runtime::set_config(const std::string& key_in, const std::string& value, const std::string& actor) {
+  auto key = Config::canonical_key(key_in);  // dotted aliases (concurrency.max_connections) -> flat key
   // validate the resulting configuration as a whole before applying anything
   Config next = config();
   auto old = next.get(key).value_or("");
@@ -321,6 +324,7 @@ Result<void> Runtime::set_config(const std::string& key, const std::string& valu
       }
   if (key.starts_with("log_") || key == "audit_log") apply_logging_config();
   if (key.starts_with("exec_") || key == "compute_engine" || key == "crc32c_impl") apply_exec_config();
+  if (key.starts_with("max_") || key.starts_with("resources_") || key == "memory_reserve_pct" || key.starts_with("exec_")) resources_->reconfigure();
   if (key == "auth_history_size") tokens_->set_history_capacity(config().auth_history_size);
   log::audit(actor, "config.set", key, true, {{"value", value}});
   return {};
@@ -328,6 +332,7 @@ Result<void> Runtime::set_config(const std::string& key, const std::string& valu
 
 // ================================================================== listeners & policies
 void Runtime::refresh_policies() {
+  ++security_epoch_;  // open sessions are re-checked against the new policies
   auto c = config();
   std::map<std::string, auth::AuthPolicy> m;
   for (auto& s : auth_surfaces()) m[s] = auth::AuthPolicy{c.auth_mode(s), c.auth_method_list(s)};
@@ -372,6 +377,7 @@ void Runtime::build_listeners() {
   auto setup_tcp = [&](net::TcpServer& t, const ListenerConfig& lc) {
     t.set_admin_handler(admin);
     t.set_principal_validator(valid);
+    t.set_revision_provider([this] { return static_cast<std::uint64_t>(tokens_->revision()) + security_epoch_.load(); });
     t.set_policy(pol);
     t.set_allowlist(cidrs(lc.allow));
   };
@@ -581,8 +587,10 @@ Result<json::object> Runtime::reload_config(const std::string& actor) {
   }
   apply_logging_config();
   apply_exec_config();
+  if (resources_) resources_->reconfigure();
   refresh_policies();
   if (auto r = auth_->reload(); !r) log::emit(log::Level::warn, "auth", "auth file reload failed", {{"error", r.error().message}});
+  ++security_epoch_;
   log::audit(actor, "config.reload", cur.config_file, true, {{"applied", std::to_string(applied.size())}, {"restart_required", std::to_string(restart.size())}});
   return json::object{{"applied", std::move(applied)}, {"restart_required", std::move(restart)}};
 }
@@ -613,7 +621,10 @@ void Runtime::build_services() {
 
   CallbackService::Hooks ioh;
   ioh.start = [this] {
-    auto n = config().io_threads ? config().io_threads : std::max(1u, std::thread::hardware_concurrency());
+    // io_threads = 0: one event loop per core of the node's core budget (max_cores,
+    // affinity, cgroup quota). Connections are multiplexed: threads never scale with them.
+    auto n = config().io_threads ? config().io_threads : resources_->core_budget();
+    io_thread_count_ = n;
     auto cpus = parse_cpu_list(config().cpu_affinity);
     work_.emplace(asio::make_work_guard(io_));
     io_.restart();
@@ -685,7 +696,7 @@ void Runtime::build_services() {
       "housekeeping", "worker", "Retention, compaction, queue/group expiry, metadata + log retention, token usage persistence",
       std::vector<std::string>{"broker"}, [cfgv] { return static_cast<std::int64_t>(std::max<std::uint32_t>(100, cfgv().retention_check_ms)); },
       [this](std::stop_token) {
-        broker_->run_housekeeping(now_ms());
+        broker_->run_housekeeping(now_ms(), /*compact_streams=*/!resources_->background_reduced());
         tokens_->persist_usage();
         log::enforce_retention();
 #if defined(__GLIBC__)
@@ -693,6 +704,10 @@ void Runtime::build_services() {
         ::malloc_trim(0);
 #endif
       }));
+  services_.add(std::make_shared<LoopService>(
+      "resource-manager", "worker", "Resource detection, effective limits, pressure control loop, admission gates, consumer-scaling advice",
+      std::vector<std::string>{"broker"}, [cfgv] { return static_cast<std::int64_t>(std::max<std::uint32_t>(50, cfgv().resource_interval_ms)); },
+      [this](std::stop_token) { resources_->tick(); }));
   services_.add(std::make_shared<LoopService>(
       "pipeline-worker", "worker", "Stream processing pipelines", std::vector<std::string>{"broker"}, [] { return std::int64_t{1}; },
       [this](std::stop_token st) {

@@ -299,6 +299,10 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     if (op == "pub") {
       auto m = message_from_json(o);
       if (!principal_.can_publish(m.subject)) return error(o, {Errc::forbidden, "publish not permitted"});
+      if (b_.admission().publish.load(std::memory_order_relaxed) == PublishGate::reject) {
+        b_.admission().publishes_rejected.fetch_add(1, std::memory_order_relaxed);
+        return error(o, {Errc::unavailable, "node is under resource pressure: publish refused, retry later"});
+      }
       storage::DeferScope ds;
       auto r = b_.publish(std::move(m));
       if (!r) return error(o, r.error());
@@ -357,6 +361,7 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
           s->send(std::move(j));
         }
       });
+      if (!cid) return error(o, {Errc::limit_exceeded, "worker limit reached on this node (max_workers); retry later"});
       return ok(o, json::object{{"consumer", cid}});
     }
     if (op == "ack" || op == "nack" || op == "term" || op == "progress") {
@@ -465,6 +470,14 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
           if (target.parts.size() == 1 && target.parts[0] == "ws") {
             beast::get_lowest_layer(stream_).expires_never();
             if (!srv_.serves("websocket")) break;
+            if (!b_.admission().admit_connection(b_.connections().active())) {  // WebSocket sessions count as connections
+              auto res = reply_err({Errc::unavailable, "node is at its connection limit or under resource pressure; retry later"});
+              res.set(bhttp::field::retry_after, "1");
+              res.keep_alive(false);
+              res.prepare_payload();
+              co_await bhttp::async_write(stream_, res, use_awaitable);
+              break;
+            }
             auto [p, authed] = principal_for(req, "ws", "websocket");
             auto peer = peer_ip();
             auto wss = std::make_shared<WsSession<ws::stream<Stream>>>(srv_, ws::stream<Stream>(std::move(stream_)), p, authed, peer);
@@ -579,6 +592,15 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     return res;
   }
   Response reply_json(unsigned status, const json::value& v) { return reply(status, json::serialize(v)); }
+  // Resource-pressure admission for HTTP publishes (503 + Retry-After while rejecting).
+  std::optional<Response> publish_gate() {
+    auto& adm = b_.admission();
+    if (adm.publish.load(std::memory_order_relaxed) != PublishGate::reject) return std::nullopt;
+    adm.publishes_rejected.fetch_add(1, std::memory_order_relaxed);
+    auto r = reply_err({Errc::unavailable, "node is under resource pressure: publish refused, retry later"});
+    r.set(bhttp::field::retry_after, "1");
+    return r;
+  }
   Response reply_err(const Error& e) {
     return reply_json(status_for(e.code), json::object{{"error", errc_name(e.code)}, {"message", e.message}});
   }
@@ -701,6 +723,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       }
       if (method == bhttp::verb::post) {
         if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+      if (auto g = publish_gate()) return std::move(*g);
+        if (auto g = publish_gate()) return std::move(*g);
         auto m = message_from_req(req, body, R[1]);
         std::optional<std::uint32_t> part;
         if (auto p = t.q("partition"); !p.empty()) part = static_cast<std::uint32_t>(t.qn("partition", 0));
@@ -715,6 +739,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     if (R.size() == 3 && R[0] == "queues" && R[2] == "messages") {
       if (method == bhttp::verb::post) {
         if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+      if (auto g = publish_gate()) return std::move(*g);
+        if (auto g = publish_gate()) return std::move(*g);
         auto r = b_.publish_queue(R[1], message_from_req(req, body, R[1]));
         if (!r) return reply_err(r.error());
         return reply_json(200, json::object{{"ok", true}, {"seq", *r}});
@@ -758,6 +784,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
         return admin(principal, {{"op", method == bhttp::verb::post ? "bind" : "unbind"}, {"exchange", R[1]}, {"binding", body}});
       if (R.size() == 3 && R[2] == "publish" && method == bhttp::verb::post) {
         if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+      if (auto g = publish_gate()) return std::move(*g);
+        if (auto g = publish_gate()) return std::move(*g);
         auto m = message_from_req(req, body, t.q("routing_key"));
         if (!t.q("routing_key").empty()) m.subject = t.q("routing_key");
         auto r = b_.publish_exchange(R[1], std::move(m));
@@ -779,6 +807,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     // core publish: POST /api/v1/publish/{subject}
     if (R.size() == 2 && R[0] == "publish" && method == bhttp::verb::post) {
       if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+      if (auto g = publish_gate()) return std::move(*g);
       auto r = b_.publish(message_from_req(req, body, R[1]));
       if (!r) return reply_err(r.error());
       return reply_json(200, puback_json(*r));

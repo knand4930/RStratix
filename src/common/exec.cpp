@@ -5,6 +5,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/log.hpp"
@@ -43,54 +44,81 @@ const std::vector<WorkloadInfo>& workloads() {
 }
 
 // ------------------------------------------------------------------ Executor
-// A fixed-size pool with one bounded FIFO. Work here is coarse (milliseconds), so a
-// single queue has negligible contention; threads start on first use.
+// A pool with one bounded FIFO whose thread count adapts to the work: a thread is
+// added when work is queued and every thread is busy (up to max_threads, unless growth
+// is frozen under resource pressure); a thread that stays idle for idle_timeout exits
+// (down to min_threads). Work here is coarse (milliseconds), so one queue has
+// negligible contention. Every thread is joined: a retiring thread files itself as
+// finished and is joined by the next submit() or by stop(), never under the lock.
 class Router::Executor {
  public:
-  Executor(std::string name, unsigned threads, std::size_t limit) : name_(std::move(name)), want_(threads), limit_(limit) {}
+  Executor(std::string name, unsigned min_threads, unsigned max_threads, std::size_t limit)
+      : name_(std::move(name)), min_(min_threads), max_(std::max(1u, max_threads)), limit_(limit) {}
   ~Executor() { stop(); }
+
   void set_limit(std::size_t l) {
     std::lock_guard lk(mu_);
     limit_ = l;
   }
+  void set_bounds(unsigned min_threads, unsigned max_threads) {
+    std::lock_guard lk(mu_);
+    min_ = min_threads;
+    max_ = std::max(1u, max_threads);
+    cv_.notify_all();  // let surplus idle threads re-check and exit
+  }
+  void set_frozen(bool f) {
+    std::lock_guard lk(mu_);
+    frozen_ = f;
+  }
 
   void submit(std::move_only_function<void()> fn) {
+    std::vector<std::thread> reap;
     {
       std::lock_guard lk(mu_);
+      take_finished_locked(reap);
       if (stop_) throw Overloaded(name_ + " pool is stopped");
       if (limit_ && q_.size() >= limit_) {
         ++rejected_;
-        throw Overloaded(std::format("{} pool is saturated ({} queued, {} threads); try again later", name_, q_.size(), threads_.size()));
+        throw Overloaded(std::format("{} pool is saturated ({} queued, {} threads); try again later", name_, q_.size(), live_));
       }
-      if (threads_.empty()) start_locked();
       q_.push_back({std::move(fn), mono_us()});
       high_water_ = std::max(high_water_, q_.size());
+      // grow: queued work and no idle thread (always at least one thread)
+      if (live_ == 0 || (idle_ < q_.size() && live_ < max_ && !frozen_)) spawn_locked();
     }
     cv_.notify_one();
+    for (auto& t : reap) t.join();  // already exiting
   }
 
   void stop() {
-    std::vector<std::thread> ts;
+    std::vector<std::thread> all;
     {
       std::lock_guard lk(mu_);
       stop_ = true;
-      ts.swap(threads_);
+      for (auto& [_, t] : threads_) all.push_back(std::move(t));
+      threads_.clear();
+      finished_.clear();
     }
     cv_.notify_all();
-    for (auto& t : ts) t.join();
+    for (auto& t : all) t.join();
   }
 
   boost::json::object stats() const {
     std::lock_guard lk(mu_);
     auto done = completed_;
-    return {{"threads", threads_.size()},
-            {"max_threads", want_},
+    return {{"threads", live_},
+            {"min_threads", min_},
+            {"max_threads", max_},
+            {"idle", idle_},
+            {"growth", frozen_ ? "frozen" : "allowed"},
             {"queued", q_.size()},
             {"queue_high_water", high_water_},
             {"queue_limit", limit_},
             {"running", running_},
             {"completed", done},
             {"rejected", rejected_},
+            {"threads_started", started_},
+            {"threads_retired", retired_},
             {"avg_wait_us", done ? wait_total_ / done : 0},
             {"max_wait_us", wait_max_},
             {"avg_run_us", done ? run_total_ / done : 0},
@@ -102,28 +130,44 @@ class Router::Executor {
     std::move_only_function<void()> fn;
     std::int64_t enq_us;
   };
-  void start_locked() {
-    for (unsigned i = 0; i < want_; ++i)
-      threads_.emplace_back([this, i] {
+  static constexpr auto kIdleTimeout = std::chrono::seconds(30);
+
+  void spawn_locked() {
+    ++live_;
+    ++started_;
+    auto idx = started_;
+    // The thread needs mu_ (held here) before it can finish, so it is registered first.
+    threads_.emplace(idx, std::thread([this, idx] {
 #ifdef __linux__
-        pthread_setname_np(pthread_self(), std::format("rsx-{}-{}", name_.substr(0, 5), i).c_str());
+      pthread_setname_np(pthread_self(), std::format("rsx-{}-{}", name_.substr(0, 5), idx % 1000).c_str());
 #endif
-        log::set_thread_service("exec-" + name_);
-        loop();
-      });
+      log::set_thread_service("exec-" + name_);
+      loop(idx);
+    }));
   }
-  void loop() {
-    static auto& m_wait = metrics::Registry::global().histogram("rstratix_exec_wait_seconds", "", "time work waited for an execution-pool thread");
-    for (;;) {
-      Item it;
-      {
-        std::unique_lock lk(mu_);
-        cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
-        if (q_.empty()) return;
-        it = std::move(q_.front());
-        q_.pop_front();
-        ++running_;
+
+  void take_finished_locked(std::vector<std::thread>& out) {
+    for (auto id : finished_)
+      if (auto it = threads_.find(id); it != threads_.end()) {
+        out.push_back(std::move(it->second));
+        threads_.erase(it);
       }
+    finished_.clear();
+  }
+
+  void loop(std::uint64_t self) {
+    static auto& m_wait = metrics::Registry::global().histogram("rstratix_exec_wait_seconds", "", "time work waited for an execution-pool thread");
+    std::unique_lock lk(mu_);
+    for (;;) {
+      ++idle_;
+      bool timed_out = !cv_.wait_for(lk, kIdleTimeout, [&] { return stop_ || !q_.empty() || live_ > max_; });
+      --idle_;
+      if (q_.empty() && (stop_ || live_ > max_ || (timed_out && live_ > min_))) break;  // retire
+      if (q_.empty()) continue;
+      auto it = std::move(q_.front());
+      q_.pop_front();
+      ++running_;
+      lk.unlock();
       auto t0 = mono_us();
       auto wait = static_cast<std::uint64_t>(t0 - it.enq_us);
       m_wait.observe_us(wait);
@@ -135,7 +179,7 @@ class Router::Executor {
         log::error("{} pool task failed", name_);
       }
       auto run = static_cast<std::uint64_t>(mono_us() - t0);
-      std::lock_guard lk(mu_);
+      lk.lock();
       --running_;
       ++completed_;
       wait_total_ += wait;
@@ -143,18 +187,23 @@ class Router::Executor {
       wait_max_ = std::max(wait_max_, wait);
       run_max_ = std::max(run_max_, run);
     }
+    --live_;
+    ++retired_;
+    if (!stop_) finished_.push_back(self);  // joined by the next submit() (stop() joins everything)
   }
 
   std::string name_;
-  unsigned want_;
+  unsigned min_, max_;
   std::size_t limit_;
   mutable std::mutex mu_;
   std::condition_variable cv_;
+  std::unordered_map<std::uint64_t, std::thread> threads_;
+  std::vector<std::uint64_t> finished_;
   std::deque<Item> q_;
-  std::vector<std::thread> threads_;
-  bool stop_ = false;
-  std::size_t high_water_ = 0, running_ = 0;
-  std::uint64_t completed_ = 0, rejected_ = 0, wait_total_ = 0, run_total_ = 0, wait_max_ = 0, run_max_ = 0;
+  bool stop_ = false, frozen_ = false;
+  std::size_t live_ = 0, idle_ = 0, high_water_ = 0, running_ = 0;
+  std::uint64_t completed_ = 0, rejected_ = 0, wait_total_ = 0, run_total_ = 0, wait_max_ = 0, run_max_ = 0, started_ = 0,
+                retired_ = 0;
 };
 
 struct Router::WorkloadStats {
@@ -218,8 +267,8 @@ bool Router::configure(const Settings& s, std::string* error) {
   if (!parse_routes(s.routes, parsed, error)) return false;
   std::lock_guard lk(mu_);
   settings_ = s;
-  if (blocking_) blocking_->set_limit(s.queue_limit);
-  if (compute_) compute_->set_limit(s.queue_limit);
+  if (blocking_) blocking_->set_limit(s.queue_limit), blocking_->set_bounds(bounds_locked(Pool::blocking).first, bounds_locked(Pool::blocking).second);
+  if (compute_) compute_->set_limit(s.queue_limit), compute_->set_bounds(bounds_locked(Pool::compute).first, bounds_locked(Pool::compute).second);
   routes_.clear();
   for (auto& w : workloads()) routes_[w.name] = w.default_pool;
   for (auto& [w, p] : parsed) routes_[w] = p;
@@ -232,16 +281,31 @@ Pool Router::route(std::string_view workload) const {
   return it == routes_.end() ? Pool::inline_ : it->second;
 }
 
+// Thread bounds: an administrator's exec_*_threads is the maximum; otherwise the maximum
+// follows the node's core budget (blocking work waits on I/O, so it may use more
+// threads than cores). Pools always keep at least one thread once started.
+std::pair<unsigned, unsigned> Router::bounds_locked(Pool p) const {
+  auto cores = settings_.cores ? settings_.cores : std::max(1u, std::thread::hardware_concurrency());
+  if (p == Pool::compute) return {1u, settings_.compute_threads ? settings_.compute_threads : std::clamp(cores, 1u, 64u)};
+  return {1u, settings_.blocking_threads ? settings_.blocking_threads : std::clamp(cores, 2u, 32u)};
+}
+
 Router::Executor& Router::executor(Pool p) {
   std::lock_guard lk(mu_);
-  auto hc = std::max(1u, std::thread::hardware_concurrency());
   auto& slot = p == Pool::compute ? compute_ : blocking_;
   if (!slot) {
-    unsigned n = p == Pool::compute ? (settings_.compute_threads ? settings_.compute_threads : std::clamp(hc / 2, 1u, 8u))
-                                    : (settings_.blocking_threads ? settings_.blocking_threads : std::clamp(hc / 4, 2u, 4u));
-    slot = std::make_unique<Executor>(std::string(pool_name(p)), n, settings_.queue_limit);
+    auto [mn, mx] = bounds_locked(p);
+    slot = std::make_unique<Executor>(std::string(pool_name(p)), mn, mx, settings_.queue_limit);
+    slot->set_frozen(frozen_);
   }
   return *slot;
+}
+
+void Router::set_growth_frozen(bool frozen) {
+  std::lock_guard lk(mu_);
+  frozen_ = frozen;
+  if (blocking_) blocking_->set_frozen(frozen);
+  if (compute_) compute_->set_frozen(frozen);
 }
 
 Router::WorkloadStats& Router::wstats(std::string_view workload) {

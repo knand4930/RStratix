@@ -115,6 +115,7 @@ add_library(rstratix_server_lib
   src/node/cluster.cpp
   src/node/alerts.cpp
   src/node/diagnostics.cpp
+  src/node/resources.cpp
   src/node/control_plane.cpp
   src/http/http_server.cpp
   src/http/dashboard.cpp
@@ -165,6 +166,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_crc.cpp
     tests/test_compute.cpp
     tests/test_exec.cpp
+    tests/test_resources.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)

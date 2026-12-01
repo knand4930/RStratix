@@ -9,10 +9,12 @@
 //   sync      group-commit fdatasync threads (storage/sync.hpp), reported here too
 //
 // Workloads are routed by name; administrators can re-route any workload with
-// `exec_routes = workload=pool,...` and size the pools with `exec_blocking_threads`
-// and `exec_compute_threads`. Pool threads start on first use, so unused pools cost
-// nothing. Queues are bounded (`exec_queue_limit`): when a pool is saturated, new work
-// is refused with an overload error instead of piling up.
+// `exec_routes = workload=pool,...`. Pools scale themselves: a thread is added when
+// work is queued and every thread is busy, up to a maximum (`exec_blocking_threads` /
+// `exec_compute_threads`, or automatic from the node's core budget); threads idle for
+// 30 s retire. Unused pools hold no threads. Growth freezes under resource pressure.
+// Queues are bounded (`exec_queue_limit`): when a pool is saturated, new work is
+// refused with an overload error instead of piling up.
 #include <atomic>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/associated_executor.hpp>
@@ -53,13 +55,16 @@ class Router {
   static Router& instance();
 
   struct Settings {
-    unsigned blocking_threads = 0;  // 0 = automatic
-    unsigned compute_threads = 0;   // 0 = automatic
+    unsigned blocking_threads = 0;  // maximum threads; 0 = automatic (from the core budget)
+    unsigned compute_threads = 0;   // maximum threads; 0 = automatic (from the core budget)
     std::size_t queue_limit = 10'000;
     std::string routes;             // "workload=pool,..."
+    unsigned cores = 0;             // core budget from the resource manager (0 = all)
   };
-  // Validates and applies. Thread counts take effect for pools not started yet.
+  // Validates and applies, live: thread bounds, queue limits and routes.
   bool configure(const Settings& s, std::string* error = nullptr);
+  // Under resource pressure the pools stop adding threads (existing ones keep working).
+  void set_growth_frozen(bool frozen);
   static bool validate_routes(std::string_view routes, std::string* error);
 
   Pool route(std::string_view workload) const;
@@ -74,6 +79,8 @@ class Router {
   class Executor;
   struct WorkloadStats;
   Executor& executor(Pool p);
+  std::pair<unsigned, unsigned> bounds_locked(Pool p) const;
+  bool frozen_ = false;
   WorkloadStats& wstats(std::string_view workload);
 
   mutable std::mutex mu_;

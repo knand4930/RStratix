@@ -70,8 +70,27 @@ struct Config {
   std::string crc32c_impl = "auto";          // CRC32C kernel: auto | sw | hw1 | hw3 | asm3
   std::uint32_t tick_interval_ms = 10;  // timer wheel for delays/redelivery/fsync
 
-  // limits / overload protection (0 = unlimited)
-  std::size_t max_connections = 0;
+  // limits / overload protection
+  // Resource limits (node/resources.hpp): 0 = calculate automatically from the machine;
+  // a value set by the administrator is a hard upper bound; "unlimited" = no limit.
+  bool resources_auto_scaling = true;        // control loop: pools, gates, background work
+  unsigned max_cores = 0;                    // CPU cores this node may use (threads, pools)
+  std::uint64_t max_memory = 0;              // memory budget (bytes; accepts "4GB")
+  std::size_t max_connections = 0;           // node-wide client connections (TCP + WebSocket)
+  std::uint64_t max_workers = 0;             // queue consumers on this node
+  std::uint64_t max_tasks = 0;               // messages held by queues on this node
+  std::uint32_t resource_interval_ms = 1000; // control-loop period
+  std::uint32_t scaling_cooldown_ms = 10'000;  // minimum time between scaling/protection changes
+  std::uint32_t scaling_hysteresis_pct = 5;  // a level clears only this far below its threshold
+  std::uint32_t memory_reserve_pct = 15;     // automatic memory budget leaves this share to the OS
+  std::uint32_t memory_high_pct = 80, memory_critical_pct = 92;  // of the memory budget
+  std::uint32_t cpu_high_pct = 85, cpu_critical_pct = 97;        // of the CPU budget (cores)
+  std::uint32_t disk_free_low_pct = 10, disk_free_critical_pct = 3;  // free space on the data volume
+  std::uint32_t fd_high_pct = 85, fd_critical_pct = 95;          // of RLIMIT_NOFILE
+  std::uint32_t connections_high_pct = 90;   // of the effective connection limit
+  std::string overload_policy = "backpressure";  // backpressure (delay, then refuse) | reject (refuse only when critical)
+  std::uint32_t backpressure_delay_ms = 5;   // pause per publish while memory/disk/CPU pressure is elevated
+  std::uint32_t consumers_min = 0, consumers_max = 0;  // bounds for consumer-scaling recommendations (0 = none)
   std::size_t max_payload = 0;
   std::size_t max_pending_bytes = 64 * 1024 * 1024;  // per-connection outbound buffer; slow-consumer guard
   std::string slow_consumer_policy = "disconnect";   // disconnect | drop
@@ -152,6 +171,8 @@ struct Config {
   // Parse argv; returns error string on failure. `--config=path` loads a file first.
   static std::optional<std::string> load(Config& out, int argc, const char* const* argv);
   // Apply a single key; returns false if unknown or invalid.
+  // Flat key for a dotted alias such as concurrency.max_connections (else the key itself).
+  static std::string canonical_key(const std::string& key);
   bool set(const std::string& key, const std::string& value);
   std::optional<std::string> get(const std::string& key) const;
   std::map<std::string, std::string> dump() const;

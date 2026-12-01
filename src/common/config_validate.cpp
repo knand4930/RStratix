@@ -86,6 +86,16 @@ ConfigReport Config::validate() const {
 
   if (std::find(profiles().begin(), profiles().end(), profile) == profiles().end()) err("unknown profile '" + profile + "'");
   if (std::string e; !exec::Router::validate_routes(exec_routes, &e)) err(e);
+  if (overload_policy != "backpressure" && overload_policy != "reject") err("overload_policy must be backpressure or reject");
+  for (auto [name, hi, crit] : std::initializer_list<std::tuple<const char*, std::uint32_t, std::uint32_t>>{
+           {"memory", memory_high_pct, memory_critical_pct}, {"cpu", cpu_high_pct, cpu_critical_pct}, {"fd", fd_high_pct, fd_critical_pct}})
+    if (hi == 0 || hi > crit || crit > 100) err(std::format("{0}_high_pct ({1}) must be > 0 and <= {0}_critical_pct ({2}) <= 100", name, hi, crit));
+  if (disk_free_critical_pct > disk_free_low_pct || disk_free_low_pct >= 100)
+    err(std::format("disk_free_critical_pct ({}) must be <= disk_free_low_pct ({}) < 100", disk_free_critical_pct, disk_free_low_pct));
+  if (memory_reserve_pct >= 90) err("memory_reserve_pct must be below 90");
+  if (scaling_hysteresis_pct >= 50) err("scaling_hysteresis_pct must be below 50");
+  if (resource_interval_ms < 50) err("resource_interval_ms must be at least 50");
+  if (consumers_max && consumers_min > consumers_max) err("consumers_min must be <= consumers_max");
   if (compute_engine != "auto" && compute_engine != "cpp" && compute_engine != "fortran")
     err("compute_engine must be auto, cpp or fortran");
   else if (compute_engine == "fortran" && !compute::fortran_available())

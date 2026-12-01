@@ -219,6 +219,7 @@ bool TokenStore::newer(std::int64_t av, const std::string& ao, std::int64_t bv, 
 
 std::int64_t TokenStore::next_version_locked() {
   clock_ = std::max(clock_ + 1, now_us_i());
+  revision_.fetch_add(1, std::memory_order_release);
   return clock_;
 }
 
@@ -382,6 +383,7 @@ Result<Principal> TokenStore::authenticate(std::string_view token, const std::st
   p.tenant = rec.tenant;
   p.method = "token";
   p.token_id = rec.id;
+  p.expires_at_ms = rec.expires_at;
   p.clusters = rec.clusters;
   p.nodes = rec.nodes;
   for (auto& r : rec.roles)
@@ -719,6 +721,7 @@ std::size_t TokenStore::merge(const json::array& records) {
       tokens_[r.id] = r;
       persist_token_locked(r);
       clock_ = std::max(clock_, r.updated_at);
+      revision_.fetch_add(1, std::memory_order_release);
       ++applied;
     } else if (kind == "user") {
       auto u = UserRecord::from_json(rec);
@@ -735,6 +738,7 @@ std::size_t TokenStore::merge(const json::array& records) {
       users_[u.username] = u;
       persist_user_locked(u);
       clock_ = std::max(clock_, u.updated_at);
+      revision_.fetch_add(1, std::memory_order_release);
       ++applied;
     } else if (kind == "role") {
       auto r = RoleRecord::from_json(rec);
@@ -744,6 +748,7 @@ std::size_t TokenStore::merge(const json::array& records) {
       roles_[r.name] = r;
       persist_role_locked(r);
       clock_ = std::max(clock_, r.updated_at);
+      revision_.fetch_add(1, std::memory_order_release);
       ++applied;
     }
   }

@@ -412,7 +412,7 @@ json::object diagnostics_report(Runtime& rt) {
                       {"metrics", rt.sampler().latest()},
                       {"recent_warnings_and_errors", std::move(logs)},
                       {"incidents", std::move(incidents)},
-                      {"connections", rt.broker().connections().list(true, rt.config().idle_connection_ms)},
+                      {"connections", rt.broker().connections().list(true, rt.config().idle_connection_ms, 1000)},
                       {"crashes", list_crashes(rt)}};
 }
 

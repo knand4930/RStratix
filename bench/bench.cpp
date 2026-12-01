@@ -7,6 +7,11 @@
 #include <fstream>
 #include <numeric>
 
+#include <netinet/in.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <boost/asio.hpp>
 
 #include "rstratix/auth/auth.hpp"
@@ -33,6 +38,11 @@ struct Opts {
   std::string fsync = "interval", only, data_dir = "./rstratix-bench-data";  // real disk: /tmp is often tmpfs, where fsync is free;
   std::size_t connections = 10'000;
   int server_pid = 0;
+  // --only=connections
+  std::string servers, server_pids, source_ips, hold_until_file, label;
+  std::size_t inflight = 2000, mem_guard_mb = 2048, connect_timeout_ms = 30'000;
+  double hold_sec = 5, active_sec = 3;
+  unsigned client_threads = 4;
   unsigned io_threads = 0, partitions = 1;
 };
 
@@ -59,6 +69,408 @@ void latency(const char* name, std::vector<double>& us) {
   std::printf("%-34s p50 %7.1f us  p99 %7.1f us  p99.9 %7.1f us  max %7.1f us\n", name, pct(0.5), pct(0.99), pct(0.999), us.back());
 }
 
+// ---- --only=connections: idle-connection capacity (memory, accept rate, CPU, active-client latency)
+
+std::vector<std::string> split_list(const std::string& s) {
+  std::vector<std::string> out;
+  std::size_t b = 0;
+  while (b <= s.size()) {
+    auto e = s.find(',', b);
+    if (e == std::string::npos) e = s.size();
+    if (e > b) out.push_back(s.substr(b, e - b));
+    b = e + 1;
+  }
+  return out;
+}
+
+// "127.0.0.2-127.0.0.40,127.0.1.1" -> every address in the ranges / list.
+std::vector<asio::ip::address_v4> parse_source_ips(const std::string& s) {
+  std::vector<asio::ip::address_v4> out;
+  for (auto& item : split_list(s)) {
+    auto dash = item.find('-');
+    auto lo = asio::ip::make_address_v4(item.substr(0, dash)).to_uint();
+    auto hi = dash == std::string::npos ? lo : asio::ip::make_address_v4(item.substr(dash + 1)).to_uint();
+    for (auto a = lo; a <= hi; ++a) out.push_back(asio::ip::address_v4(a));
+  }
+  return out;
+}
+
+std::uint64_t meminfo_kb(std::string_view key) {
+  std::ifstream in("/proc/meminfo");
+  for (std::string line; std::getline(in, line);)
+    if (line.starts_with(key) && line.size() > key.size() && line[key.size()] == ':') return std::stoull(line.substr(key.size() + 1));
+  return 0;
+}
+
+std::uint64_t proc_rss(int pid) {
+  std::ifstream in(pid ? std::format("/proc/{}/status", pid) : std::string("/proc/self/status"));
+  for (std::string line; std::getline(in, line);)
+    if (line.starts_with("VmRSS:")) return std::stoull(line.substr(6)) * 1024;
+  return 0;
+}
+
+std::uint64_t proc_cpu_ticks(int pid) {  // utime + stime
+  std::ifstream in(pid ? std::format("/proc/{}/stat", pid) : std::string("/proc/self/stat"));
+  std::string s((std::istreambuf_iterator<char>(in)), {});
+  auto p = s.rfind(')');
+  if (p == std::string::npos) return 0;
+  std::istringstream f(s.substr(p + 2));  // field 3 (state) onwards
+  std::string tok;
+  std::uint64_t ut = 0, st = 0;
+  for (int field = 3; f >> tok; ++field) {
+    if (field == 14) ut = std::stoull(tok);
+    if (field == 15) {
+      st = std::stoull(tok);
+      break;
+    }
+  }
+  return ut + st;
+}
+
+std::uint64_t vmstat(std::string_view key) {  // e.g. pswpout: pages swapped out since boot
+  std::ifstream in("/proc/vmstat");
+  std::string k;
+  std::uint64_t v = 0;
+  while (in >> k >> v)
+    if (k == key) return v;
+  return 0;
+}
+
+std::uint64_t sockstat_tcp_mem_pages() {
+  std::ifstream in("/proc/net/sockstat");
+  for (std::string line; std::getline(in, line);)
+    if (line.starts_with("TCP:")) {
+      auto p = line.find(" mem ");
+      if (p != std::string::npos) return std::stoull(line.substr(p + 5));
+    }
+  return 0;
+}
+
+struct Pcts {
+  double p50 = 0, p95 = 0, p99 = 0, max = 0;
+  std::size_t n = 0;
+};
+Pcts pcts(std::vector<double> v) {
+  Pcts r;
+  if (v.empty()) return r;
+  std::sort(v.begin(), v.end());
+  auto at = [&](double p) { return v[std::min(v.size() - 1, static_cast<std::size_t>(p * static_cast<double>(v.size())))]; };
+  r.p50 = at(0.5), r.p95 = at(0.95), r.p99 = at(0.99), r.max = v.back(), r.n = v.size();
+  return r;
+}
+
+struct ConnRamp {
+  std::size_t target = 0;
+  std::atomic<std::size_t> next{0}, ok{0}, failed{0};
+  std::atomic<bool> stop{false};
+  std::vector<std::atomic<std::size_t>> per_ep;
+  std::mutex mu;
+  std::vector<int> fds;  // established sessions, detached from asio: 4 bytes each on the client side
+  std::string stop_reason, last_error;
+  void halt(std::string why) {
+    std::lock_guard lk(mu);
+    if (stop_reason.empty()) stop_reason = std::move(why);
+    stop = true;
+  }
+};
+
+// GCC reports a false -Wmismatched-new-delete for asio's coroutine-frame allocator once the
+// coroutine is inlined into its spawner; the frame is allocated and freed by awaitable_frame_base.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+asio::awaitable<void> conn_worker(ConnRamp& R, const std::vector<asio::ip::tcp::endpoint>& eps,
+                                  const std::vector<asio::ip::address_v4>& srcs, const std::string& hello,
+                                  std::chrono::milliseconds timeout, std::size_t max_failed) {
+  auto ex = co_await asio::this_coro::executor;
+  auto tok = asio::cancel_after(timeout, asio::as_tuple(asio::use_awaitable));
+  std::string in;
+  char buf[2048];
+  while (!R.stop) {
+    auto i = R.next.fetch_add(1);
+    if (i >= R.target) co_return;
+    auto epi = i % eps.size();
+    asio::ip::tcp::socket s(ex);
+    boost::system::error_code ec;
+    auto fail = [&](const std::string& what) {
+      {
+        std::lock_guard lk(R.mu);
+        R.last_error = what;
+      }
+      if (R.failed.fetch_add(1) + 1 >= max_failed) R.halt(std::format("too many connect errors (last: {})", what));
+    };
+    s.open(asio::ip::tcp::v4(), ec);
+    if (ec) {
+      if (ec.value() == EMFILE || ec.value() == ENFILE) R.halt("fd limit: " + ec.message());
+      else fail("socket: " + ec.message());
+      co_return;
+    }
+    ::linger lg{1, 0};  // close with RST: no TIME_WAIT pile-up between runs
+    ::setsockopt(s.native_handle(), SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    if (!srcs.empty()) {
+      int one = 1;  // defer port choice to connect(): ports are then per (src, dst) 4-tuple, not per source IP
+      ::setsockopt(s.native_handle(), IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, &one, sizeof one);
+      s.bind({srcs[(i / eps.size()) % srcs.size()], 0}, ec);
+      if (ec) {
+        fail("bind: " + ec.message());
+        continue;
+      }
+    }
+    auto [ce] = co_await s.async_connect(eps[epi], tok);
+    if (ce) {
+      fail("connect: " + ce.message());
+      continue;
+    }
+    auto [we, wn] = co_await asio::async_write(s, asio::buffer(hello), tok);
+    if (we) {
+      fail("write: " + we.message());
+      continue;
+    }
+    in.clear();
+    int frames = 0;
+    bool err_reply = false;
+    while (frames < 2) {  // CONNECT reply + PONG: the session is fully set up server-side
+      auto [re, n] = co_await s.async_read_some(asio::buffer(buf), tok);
+      if (re) {
+        fail("handshake read: " + re.message());
+        break;
+      }
+      in.append(buf, n);
+      proto::FrameView f;
+      std::size_t off = 0, used;
+      frames = 0;
+      while ((used = proto::parse_frame(std::string_view(in).substr(off), f))) {
+        off += used, ++frames;
+        if (f.op == proto::Op::ERR) err_reply = true;
+      }
+    }
+    if (frames < 2) continue;
+    if (err_reply) {
+      fail("server refused CONNECT (ERR reply)");
+      continue;
+    }
+    int fd = s.release(ec);
+    if (ec) {
+      fail("release: " + ec.message());
+      continue;
+    }
+    {
+      std::lock_guard lk(R.mu);
+      R.fds.push_back(fd);
+    }
+    ++R.per_ep[epi];
+    ++R.ok;
+  }
+}
+
+int bench_connections(const Opts& o, const std::string& host, std::uint16_t port) {
+  using namespace std::chrono_literals;
+  std::vector<asio::ip::tcp::endpoint> eps;
+  for (auto& s : split_list(o.servers.empty() ? std::format("{}:{}", host, port) : o.servers)) {
+    auto colon = s.rfind(':');
+    eps.emplace_back(asio::ip::make_address(s.substr(0, colon)), static_cast<std::uint16_t>(std::stoi(s.substr(colon + 1))));
+  }
+  std::vector<int> pids;
+  for (auto& p : split_list(o.server_pids)) pids.push_back(std::stoi(p));
+  if (pids.empty() && o.server_pid) pids.push_back(o.server_pid);
+  bool in_process = o.server.empty() && o.servers.empty();
+  if (pids.empty() && in_process) pids.push_back(0);  // self
+  auto srcs = parse_source_ips(o.source_ips);
+  const double tck = static_cast<double>(::sysconf(_SC_CLK_TCK));
+
+  ::rlimit rl{};
+  ::getrlimit(RLIMIT_NOFILE, &rl);
+  const std::size_t fd_reserve = 64;
+  std::size_t fd_cap = rl.rlim_cur > fd_reserve ? rl.rlim_cur - fd_reserve : 0;
+
+  ConnRamp R;
+  R.target = o.connections;
+  bool fd_capped = false;
+  if (R.target > fd_cap) R.target = fd_cap, fd_capped = true;
+  R.per_ep = std::vector<std::atomic<std::size_t>>(eps.size());
+  R.fds.reserve(R.target);
+  if (srcs.empty() && R.target > 25'000)
+    std::fprintf(stderr, "warning: %zu connections from one source IP; loopback ports run out near 28k per destination (use --source-ips)\n", R.target);
+
+  // Active probe clients (one per node), connected before the ramp so they never compete for ports.
+  std::vector<std::unique_ptr<client::Client>> probes;
+  if (o.active_sec > 0)
+    for (auto& ep : eps) {
+      client::Options co;
+      co.host = ep.address().to_string();
+      co.port = ep.port();
+      co.client_id = "bench-probe";
+      auto c = client::Client::connect(co);
+      if (!c) {
+        std::fprintf(stderr, "probe connect to %s failed: %s\n", co.host.c_str(), c.error().message.c_str());
+        return 1;
+      }
+      probes.push_back(std::move(*c));
+    }
+
+  auto sum_rss = [&] {
+    std::vector<std::uint64_t> v;
+    for (int p : pids) v.push_back(proc_rss(p));
+    return v;
+  };
+  auto ticks = [&] {
+    std::vector<std::uint64_t> v;
+    for (int p : pids) v.push_back(proc_cpu_ticks(p));
+    return v;
+  };
+  auto rss_before = sum_rss();
+  auto avail0 = meminfo_kb("MemAvailable"), slab0 = meminfo_kb("Slab"), sunr0 = meminfo_kb("SUnreclaim");
+  auto tcpmem0 = sockstat_tcp_mem_pages();
+  auto swapout0 = vmstat("pswpout");
+  const std::uint64_t guard_kb = o.mem_guard_mb * 1024;
+  if (avail0 < guard_kb) {
+    std::fprintf(stderr, "refusing: MemAvailable %llu MiB is already below the memory guard %zu MiB\n",
+                 static_cast<unsigned long long>(avail0 / 1024), o.mem_guard_mb);
+    return 3;
+  }
+
+  std::string hello;
+  proto::append_frame(hello, proto::Op::CONNECT, 1, std::format(R"({{"client_id":"{}"}})", o.label.empty() ? "bench-idle" : o.label));
+  proto::append_frame(hello, proto::Op::PING, 2, "");
+  std::size_t max_failed = std::max<std::size_t>(1000, R.target / 100);
+  std::size_t window = std::max<std::size_t>(1, std::min(o.inflight, std::max<std::size_t>(R.target, 1)));
+
+  // ---- ramp
+  std::atomic<std::uint64_t> avail_min{avail0};
+  auto cpu_r0 = ticks();
+  auto t0 = clk::now();
+  std::atomic<bool> ramp_done{false};
+  std::thread monitor([&] {
+    auto last_print = clk::now();
+    while (!ramp_done) {
+      auto a = meminfo_kb("MemAvailable");
+      if (a < avail_min) avail_min = a;
+      if (a < guard_kb)
+        R.halt(std::format("memory guard: MemAvailable {} MiB < guard {} MiB", a / 1024, o.mem_guard_mb));
+      if (clk::now() - last_print > 2s) {
+        last_print = clk::now();
+        double el = std::chrono::duration<double>(clk::now() - t0).count();
+        std::fprintf(stderr, "[%s] ramp %.1fs: %zu established, %zu failed, %.0f conn/s, MemAvailable %llu MiB\n",
+                     o.label.c_str(), el, R.ok.load(), R.failed.load(), static_cast<double>(R.ok.load()) / el,
+                     static_cast<unsigned long long>(a / 1024));
+      }
+      std::this_thread::sleep_for(100ms);
+    }
+  });
+  {
+    asio::io_context cio;
+    for (std::size_t w = 0; w < window; ++w)
+      // Each worker on its own strand: cancel_after's timer and the guarded op must not race across threads.
+      asio::co_spawn(asio::make_strand(cio), conn_worker(R, eps, srcs, hello, std::chrono::milliseconds(o.connect_timeout_ms), max_failed),
+                     [&R](std::exception_ptr e) {
+                       if (!e) return;
+                       try {
+                         std::rethrow_exception(e);
+                       } catch (const std::exception& x) {
+                         R.halt(std::string("worker exception: ") + x.what());
+                       }
+                     });
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < std::max(1u, o.client_threads); ++t) ts.emplace_back([&] { cio.run(); });
+    for (auto& t : ts) t.join();
+  }
+  auto ramp_sec = std::chrono::duration<double>(clk::now() - t0).count();
+  auto cpu_r1 = ticks();
+  ramp_done = true;
+  monitor.join();
+  if (fd_capped && R.stop_reason.empty() && R.ok + R.failed >= R.target)
+    R.stop_reason = std::format("fd limit: RLIMIT_NOFILE={} caps this process at {} sockets", rl.rlim_cur, fd_cap);
+  std::size_t est = R.ok;
+
+  // ---- idle hold: connections open, nothing sent; sample server CPU
+  auto cpu_h0 = ticks();
+  auto th0 = clk::now();
+  for (auto end = th0 + std::chrono::duration<double>(o.hold_sec); clk::now() < end;) {
+    auto a = meminfo_kb("MemAvailable");
+    if (a < avail_min) avail_min = a;
+    std::this_thread::sleep_for(100ms);
+  }
+  auto hold_sec = std::chrono::duration<double>(clk::now() - th0).count();
+  auto cpu_h1 = ticks();
+  auto rss_after = sum_rss();
+  auto avail1 = meminfo_kb("MemAvailable"), slab1 = meminfo_kb("Slab"), sunr1 = meminfo_kb("SUnreclaim");
+  auto tcpmem1 = sockstat_tcp_mem_pages();
+  auto swapout1 = vmstat("pswpout");
+  auto client_rss = proc_rss(0);
+
+  // ---- active client while the idle connections are held: PING round trip + small publish ack
+  std::vector<double> ping_us, pub_us;
+  if (!probes.empty()) {
+    Message m;
+    m.subject = "bench.scale.probe";
+    m.payload = std::string(64, 'x');
+    auto end = clk::now() + std::chrono::duration<double>(o.active_sec);
+    for (std::size_t k = 0; clk::now() < end; ++k) {
+      auto& c = probes[k % probes.size()];
+      auto a = clk::now();
+      bool ok1 = c->flush().has_value();
+      auto b = clk::now();
+      bool ok2 = c->publish(m).has_value();
+      auto d = clk::now();
+      if (ok1) ping_us.push_back(std::chrono::duration<double, std::micro>(b - a).count());
+      if (ok2) pub_us.push_back(std::chrono::duration<double, std::micro>(d - b).count());
+    }
+  }
+  auto pp = pcts(ping_us), pb = pcts(pub_us);
+
+  // ---- report
+  auto cpu_pct = [&](std::uint64_t a, std::uint64_t b, double sec) { return sec > 0 ? static_cast<double>(b - a) / tck / sec * 100.0 : 0.0; };
+  std::uint64_t rb = 0, ra = 0;
+  double cpu_ramp = 0, cpu_hold = 0;
+  std::string nodes;
+  for (std::size_t k = 0; k < pids.size(); ++k) {
+    rb += rss_before[k], ra += rss_after[k];
+    auto cr = cpu_pct(cpu_r0[k], cpu_r1[k], ramp_sec), ch = cpu_pct(cpu_h0[k], cpu_h1[k], hold_sec);
+    cpu_ramp += cr, cpu_hold += ch;
+    std::size_t conns = k < eps.size() ? R.per_ep[k].load() : 0;
+    double per = conns ? (static_cast<double>(rss_after[k]) - static_cast<double>(rss_before[k])) / static_cast<double>(conns) : 0.0;
+    nodes += std::format(R"({}{{"pid":{},"server":"{}","connections":{},"rss_before":{},"rss_after":{},"bytes_per_conn":{:.0f},"cpu_ramp_pct":{:.1f},"cpu_hold_pct":{:.1f}}})",
+                         k ? "," : "", pids[k], k < eps.size() ? std::format("{}:{}", eps[k].address().to_string(), eps[k].port()) : std::string("?"),
+                         conns, rss_before[k], rss_after[k], per, cr, ch);
+  }
+  double per_conn = est ? (static_cast<double>(ra) - static_cast<double>(rb)) / static_cast<double>(est) : 0.0;
+  double rate = ramp_sec > 0 ? static_cast<double>(est) / ramp_sec : 0.0;
+  auto sd = [](std::uint64_t a, std::uint64_t b) { return static_cast<long long>(b) - static_cast<long long>(a); };
+  std::string reason = R.stop_reason.empty() ? (est >= o.connections ? "target reached" : "incomplete: " + R.last_error) : R.stop_reason;
+  std::string reason_json;
+  for (char ch : reason) reason_json += ch == '"' || ch == '\\' ? std::string{'\\', ch} : std::string{ch};
+
+  std::printf("connections: %zu/%zu established (%zu failed) in %.2fs = %.0f conn/s; stop: %s\n", est, o.connections, R.failed.load(), ramp_sec,
+              rate, reason.c_str());
+  if (!pids.empty())
+    std::printf("server RSS: %.1f MiB -> %.1f MiB = %.0f bytes/connection%s; server CPU: ramp %.1f%%, idle hold %.1f%% (of one core)\n",
+                rb / 1048576.0, ra / 1048576.0, per_conn, in_process ? " (in-process: includes client sockets)" : "", cpu_ramp, cpu_hold);
+  std::printf("host: MemAvailable %llu -> %llu MiB (min %llu), Slab %+lld MiB, SUnreclaim %+lld MiB, TCP mem %+lld pages, swapped out %llu MiB; client RSS %.1f MiB\n",
+              static_cast<unsigned long long>(avail0 / 1024), static_cast<unsigned long long>(avail1 / 1024),
+              static_cast<unsigned long long>(avail_min.load() / 1024), sd(slab0, slab1) / 1024, sd(sunr0, sunr1) / 1024, sd(tcpmem0, tcpmem1),
+              static_cast<unsigned long long>((swapout1 - swapout0) * 4096 / 1048576), client_rss / 1048576.0);
+  if (pp.n)
+    std::printf("active client (%zu idle held): PING p50 %.1f p95 %.1f p99 %.1f max %.1f us; PUB ack p50 %.1f p95 %.1f p99 %.1f max %.1f us\n", est,
+                pp.p50, pp.p95, pp.p99, pp.max, pb.p50, pb.p95, pb.p99, pb.max);
+  std::fputs(std::format(
+      R"(RESULT {{"label":"{}","target":{},"established":{},"failed":{},"stop":"{}","ramp_sec":{:.3f},"conn_per_sec":{:.0f},"fd_limit":{},"source_ips":{},"inflight":{},)"
+      R"("rss_before":{},"rss_after":{},"bytes_per_conn":{:.0f},"cpu_ramp_pct":{:.1f},"cpu_hold_pct":{:.1f},"hold_sec":{:.1f},"nodes":[{}],)"
+      R"("memavail_before_kb":{},"memavail_after_kb":{},"memavail_min_kb":{},"slab_delta_kb":{},"sunreclaim_delta_kb":{},"tcp_mem_delta_pages":{},"swapout_kb":{},"client_rss":{},)"
+      R"("ping_us":{{"n":{},"p50":{:.1f},"p95":{:.1f},"p99":{:.1f},"max":{:.1f}}},"pub_us":{{"n":{},"p50":{:.1f},"p95":{:.1f},"p99":{:.1f},"max":{:.1f}}}}})"
+      "\n",
+      o.label, o.connections, est, R.failed.load(), reason_json, ramp_sec, rate, rl.rlim_cur, srcs.size(), window, rb, ra, per_conn, cpu_ramp, cpu_hold,
+      hold_sec, nodes, avail0, avail1, avail_min.load(), sd(slab0, slab1), sd(sunr0, sunr1), sd(tcpmem0, tcpmem1), (swapout1 - swapout0) * 4, client_rss, pp.n, pp.p50, pp.p95,
+      pp.p99, pp.max, pb.n, pb.p50, pb.p95, pb.p99, pb.max).c_str(), stdout);
+  std::fflush(stdout);
+
+  // Orchestrated runs: keep the sockets open until the harness has measured the whole fleet.
+  if (!o.hold_until_file.empty())
+    while (!std::filesystem::exists(o.hold_until_file)) std::this_thread::sleep_for(200ms);
+  probes.clear();
+  for (int fd : R.fds) ::close(fd);
+  return 0;
+}
+#pragma GCC diagnostic pop
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -76,14 +488,29 @@ int main(int argc, char** argv) {
     else if (a.starts_with("--data-dir=")) o.data_dir = v();
     else if (a.starts_with("--connections=")) o.connections = std::stoull(v());
     else if (a.starts_with("--server-pid=")) o.server_pid = std::stoi(v());
+    else if (a.starts_with("--servers=")) o.servers = v();
+    else if (a.starts_with("--server-pids=")) o.server_pids = v();
+    else if (a.starts_with("--source-ips=")) o.source_ips = v();
+    else if (a.starts_with("--inflight=")) o.inflight = std::stoull(v());
+    else if (a.starts_with("--mem-guard-mb=")) o.mem_guard_mb = std::stoull(v());
+    else if (a.starts_with("--connect-timeout-ms=")) o.connect_timeout_ms = std::stoull(v());
+    else if (a.starts_with("--hold-sec=")) o.hold_sec = std::stod(v());
+    else if (a.starts_with("--active-sec=")) o.active_sec = std::stod(v());
+    else if (a.starts_with("--client-threads=")) o.client_threads = static_cast<unsigned>(std::stoul(v()));
+    else if (a.starts_with("--hold-until-file=")) o.hold_until_file = v();
+    else if (a.starts_with("--label=")) o.label = v();
     else if (a.starts_with("--io-threads=")) o.io_threads = static_cast<unsigned>(std::stoul(v()));
     else if (a.starts_with("--partitions=")) o.partitions = static_cast<unsigned>(std::stoul(v()));
     else {
       std::cout << "usage: rstratix-bench [--server=host:port] [--msgs=N] [--size=B] [--batch=N]\n"
-                   "                      [--producers=N] [--fsync=always|interval|never] [--only=core|stream|queue|latency|durable|connections|crc|compute]\n";
+                   "                      [--producers=N] [--fsync=always|interval|never] [--only=core|stream|queue|latency|durable|connections|crc|compute]\n"
+                   "  connections: [--connections=N] [--servers=h:p,h:p] [--server-pids=P,P] [--source-ips=A-B,C]\n"
+                   "               [--inflight=2000] [--mem-guard-mb=2048] [--hold-sec=5] [--active-sec=3] [--client-threads=4]\n"
+                   "               [--connect-timeout-ms=30000] [--hold-until-file=PATH] [--label=NAME]\n";
       return a == "--help" ? 0 : 2;
     }
   }
+  if (o.server.empty() && !o.servers.empty()) o.server = split_list(o.servers).front();  // external nodes: no in-process node
   if (o.only == "crc") return bench_crc(argc, argv);
   if (o.only == "compute") return bench_compute(argc, argv);
   log::set_level(log::Level::warn);
@@ -117,54 +544,15 @@ int main(int argc, char** argv) {
     port = static_cast<std::uint16_t>(std::stoi(o.server.substr(colon + 1)));
   }
   if (o.only == "connections") {
-    // Memory cost of idle connections: N real sessions (CONNECT + PING), server RSS before/after.
-    auto rss = [&] {
-      std::ifstream in(o.server_pid ? std::format("/proc/{}/status", o.server_pid) : std::string("/proc/self/status"));
-      for (std::string line; std::getline(in, line);)
-        if (line.starts_with("VmRSS:")) return std::stoull(line.substr(6)) * 1024;
-      return 0ull;
-    };
-    auto before = rss();
-    asio::io_context cio;
-    std::vector<std::unique_ptr<asio::ip::tcp::socket>> socks;
-    socks.reserve(o.connections);
-    std::string hello;
-    proto::append_frame(hello, proto::Op::CONNECT, 1, R"({"client_id":"bench"})");
-    proto::append_frame(hello, proto::Op::PING, 2, "");
-    auto t0 = clk::now();
-    for (std::size_t i = 0; i < o.connections; ++i) {
-      auto sk = std::make_unique<asio::ip::tcp::socket>(cio);
-      boost::system::error_code ec;
-      sk->connect({asio::ip::make_address(host), port}, ec);
-      if (ec) {
-        std::cerr << "stopped at " << i << " connections: " << ec.message() << "\n";
-        break;
-      }
-      asio::write(*sk, asio::buffer(hello), ec);
-      socks.push_back(std::move(sk));
+    int rc = bench_connections(o, host, port);
+    if (tcp) {  // in-process node: stop it cleanly (joinable I/O threads would otherwise terminate())
+      tcp->stop();
+      io.stop();
+      for (auto& t : threads) t.join();
+      tcp.reset();
+      broker->stop();
     }
-    std::size_t ready = 0;
-    for (auto& sk : socks) {  // wait for CONNECT reply + PONG so every session is fully set up
-      std::string in;
-      char buf[1024];
-      boost::system::error_code ec;
-      int frames = 0;
-      while (frames < 2 && !ec) {
-        in.append(buf, sk->read_some(asio::buffer(buf), ec));
-        proto::FrameView f;
-        std::size_t off = 0, used;
-        frames = 0;
-        while ((used = proto::parse_frame(std::string_view(in).substr(off), f))) off += used, ++frames;
-      }
-      ready += frames >= 2;
-    }
-    auto took = std::chrono::duration<double>(clk::now() - t0).count();
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    auto after = rss();
-    auto per = socks.empty() ? 0.0 : static_cast<double>(after - before) / static_cast<double>(socks.size());
-    std::printf("%zu idle connections (%zu fully established) in %.2fs: server RSS %.1f MiB -> %.1f MiB = %.0f bytes/connection%s\n",
-                socks.size(), ready, took, before / 1048576.0, after / 1048576.0, per, o.server_pid ? "" : " (in-process: includes client sockets)");
-    return 0;
+    return rc;
   }
   auto admin = connect(host, port);
   std::string payload(o.size, 'x');

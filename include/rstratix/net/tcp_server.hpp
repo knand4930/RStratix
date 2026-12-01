@@ -1,4 +1,5 @@
 #pragma once
+#include <limits>
 #include <atomic>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -52,6 +53,13 @@ class TcpServer {
   bool draining() const { return draining_; }
   // Validator for already-authenticated sessions (token revocation/expiry), checked every second.
   void set_principal_validator(std::function<bool(const auth::Principal&)> fn) { validator_ = std::move(fn); }
+  // Security revision (tokens, users, roles, policies). Without one, sessions are
+  // re-validated every second; with one, only when it changes or a token expires.
+  void set_revision_provider(std::function<std::uint64_t()> fn) { revision_ = std::move(fn); }
+  void note_expiry(std::int64_t at_ms) {
+    auto cur = next_expiry_.load();
+    while (at_ms < cur && !next_expiry_.compare_exchange_weak(cur, at_ms)) {}
+  }
   bool principal_valid(const auth::Principal& p) const;
   std::size_t close_where(const std::function<bool(std::uint64_t)>& pred, const std::string& reason);
   using AdminHandler = std::function<Result<boost::json::value>(const auth::Principal&, const boost::json::object&, const AdminContext&)>;
@@ -97,6 +105,9 @@ class TcpServer {
   std::atomic<bool> running_{false}, draining_{false}, refresh_started_{false}, shutdown_{false};
   std::atomic<std::int64_t> started_at_{0};
   std::function<bool(const auth::Principal&)> validator_;
+  std::function<std::uint64_t()> revision_;
+  std::uint64_t last_revision_ = 0, blind_rev_ = 0;
+  std::atomic<std::int64_t> next_expiry_{std::numeric_limits<std::int64_t>::max()};
   AdminHandler admin_;
   PolicyFn policy_;
   std::set<std::string> classes_;

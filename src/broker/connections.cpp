@@ -41,7 +41,7 @@ std::shared_ptr<ConnectionStats> ConnectionRegistry::open(std::uint64_t id, std:
   c->connected_at = now_ms();
   c->last_activity = c->connected_at;
   std::lock_guard lk(mu_);
-  open_[id] = c;
+  if (open_.emplace(id, c).second) active_.fetch_add(1, std::memory_order_relaxed);
   ++opened_;
   return c;
 }
@@ -63,6 +63,7 @@ void ConnectionRegistry::close(std::uint64_t id, std::string reason) {
   it->second->close_reason = std::move(reason);
   closed_.push_back(it->second);
   open_.erase(it);
+  active_.fetch_sub(1, std::memory_order_relaxed);
   auto now = now_ms();
   while (closed_.size() > 1000 || (!closed_.empty() && now - closed_.front()->closed_at > 600'000)) closed_.pop_front();
 }
@@ -87,12 +88,18 @@ std::shared_ptr<ConnectionStats> ConnectionRegistry::get(std::uint64_t id) const
   return nullptr;
 }
 
-json::array ConnectionRegistry::list(bool include_closed, std::int64_t idle_after_ms) const {
+json::array ConnectionRegistry::list(bool include_closed, std::int64_t idle_after_ms, std::size_t limit) const {
   std::lock_guard lk(mu_);
   json::array a;
-  for (auto& [_, c] : open_) a.push_back(to_json(*c, idle_after_ms));
+  for (auto& [_, c] : open_) {
+    if (limit && a.size() >= limit) return a;
+    a.push_back(to_json(*c, idle_after_ms));
+  }
   if (include_closed)
-    for (auto& c : closed_) a.push_back(to_json(*c, idle_after_ms));
+    for (auto& c : closed_) {
+      if (limit && a.size() >= limit) return a;
+      a.push_back(to_json(*c, idle_after_ms));
+    }
   return a;
 }
 

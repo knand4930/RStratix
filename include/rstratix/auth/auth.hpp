@@ -54,6 +54,7 @@ struct Principal {
   std::string tenant;  // optional; used for quotas and isolation
   std::string method = "none";  // none | password | token | mtls | cluster
   std::string token_id;         // set when authenticated by an access token
+  std::int64_t expires_at_ms = 0;  // token expiry (0 = none); sessions are re-checked when it passes
   std::vector<std::string> clusters, nodes;  // scope restrictions (empty = any)
 
   bool has(std::string_view capability) const;

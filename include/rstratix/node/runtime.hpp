@@ -29,6 +29,7 @@ namespace rstratix::node {
 
 namespace json = boost::json;
 namespace asio = boost::asio;
+class ResourceManager;
 class Runtime;
 
 // ------------------------------------------------------------------ metrics
@@ -233,6 +234,8 @@ class Runtime {
   auth::TokenStore& tokens() { return *tokens_; }
   auth::CompositeAuth& auth() { return *auth_; }
   MetricsSampler& sampler() { return *sampler_; }
+  ResourceManager& resources() { return *resources_; }
+  unsigned io_thread_count() const { return io_thread_count_; }
   ClusterAgent& cluster() { return *cluster_; }
   AlertEngine& alerts() { return *alerts_; }
   net::TcpServer* tcp() { return tcp_.get(); }
@@ -294,6 +297,7 @@ class Runtime {
   void refresh_policies();
   void apply_logging_config();
   void apply_exec_config();
+  std::atomic<std::uint64_t> security_epoch_{0};  // bumped by reloads and policy changes (session re-validation)
   void install_crash_handler();
   void make_bootstrap_token();
   Result<json::value> call_local(const auth::Principal& who, const json::object& req, const AdminContext& ctx);
@@ -323,6 +327,8 @@ class Runtime {
   ops::ServiceManager services_;
   std::unique_ptr<storage::MetaStore> node_meta_;
   std::unique_ptr<MetricsSampler> sampler_;
+  std::unique_ptr<ResourceManager> resources_;
+  unsigned io_thread_count_ = 0;
   std::unique_ptr<ClusterAgent> cluster_;
   std::unique_ptr<AlertEngine> alerts_;
   std::atomic<bool> draining_{false}, stopped_{false}, started_{false};
