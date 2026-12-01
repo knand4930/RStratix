@@ -75,6 +75,7 @@ add_library(rstratix_core
   ${RSTRATIX_COMPUTE_SOURCES}
   src/common/exec.cpp
   src/storage/sync.cpp
+  src/raft/raft.cpp
   src/common/crc32c.cpp
   src/common/log.cpp
   src/common/metrics.cpp
@@ -167,6 +168,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_compute.cpp
     tests/test_exec.cpp
     tests/test_resources.cpp
+    tests/test_raft.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)
