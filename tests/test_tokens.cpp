@@ -62,10 +62,10 @@ TEST("tokens/secret never stored, survives restart, rotation with grace") {
     CHECK_EQ(r.record.rotated_from, id);
     CHECK(ts.authenticate(token, "x", "http").has_value());  // still valid during grace
   }
-  auto secret = token.substr(token.rfind('_') + 1);
+  auto secret = token.substr(token.find('_', 4) + 1);
   auto on_disk = slurp_dir(d.path);
   CHECK(on_disk.find(secret) == std::string::npos);
-  CHECK(on_disk.find(rotated.substr(rotated.rfind('_') + 1)) == std::string::npos);
+  CHECK(on_disk.find(rotated.substr(rotated.find('_', 4) + 1)) == std::string::npos);
   TokenStore ts(d.path / "sec", "n1", "prod");
   REQUIRE_OK(ts.authenticate(rotated, "x", "http"));
   REQUIRE_OK(ts.authenticate(token, "x", "http"));

@@ -109,7 +109,7 @@ TEST("control-plane/bootstrap token, login, RBAC, no privilege escalation") {
   auto [ls, list] = n.api("GET", "/api/v1/tokens?all=true", boot);
   CHECK_EQ(ls, 200u);
   auto listing = json::serialize(list);
-  CHECK(listing.find(viewer.substr(viewer.rfind('_') + 1)) == std::string::npos);
+  CHECK(listing.find(viewer.substr(viewer.find('_', 4) + 1)) == std::string::npos);
   CHECK(listing.find("\"hash\"") == std::string::npos);
 
   // node scope: token limited to another node is refused here
@@ -127,7 +127,7 @@ TEST("control-plane/bootstrap token, login, RBAC, no privilege escalation") {
   // secrets never reach logs or disk
   auto disk = slurp_dir(n.dir.path);
   for (auto& t : {viewer, ops_t, ca, scoped})
-    CHECK(disk.find(t.substr(t.rfind('_') + 1)) == std::string::npos);
+    CHECK(disk.find(t.substr(t.find('_', 4) + 1)) == std::string::npos);
 }
 
 TEST("control-plane/revocation closes live sessions within seconds") {
