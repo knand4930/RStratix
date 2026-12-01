@@ -17,11 +17,17 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.3.** Single-copy data plane: no replication yet. Full control plane:
+> **Status: v0.4.** Single-copy data plane: no replication yet. Full control plane:
 > tokens, users and RBAC; per-service authentication; multi-node membership and
 > management; logging; metrics; alerting; diagnostics. Native packages with systemd
 > integration. Replication, transactions, schema registry and compression are still on
 > the roadmap. [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **New in v0.4:**
+> - Automatic resource management: detects capacity, sets safe limits, protects against
+>   overload, and respects every limit you set ([docs/SCALING.md](docs/SCALING.md)).
+> - About 5 KB per idle connection; 1,000,000 concurrent connections measured
+>   ([docs/benchmarks/connections.md](docs/benchmarks/connections.md)).
 >
 > **New in v0.3:**
 > - Durable (`fsync=always`) publishing uses group commit and never blocks network
@@ -36,31 +42,31 @@ persisted for replay and queued for workers.
 
 ## 1. Download
 
-Release files are in [`dist/v0.3.0/`](dist/v0.3.0/). Most users need **one file**:
+Release files are in [`dist/v0.4.0/`](dist/v0.4.0/). Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.3.0_amd64.deb`](dist/v0.3.0/rstratix_0.3.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.3.0-linux-x86_64.tar.gz`](dist/v0.3.0/rstratix-0.3.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.3.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.4.0_amd64.deb`](dist/v0.4.0/rstratix_0.4.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.4.0-linux-x86_64.tar.gz`](dist/v0.4.0/rstratix-0.4.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.4.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.3.0_all.deb`](dist/v0.3.0/rstratix-monitoring_0.3.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.3.0_all.deb`](dist/v0.3.0/rstratix-logging_0.3.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.3.0_amd64.deb`](dist/v0.3.0/rstratix-cluster-tools_0.3.0_amd64.deb) | `rstratix-bench` and a cluster configuration template |
-| [`rstratix-docker_0.3.0_all.deb`](dist/v0.3.0/rstratix-docker_0.3.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.3.0_all.deb`](dist/v0.3.0/rstratix-kubernetes_0.3.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.4.0_all.deb`](dist/v0.4.0/rstratix-monitoring_0.4.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.4.0_all.deb`](dist/v0.4.0/rstratix-logging_0.4.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.4.0_amd64.deb`](dist/v0.4.0/rstratix-cluster-tools_0.4.0_amd64.deb) | `rstratix-bench` and a cluster configuration template |
+| [`rstratix-docker_0.4.0_all.deb`](dist/v0.4.0/rstratix-docker_0.4.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.4.0_all.deb`](dist/v0.4.0/rstratix-kubernetes_0.4.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.3.0
-curl -LO $BASE/rstratix_0.3.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.4.0
+curl -LO $BASE/rstratix_0.4.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.3.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.4.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -72,7 +78,7 @@ macOS are not supported (use Docker there).
 ### Debian / Ubuntu (recommended)
 
 ```bash
-sudo apt install ./rstratix_0.3.0_amd64.deb
+sudo apt install ./rstratix_0.4.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -81,8 +87,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.3.0-linux-x86_64.tar.gz
-cd rstratix-0.3.0
+tar xzf rstratix-0.4.0-linux-x86_64.tar.gz
+cd rstratix-0.4.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start
