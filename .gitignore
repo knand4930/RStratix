@@ -25,6 +25,7 @@ packaging/arch/pkg/
 
 # --- local node data, logs and runtime files
 data/
+rstratix-bench-data/
 *.jsonl
 rstratixd.out
 crash-*.txt
