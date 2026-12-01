@@ -35,6 +35,17 @@ What this shows:
 - **Idle connections are not free in CPU**: about 0.026 % of a core per 1,000 idle connections
   (12.9 % of a core at 500k). The cause is identified below.
 
+### Update: per-second session sweep removed (same day, same machine)
+
+The idle-CPU cost and the rare multi-millisecond PUB-ack spikes above came from the TCP listener
+re-validating every session once per second. Sessions are now re-validated only when tokens, users,
+roles or policies change, or when a session's token expiry comes due. Re-run of the 500,000 target:
+
+| Target | Established | Conn/s | RSS / conn | Server CPU, idle hold | PING p50 / p95 / p99 / max | PUB ack p50 / p95 / p99 / max |
+|---:|---:|---:|---:|---:|---|---|
+| 500,000 (before) | 500,000 | 66,516 | 5,104 B | 12.9 % | 22.1 / 41.4 / 51.1 µs / – | 23.2 / 44.6 / 55.2 µs / **54 ms** |
+| 500,000 (after) | 500,000 | 65,946 | 5,070 B | **5.8 %** | 22.1 / 40.6 / 50.4 µs / 3.5 ms | 23.1 / 43.9 / 54.3 µs / **2.5 ms** |
+
 ## Test system
 
 | | |

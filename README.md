@@ -194,6 +194,7 @@ the internet. For TLS set `tls_cert` and `tls_key` (and `tls_ca` +
 | users with passwords | `rstratix auth user add alice --role read_only` |
 | queues and streams | `rstratix queue list` · `rstratix stream list` · `rstratix consumer list` |
 | diagnose problems | `rstratix diagnostics` (each finding includes the cause and a fix) |
+| capacity and limits | `rstratix resources` · `rstratix concurrency status` · `rstratix protection status` · `rstratix config set concurrency.max_connections 200000` |
 | connect the CLI to another node | `rstratix login --server http://host:7480 --token -` |
 | turn optional features on/off | `rstratix component list` · `sudo rstratix component install monitoring` |
 
@@ -309,6 +310,8 @@ cmake --build build-pkg --target binary-tarball
 | [docs/FEATURES.md](docs/FEATURES.md) | feature comparison with the five reference platforms, feature-to-module map, status |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | extending RStratix: strategies, storage backends, auth providers, processors |
 | [docs/TESTING.md](docs/TESTING.md) | test suites, fault injection, benchmarks |
+| [docs/SCALING.md](docs/SCALING.md) | automatic resource limits, overload protection, autoscaling, consumer-scaling advice, sizing |
+| [docs/benchmarks/connections.md](docs/benchmarks/connections.md) | measured 10k → 1,000,000 concurrent connections: memory, CPU, latency |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | language strategy, blocking-I/O audit, group commit, execution pools, CRC32C and Fortran kernels, measured results |
 | [docs/AUDIT.md](docs/AUDIT.md) | defects found and fixed, what v0.2 added, what is still missing |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | implementation phases |

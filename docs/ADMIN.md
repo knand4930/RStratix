@@ -132,6 +132,7 @@ consuming or task execution, and tokens are validated locally from the replicate
 | Observability | `metrics overview\|throughput\|latency\|consumers\|storage\|replication\|errors\|tasks`, `health [--deep]`, `diagnostics [report\|crashes\|connectivity]`, `logs [SERVICE] [--follow] [--level] [--since 1h] [--search] [--trace-id] [--request-id] [--node ID\|all] [--tail N]` |
 | Alerts | `alerts list\|history\|inspect\|ack\|resolve\|rules\|rule-set\|rule-delete\|channels\|channel-add\|channel-test` |
 | Config | `config`, `config init\|file\|show\|validate\|set\|get\|history\|overrides\|reset\|backup\|restore` |
+| Resources | `resources`, `scaling status\|enable\|disable`, `concurrency status`, `workers status`, `distribution status`, `protection status`, `metrics resources` ([SCALING.md](SCALING.md)) |
 | Dashboard | `dashboard open\|url` |
 
 Output is a table by default; `-o json` gives JSON. Errors include the HTTP request id,
