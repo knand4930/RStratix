@@ -76,6 +76,7 @@ add_library(rstratix_core
   src/common/exec.cpp
   src/storage/sync.cpp
   src/raft/raft.cpp
+  src/raft/storage.cpp
   src/common/crc32c.cpp
   src/common/log.cpp
   src/common/metrics.cpp
@@ -120,6 +121,8 @@ add_library(rstratix_server_lib
   src/node/control_plane.cpp
   src/http/http_server.cpp
   src/http/dashboard.cpp
+  src/raft/transport.cpp
+  src/raft/group.cpp
 )
 target_link_libraries(rstratix_server_lib PUBLIC rstratix_core rstratix_client OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
 
@@ -169,6 +172,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_exec.cpp
     tests/test_resources.cpp
     tests/test_raft.cpp
+    tests/test_raft_group.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)

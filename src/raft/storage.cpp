@@ -1,0 +1,376 @@
+#include "rstratix/raft/storage.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <filesystem>
+#include <system_error>
+
+#include "rstratix/common/bytes.hpp"
+#include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/log.hpp"
+
+namespace rstratix::raft {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr std::uint8_t kEntry = 1, kHardState = 2, kReset = 3;
+constexpr std::uint8_t kSnapVersion = 1;
+constexpr std::uint32_t kMaxRecord = 1u << 30;
+constexpr std::size_t kHeader = 8;
+
+[[noreturn]] void fail(const std::string& what) { throw std::system_error(errno, std::generic_category(), what); }
+
+// Appends [len][crc][payload] where the payload is produced by `fn(Writer&)`.
+template <class F>
+void put_record(std::string& out, F&& fn) {
+  auto start = out.size();
+  out.append(kHeader, '\0');
+  Writer w(out);
+  fn(w);
+  auto len = static_cast<std::uint32_t>(out.size() - start - kHeader);
+  auto crc = crc32c(0, out.data() + start + kHeader, len);
+  std::string hdr;
+  Writer h(hdr);
+  h.fixed<std::uint32_t>(len);
+  h.fixed<std::uint32_t>(crc);
+  out.replace(start, kHeader, hdr);
+}
+
+void put_entry(std::string& out, const Entry& e) {
+  put_record(out, [&](Writer& w) {
+    w.u8(kEntry);
+    w.varint(e.term);
+    w.varint(e.index);
+    w.u8(static_cast<std::uint8_t>(e.type));
+    w.str(e.data);
+  });
+}
+
+void put_hard_state(std::string& out, const HardState& hs) {
+  put_record(out, [&](Writer& w) {
+    w.u8(kHardState);
+    w.varint(hs.term);
+    w.varint(hs.vote);
+    w.varint(hs.commit);
+  });
+}
+
+void write_all(int fd, const char* p, std::size_t n, std::uint64_t off, const std::string& path) {
+  while (n > 0) {
+    auto w = ::pwrite(fd, p, n, static_cast<off_t>(off));
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      fail("pwrite " + path);
+    }
+    p += w;
+    n -= static_cast<std::size_t>(w);
+    off += static_cast<std::uint64_t>(w);
+  }
+}
+
+std::string read_all(int fd, const std::string& path) {
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) fail("fstat " + path);
+  std::string s(static_cast<std::size_t>(st.st_size), '\0');
+  std::size_t got = 0;
+  while (got < s.size()) {
+    auto r = ::pread(fd, s.data() + got, s.size() - got, static_cast<off_t>(got));
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      fail("pread " + path);
+    }
+    if (r == 0) break;
+    got += static_cast<std::size_t>(r);
+  }
+  s.resize(got);
+  return s;
+}
+
+void fsync_dir(const std::string& dir) {
+  int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) fail("open dir " + dir);
+  int rc = ::fsync(fd);
+  ::close(fd);
+  if (rc != 0) fail("fsync dir " + dir);
+}
+
+// tmp + fdatasync + rename + fsync(dir).
+void write_file_atomic(const std::string& dir, const std::string& name, const std::string& data, bool sync) {
+  auto path = dir + "/" + name, tmp = path + ".tmp";
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) fail("open " + tmp);
+  try {
+    write_all(fd, data.data(), data.size(), 0, tmp);
+    if (sync && ::fdatasync(fd) != 0) fail("fdatasync " + tmp);
+  } catch (...) {
+    ::close(fd);
+    throw;
+  }
+  ::close(fd);
+  if (::rename(tmp.c_str(), path.c_str()) != 0) fail("rename " + tmp);
+  if (sync) fsync_dir(dir);
+}
+
+struct Parsed {
+  std::uint32_t len = 0;
+  std::string_view payload;
+};
+// Validates the record at `pos`; false on a torn or corrupt record.
+bool parse_record(std::string_view file, std::size_t pos, Parsed& out) {
+  if (file.size() - pos < kHeader) return false;
+  Reader h(file.substr(pos, kHeader));
+  auto len = h.fixed<std::uint32_t>();
+  auto crc = h.fixed<std::uint32_t>();
+  if (len > kMaxRecord || len > file.size() - pos - kHeader) return false;
+  auto payload = file.substr(pos + kHeader, len);
+  if (crc32c(payload) != crc) return false;
+  out = {len, payload};
+  return true;
+}
+
+}  // namespace
+
+DiskStorage::DiskStorage(std::string dir, bool fsync) : dir_(std::move(dir)), fsync_(fsync) {}
+
+DiskStorage::~DiskStorage() {
+  if (fd_ >= 0) ::close(fd_);
+}
+
+std::unique_ptr<DiskStorage> DiskStorage::open(const std::string& dir, bool fsync) {
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  if (ec) throw std::system_error(ec, "create " + dir);
+  std::unique_ptr<DiskStorage> s(new DiskStorage(dir, fsync));
+  auto path = dir + "/log";
+  s->fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (s->fd_ < 0) fail("open " + path);
+  return s;
+}
+
+InitialState DiskStorage::load() {
+  // ---- snapshot
+  {
+    auto path = dir_ + "/snapshot";
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      std::string file;
+      try {
+        file = read_all(fd, path);
+      } catch (...) {
+        ::close(fd);
+        throw;
+      }
+      ::close(fd);
+      Parsed p;
+      if (!parse_record(file, 0, p)) throw std::runtime_error("raft storage: corrupt snapshot file " + path);
+      Reader r(p.payload);
+      if (r.u8() != kSnapVersion) throw std::runtime_error("raft storage: unknown snapshot version in " + path);
+      snap_.index = r.varint();
+      snap_.term = r.varint();
+      auto n = r.varint();
+      snap_.voters.clear();
+      for (std::uint64_t i = 0; i < n; ++i) snap_.voters.push_back(r.varint());
+      snap_.data = r.str();
+      snap_file_bytes_ = file.size();
+    }
+  }
+  // ---- log replay
+  auto path = dir_ + "/log";
+  auto file = read_all(fd_, path);
+  std::vector<Entry> ents;
+  base_ = 0;
+  offsets_.clear();
+  std::size_t pos = 0;
+  bool corrupt = false;
+  while (pos < file.size()) {
+    Parsed p;
+    if (!parse_record(file, pos, p)) {
+      corrupt = true;
+      break;
+    }
+    try {
+      Reader r(p.payload);
+      auto kind = r.u8();
+      if (kind == kEntry) {
+        Entry e;
+        e.term = r.varint();
+        e.index = r.varint();
+        e.type = static_cast<EntryType>(r.u8());
+        e.data = r.str();
+        auto last = base_ + offsets_.size();
+        if (offsets_.empty() && base_ == 0 && e.index > 1) base_ = e.index - 1, last = base_;  // tolerate
+        if (e.index <= base_ || e.index > last + 1) {
+          corrupt = true;  // non-contiguous
+          break;
+        }
+        auto keep = static_cast<std::size_t>(e.index - base_ - 1);
+        offsets_.resize(keep);
+        ents.resize(keep);
+        offsets_.push_back(pos);
+        ents.push_back(std::move(e));
+      } else if (kind == kHardState) {
+        hs_.term = r.varint();
+        hs_.vote = r.varint();
+        hs_.commit = r.varint();
+      } else if (kind == kReset) {
+        base_ = r.varint();
+        offsets_.clear();
+        ents.clear();
+      } else {
+        corrupt = true;
+        break;
+      }
+    } catch (const DecodeError&) {
+      corrupt = true;
+      break;
+    }
+    pos += kHeader + p.len;
+  }
+  if (corrupt) {
+    log::warn("raft storage {}: torn/corrupt log tail at offset {} of {}; truncating", dir_, pos, file.size());
+    if (::ftruncate(fd_, static_cast<off_t>(pos)) != 0) fail("ftruncate " + path);
+    if (fsync_ && ::fdatasync(fd_) != 0) fail("fdatasync " + path);
+  }
+  log_size_ = pos;
+  loaded_ = true;
+
+  InitialState st;
+  st.hard_state = hs_;
+  st.snapshot = snap_;
+  if (base_ > snap_.index) {
+    // A gap between the snapshot and the log cannot be bridged: start after the snapshot.
+    log::warn("raft storage {}: log starts at {} beyond snapshot {}; discarding log", dir_, base_ + 1, snap_.index);
+    std::string buf;
+    append_reset(buf, snap_.index);
+    write_all(fd_, buf.data(), buf.size(), log_size_, path);
+    log_size_ += buf.size();
+    ents.clear();
+  }
+  for (auto& e : ents)
+    if (e.index > snap_.index) st.entries.push_back(std::move(e));
+  return st;
+}
+
+void DiskStorage::append_reset(std::string& buf, std::uint64_t index) {
+  put_record(buf, [&](Writer& w) {
+    w.u8(kReset);
+    w.varint(index);
+  });
+  base_ = index;
+  offsets_.clear();
+}
+
+void DiskStorage::write_snapshot(const Snapshot& s) {
+  std::string out;
+  put_record(out, [&](Writer& w) {
+    w.u8(kSnapVersion);
+    w.varint(s.index);
+    w.varint(s.term);
+    w.varint(s.voters.size());
+    for (auto v : s.voters) w.varint(v);
+    w.str(s.data);
+  });
+  write_file_atomic(dir_, "snapshot", out, fsync_);
+  snap_file_bytes_ = out.size();
+  snap_ = s;
+}
+
+void DiskStorage::save(const Ready& r) {
+  if (!loaded_) throw std::logic_error("raft storage: save() before load()");
+  auto& buf = scratch_;
+  buf.clear();
+  if (r.snapshot) {
+    write_snapshot(*r.snapshot);
+    append_reset(buf, r.snapshot->index);
+  }
+  if (!r.entries.empty()) {
+    auto first = r.entries.front().index;
+    auto last = base_ + offsets_.size();
+    if (first <= base_ || first > last + 1) append_reset(buf, first - 1);  // should not happen
+    else offsets_.resize(static_cast<std::size_t>(first - base_ - 1));
+    for (auto& e : r.entries) {
+      offsets_.push_back(log_size_ + buf.size());
+      put_entry(buf, e);
+    }
+  }
+  if (r.hard_state) {
+    hs_ = *r.hard_state;
+    put_hard_state(buf, hs_);
+  }
+  if (buf.empty()) return;
+  write_all(fd_, buf.data(), buf.size(), log_size_, dir_ + "/log");
+  log_size_ += buf.size();
+  if (fsync_) {
+    if (::fdatasync(fd_) != 0) fail("fdatasync " + dir_ + "/log");
+    ++syncs_;
+  }
+  if (buf.capacity() > (8u << 20)) std::string().swap(buf);
+}
+
+void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<NodeId> voters, std::string data) {
+  if (index <= snap_.index) return;
+  write_snapshot(Snapshot{index, term, std::move(voters), std::move(data)});
+
+  // Rewrite the log: reset(base) + hard state + entries after index (copied verbatim).
+  auto path = dir_ + "/log";
+  auto last = base_ + offsets_.size();
+  auto from = std::max(index, base_) + 1;
+  std::uint64_t new_base = from - 1;
+  std::string out;
+  put_record(out, [&](Writer& w) {
+    w.u8(kReset);
+    w.varint(new_base);
+  });
+  put_hard_state(out, hs_);
+  std::vector<std::uint64_t> new_offsets;
+  if (from <= last) {
+    auto span_start = offsets_[static_cast<std::size_t>(from - base_ - 1)];
+    std::string span(static_cast<std::size_t>(log_size_ - span_start), '\0');
+    std::size_t got = 0;
+    while (got < span.size()) {
+      auto n = ::pread(fd_, span.data() + got, span.size() - got, static_cast<off_t>(span_start + got));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) fail("pread " + path);
+      got += static_cast<std::size_t>(n);
+    }
+    for (auto i = from; i <= last; ++i) {
+      auto off = static_cast<std::size_t>(offsets_[static_cast<std::size_t>(i - base_ - 1)] - span_start);
+      Parsed p;
+      if (!parse_record(span, off, p)) throw std::runtime_error("raft storage: corrupt record during compaction");
+      new_offsets.push_back(out.size());
+      out.append(span, off, kHeader + p.len);
+    }
+  }
+
+  auto tmp = path + ".tmp";
+  int nfd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (nfd < 0) fail("open " + tmp);
+  try {
+    write_all(nfd, out.data(), out.size(), 0, tmp);
+    if (fsync_ && ::fdatasync(nfd) != 0) fail("fdatasync " + tmp);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) fail("rename " + tmp);
+    if (fsync_) fsync_dir(dir_);
+  } catch (...) {
+    ::close(nfd);
+    throw;
+  }
+  ::close(fd_);
+  fd_ = nfd;
+  log_size_ = out.size();
+  base_ = new_base;
+  offsets_ = std::move(new_offsets);
+}
+
+std::uint64_t DiskStorage::bytes() const { return log_size_ + snap_file_bytes_; }
+std::uint64_t DiskStorage::last_index() const {
+  auto l = base_ + offsets_.size();
+  return offsets_.empty() ? std::max(l, snap_.index) : l;
+}
+std::uint64_t DiskStorage::first_index() const { return base_ + 1; }
+
+}  // namespace rstratix::raft
