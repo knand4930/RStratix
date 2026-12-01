@@ -174,6 +174,7 @@ class Node {
     std::size_t inflight = 0;     // replicate: messages awaiting a response
     bool recent_active = false;   // check-quorum
     std::uint64_t pending_snapshot = 0;
+    int snapshot_wait = 0;        // ticks spent waiting for a snapshot to be acknowledged
   };
 
   std::uint64_t term_at(std::uint64_t index) const;  // 0 if unknown/compacted (except snapshot index)

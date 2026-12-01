@@ -456,3 +456,21 @@ TEST("raft/chaos: loss, reordering, partitions, crashes and restarts never viola
     CHECK(proposals > 100);
   }
 }
+
+TEST("raft/regression: follower down while the in-flight window fills, then catches up") {
+  // While a follower is unreachable the leader keeps pipelining appends to it until its
+  // in-flight window is full; none are answered. When the follower returns, heartbeat
+  // responses must reopen replication (re-probe), or it stalls forever.
+  Sim s({1, 2, 3});
+  auto l = s.wait_leader();
+  NodeId f = l == 1 ? 2 : 1;
+  for (int i = 0; i < 5; ++i) s.propose("warm" + std::to_string(i));
+  CHECK(eventually(s, [&] { return s.converged(all(s)) && s.nodes_[f].applied.size() == 5; }));  // steady replication
+  s.partition({f});  // messages to it are lost (not queued)
+  for (int i = 0; i < 400; ++i) {
+    CHECK(s.propose("w" + std::to_string(i)));
+    s.step(false);
+  }
+  s.heal();
+  CHECK(eventually(s, [&] { return s.converged(all(s)) && s.nodes_[f].applied.size() == 405; }, 500));
+}

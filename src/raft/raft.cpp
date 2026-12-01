@@ -129,8 +129,7 @@ Message Message::decode(std::string_view b) {
 Node::Node(Config cfg, InitialState init) : id_(cfg.id), cfg_(std::move(cfg)), rng_(cfg_.seed ? cfg_.seed : cfg_.id * 0x9E3779B97F4A7C15ull) {
   term_ = init.hard_state.term;
   vote_ = init.hard_state.vote;
-  snap_ = init.snapshot;
-  snap_.data.clear();
+  snap_ = init.snapshot;  // keeps the data: a lagging follower may need this snapshot after a restart
   for (auto& e : init.entries)
     if (e.index == snap_.index + ents_.size() + 1) ents_.push_back(std::move(e));
   stable_ = last_index();
@@ -316,6 +315,14 @@ void Node::tick() {
       }
       transfer_target_ = 0;  // a transfer that did not finish within one timeout is abandoned
     }
+    // A snapshot (or its acknowledgement) can be lost with a dropped connection: after
+    // an election timeout without progress, fall back to probing, which re-sends it.
+    for (auto& [id, p] : progress_)
+      if (p.state == Progress::State::snapshot && ++p.snapshot_wait >= cfg_.election_ticks) {
+        p.state = Progress::State::probe;
+        p.paused = false;
+        p.snapshot_wait = 0;
+      }
     if (heartbeat_elapsed_ >= cfg_.heartbeat_ticks) {
       heartbeat_elapsed_ = 0;
       broadcast_heartbeat();
@@ -396,9 +403,18 @@ void Node::step(const Message& m) {
     case MsgType::heartbeat_resp:
       if (role_ == Role::leader)
         if (auto it = progress_.find(m.from); it != progress_.end()) {
-          it->second.recent_active = true;
-          it->second.paused = false;
-          if (it->second.match < last_index()) send_append(m.from);
+          auto& p = it->second;
+          p.recent_active = true;
+          p.paused = false;
+          // Appends sent while the follower was unreachable are lost and their slots
+          // never freed: a full window with a lagging follower means re-probe from
+          // its last confirmed index (or send a snapshot), otherwise it stalls forever.
+          if (p.state == Progress::State::replicate && p.inflight >= cfg_.max_inflight && p.match < last_index()) {
+            p.state = Progress::State::probe;
+            p.next = p.match + 1;
+            p.inflight = 0;
+          }
+          if (p.match < last_index()) send_append(m.from);
         }
       break;
     case MsgType::timeout_now:
@@ -612,6 +628,7 @@ void Node::send_append(NodeId to, bool allow_empty) {
     m.snapshot = snap_;
     p.state = Progress::State::snapshot;
     p.pending_snapshot = snap_.index;
+    p.snapshot_wait = 0;
     send(std::move(m));
     return;
   }
