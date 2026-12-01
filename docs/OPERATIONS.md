@@ -128,4 +128,6 @@ Suggested alerts:
 | Highest throughput | `PUB_BATCH` / `publish_batch`, larger `read_chunk_bytes`, `fsync=interval`, larger `socket_*_buffer` |
 | Many idle connections | lower `read_buffer_bytes` (per-connection read buffer) |
 | Very large queues | `lazy=true` (payloads stay on disk) |
-| Strict durability | `fsync=always` per stream or queue, on NVMe with power-loss protection |
+| Strict durability | `fsync=always` per stream or queue, on NVMe with power-loss protection. Group commit shares one disk flush among concurrent writers, so more producers or partitions raise throughput; tune `sync_threads` |
+| Keep event loops responsive | heavy management work (diagnostics, log search, backups, webhooks, forwarding) runs on the `blocking` pool: size it with `exec_blocking_threads`, bound it with `exec_queue_limit`, re-route with `exec_routes`; inspect with `rstratix metrics exec` |
+| Kernel selection | `compute_engine` (auto/cpp/fortran) and `crc32c_impl` (auto/sw/hw1/hw3/asm3); `auto` is the fastest measured, see [ENGINEERING.md](ENGINEERING.md) |

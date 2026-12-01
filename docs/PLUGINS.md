@@ -10,7 +10,7 @@ plugin shared object loaded from `plugin_dir`.
 | `Assignors` | `Assignor::assign(members, partitions)` | group join `assignor` | `range`, `round_robin`, `sticky`, `failover` |
 | `Backoffs` | `BackoffPolicy::delay_ms(attempt)` | queue `backoff` | `fixed`, `linear`, `exponential`, `schedule` |
 | `Dispatchers` | `DispatchPolicy::pick(msg, consumers)` | queue `dispatch` | `round_robin`, `least_loaded`, `key_shared`, `single_active` |
-| `Processors` | `StreamProcessor::process(msg) → msgs` | pipeline `steps[].processor` | `identity`, `filter`, `subject_map`, `set_headers`, `drop_headers` |
+| `Processors` | `StreamProcessor::process(msg) → msgs` | pipeline `steps[].processor` | `identity`, `filter`, `subject_map`, `set_headers`, `drop_headers`, `aggregate` |
 | `storage::StorageBackends` | `PartitionStore` | stream `storage` | `file`, `memory` |
 | `auth::AuthProviders` | `AuthProvider::authenticate(creds)` | `auth_provider` | `none`, `file` |
 

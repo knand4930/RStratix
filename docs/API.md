@@ -80,7 +80,31 @@ back into the source stream is refused), `batch_size`, `exactly_once`.
 
 Built-in processors: `identity`; `filter {subject, headers, invert}`;
 `subject_map {from, to}` (`{{wildcard(n)}}`); `set_headers {headers}`;
-`drop_headers {names}`.
+`drop_headers {names}`; `aggregate` (below).
+
+`aggregate` computes windowed statistics over a numeric JSON field. It consumes the
+input messages and emits one result message per closed window.
+
+| Parameter | Meaning | Default |
+|---|---|---|
+| `field` | dot path to the number, e.g. `metrics.latency_ms` (array indices allowed; empty = the whole payload is a number) | required |
+| `window` | tumbling window by count of numeric samples | `window` or `window_ms` is required |
+| `window_ms` | tumbling window by message time | `window` or `window_ms` is required |
+| `group_by` | `subject`, `key`, or a header name; each group has independent windows | none |
+| `max_groups` | bound on groups; when exceeded, the oldest is emitted early with `"partial": true` | 10000 |
+| `stats` | any of `count, sum, mean, min, max, stddev, variance, p50, p90, p95, p99, ewma, slope, anomalies` | `count, mean, min, max, p50, p95, p99` |
+| `ewma_alpha` | smoothing factor for `ewma` | 0.2 |
+| `anomaly_k` | `anomalies` counts samples more than `k` standard deviations from the mean | 3 |
+| `slope_x` | x axis for `slope`: `time` or `index` | `time` |
+| `output_subject` | subject of the result messages | `<subject>.agg` |
+
+The output payload is `{"field", "group", "window_start_ms", "window_end_ms", "count",
+"skipped", <stats>…}`. Non-numeric or missing values are counted in `skipped`.
+Undefined statistics are `null`. The header `aggregate-engine` names the kernel engine
+used (`compute_engine`, see [ENGINEERING.md](ENGINEERING.md#5-fortran-compute-engine)).
+
+Limitations: window state is not checkpointed, so a pipeline restart starts a fresh
+window. Time windows close when a later message arrives.
 
 Strategy parameters:
 - `backoff_params`: `fixed {delay_ms}`, `linear {base_ms, step_ms, max_ms}`,

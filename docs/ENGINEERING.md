@@ -1,0 +1,234 @@
+# Engineering strategy: languages, concurrency and performance
+
+Audience: engineers changing the RStratix runtime.
+
+RStratix picks a language and an execution model **per workload, by measurement**. A
+component is moved to another language only when a benchmark on real hardware shows a
+gain. When the measurement shows no gain, it stays in C++, and this document says so.
+
+| Language | Used for | Where |
+|---|---|---|
+| **C++23** | everything on the platform: networking (Asio/Beast coroutines), broker, scheduling, storage, cluster, auth, management | `src/` |
+| **x86-64 assembly** | the 3-way CRC32C kernel (every stored record is checksummed) | `src/common/crc32c_x86_64.S` |
+| **Fortran 2018** | numeric kernels for stream aggregation (statistics, quantiles, EWMA, regression, anomaly counts) | `src/compute/kernels.f90` |
+| **C** | the ABI between languages (`include/rstratix/compute/kernels.h`) and the POSIX system interface | — |
+
+No other language or runtime dependency is introduced. The gfortran runtime is linked
+statically, so packages gain no new dependency.
+
+## 1. Where the time went: audit of blocking operations
+
+All of the following ran on Asio event-loop threads, so they stalled every connection
+served by that thread. Each now runs elsewhere.
+
+| Blocking operation | Before | Now |
+|---|---|---|
+| `fdatasync` for `fsync=always` publishes | on the I/O thread, **inside the partition's exclusive lock**, once per publish | group commit on sync threads, outside all locks; the reply is sent when durability completes (§2) |
+| `fdatasync` for `fsync=always` queue acks | on the I/O thread, inside the queue lock, once per ack | same group commit |
+| `fdatasync` for `fsync=interval` | on the scheduler thread inside the log/queue lock: publishers to that partition waited | handed to the sync threads; nobody waits |
+| diagnostics (disk checks, **full storage CRC scan**, connectivity probes) | on the I/O thread of the HTTP / TCP `ADMIN` request | `blocking` pool |
+| log search, trace lookup, export (reads rotated files) | I/O thread | `blocking` pool |
+| configuration backup / restore (file I/O + fsync) | I/O thread | `blocking` pool |
+| management calls forwarded to other nodes (`--node`, `node=all`) | **synchronous HTTP client on the I/O thread** | `blocking` pool |
+| alert webhooks (5 s timeout per channel) | on the alert-evaluation thread: one slow endpoint delayed all rules | `blocking` pool, fire-and-forget |
+| webhook channel test | I/O thread | `blocking` pool |
+
+Still synchronous, deliberately:
+
+- **Sealing a segment when it rolls.** One `fdatasync` per `segment_bytes` (default
+  256 MiB) of data, under the log lock.
+- **Metadata journal writes.** Stream or queue creation and token changes write a
+  small `fsync`ed record. These are rare administrative events.
+- **The storage engine's `pwrite`.** It goes to the page cache and costs about a
+  microsecond per batch. Moving it to another thread would cost more than it saves.
+
+## 2. Group commit (`storage/sync.hpp`)
+
+- Each durable file has a `SyncHandle` holding a write counter and a durable counter.
+- A writer appends under its own lock, then increments the write counter.
+- A sync thread reads the counter, calls `fdatasync` once, and marks everything up
+  to that count durable. Every publisher that wrote before the call shares it.
+- Network handlers open a `DeferScope` around the synchronous broker call. Durable
+  writes register **tickets** instead of waiting.
+- The reply (publish ack, queue ack, HTTP response, WebSocket reply) is sent from the
+  completion. The event loop never waits for the disk.
+- Callers without a scope (internal pipelines, tests) still block. Even then, they block
+  outside the log lock and share syncs with everyone else.
+
+Guarantees are unchanged:
+
+- With `fsync=always`, an acknowledgement is sent only after the data is on stable
+  storage. If `fdatasync` fails, the client gets an error instead of an ack.
+- Messages can be *delivered* to consumers up to one sync window (one device flush)
+  before they are durable. Only a power or kernel failure inside that window can lose
+  them. That message was never acknowledged to its producer.
+
+Measured on Ubuntu 26.04 with an i7-12700F, consumer NVMe (ext4, `fdatasync` ≈ 3.3 ms),
+`fsync=always`, 1 partition, 2 I/O threads, 128-byte messages. Each producer waits for
+every ack (`rstratix-bench --only=durable`):
+
+| Producers | Throughput before | Throughput after | Ack p50 after | **PING p50 on an unrelated connection**, before → after |
+|---|---|---|---|---|
+| 1 | 309 msg/s | 292 msg/s | 3.3 ms | 31 µs → 35 µs |
+| 16 | 298 msg/s | **2,441 msg/s** (8.2×) | 6.5 ms | **49 ms → 31 µs** |
+| 64 | — | **9,152 msg/s** | 6.6 ms | 25 µs |
+
+A single producer cannot go faster than one device flush per message; that is physics,
+not code. More producers, more partitions or `PUB_BATCH` raise throughput. An NVMe drive
+with power-loss protection flushes in microseconds instead of milliseconds.
+
+> Benchmarking note: `/tmp` is tmpfs on many systems, where `fsync` is free. The
+> benchmark's default data directory is now `./rstratix-bench-data` on the real disk;
+> pass `--data-dir` to choose the device under test.
+
+## 3. Execution router (`common/exec.hpp`)
+
+| Pool | Threads (default) | Runs |
+|---|---|---|
+| event loops (`io_threads`) | all cores (minimal profile: 2) | network, protocol, routing, delivery |
+| `blocking` | cores/4, 2–4 (minimal: 1) | workloads `diagnostics`, `storage_verify`, `log_query`, `log_export`, `config_backup`, `webhook`, `forward` |
+| `compute` | cores/2, 1–8 (minimal: 1) | no default workload (see §5); available as a routing target |
+| `sync` | cores/4, 1–4 (minimal: 1) | group-commit `fdatasync` |
+
+- Pools start their threads on first use, so an idle node keeps its thread count.
+- Queues are bounded by `exec_queue_limit`. When a pool is saturated, new work gets
+  HTTP 503 with `Retry-After` (or `unavailable` on the binary protocol) instead of
+  growing memory without limit.
+- Administrators re-route workloads with
+  `exec_routes = log_query=inline,aggregate=blocking`. Routes and the queue limit
+  change live; thread counts apply at the next start.
+- `rstratix metrics exec` and `GET /api/v1/metrics/exec` report, per pool:
+  - threads, queued, running, completed and rejected work;
+  - average and maximum wait and run times;
+  - for the sync pool, writes per `fdatasync` and the average sync time.
+
+  Each workload also shows its count, rejections and current route.
+
+A single bounded FIFO per pool is enough: these tasks take milliseconds, so queue
+contention is negligible compared to the work. Work stealing and NUMA placement would
+add complexity without a measurable benefit at this granularity. If a fine-grained
+workload ever appears, that would change.
+
+## 4. CRC32C: assembly versus compiler intrinsics
+
+Every record is checksummed on write, recovery, reads that verify, and `rsxctl verify`.
+
+- **Before:** a single chain of the SSE4.2 `crc32` instruction. Each step waits for the
+  previous one (3-cycle latency), which caps it near 10 GB/s.
+- **Now:** three independent chains over adjacent 8 KiB (or 256 B) blocks, recombined
+  with precomputed GF(2) shift operators. It is implemented twice:
+  - hand-written x86-64 assembly (`crc32c_x86_64.S`, 4× unrolled, CET-compatible);
+  - C++ intrinsics.
+
+| Size | software | 1 chain (old) | 3-way intrinsics | 3-way assembly |
+|---|---|---|---|---|
+| 64 B | 0.40 GB/s | 7.9 GB/s | 7.9 GB/s | 8.2 GB/s |
+| 1 KiB | 0.44 GB/s | 9.5 GB/s | 16.8 GB/s | 17.2 GB/s |
+| 64 KiB | 0.44 GB/s | 9.7 GB/s | 25.9 GB/s | 25.2 GB/s |
+| 1 MiB | 0.44 GB/s | 9.5 GB/s | 27.2 GB/s | 27.9 GB/s |
+
+(`rstratix-bench --only=crc`, best of 15 interleaved runs. Quieter runs reached
+30–35 GB/s for both 3-way versions.)
+
+**Decision:**
+
+- The 3-way algorithm is about **3× faster** from 1 KiB upwards.
+- Across seven runs, the assembly and the intrinsics stayed within ±3% of each other with
+  no consistent winner. Both saturate the CPU's CRC unit.
+- So the default (`auto`) is the **intrinsics**. The compiler can inline and schedule
+  them, and they need no hand maintenance.
+- The assembly stays in the tree, tested against the reference on every build, and
+  selectable with `RSTRATIX_CRC32C=asm3`. It will become the default on any CPU where it
+  measures faster.
+- Inputs under 768 bytes use the single chain, so small messages don't regress.
+- On ARM64 the software path is used; a native `crc32cx` kernel is planned but not built
+  yet, because it can't be tested here.
+
+## 5. Fortran compute engine
+
+**What it is.** The `aggregate` pipeline processor computes windowed statistics over a
+numeric JSON field: count, sum, mean, min, max, stddev, variance, p50/p90/p95/p99,
+EWMA, trend slope and anomaly count. It works per subject, header or key group, over
+count or time windows. Its kernels exist twice, behind one C ABI
+(`include/rstratix/compute/kernels.h`):
+
+- `src/compute/kernels_cpp.cpp`: C++.
+- `src/compute/kernels.f90`: Fortran 2018, `ISO_C_BINDING`, `bind(C)` types, `pure` and
+  `elemental` helpers, `do concurrent`, no saved state.
+
+The interface is the same for both:
+
+- The caller owns every buffer, and nothing is copied across the boundary.
+- One call covers a whole window, never one message.
+- Both engines use the same algorithms in the same summation order. Their results agree
+  within 1e-12, and quantiles are bit-identical (tested).
+
+**Measured** (`rstratix-bench --only=compute`, ns per element, best of 7):
+
+| Kernel | n = 1 Ki: C++ | n = 1 Ki: Fortran | n = 1 Mi: C++ | n = 1 Mi: Fortran |
+|---|---|---|---|---|
+| summary (one-pass, compensated) | 1.09 | 1.13 | 1.05 | 1.03 |
+| quantiles (selection) | 2.82 | 3.81 | 14.7 | 13.3 |
+| EWMA | 1.74 | 1.67 | 1.87 | 1.84 |
+| linear regression | 1.79 | 1.91 | 1.85 | 1.79 |
+| z-score anomaly count | 0.25 | 0.28 | 0.27 | 0.32 |
+
+| Path | Measured cost |
+|---|---|
+| a C ABI call (n = 1), C++ | 9 ns |
+| a C ABI call (n = 1), Fortran | 10 ns |
+| `aggregate` end to end, window 1000, C++ | 4.41 M msg/s |
+| `aggregate` end to end, window 1000, Fortran | 4.44 M msg/s |
+
+In the end-to-end path, the kernels cost about 4 ns per message. Parsing the JSON
+message costs about 230 ns.
+
+**Decision.**
+
+- A kernel moves to Fortran only on a repeatable win of 10% or more. None did.
+  - Summary, EWMA and regression tie.
+  - C++ `std::nth_element` beats the Fortran selection at 1 Ki.
+  - gfortran's `count()` reduction is about 12–40% slower.
+- So `compute_engine = auto` uses **C++ for every kernel**. The selection is a fixed
+  table in `src/compute/engine.cpp` with the measurements next to it, not a startup
+  timing, so results are reproducible on every host.
+- The Fortran engine stays built, tested and selectable with `compute_engine = fortran`.
+  That covers hosts where it measures faster, and future heavy kernels where Fortran's
+  array semantics or BLAS/LAPACK would matter. This one-pass, vector-sized work needs no
+  BLAS.
+- The numbers also show that running these kernels on a separate `compute` pool would
+  cost more in the thread hop than the kernel takes, so the processor runs them in place.
+
+**Build.**
+
+- `-DRSTRATIX_FORTRAN=AUTO|ON|OFF`; AUTO uses Fortran when a compiler is found. Without
+  one, everything builds and works with C++ only.
+- The gfortran runtime is linked statically, so `ldd rstratixd` shows no libgfortran.
+- Fortran is compiled with `-O3`, without `-ffast-math` (it would break NaN handling and
+  the fixed summation order) and without `-march` (packages must stay portable).
+
+## 6. Why there is no separate C module
+
+C is the interoperability boundary: `kernels.h` is a plain C ABI with explicit
+ownership (callers own every buffer, kernels never allocate or keep pointers, results
+come back as status codes). It is the system interface, too: the runtime calls POSIX
+(`pwrite`, `fdatasync`, `mmap`, `epoll` through Asio) directly from C++ with zero
+overhead.
+
+Writing those calls in separate `.c` files would add a translation unit and no speed.
+The brief's rule applies: *do not use C simply because an operation involves I/O.* The
+blocking behaviour that mattered was a scheduling problem (§1–2), not a language one.
+
+## 7. Reproducing the numbers
+
+```bash
+rstratix-bench --only=durable --fsync=always --producers=16 --io-threads=2 --data-dir=/var/lib/bench
+rstratix-bench --only=crc
+rstratix-bench --only=compute
+rstratix metrics exec           # live pool, group-commit, kernel-engine and CRC32C statistics
+
+# engines are configuration, applied live:
+rstratix config set compute_engine fortran     # auto | cpp | fortran
+rstratix config set crc32c_impl asm3           # auto | sw | hw1 | hw3 | asm3
+rstratix config set exec_routes log_query=inline
+```
