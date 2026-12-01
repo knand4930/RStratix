@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rstratix.fullname" . }}
+  labels: {{- include "rstratix.labels" . | nindent 4 }}
+data:
+  rstratix.conf: |
+    profile = {{ .Values.profile }}
+    data_dir = /data
+    tcp_host = 0.0.0.0
+    tcp_port = {{ .Values.ports.broker }}
+    http_host = 0.0.0.0
+    http_port = {{ .Values.ports.http }}
+    auth_required = {{ .Values.authRequired }}
+    log_files = false
+{{ .Values.extraConfig | indent 4 }}

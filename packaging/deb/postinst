@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+  if ! getent group rstratix >/dev/null; then addgroup --system rstratix >/dev/null; fi
+  if ! getent passwd rstratix >/dev/null; then
+    adduser --system --ingroup rstratix --home /var/lib/rstratix --no-create-home --shell /usr/sbin/nologin rstratix >/dev/null
+  fi
+  install -d -o rstratix -g rstratix -m 0750 /var/lib/rstratix /var/log/rstratix
+  install -d -m 0755 /etc/rstratix/conf.d
+  chown root:rstratix /etc/rstratix/rstratix.conf && chmod 0640 /etc/rstratix/rstratix.conf || true
+  if [ -d /run/systemd/system ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+  # Not started or enabled automatically: configure first, then
+  #   sudo systemctl enable --now rstratix     (or: sudo rstratix enable && sudo rstratix start)
+  echo "RStratix installed. Start it with: sudo rstratix start   (enable at boot: sudo rstratix enable)"
+fi
+exit 0

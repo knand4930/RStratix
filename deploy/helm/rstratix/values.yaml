@@ -1,0 +1,34 @@
+# Optional Kubernetes deployment. Native packages + systemd are the primary install method.
+image:
+  repository: rstratix
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+# Data replication is not implemented yet: each replica is an independent node.
+# Keep 1 unless you run separate clusters/partitions per replica on purpose.
+replicas: 1
+
+profile: standard          # minimal | standard | full | production | ...
+authRequired: true
+extraConfig: |
+  # additional key = value lines appended to rstratix.conf
+  # metrics_interval_ms = 2000
+
+ports:
+  broker: 4222
+  http: 8222
+
+persistence:
+  size: 20Gi
+  storageClass: ""
+
+resources:
+  requests: { cpu: 250m, memory: 256Mi }
+  limits: { memory: 1Gi }
+
+# Optional: an access-token secret is not created here; generate tokens with
+#   kubectl exec -it rstratix-0 -- rstratix generate --token --data-dir /data
+serviceMonitor:
+  enabled: false
+podDisruptionBudget:
+  enabled: true

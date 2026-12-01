@@ -1,0 +1,90 @@
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "rstratix/common/message.hpp"
+
+namespace rstratix::storage {
+
+// On-disk record framing:  [u32 body_len][u32 crc32c(body)][body]
+// body = encode_message(...) and always begins with flags:u8, offset:varint, ts:svarint.
+inline constexpr std::size_t kRecordHeader = 8;
+// Default upper bound used to reject corrupt length fields during recovery; override via
+// LogConfig::max_record_bytes (0 = only bounded by the file size).
+inline constexpr std::size_t kDefaultMaxRecord = 0;
+
+struct RecordInfo {
+  std::uint64_t offset;
+  std::int64_t timestamp_ms;
+  std::uint64_t position;
+  std::uint32_t size;  // header + body
+};
+
+// Result of scanning a segment from disk.
+struct ScanResult {
+  std::uint64_t valid_bytes = 0;  // prefix of the file containing intact records
+  bool corrupted = false;         // true if a CRC/format error (not a clean EOF) stopped the scan
+  std::uint64_t records = 0;
+};
+
+// One append-only file of a partition log, named by its base offset. Sealed segments
+// are memory-mapped read-only; the active segment is read with pread().
+class Segment {
+ public:
+  ~Segment();
+  Segment(const Segment&) = delete;
+  Segment& operator=(const Segment&) = delete;
+
+  // Opens (creating if needed). When `recover` is true the file is scanned, CRCs are
+  // verified and any torn/corrupt tail is truncated away.
+  static std::unique_ptr<Segment> open(const std::filesystem::path& dir, std::uint64_t base_offset,
+                                       bool recover, std::size_t index_interval = 4096,
+                                       std::size_t max_record = kDefaultMaxRecord);
+
+  // Appends pre-framed records (one write syscall). `infos` describe each record.
+  void append(std::string_view framed, const std::vector<RecordInfo>& infos);
+  void flush();
+  void seal();  // stop accepting writes, persist index, mmap for reads
+  void remove();
+
+  // Returns the file position of the last indexed record with offset <= `offset`.
+  std::uint64_t lookup(std::uint64_t offset) const;
+  // Read up to `len` bytes at `pos` into `out` (appends). Returns bytes read.
+  std::size_t read_at(std::uint64_t pos, std::size_t len, std::string& out) const;
+
+  ScanResult scan(std::vector<RecordInfo>* out = nullptr) const;
+
+  std::uint64_t base_offset() const { return base_; }
+  std::uint64_t next_offset() const { return next_; }
+  std::uint64_t size_bytes() const { return size_; }
+  std::int64_t max_timestamp() const { return max_ts_; }
+  std::uint64_t record_count() const { return count_; }
+  bool sealed() const { return sealed_; }
+  const std::filesystem::path& path() const { return path_; }
+
+  static std::string file_name(std::uint64_t base, const char* ext);
+
+ private:
+  Segment() = default;
+  void index_record(const RecordInfo& ri);
+  bool load_index();
+  void write_index() const;
+  void map_file();
+
+  std::filesystem::path dir_, path_;
+  int fd_ = -1;
+  std::uint64_t base_ = 0, next_ = 0, size_ = 0, count_ = 0;
+  std::int64_t max_ts_ = 0;
+  std::size_t index_interval_ = 4096;
+  std::size_t max_record_ = 0;
+  std::uint64_t bytes_since_index_ = 0;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> index_;  // (offset, position)
+  bool sealed_ = false;
+  const char* map_ = nullptr;
+  std::size_t map_len_ = 0;
+};
+
+}  // namespace rstratix::storage

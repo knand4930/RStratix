@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+# Optional component: its drop-in enables a listener, which needs a restart to bind.
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ] && systemctl is-active --quiet rstratix.service; then
+  echo "Restart RStratix to activate this component: sudo rstratix restart"
+fi
+exit 0

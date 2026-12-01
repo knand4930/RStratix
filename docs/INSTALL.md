@@ -1,0 +1,244 @@
+# Installing and running RStratix
+
+Audience: administrators installing RStratix on Linux servers.
+
+The primary installation method is a **native package plus systemd**. A default install
+runs one process with the minimal profile: broker, task queues, storage and a management
+API bound to loopback. Docker and Kubernetes support are optional packages, and nothing
+optional is installed or running unless you choose it.
+
+Supported platforms: Linux (x86-64, aarch64) with glibc 2.38+ and OpenSSL 3. Windows
+and macOS are **not supported**, because the node relies on Linux facilities such as
+`/proc`, epoll and systemd.
+
+## 1. Install the package
+
+```bash
+# Debian / Ubuntu / Mint
+sudo apt install ./rstratix_0.2.0_amd64.deb
+# RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
+sudo dnf install ./rstratix-0.2.0-1.x86_64.rpm
+# Arch: build from packaging/arch/PKGBUILD with makepkg
+```
+
+The core package `rstratix` installs only:
+
+| Path | Content |
+|---|---|
+| `/usr/bin/rstratixd`, `/usr/bin/rstratix`, `/usr/bin/rsxctl` | daemon, admin CLI, messaging CLI |
+| `/usr/lib/systemd/system/rstratix.service`, `rstratix@.service` | systemd units (not started or enabled automatically) |
+| `/etc/rstratix/rstratix.conf` | configuration (conffile: your edits survive upgrades) |
+| `/usr/share/doc/rstratix/` | documentation |
+
+The install script creates the system user `rstratix` and the directories
+`/var/lib/rstratix` (data) and `/var/log/rstratix`. Runtime dependencies are `libc6` and
+`libssl3`; the libstdc++ runtime is linked statically into portable packages.
+
+### Optional component packages
+
+Each package adds a drop-in to `/etc/rstratix/conf.d/` (plus assets) and turns on exactly
+one feature. Without them those features do not run and cost no memory or CPU.
+
+| Package | Adds |
+|---|---|
+| `rstratix-dashboard` | web dashboard page and WebSocket gateway (`50-dashboard.conf`) |
+| `rstratix-monitoring` | `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| `rstratix-logging` | structured log store with search, trace/request-id lookup, export and live tail; without it logs go to journald only |
+| `rstratix-cluster-tools` | `rstratix-bench` and a cluster configuration template |
+| `rstratix-docker` | Dockerfile and Compose stack (`/usr/share/rstratix/docker`) |
+| `rstratix-kubernetes` | manifests and Helm chart (`/usr/share/rstratix/kubernetes`) |
+
+After adding a component package, run `sudo rstratix restart`, because listeners bind at
+startup.
+
+## 2. First start
+
+```bash
+sudo rstratix config                    # optional: interactive editor (validates, backs up)
+sudo rstratix start                     # = systemctl start rstratix, then a health check
+sudo rstratix generate --token --data-dir /var/lib/rstratix
+sudo rstratix enable                    # start at boot (= systemctl enable rstratix)
+rstratix status
+```
+
+`generate --token` uses the one-time bootstrap token written on first start, creates your
+administrator token, saves it for the CLI in `~/.config/rstratix/credentials.json` (mode
+0600), and prints it once. Revoke the bootstrap token afterwards, as the command suggests.
+
+## 3. systemd is the process supervisor
+
+`rstratix start|stop|restart|enable|disable|reload|status` call `systemctl` for
+`rstratix.service` when the unit is installed, so there is never a second process
+manager. Inside the process, RStratix supervises only its own worker threads (it
+restarts a crashed scheduler thread, for example). `systemctl` and `journalctl` work as
+usual:
+
+```bash
+sudo systemctl status rstratix
+sudo journalctl -u rstratix -f
+sudo systemctl reload rstratix   # SIGHUP: re-read rstratix.conf + conf.d, apply dynamic keys
+```
+
+With a service name, the same commands act on the internal services of the running
+node, for example `rstratix restart scheduler` or `rstratix start dashboard`.
+
+**Second instance on one host** (for example a dedicated management server next to a data
+node): create `/etc/rstratix/mgmt.conf` (profile `management`, its own `data_dir` and
+ports), then `sudo systemctl enable --now rstratix@mgmt`.
+
+**Resource limits** are not capped in the shipped unit. Add a drop-in with
+`systemctl edit rstratix`, for example:
+
+```ini
+[Service]
+MemoryMax=900M
+CPUAffinity=0-1
+```
+
+The unit sets `LimitNOFILE=1048576` and `MALLOC_ARENA_MAX=2`.
+
+## 4. Profiles
+
+A profile supplies starting values; every key can still be overridden.
+
+| Profile | Runs |
+|---|---|
+| `minimal` (package default) | broker, task queues, storage, management API on loopback; 2 I/O threads, 4 KB read buffers, journald logging. No dashboard, monitoring endpoint, log store, WebSocket, alerting or pipelines. |
+| `standard` | minimal + metrics endpoint, alerting, pipelines, all cores |
+| `full` | every surface (dashboard, monitoring, logging, WebSocket, pipelines) |
+| `cluster` | binds 0.0.0.0 with required auth; add `cluster_secret` and seeds |
+| `production` | cluster + JSON logs, crash dumps, exposed management/monitoring with auth |
+| `management` | dedicated management server: no client listener |
+| `custom` | defaults; you choose everything |
+
+Create a starting file with `rstratix config init --profile standard --file /etc/rstratix/rstratix.conf`.
+
+## 5. Install without a package manager
+
+From a source build or the `rstratix-<ver>-linux-<arch>.tar.gz` binary archive:
+
+```bash
+sudo ./bin/rstratix install                          # wizard: standalone / cluster / production / docker / kubernetes / custom
+sudo ./bin/rstratix install --profile minimal --component monitoring --enable --start
+./bin/rstratix install --prefix ~/rstratix --profile full   # per-user, no root (systemd --user unit when available)
+rstratix install --profile standard --dry-run        # show the plan only
+```
+
+`install` copies the binaries, writes the configuration and component drop-ins, creates
+the service user, installs a systemd unit with the real paths, validates the result and
+records an `install.json` manifest (used by `uninstall` and `update`). With
+`--type docker` or `--type kubernetes` it only writes deployment files; nothing is
+installed on the host.
+
+Building from source:
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build && sudo cmake --install build --component core
+# packages:  cmake -B build-pkg ... -DRSTRATIX_STATIC_LIBSTDCXX=ON -DRSTRATIX_BUILD_TESTS=OFF && (cd build-pkg && cpack)
+# archive:   cmake --build build-pkg --target binary-tarball
+```
+
+## 6. Components (any installation type)
+
+```bash
+rstratix component list                       # what is enabled, and by what (profile, package, CLI)
+sudo rstratix component install dashboard     # writes conf.d/50-dashboard.conf, validates
+sudo rstratix component install cluster --secret "$SECRET" --seeds http://node-2:8222
+sudo rstratix component remove dashboard
+sudo rstratix restart
+```
+
+Components: `task-engine` (dedicated task listener with its own auth policy),
+`management`, `dashboard`, `monitoring`, `logging`, `stream-engine`, `cluster`.
+`replication` is listed as unavailable because data replication is not implemented.
+Components that came from a package must be removed with the package manager.
+
+## 7. Configuration
+
+Precedence, from lowest to highest:
+
+1. profile;
+2. `rstratix.conf`;
+3. `conf.d/*.conf` in name order;
+4. `RSTRATIX_*` environment variables;
+5. `--key=value` flags;
+6. runtime changes made through the API (persisted, and listed by `rstratix config overrides`).
+
+| Command | Effect |
+|---|---|
+| `rstratix config` / `config edit` | interactive editor for the local file |
+| `config file get\|set\|unset\|validate\|backup\|restore` | scripted edits of the local file |
+| `config show` | effective local file |
+| `config validate` | local file if present, otherwise the running node |
+| `config set KEY VALUE` | live change on the running node (dynamic keys) |
+| `config history`, `overrides`, `reset KEY`, `backup`, `backups`, `restore NAME` | node-side history and snapshots |
+| `rstratix reload` | apply file edits without restarting |
+| `rstratixd --check-config --config=FILE` | validate before deploying (exit code 2 if invalid) |
+
+Validation runs at every start and reload. It rejects port conflicts, invalid addresses,
+TLS mismatches, unauthenticated surfaces on exposed addresses, and cluster settings
+without a secret.
+
+## 8. Upgrades and rollback
+
+- **Package installs:** `sudo apt upgrade rstratix` (or `rstratix update`, which calls
+  apt or dnf). Configuration files are conffiles, so local edits are kept.
+- **Binary installs:** `rstratix update --check --url https://…/releases.json`, then
+  `sudo rstratix update [--version X]`. The command:
+  1. downloads the release;
+  2. verifies its SHA-256 against the manifest;
+  3. checks that the new binary accepts the current configuration (`--check-config`);
+  4. backs up the current binaries;
+  5. swaps them atomically and restarts through systemd;
+  6. **rolls back automatically** if the node is not healthy.
+
+  `update --history` and `update --rollback` are available. The release manifest format
+  is `{"channels": {"stable": {"version", "url", "sha256"}}}`.
+- **Storage format:** `data_dir/FORMAT` records the on-disk format. An older binary
+  refuses to open data written by a newer format, so rolling back never corrupts data.
+  No storage migration has been needed so far, and destructive migrations will never run
+  implicitly.
+- **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
+  the same data.
+
+## 9. Uninstalling
+
+| Command | Removes |
+|---|---|
+| `sudo apt remove rstratix` | the program; configuration, data and logs stay |
+| `sudo apt purge rstratix` | the program, configuration, data, logs and the service user |
+| `rstratix uninstall` | binaries + systemd unit of a CLI install; keeps configuration, data and logs |
+| `rstratix uninstall --services` | the unit only |
+| `rstratix uninstall --config` / `--logs` | additionally the configuration / the logs |
+| `rstratix uninstall --purge` | everything, including **all message data** |
+| `rstratix uninstall --component dashboard` | one component drop-in |
+
+Every uninstall prints the exact paths first and asks for confirmation (`--yes` for
+automation). In non-interactive mode it refuses without `--yes`.
+
+## 10. Sizing and resource use (measured)
+
+Measured on Ubuntu 26.04, i7-12700F, stripped release build, `minimal` profile:
+
+| Measurement | Result |
+|---|---|
+| idle node | **13.7 MiB RSS, 8 threads** (with the monitoring component: 15.5 MiB, 9 threads) |
+| per idle client connection (CONNECT + PING completed) | **≈ 8.8–9.5 KB** of server RSS (20,000 and 1,000 connections) |
+| memory returned after 20,000 connections closed | 191 MiB → 100 MiB with `malloc_trim` (unit also sets `MALLOC_ARENA_MAX=2`) |
+| package size | core `.deb` 7.3 MB (installed 23 MB); dashboard 36 KB; other components < 4 KB |
+
+What this means for the targets:
+
+- **A 1 GB server** comfortably runs a node with tens of thousands of idle connections
+  (≈ 100k connections ≈ 0.9 GB of application memory before kernel socket buffers).
+- **One million concurrent connections** need roughly 9–10 GB of application memory plus
+  kernel socket buffers (typically a few KB per socket). In practice that means several
+  nodes behind a load balancer or a large single host, with `fs.file-max`,
+  `net.ipv4.ip_local_port_range` and `LimitNOFILE` raised.
+- These are idle-connection numbers. Active traffic adds per-connection outbound
+  buffering, which is bounded by `max_pending_bytes`.
+- Reproduce the measurements with
+  `rstratix-bench --only=connections --connections=N --server=host:4222 --server-pid=PID`.
+  One client IP can open only ~28k connections to one port (ephemeral port range), so use
+  several client hosts for larger runs.

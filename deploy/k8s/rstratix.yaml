@@ -1,0 +1,143 @@
+# RStratix on Kubernetes (single-node broker, persistent volume).
+#
+# IMPORTANT: v0.1 has no clustering/replication yet (see docs/ROADMAP.md, phase 3).
+# Keep `replicas: 1`. Scaling the StatefulSet would create independent brokers that do
+# not share data. Availability comes from fast restart + durable volume; use a
+# PodDisruptionBudget-aware maintenance window.
+#
+#   kubectl apply -f deploy/k8s/rstratix.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rstratix
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rstratix-config
+  namespace: rstratix
+data:
+  rstratix.conf: |
+    data_dir           = /data
+    tcp_host           = 0.0.0.0
+    http_host          = 0.0.0.0
+    tcp_port           = 4222
+    http_port          = 8222
+    fsync              = interval
+    fsync_interval_ms  = 50
+    max_pending_bytes  = 67108864
+    log_level          = info
+    auth_file          = /etc/rstratix/auth/auth.json
+    auth_required      = true
+    log_files          = false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rstratix-auth
+  namespace: rstratix
+type: Opaque
+stringData:
+  # Generate hashes with: rsxctl hash-password <secret>
+  auth.json: |
+    {"roles": {"admin": {"admin": true}},
+     "users": [{"name": "ops", "token": "REPLACE_WITH_HASH", "roles": ["admin"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rstratix
+  namespace: rstratix
+  labels: { app.kubernetes.io/name: rstratix }
+spec:
+  selector: { app.kubernetes.io/name: rstratix }
+  ports:
+    - { name: client, port: 4222, targetPort: client }
+    - { name: http, port: 8222, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rstratix-headless
+  namespace: rstratix
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: rstratix }
+  ports:
+    - { name: client, port: 4222 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rstratix
+  namespace: rstratix
+spec:
+  serviceName: rstratix-headless
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: rstratix }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: rstratix }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8222"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 10001
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: rstratix
+          image: rstratix:0.1.0
+          args: ["--config=/etc/rstratix/rstratix.conf"]
+          env:
+            - name: RSTRATIX_NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          ports:
+            - { name: client, containerPort: 4222 }
+            - { name: http, containerPort: 8222 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: { cpu: "2", memory: 2Gi }
+            limits: { memory: 8Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /etc/rstratix/rstratix.conf, subPath: rstratix.conf }
+            - { name: auth, mountPath: /etc/rstratix/auth, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: rstratix-config }
+        - name: auth
+          secret: { secretName: rstratix-auth }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests: { storage: 50Gi }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rstratix
+  namespace: rstratix
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: rstratix }

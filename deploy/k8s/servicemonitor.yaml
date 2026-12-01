@@ -1,0 +1,13 @@
+# For clusters running the Prometheus Operator.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rstratix
+  namespace: rstratix
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: rstratix }
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s

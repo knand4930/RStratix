@@ -1,0 +1,259 @@
+#include "rstratix/storage/segment.hpp"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <system_error>
+
+#include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/clock.hpp"
+#include "rstratix/common/log.hpp"
+#include "rstratix/common/metrics.hpp"
+
+namespace rstratix::storage {
+
+namespace {
+[[noreturn]] void throw_errno(const std::string& what) {
+  throw std::system_error(errno, std::generic_category(), what);
+}
+
+// Positional write at the logical end of the segment (never relies on the file
+// offset, which is 0 after reopening an existing segment).
+void pwrite_all(int fd, const char* p, std::size_t n, std::uint64_t pos, const std::string& what) {
+  while (n) {
+    auto w = ::pwrite(fd, p, n, static_cast<off_t>(pos));
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      throw_errno(what);
+    }
+    p += w;
+    pos += static_cast<std::uint64_t>(w);
+    n -= static_cast<std::size_t>(w);
+  }
+}
+}  // namespace
+
+std::string Segment::file_name(std::uint64_t base, const char* ext) { return std::format("{:020}{}", base, ext); }
+
+Segment::~Segment() {
+  if (map_) ::munmap(const_cast<char*>(map_), map_len_);
+  if (fd_ >= 0) ::close(fd_);
+}
+
+std::unique_ptr<Segment> Segment::open(const std::filesystem::path& dir, std::uint64_t base, bool recover,
+                                       std::size_t index_interval, std::size_t max_record) {
+  std::unique_ptr<Segment> s(new Segment());
+  s->dir_ = dir;
+  s->base_ = s->next_ = base;
+  s->index_interval_ = index_interval;
+  s->max_record_ = max_record;
+  s->path_ = dir / file_name(base, ".log");
+  s->fd_ = ::open(s->path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (s->fd_ < 0) throw_errno("open " + s->path_.string());
+  struct stat st {};
+  if (::fstat(s->fd_, &st) != 0) throw_errno("fstat");
+  s->size_ = static_cast<std::uint64_t>(st.st_size);
+
+  if (!recover && s->load_index()) return s;
+
+  std::vector<RecordInfo> infos;
+  auto res = s->scan(&infos);
+  if (res.valid_bytes != s->size_) {
+    log::emit(log::Level::warn, "storage", std::format("segment recovery: {}, truncating {} trailing bytes",
+                                                       res.corrupted ? "corrupt record" : "torn write", s->size_ - res.valid_bytes),
+              {{"segment", s->path_.string()}, {"kept_bytes", std::to_string(res.valid_bytes)}});
+    if (::ftruncate(s->fd_, static_cast<off_t>(res.valid_bytes)) != 0) throw_errno("ftruncate");
+    ::fdatasync(s->fd_);
+    s->size_ = res.valid_bytes;
+  }
+  for (auto& ri : infos) s->index_record(ri);
+  std::error_code ec;
+  std::filesystem::remove(dir / file_name(base, ".idx"), ec);  // stale once we rescanned
+  return s;
+}
+
+void Segment::index_record(const RecordInfo& ri) {
+  if (index_.empty() || bytes_since_index_ >= index_interval_) {
+    index_.emplace_back(ri.offset, ri.position);
+    bytes_since_index_ = 0;
+  }
+  bytes_since_index_ += ri.size;
+  next_ = ri.offset + 1;
+  max_ts_ = std::max(max_ts_, ri.timestamp_ms);
+  ++count_;
+}
+
+ScanResult Segment::scan(std::vector<RecordInfo>* out) const {
+  ScanResult r;
+  std::string buf;
+  std::uint64_t pos = 0;
+  while (pos + kRecordHeader <= size_) {
+    buf.clear();
+    if (read_at(pos, kRecordHeader, buf) != kRecordHeader) break;
+    Reader hr(buf);
+    auto len = hr.fixed<std::uint32_t>();
+    auto crc = hr.fixed<std::uint32_t>();
+    bool too_big = max_record_ && len > max_record_;
+    if (len == 0 || too_big || pos + kRecordHeader + len > size_) {
+      r.corrupted = len == 0 || too_big;  // otherwise: clean torn tail
+      break;
+    }
+    buf.clear();
+    if (read_at(pos + kRecordHeader, len, buf) != len) break;
+    if (crc32c(buf) != crc) {
+      r.corrupted = true;
+      break;
+    }
+    try {
+      Reader br(buf);
+      br.u8();
+      RecordInfo ri{br.varint(), br.svarint(), pos, static_cast<std::uint32_t>(kRecordHeader + len)};
+      if (out) out->push_back(ri);
+    } catch (const DecodeError&) {
+      r.corrupted = true;
+      break;
+    }
+    pos += kRecordHeader + len;
+    ++r.records;
+  }
+  r.valid_bytes = pos;
+  return r;
+}
+
+void Segment::append(std::string_view framed, const std::vector<RecordInfo>& infos) {
+  if (sealed_) throw std::logic_error("append to sealed segment");
+  pwrite_all(fd_, framed.data(), framed.size(), size_, "write " + path_.string());
+  for (auto& ri : infos) index_record(ri);
+  size_ += framed.size();
+}
+
+void Segment::flush() {
+  static auto& h = metrics::Registry::global().histogram("rstratix_fsync_seconds", "", "fdatasync latency of log segments");
+  if (fd_ < 0) return;
+  auto t0 = mono_us();
+  if (::fdatasync(fd_) != 0) throw_errno("fdatasync " + path_.string());
+  h.observe_us(static_cast<std::uint64_t>(mono_us() - t0));
+}
+
+void Segment::seal() {
+  if (sealed_) return;
+  flush();
+  sealed_ = true;
+  write_index();
+  map_file();
+}
+
+void Segment::map_file() {
+  if (size_ > 0 && !map_) {
+    void* m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+    if (m != MAP_FAILED) {
+      map_ = static_cast<const char*>(m);
+      map_len_ = size_;
+      ::madvise(m, size_, MADV_SEQUENTIAL);
+    }
+  }
+}
+
+void Segment::remove() {
+  if (map_) ::munmap(const_cast<char*>(map_), map_len_), map_ = nullptr;
+  if (fd_ >= 0) ::close(fd_), fd_ = -1;
+  std::error_code ec;
+  std::filesystem::remove(path_, ec);
+  std::filesystem::remove(dir_ / file_name(base_, ".idx"), ec);
+}
+
+std::uint64_t Segment::lookup(std::uint64_t offset) const {
+  auto it = std::upper_bound(index_.begin(), index_.end(), offset,
+                             [](std::uint64_t o, const auto& e) { return o < e.first; });
+  if (it == index_.begin()) return 0;
+  return std::prev(it)->second;
+}
+
+std::size_t Segment::read_at(std::uint64_t pos, std::size_t len, std::string& out) const {
+  if (pos >= size_) return 0;
+  len = std::min<std::uint64_t>(len, size_ - pos);
+  if (map_ && pos + len <= map_len_) {
+    out.append(map_ + pos, len);
+    return len;
+  }
+  auto old = out.size();
+  out.resize(old + len);
+  std::size_t got = 0;
+  while (got < len) {
+    auto r = ::pread(fd_, out.data() + old + got, len - got, static_cast<off_t>(pos + got));
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      out.resize(old);
+      throw_errno("pread " + path_.string());
+    }
+    if (r == 0) break;
+    got += static_cast<std::size_t>(r);
+  }
+  out.resize(old + got);
+  return got;
+}
+
+// Index file: [u64 log_size][u64 next][u64 count][i64 max_ts][u32 n] n*(u64 off,u64 pos) [u32 crc]
+void Segment::write_index() const {
+  std::string b;
+  Writer w(b);
+  w.fixed(size_);
+  w.fixed(next_);
+  w.fixed(count_);
+  w.fixed(max_ts_);
+  w.fixed(static_cast<std::uint32_t>(index_.size()));
+  for (auto& [o, p] : index_) w.fixed(o), w.fixed(p);
+  w.fixed(crc32c(b));
+  auto tmp = dir_ / file_name(base_, ".idx.tmp");
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  bool ok = ::write(fd, b.data(), b.size()) == static_cast<ssize_t>(b.size()) && ::fdatasync(fd) == 0;
+  ::close(fd);
+  std::error_code ec;
+  if (ok) std::filesystem::rename(tmp, dir_ / file_name(base_, ".idx"), ec);
+}
+
+bool Segment::load_index() {
+  auto p = dir_ / file_name(base_, ".idx");
+  int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  std::string b;
+  char tmp[65536];
+  for (;;) {
+    auto r = ::read(fd, tmp, sizeof tmp);
+    if (r <= 0) break;
+    b.append(tmp, static_cast<std::size_t>(r));
+  }
+  ::close(fd);
+  if (b.size() < 40) return false;
+  auto body = std::string_view(b).substr(0, b.size() - 4);
+  try {
+    Reader cr(std::string_view(b).substr(b.size() - 4));
+    if (cr.fixed<std::uint32_t>() != crc32c(body)) return false;
+    Reader r(body);
+    if (r.fixed<std::uint64_t>() != size_) return false;  // log changed since index was written
+    next_ = r.fixed<std::uint64_t>();
+    count_ = r.fixed<std::uint64_t>();
+    max_ts_ = r.fixed<std::int64_t>();
+    auto n = r.fixed<std::uint32_t>();
+    index_.clear();
+    index_.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+      auto o = r.fixed<std::uint64_t>();
+      index_.emplace_back(o, r.fixed<std::uint64_t>());
+    }
+  } catch (const DecodeError&) {
+    return false;
+  }
+  sealed_ = true;
+  map_file();
+  return true;
+}
+
+}  // namespace rstratix::storage

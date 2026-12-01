@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "rstratix.fullname" . }}
+  labels: {{- include "rstratix.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "rstratix.fullname" . }}-headless
+  replicas: {{ .Values.replicas }}
+  updateStrategy: { type: RollingUpdate }
+  selector:
+    matchLabels: {{- include "rstratix.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "rstratix.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext: { runAsUser: 10001, runAsNonRoot: true, fsGroup: 10001 }
+      containers:
+        - name: rstratix
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config=/etc/rstratix/rstratix.conf"]
+          env:
+            - name: RSTRATIX_NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          ports:
+            - { name: broker, containerPort: {{ .Values.ports.broker }} }
+            - { name: http, containerPort: {{ .Values.ports.http }} }
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, initialDelaySeconds: 10, periodSeconds: 10, failureThreshold: 6 }
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /etc/rstratix }
+      volumes:
+        - name: config
+          configMap: { name: {{ include "rstratix.fullname" . }} }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass }}
+        {{- end }}
+        resources: { requests: { storage: {{ .Values.persistence.size }} } }

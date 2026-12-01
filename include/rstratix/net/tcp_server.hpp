@@ -1,0 +1,114 @@
+#pragma once
+#include <atomic>
+#include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
+#include <functional>
+#include <set>
+#include <vector>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "rstratix/auth/auth.hpp"
+#include "rstratix/broker/admin.hpp"
+#include "rstratix/broker/broker.hpp"
+
+namespace rstratix::net {
+
+namespace asio = boost::asio;
+
+class SessionBase;
+
+// Runtime-tunable limits cached in atomics (refreshed from the broker config every
+// second) so the per-message hot path never takes the config mutex.
+struct ServerLimits {
+  std::atomic<std::size_t> max_payload{0}, max_pending{0}, max_connections{0}, max_subscriptions{0};
+  std::atomic<std::uint64_t> publish_rate{0}, publish_burst{0};
+  std::atomic<bool> drop_slow{false}, nodelay{true};
+  std::atomic<std::size_t> sndbuf{0}, rcvbuf{0}, read_buffer{64 * 1024};
+  void refresh(const Config& c);
+};
+
+// Binary-protocol listener (plain TCP or TLS/mTLS) built on Asio C++20 coroutines.
+// Each connection runs on its own strand; outbound frames are coalesced into a single
+// buffer and written with one syscall per wake-up.
+class TcpServer {
+ public:
+  TcpServer(asio::io_context& io, Broker& broker, auth::AuthProvider& auth,
+            std::shared_ptr<asio::ssl::context> tls = nullptr);
+  ~TcpServer();
+  // Binds and starts accepting. Port 0 picks an ephemeral port (see port()).
+  // Restartable: stop() then start() (or restart()) rebinds the same port.
+  void start(const std::string& host, std::uint16_t port, int backlog = 4096);
+  void stop(bool close_sessions = true);
+  void restart();
+  bool running() const { return running_; }
+  std::uint16_t port() const { return port_; }
+  std::int64_t started_at() const { return started_at_; }
+  std::size_t connections() const;
+  // Draining: new connections are refused with an `unavailable` error; existing ones stay.
+  void set_draining(bool d) { draining_ = d; }
+  bool draining() const { return draining_; }
+  // Validator for already-authenticated sessions (token revocation/expiry), checked every second.
+  void set_principal_validator(std::function<bool(const auth::Principal&)> fn) { validator_ = std::move(fn); }
+  bool principal_valid(const auth::Principal& p) const;
+  std::size_t close_where(const std::function<bool(std::uint64_t)>& pred, const std::string& reason);
+  using AdminHandler = std::function<Result<boost::json::value>(const auth::Principal&, const boost::json::object&, const AdminContext&)>;
+  void set_admin_handler(AdminHandler h) { admin_ = std::move(h); }
+  Result<boost::json::value> admin(const auth::Principal& p, const boost::json::object& req, const AdminContext& ctx);
+
+  // Authentication policy per operation class (broker, producer, consumer, task, management).
+  using PolicyFn = std::function<auth::AuthPolicy(const std::string& surface)>;
+  void set_policy(PolicyFn fn) { policy_ = std::move(fn); }
+  auth::AuthPolicy policy(const std::string& surface) const;
+  // Restrict which operation classes this listener serves (empty = all); used for a
+  // dedicated task-distribution listener.
+  void set_classes(std::set<std::string> c) {
+    std::lock_guard lk(mu_);
+    classes_ = std::move(c);
+  }
+  bool serves(const std::string& cls) const;
+  void set_allowlist(std::vector<std::string> cidrs) {
+    std::lock_guard lk(mu_);
+    allow_ = std::move(cidrs);
+  }
+
+  // internal (used by sessions)
+  Broker& broker() { return broker_; }
+  auth::AuthProvider& auth() { return auth_; }
+  ServerLimits& limits() { return limits_; }
+  void register_session(std::uint64_t id, std::weak_ptr<SessionBase> s);
+  void unregister_session(std::uint64_t id);
+
+ private:
+  asio::awaitable<void> accept_loop(std::shared_ptr<asio::ip::tcp::acceptor> acc);
+  asio::awaitable<void> refresh_loop();
+
+  asio::io_context& io_;
+  Broker& broker_;
+  auth::AuthProvider& auth_;
+  std::shared_ptr<asio::ssl::context> tls_;
+  std::shared_ptr<asio::ip::tcp::acceptor> acceptor_;
+  asio::steady_timer refresh_timer_;
+  std::uint16_t port_ = 0;
+  std::string host_;
+  int backlog_ = 4096;
+  std::atomic<bool> running_{false}, draining_{false}, refresh_started_{false}, shutdown_{false};
+  std::atomic<std::int64_t> started_at_{0};
+  std::function<bool(const auth::Principal&)> validator_;
+  AdminHandler admin_;
+  PolicyFn policy_;
+  std::set<std::string> classes_;
+  std::vector<std::string> allow_;
+  ServerLimits limits_;
+  mutable std::mutex mu_;
+  std::map<std::uint64_t, std::weak_ptr<SessionBase>> sessions_;
+};
+
+// Builds a TLS server context from PEM files; verify_client enables mutual TLS.
+std::shared_ptr<asio::ssl::context> make_server_tls(const std::string& cert, const std::string& key,
+                                                   const std::string& ca, bool verify_client);
+std::string peer_subject(SSL* ssl);
+
+}  // namespace rstratix::net

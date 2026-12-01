@@ -1,0 +1,968 @@
+#include "rstratix/broker/broker.hpp"
+
+#include <format>
+#include <set>
+
+#include "rstratix/broker/subject.hpp"
+#include "rstratix/common/clock.hpp"
+#include "rstratix/common/json_util.hpp"
+#include "rstratix/common/log.hpp"
+#include "rstratix/common/metrics.hpp"
+
+namespace rstratix {
+
+namespace json = boost::json;
+namespace fs = std::filesystem;
+
+namespace {
+auto& m_published = metrics::Registry::global().counter("rstratix_messages_published_total", "", "Messages accepted by the broker");
+auto& m_published_bytes = metrics::Registry::global().counter("rstratix_bytes_published_total", "", "Payload bytes accepted");
+auto& m_delivered_core = metrics::Registry::global().counter("rstratix_core_deliveries_total", "", "Core pub/sub deliveries");
+auto& m_unroutable = metrics::Registry::global().counter("rstratix_unroutable_total", "", "Messages that matched no destination");
+auto& m_dead = metrics::Registry::global().counter("rstratix_dead_lettered_total", "", "Messages dead-lettered by queues");
+auto& m_pub_latency = metrics::Registry::global().histogram("rstratix_publish_latency_seconds", "", "Broker-side publish latency");
+
+// Resource names become directory names: keep them safe.
+std::string safe_dir(const std::string& n) {
+  std::string out;
+  for (unsigned char c : n) {
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.') out.push_back(static_cast<char>(c));
+    else out += std::format("%{:02X}", c);
+  }
+  if (out == "." || out == "..") out = "%2E" + out.substr(1);
+  return out;
+}
+}  // namespace
+
+Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
+  register_builtin_strategies();
+  register_builtin_processors();
+  fs::create_directories(cfg_.data_dir);
+  meta_ = std::make_unique<storage::MetaStore>(fs::path(cfg_.data_dir) / "meta" / "journal");
+  groups_ = std::make_unique<GroupCoordinator>(
+      [this](const std::string& s) -> std::optional<std::uint32_t> {
+        if (auto st = stream(s)) return st->partition_count();
+        return std::nullopt;
+      },
+      meta_.get());
+  replay_metadata();
+
+  auto& reg = metrics::Registry::global();
+  collector_id_ = reg.add_collector([this](std::string& out) {
+    out += "# TYPE rstratix_queue_depth gauge\n# TYPE rstratix_queue_unacked gauge\n";
+    for (auto& q : queues()) {
+      auto i = q->info();
+      auto name = jsonu::str(i["config"].as_object(), "name");
+      out += std::format("rstratix_queue_depth{{queue=\"{}\"}} {}\n", name, jsonu::num<std::uint64_t>(i, "ready") + jsonu::num<std::uint64_t>(i, "delayed"));
+      out += std::format("rstratix_queue_unacked{{queue=\"{}\"}} {}\n", name, jsonu::num<std::uint64_t>(i, "unacked"));
+    }
+    out += "# TYPE rstratix_stream_messages gauge\n# TYPE rstratix_stream_bytes gauge\n";
+    for (auto& s : streams()) {
+      auto i = s->info();
+      auto name = jsonu::str(i["config"].as_object(), "name");
+      out += std::format("rstratix_stream_messages{{stream=\"{}\"}} {}\n", name, jsonu::num<std::uint64_t>(i, "messages"));
+      out += std::format("rstratix_stream_bytes{{stream=\"{}\"}} {}\n", name, jsonu::num<std::uint64_t>(i, "bytes"));
+    }
+    out += std::format("# TYPE rstratix_subscriptions gauge\nrstratix_subscriptions {}\n", subs_.size());
+  });
+}
+
+Broker::~Broker() {
+  metrics::Registry::global().remove_collector(collector_id_);
+  stop();
+}
+
+storage::LogConfig Broker::log_defaults() const {
+  std::lock_guard lk(cfg_mu_);
+  storage::LogConfig lc;
+  lc.segment_bytes = cfg_.segment_bytes;
+  lc.fsync = cfg_.fsync;
+  lc.fsync_interval_ms = cfg_.fsync_interval_ms;
+  lc.index_interval = cfg_.index_interval_bytes;
+  lc.max_record_bytes = cfg_.max_record_bytes;
+  lc.read_chunk_bytes = cfg_.read_chunk_bytes;
+  return lc;
+}
+
+fs::path Broker::stream_dir(const std::string& n) const {
+  std::lock_guard lk(cfg_mu_);
+  return fs::path(cfg_.data_dir) / "streams" / safe_dir(n);
+}
+fs::path Broker::queue_dir(const std::string& n) const {
+  std::lock_guard lk(cfg_mu_);
+  return fs::path(cfg_.data_dir) / "queues" / safe_dir(n);
+}
+
+void Broker::persist(const std::string& kind, json::object v) {
+  try {
+    meta_->append(kind, std::move(v));
+  } catch (const std::exception& e) {
+    log::error("metadata journal write failed ({}): {}", kind, e.what());
+    throw;
+  }
+}
+
+// ------------------------------------------------------------------ metadata replay
+void Broker::replay_metadata() {
+  auto entries = meta_->load();
+  std::map<std::string, json::object> streams, queues, exchanges, pipelines;
+  std::map<std::string, std::vector<json::object>> bindings;
+  std::map<std::string, std::map<std::uint32_t, std::uint64_t>> pipe_pos;
+  for (auto& [kind, v] : entries) {
+    auto name = jsonu::str(v, "name");
+    if (kind == "stream.put") streams[name] = v;
+    else if (kind == "stream.delete") streams.erase(name);
+    else if (kind == "queue.put") queues[name] = v;
+    else if (kind == "queue.delete") queues.erase(name);
+    else if (kind == "exchange.put") exchanges[name] = v;
+    else if (kind == "exchange.delete") exchanges.erase(name), bindings.erase(name);
+    else if (kind == "binding.add") bindings[jsonu::str(v, "exchange")].push_back(jsonu::obj(v, "binding"));
+    else if (kind == "binding.remove") {
+      auto& vec = bindings[jsonu::str(v, "exchange")];
+      auto b = jsonu::obj(v, "binding");
+      std::erase(vec, b);
+    } else if (kind == "pipeline.put") pipelines[name] = v;
+    else if (kind == "pipeline.delete") pipelines.erase(name), pipe_pos.erase(name);
+    else if (kind == "pipeline.offset")
+      pipe_pos[name][jsonu::num<std::uint32_t>(v, "p")] = jsonu::num<std::uint64_t>(v, "o");
+    else groups_->apply(kind, v);
+  }
+  std::unique_lock lk(mu_);
+  for (auto& [name, v] : streams) {
+    auto c = StreamConfig::from_json(v);
+    if (!c) {
+      log::error("skipping stream {}: {}", name, c.error().message);
+      continue;
+    }
+    if (auto r = open_stream_locked(*c); !r) log::error("stream {} failed to open: {}", name, r.error().message);
+  }
+  for (auto& [name, v] : queues) {
+    auto c = QueueConfig::from_json(v);
+    if (!c) continue;
+    if (auto r = open_queue_locked(*c); !r) log::error("queue {} failed to open: {}", name, r.error().message);
+  }
+  for (auto& [name, v] : exchanges) {
+    auto c = ExchangeConfig::from_json(v);
+    if (!c) continue;
+    auto ex = std::make_shared<Exchange>(*c);
+    for (auto& bo : bindings[name])
+      if (auto b = Binding::from_json(bo)) (void)ex->bind(*b);
+    exchanges_[name] = ex;
+  }
+  lk.unlock();
+  for (auto& [name, v] : pipelines) {
+    auto c = PipelineConfig::from_json(v);
+    if (!c) continue;
+    auto st = std::make_unique<PipelineState>();
+    st->cfg = *c;
+    for (auto& s : c->steps) st->chain.push_back(Processors::instance().create(s.processor, s.params));
+    st->positions = pipe_pos[name];
+    std::lock_guard pl(pipe_mu_);
+    pipelines_[name] = std::move(st);
+  }
+  log::info("metadata recovered: {} streams, {} queues, {} exchanges, {} pipelines ({} journal entries)",
+            streams_.size(), queues_.size(), exchanges_.size(), pipelines.size(), entries.size());
+  compact_metadata();
+}
+
+void Broker::compact_metadata() {
+  std::vector<storage::MetaStore::Entry> snap;
+  {
+    std::shared_lock lk(mu_);
+    for (auto& [_, s] : streams_) snap.emplace_back("stream.put", s->config().to_json());
+    for (auto& [_, q] : queues_) {
+      auto c = q->config();
+      if (c.durable) snap.emplace_back("queue.put", c.to_json());
+    }
+    for (auto& [name, ex] : exchanges_) {
+      if (!ex->config().durable) continue;
+      snap.emplace_back("exchange.put", ex->config().to_json());
+      for (auto& b : ex->bindings()) snap.emplace_back("binding.add", json::object{{"exchange", name}, {"binding", b.to_json()}});
+    }
+  }
+  {
+    std::lock_guard pl(pipe_mu_);
+    for (auto& [name, p] : pipelines_) {
+      snap.emplace_back("pipeline.put", p->cfg.to_json());
+      for (auto& [part, off] : p->positions)
+        snap.emplace_back("pipeline.offset", json::object{{"name", name}, {"p", part}, {"o", off}});
+    }
+  }
+  auto g = groups_->snapshot();
+  snap.insert(snap.end(), g.begin(), g.end());
+  meta_->compact(snap);
+}
+
+// ------------------------------------------------------------------ lifecycle
+void Broker::start() {
+  stopped_ = false;
+  ticker_ = std::jthread([this](std::stop_token st) { tick_loop(st); });
+  processor_ = std::jthread([this](std::stop_token st) { processing_loop(st); });
+}
+
+void Broker::stop() {
+  if (stopped_.exchange(true)) return;
+  if (ticker_.joinable()) {
+    ticker_.request_stop();
+    ticker_.join();
+  }
+  if (processor_.joinable()) {
+    processor_.request_stop();
+    pipe_cv_.notify_all();
+    processor_.join();
+  }
+  for (auto& s : streams()) {
+    try {
+      s->flush();
+    } catch (const std::exception& e) {
+      log::error("flush failed: {}", e.what());
+    }
+  }
+  for (auto& q : queues()) q->flush();
+  try {
+    compact_metadata();
+  } catch (const std::exception& e) {
+    log::error("metadata compaction on shutdown failed: {}", e.what());
+  }
+  log::info("broker stopped cleanly");
+}
+
+void Broker::run_timers(std::int64_t now) {
+  for (auto& q : queues()) q->tick(now);
+  for (auto& s : streams()) s->tick(now);
+}
+
+void Broker::run_housekeeping(std::int64_t now) {
+  last_retention_ = now;
+  groups_->expire(now);
+  for (auto& s : streams()) {
+    auto name = s->config().name;
+    s->enforce_retention(now, [&](std::uint32_t p) { return groups_->min_committed(name, p); });
+    s->compact();
+  }
+  std::vector<std::string> doomed;
+  for (auto& q : queues()) {
+    q->compact();
+    if (q->idle_expired(now) || q->auto_delete_due()) doomed.push_back(q->config().name);
+  }
+  for (auto& n : doomed) {
+    log::info("queue {} expired/auto-deleted", n);
+    (void)delete_queue(n);
+  }
+  if (meta_->entries_since_compact() > 100'000) compact_metadata();
+}
+
+void Broker::tick_loop(std::stop_token st) {
+  log::set_thread_service("scheduler");
+  while (!st.stop_requested()) {
+    std::uint32_t tick_ms, retention_ms;
+    {
+      std::lock_guard lk(cfg_mu_);
+      tick_ms = std::max<std::uint32_t>(1, cfg_.tick_interval_ms);
+      retention_ms = cfg_.retention_check_ms;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(tick_ms));
+    auto now = now_ms();
+    try {
+      run_timers(now);
+      if (now - last_retention_ >= retention_ms) run_housekeeping(now);
+    } catch (const std::exception& e) {
+      log::error("tick failed: {}", e.what());
+    }
+  }
+}
+
+// ------------------------------------------------------------------ core publish
+Result<PublishResult> Broker::publish(Message m) {
+  if (!valid_subject(m.subject)) return err(Errc::invalid_argument, "invalid subject: " + m.subject);
+  {
+    std::lock_guard lk(cfg_mu_);
+    if (cfg_.max_payload && m.payload.size() > cfg_.max_payload)
+      return err(Errc::limit_exceeded, "payload exceeds max_payload");
+  }
+  auto t0 = mono_us();
+  if (!m.timestamp_ms) m.timestamp_ms = now_ms();
+  PublishResult r;
+  std::vector<SubscriptionPtr> targets;
+  captures_.match(m.subject, targets);
+  std::set<std::string> seen;
+  for (auto& t : targets) {
+    if (!seen.insert(t->target).second) continue;
+    auto kind = t->target.substr(0, 2);
+    auto name = t->target.substr(2);
+    if (kind == "s:") {
+      if (auto s = stream(name)) {
+        auto a = s->publish(m);
+        if (a) r.stream_acks.push_back(*a);
+        else r.errors.push_back(a.error());
+      }
+    } else if (kind == "q:") {
+      if (auto q = queue(name)) {
+        auto a = q->publish(m);
+        if (a) r.queued.emplace_back(name, *a);
+        else r.errors.push_back(a.error());
+      }
+    }
+  }
+  std::vector<SubscriptionPtr> subs;
+  subs_.match(m.subject, subs);
+  for (auto& s : subs) {
+    auto n = s->delivered.fetch_add(1) + 1;
+    if (s->max_msgs && n > s->max_msgs) continue;
+    s->deliver(m);
+    ++r.subscribers;
+    if (s->max_msgs && n == s->max_msgs) subs_.remove(s->id);
+  }
+  m_published.inc();
+  m_published_bytes.inc(m.payload.size());
+  m_delivered_core.inc(r.subscribers);
+  if (!r.routed()) m_unroutable.inc();
+  m_pub_latency.observe_us(static_cast<std::uint64_t>(mono_us() - t0));
+  if (!r.errors.empty() && !r.routed()) return std::unexpected(r.errors.front());
+  return r;
+}
+
+std::uint64_t Broker::subscribe(SubscriptionPtr sub) { return subs_.add(std::move(sub)); }
+bool Broker::unsubscribe(std::uint64_t id) { return subs_.remove(id) != nullptr; }
+bool Broker::has_responders(std::string_view subject) const { return subs_.has_interest(subject); }
+
+// ------------------------------------------------------------------ captures
+void Broker::add_capture_locked(const std::string& target, const std::vector<std::string>& filters) {
+  for (auto& f : filters) {
+    auto s = std::make_shared<Subscription>();
+    s->filter = f;
+    s->target = target;
+    s->deliver = [](const Message&) {};
+    capture_subs_.emplace(target, captures_.add(s));
+  }
+}
+
+void Broker::remove_capture_locked(const std::string& target) {
+  auto [b, e] = capture_subs_.equal_range(target);
+  for (auto it = b; it != e; ++it) captures_.remove(it->second);
+  capture_subs_.erase(b, e);
+}
+
+// ------------------------------------------------------------------ streams
+Result<void> Broker::open_stream_locked(const StreamConfig& cfg) {
+  auto s = Stream::open(cfg, stream_dir(cfg.name), log_defaults());
+  if (!s) return std::unexpected(s.error());
+  std::shared_ptr<Stream> sp = std::move(*s);
+  auto name = cfg.name;
+  sp->set_append_hook([this, name](std::uint32_t p, std::uint64_t end) { on_stream_append(name, p, end); });
+  add_capture_locked("s:" + name, sp->config().subjects);
+  streams_[name] = std::move(sp);
+  return {};
+}
+
+Result<void> Broker::create_stream(const StreamConfig& cfg) {
+  {
+    std::unique_lock lk(mu_);
+    if (auto it = streams_.find(cfg.name); it != streams_.end()) {
+      auto cur = it->second->config();
+      auto want = cfg;
+      if (want.subjects.empty()) want.subjects = {want.name};
+      if (cur.to_json() == want.to_json()) return {};  // idempotent create
+      return err(Errc::already_exists, "stream " + cfg.name + " already exists with a different configuration");
+    }
+    std::size_t limit;
+    {
+      std::lock_guard cl(cfg_mu_);
+      limit = cfg_.max_streams;
+    }
+    if (limit && streams_.size() >= limit) return err(Errc::limit_exceeded, "max_streams reached");
+    if (auto r = open_stream_locked(cfg); !r) return r;
+  }
+  persist("stream.put", stream(cfg.name)->config().to_json());
+  log::info("stream {} created ({} partitions, storage={})", cfg.name, cfg.partitions, cfg.storage);
+  return {};
+}
+
+Result<void> Broker::update_stream(const StreamConfig& cfg) {
+  auto s = stream(cfg.name);
+  if (!s) return err(Errc::not_found, "unknown stream " + cfg.name);
+  if (auto r = s->update(cfg); !r) return r;
+  {
+    std::unique_lock lk(mu_);
+    remove_capture_locked("s:" + cfg.name);
+    add_capture_locked("s:" + cfg.name, s->config().subjects);
+  }
+  persist("stream.put", s->config().to_json());
+  groups_->on_stream_changed(cfg.name);
+  return {};
+}
+
+Result<void> Broker::delete_stream(const std::string& name) {
+  std::shared_ptr<Stream> s;
+  {
+    std::unique_lock lk(mu_);
+    auto it = streams_.find(name);
+    if (it == streams_.end()) return err(Errc::not_found, "unknown stream " + name);
+    s = it->second;
+    streams_.erase(it);
+    remove_capture_locked("s:" + name);
+    for (auto& [_, ex] : exchanges_) ex->remove_destination(DestKind::stream, name);
+  }
+  persist("stream.delete", json::object{{"name", name}});
+  s->destroy();
+  groups_->on_stream_changed(name);
+  log::info("stream {} deleted", name);
+  return {};
+}
+
+Result<void> Broker::purge_stream(const std::string& name) {
+  auto s = stream(name);
+  if (!s) return err(Errc::not_found, "unknown stream " + name);
+  return s->purge();
+}
+
+std::shared_ptr<Stream> Broker::stream(const std::string& name) const {
+  std::shared_lock lk(mu_);
+  auto it = streams_.find(name);
+  return it == streams_.end() ? nullptr : it->second;
+}
+
+std::vector<std::shared_ptr<Stream>> Broker::streams() const {
+  std::shared_lock lk(mu_);
+  std::vector<std::shared_ptr<Stream>> v;
+  for (auto& [_, s] : streams_) v.push_back(s);
+  return v;
+}
+
+Result<PublishAck> Broker::publish_stream(const std::string& name, Message m, std::optional<std::uint32_t> partition) {
+  auto s = stream(name);
+  if (!s) return err(Errc::not_found, "unknown stream " + name);
+  {
+    std::lock_guard lk(cfg_mu_);
+    if (cfg_.max_payload && m.payload.size() > cfg_.max_payload)
+      return err(Errc::limit_exceeded, "payload exceeds max_payload");
+  }
+  if (m.subject.empty()) m.subject = name;
+  m_published.inc();
+  m_published_bytes.inc(m.payload.size());
+  return s->publish(std::move(m), partition);
+}
+
+Result<std::vector<Message>> Broker::fetch(const std::string& name, std::uint32_t p, std::uint64_t offset,
+                                           std::size_t max_msgs, std::size_t max_bytes) const {
+  auto s = stream(name);
+  if (!s) return err(Errc::not_found, "unknown stream " + name);
+  return s->fetch(p, offset, max_msgs, max_bytes);
+}
+
+std::uint64_t Broker::add_waiter(const std::string& stream_name, std::uint32_t p, std::uint64_t offset,
+                                 std::function<void()> fn) {
+  auto s = stream(stream_name);
+  if (s && s->end_offset(p) > offset) {
+    fn();
+    return 0;
+  }
+  std::uint64_t id;
+  {
+    std::lock_guard lk(wait_mu_);
+    id = next_waiter_++;
+    waiters_[{stream_name, p}].push_back({id, offset, std::move(fn)});
+    waiter_index_[id] = {stream_name, p};
+  }
+  // Re-check to close the race with an append between the first check and registration.
+  if (s && s->end_offset(p) > offset) on_stream_append(stream_name, p, s->end_offset(p));
+  return id;
+}
+
+void Broker::cancel_waiter(std::uint64_t id) {
+  std::lock_guard lk(wait_mu_);
+  auto it = waiter_index_.find(id);
+  if (it == waiter_index_.end()) return;
+  auto w = waiters_.find(it->second);
+  if (w != waiters_.end()) {
+    std::erase_if(w->second, [&](auto& x) { return x.id == id; });
+    if (w->second.empty()) waiters_.erase(w);
+  }
+  waiter_index_.erase(it);
+}
+
+void Broker::on_stream_append(const std::string& name, std::uint32_t p, std::uint64_t end) {
+  std::vector<std::function<void()>> fire;
+  {
+    std::lock_guard lk(wait_mu_);
+    auto it = waiters_.find({name, p});
+    if (it != waiters_.end()) {
+      std::erase_if(it->second, [&](Waiter& w) {
+        if (w.offset >= end) return false;
+        fire.push_back(std::move(w.fn));
+        waiter_index_.erase(w.id);
+        return true;
+      });
+      if (it->second.empty()) waiters_.erase(it);
+    }
+  }
+  for (auto& f : fire) f();
+  pipe_dirty_ = true;
+  pipe_cv_.notify_one();
+}
+
+// ------------------------------------------------------------------ queues
+void Broker::wire_queue(const std::shared_ptr<Queue>& q) {
+  q->set_dead_letter([this](const QueueConfig& from, Message m, const std::string& reason) {
+    dead_letter(from, std::move(m), reason);
+  });
+}
+
+void Broker::dead_letter(const QueueConfig& from, Message m, const std::string& reason) {
+  m_dead.inc();
+  log::emit(log::Level::info, "delivery", "message dead-lettered",
+            {{"queue", from.name}, {"reason", reason}, {"msg_id", m.msg_id},
+             {"target", !from.dead_letter_queue.empty() ? from.dead_letter_queue : from.dead_letter_exchange}});
+  if (!from.dead_letter_queue.empty() && from.dead_letter_queue != from.name) {
+    if (auto q = queue(from.dead_letter_queue)) {
+      if (auto r = q->publish(std::move(m)); !r)
+        log::warn("dead-letter to queue {} failed: {}", from.dead_letter_queue, r.error().message);
+      return;
+    }
+    log::warn("queue {}: dead-letter queue {} does not exist; dropping ({})", from.name, from.dead_letter_queue, reason);
+    return;
+  }
+  if (!from.dead_letter_exchange.empty()) {
+    if (!from.dead_letter_routing_key.empty()) m.subject = from.dead_letter_routing_key;
+    if (auto r = publish_exchange(from.dead_letter_exchange, std::move(m)); !r)
+      log::warn("dead-letter via exchange {} failed: {}", from.dead_letter_exchange, r.error().message);
+  }
+}
+
+Result<void> Broker::open_queue_locked(const QueueConfig& cfg) {
+  auto q = Queue::open(cfg, queue_dir(cfg.name), log_defaults());
+  if (!q) return std::unexpected(q.error());
+  std::shared_ptr<Queue> sp = std::move(*q);
+  wire_queue(sp);
+  if (!cfg.subjects.empty()) add_capture_locked("q:" + cfg.name, cfg.subjects);
+  queues_[cfg.name] = std::move(sp);
+  return {};
+}
+
+Result<void> Broker::create_queue(const QueueConfig& cfg) {
+  {
+    std::unique_lock lk(mu_);
+    if (auto it = queues_.find(cfg.name); it != queues_.end()) {
+      if (it->second->config().to_json() == cfg.to_json()) return {};  // idempotent declare
+      return err(Errc::already_exists, "queue " + cfg.name + " already exists with a different configuration");
+    }
+    std::size_t limit;
+    {
+      std::lock_guard cl(cfg_mu_);
+      limit = cfg_.max_queues;
+    }
+    if (limit && queues_.size() >= limit) return err(Errc::limit_exceeded, "max_queues reached");
+    if (auto r = open_queue_locked(cfg); !r) return r;
+  }
+  if (cfg.durable) persist("queue.put", cfg.to_json());
+  log::info("queue {} declared (durable={})", cfg.name, cfg.durable);
+  return {};
+}
+
+Result<void> Broker::update_queue(const QueueConfig& cfg) {
+  auto q = queue(cfg.name);
+  if (!q) return err(Errc::not_found, "unknown queue " + cfg.name);
+  if (auto r = q->update(cfg); !r) return r;
+  {
+    std::unique_lock lk(mu_);
+    remove_capture_locked("q:" + cfg.name);
+    if (!cfg.subjects.empty()) add_capture_locked("q:" + cfg.name, cfg.subjects);
+  }
+  if (cfg.durable) persist("queue.put", cfg.to_json());
+  return {};
+}
+
+Result<void> Broker::delete_queue(const std::string& name) {
+  std::shared_ptr<Queue> q;
+  {
+    std::unique_lock lk(mu_);
+    auto it = queues_.find(name);
+    if (it == queues_.end()) return err(Errc::not_found, "unknown queue " + name);
+    q = it->second;
+    queues_.erase(it);
+    remove_capture_locked("q:" + name);
+    for (auto& [_, ex] : exchanges_) ex->remove_destination(DestKind::queue, name);
+  }
+  if (q->config().durable) persist("queue.delete", json::object{{"name", name}});
+  q->destroy();
+  return {};
+}
+
+Result<std::size_t> Broker::purge_queue(const std::string& name) {
+  auto q = queue(name);
+  if (!q) return err(Errc::not_found, "unknown queue " + name);
+  return q->purge();
+}
+
+std::shared_ptr<Queue> Broker::queue(const std::string& name) const {
+  std::shared_lock lk(mu_);
+  auto it = queues_.find(name);
+  return it == queues_.end() ? nullptr : it->second;
+}
+
+std::vector<std::shared_ptr<Queue>> Broker::queues() const {
+  std::shared_lock lk(mu_);
+  std::vector<std::shared_ptr<Queue>> v;
+  for (auto& [_, q] : queues_) v.push_back(q);
+  return v;
+}
+
+Result<std::uint64_t> Broker::publish_queue(const std::string& name, Message m) {
+  auto q = queue(name);
+  if (!q) return err(Errc::not_found, "unknown queue " + name);
+  {
+    std::lock_guard lk(cfg_mu_);
+    if (cfg_.max_payload && m.payload.size() > cfg_.max_payload)
+      return err(Errc::limit_exceeded, "payload exceeds max_payload");
+  }
+  if (m.subject.empty()) m.subject = name;
+  m_published.inc();
+  m_published_bytes.inc(m.payload.size());
+  return q->publish(std::move(m));
+}
+
+// ------------------------------------------------------------------ exchanges
+Result<void> Broker::declare_exchange(const ExchangeConfig& cfg) {
+  if (cfg.name.empty()) return err(Errc::invalid_argument, "the default exchange cannot be redeclared");
+  {
+    std::unique_lock lk(mu_);
+    if (auto it = exchanges_.find(cfg.name); it != exchanges_.end()) {
+      if (it->second->config().to_json() == cfg.to_json()) return {};
+      return err(Errc::already_exists, "exchange " + cfg.name + " already exists with a different configuration");
+    }
+    std::size_t limit;
+    {
+      std::lock_guard cl(cfg_mu_);
+      limit = cfg_.max_exchanges;
+    }
+    if (limit && exchanges_.size() >= limit) return err(Errc::limit_exceeded, "max_exchanges reached");
+    exchanges_[cfg.name] = std::make_shared<Exchange>(cfg);
+  }
+  if (cfg.durable) persist("exchange.put", cfg.to_json());
+  return {};
+}
+
+Result<void> Broker::delete_exchange(const std::string& name) {
+  bool durable;
+  {
+    std::unique_lock lk(mu_);
+    auto it = exchanges_.find(name);
+    if (it == exchanges_.end()) return err(Errc::not_found, "unknown exchange " + name);
+    durable = it->second->config().durable;
+    exchanges_.erase(it);
+    for (auto& [_, ex] : exchanges_) ex->remove_destination(DestKind::exchange, name);
+  }
+  if (durable) persist("exchange.delete", json::object{{"name", name}});
+  return {};
+}
+
+Result<void> Broker::bind(const std::string& exchange_name, const Binding& b) {
+  auto ex = exchange(exchange_name);
+  if (!ex) return err(Errc::not_found, "unknown exchange " + exchange_name);
+  bool exists = b.kind == DestKind::queue      ? queue(b.destination) != nullptr
+                : b.kind == DestKind::stream   ? stream(b.destination) != nullptr
+                                               : exchange(b.destination) != nullptr;
+  if (!exists) return err(Errc::not_found, std::format("unknown {} {}", to_string(b.kind), b.destination));
+  if (auto r = ex->bind(b); !r) return r;
+  if (ex->config().durable) persist("binding.add", json::object{{"exchange", exchange_name}, {"binding", b.to_json()}});
+  return {};
+}
+
+Result<void> Broker::unbind(const std::string& exchange_name, const Binding& b) {
+  auto ex = exchange(exchange_name);
+  if (!ex) return err(Errc::not_found, "unknown exchange " + exchange_name);
+  if (!ex->unbind(b)) return err(Errc::not_found, "binding not found");
+  if (ex->config().durable) persist("binding.remove", json::object{{"exchange", exchange_name}, {"binding", b.to_json()}});
+  if (ex->config().auto_delete && ex->empty()) (void)delete_exchange(exchange_name);
+  return {};
+}
+
+std::shared_ptr<Exchange> Broker::exchange(const std::string& name) const {
+  std::shared_lock lk(mu_);
+  auto it = exchanges_.find(name);
+  return it == exchanges_.end() ? nullptr : it->second;
+}
+
+std::vector<std::shared_ptr<Exchange>> Broker::exchanges() const {
+  std::shared_lock lk(mu_);
+  std::vector<std::shared_ptr<Exchange>> v;
+  for (auto& [_, e] : exchanges_) v.push_back(e);
+  return v;
+}
+
+Result<PublishResult> Broker::publish_exchange(const std::string& name, Message m) {
+  {
+    std::lock_guard lk(cfg_mu_);
+    if (cfg_.max_payload && m.payload.size() > cfg_.max_payload)
+      return err(Errc::limit_exceeded, "payload exceeds max_payload");
+  }
+  if (!m.timestamp_ms) m.timestamp_ms = now_ms();
+  m_published.inc();
+  m_published_bytes.inc(m.payload.size());
+  if (name.empty()) {  // default exchange: routing key = queue name
+    PublishResult r;
+    auto q = queue(m.subject);
+    if (!q) {
+      m_unroutable.inc();
+      return r;
+    }
+    auto seq = q->publish(std::move(m));
+    if (!seq) return std::unexpected(seq.error());
+    r.queued.emplace_back(q->config().name, *seq);
+    return r;
+  }
+  auto ex = exchange(name);
+  if (!ex) return err(Errc::not_found, "unknown exchange " + name);
+  if (ex->config().internal) return err(Errc::forbidden, "exchange " + name + " is internal");
+  std::vector<std::string> visited;
+  return route_exchange(name, m, 0, visited);
+}
+
+Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m, int depth,
+                                             std::vector<std::string>& visited) {
+  PublishResult r;
+  if (std::find(visited.begin(), visited.end(), name) != visited.end()) return r;  // cycle
+  visited.push_back(name);
+  auto ex = exchange(name);
+  if (!ex) return r;
+  std::vector<Binding> targets;
+  ex->route(m.subject, m.headers, targets);
+  std::set<std::pair<int, std::string>> done;
+  for (auto& b : targets) {
+    if (!done.insert({static_cast<int>(b.kind), b.destination}).second) continue;
+    switch (b.kind) {
+      case DestKind::queue:
+        if (auto q = queue(b.destination)) {
+          auto s = q->publish(m);
+          if (s) r.queued.emplace_back(b.destination, *s);
+          else r.errors.push_back(s.error());
+        }
+        break;
+      case DestKind::stream:
+        if (auto s = stream(b.destination)) {
+          auto a = s->publish(m);
+          if (a) r.stream_acks.push_back(*a);
+          else r.errors.push_back(a.error());
+        }
+        break;
+      case DestKind::exchange: {
+        auto sub = route_exchange(b.destination, m, depth + 1, visited);
+        if (sub) {
+          r.queued.insert(r.queued.end(), sub->queued.begin(), sub->queued.end());
+          r.stream_acks.insert(r.stream_acks.end(), sub->stream_acks.begin(), sub->stream_acks.end());
+          r.errors.insert(r.errors.end(), sub->errors.begin(), sub->errors.end());
+        }
+        break;
+      }
+    }
+  }
+  if (!r.routed()) {
+    auto ae = ex->config().alternate_exchange;
+    if (!ae.empty()) return route_exchange(ae, m, depth + 1, visited);
+    if (depth == 0) m_unroutable.inc();
+  }
+  return r;
+}
+
+// ------------------------------------------------------------------ pipelines
+Result<void> Broker::create_pipeline(const PipelineConfig& cfg) {
+  auto src = stream(cfg.source_stream);
+  if (!src) return err(Errc::not_found, "unknown source stream " + cfg.source_stream);
+  if (!cfg.output_stream.empty() && !stream(cfg.output_stream))
+    return err(Errc::not_found, "unknown output stream " + cfg.output_stream);
+  auto st = std::make_unique<PipelineState>();
+  st->cfg = cfg;
+  for (auto& s : cfg.steps) {
+    auto p = Processors::instance().create(s.processor, s.params);
+    if (!p) return err(Errc::invalid_argument, "unknown processor " + s.processor);
+    st->chain.push_back(std::move(p));
+  }
+  if (cfg.start == "latest")
+    for (std::uint32_t p = 0; p < src->partition_count(); ++p) st->positions[p] = src->end_offset(p);
+  {
+    std::lock_guard lk(pipe_mu_);
+    if (pipelines_.contains(cfg.name)) return err(Errc::already_exists, "pipeline " + cfg.name + " exists");
+    pipelines_[cfg.name] = std::move(st);
+  }
+  persist("pipeline.put", cfg.to_json());
+  pipe_dirty_ = true;
+  pipe_cv_.notify_one();
+  return {};
+}
+
+Result<void> Broker::delete_pipeline(const std::string& name) {
+  {
+    std::lock_guard lk(pipe_mu_);
+    if (!pipelines_.erase(name)) return err(Errc::not_found, "unknown pipeline " + name);
+  }
+  persist("pipeline.delete", json::object{{"name", name}});
+  return {};
+}
+
+json::array Broker::pipelines() const {
+  std::lock_guard lk(pipe_mu_);
+  json::array a;
+  for (auto& [name, p] : pipelines_) {
+    json::object o;
+    o["config"] = p->cfg.to_json();
+    json::object pos;
+    for (auto& [part, off] : p->positions) pos[std::to_string(part)] = off;
+    o["positions"] = std::move(pos);
+    o["processed"] = p->processed;
+    o["emitted"] = p->emitted;
+    o["last_error"] = p->last_error;
+    a.push_back(std::move(o));
+  }
+  return a;
+}
+
+bool Broker::run_pipeline(PipelineState& p) {
+  auto src = stream(p.cfg.source_stream);
+  if (!src) {
+    p.last_error = "source stream missing";
+    return false;
+  }
+  bool progressed = false;
+  for (std::uint32_t part = 0; part < src->partition_count(); ++part) {
+    auto& pos = p.positions[part];
+    pos = std::max(pos, src->start_offset(part));
+    auto batch = src->fetch(part, pos, p.cfg.batch_size, 8 << 20);
+    if (!batch || batch->empty()) continue;
+    for (auto& in : *batch) {
+      auto src_offset = in.offset;
+      std::vector<Message> cur{std::move(in)};
+      for (auto& step : p.chain) {
+        std::vector<Message> next;
+        for (auto& m : cur) {
+          auto out = step->process(std::move(m));
+          next.insert(next.end(), std::make_move_iterator(out.begin()), std::make_move_iterator(out.end()));
+        }
+        cur = std::move(next);
+      }
+      for (std::size_t i = 0; i < cur.size(); ++i) {
+        auto& m = cur[i];
+        if (p.cfg.exactly_once) m.msg_id = std::format("{}:{}:{}:{}", p.cfg.name, part, src_offset, i);
+        if (!p.cfg.output_subject.empty()) m.subject = p.cfg.output_subject;
+        m.offset = 0;
+        Result<void> res;
+        if (!p.cfg.output_stream.empty()) {
+          auto a = publish_stream(p.cfg.output_stream, m, std::nullopt);
+          if (!a) res = std::unexpected(a.error());
+        } else if (src->captures(m.subject)) {
+          res = err(Errc::invalid_argument, "output subject " + m.subject + " would loop back into source stream");
+        } else {
+          auto a = publish(m);
+          if (!a) res = std::unexpected(a.error());
+        }
+        if (!res) {
+          p.last_error = res.error().message;
+          return progressed;  // retry from this offset next round (at-least-once)
+        }
+        ++p.emitted;
+      }
+      ++p.processed;
+      pos = src_offset + 1;
+      progressed = true;
+    }
+    try {
+      persist("pipeline.offset", json::object{{"name", p.cfg.name}, {"p", part}, {"o", pos}});
+    } catch (...) {
+    }
+  }
+  return progressed;
+}
+
+bool Broker::run_pipelines_once() {
+  bool again = false;
+  std::lock_guard lk(pipe_mu_);
+  for (auto& [_, p] : pipelines_) {
+    try {
+      again |= run_pipeline(*p);
+    } catch (const std::exception& e) {
+      p->last_error = e.what();
+      log::emit(log::Level::error, "pipeline", "pipeline step failed", {{"pipeline", p->cfg.name}, {"error", e.what()}});
+    }
+  }
+  return again;
+}
+
+void Broker::wait_pipeline_work(std::chrono::milliseconds max, std::stop_token st) {
+  std::unique_lock lk(pipe_cv_mu_);
+  pipe_cv_.wait_for(lk, st, max, [&] { return pipe_dirty_.load(); });
+  pipe_dirty_ = false;
+}
+
+void Broker::wake_pipelines() {
+  pipe_dirty_ = true;
+  pipe_cv_.notify_all();
+}
+
+void Broker::processing_loop(std::stop_token st) {
+  log::set_thread_service("pipeline-worker");
+  while (!st.stop_requested()) {
+    wait_pipeline_work(std::chrono::milliseconds(100), st);
+    while (!st.stop_requested() && run_pipelines_once()) {
+    }
+  }
+}
+
+// ------------------------------------------------------------------ connections & admin
+void Broker::on_disconnect(std::uint64_t owner) {
+  subs_.remove_owner(owner);
+  for (auto& q : queues()) q->remove_owner(owner);
+  groups_->remove_owner(owner);
+}
+
+Config Broker::config() const {
+  std::lock_guard lk(cfg_mu_);
+  return cfg_;
+}
+
+Result<void> Broker::set_config(const std::string& key, const std::string& value) {
+  if (!Config::is_dynamic(key)) return err(Errc::invalid_argument, key + " is not a dynamic setting (restart required)");
+  std::lock_guard lk(cfg_mu_);
+  if (!cfg_.set(key, value)) return err(Errc::invalid_argument, "invalid value for " + key);
+  if (key == "log_level") log::set_level(log::parse_level(value));
+  if (key == "audit_log") log::set_audit(cfg_.audit_log);
+  log::info("config {} changed to {}", key, value);
+  return {};
+}
+
+json::object Broker::overview() const {
+  json::object o;
+  o["node_id"] = node_id_;
+  o["version"] = RSTRATIX_VERSION;
+  json::array s, q, e;
+  for (auto& x : streams()) s.push_back(x->info());
+  for (auto& x : queues()) q.push_back(x->info());
+  for (auto& x : exchanges()) {
+    auto c = x->config().to_json();
+    json::array b;
+    for (auto& bi : x->bindings()) b.push_back(bi.to_json());
+    c["bindings"] = std::move(b);
+    e.push_back(std::move(c));
+  }
+  o["streams"] = std::move(s);
+  o["queues"] = std::move(q);
+  o["exchanges"] = std::move(e);
+  o["groups"] = groups_->list();
+  o["pipelines"] = pipelines();
+  o["subscriptions"] = subs_.size();
+  return o;
+}
+
+json::object Broker::verify() {
+  json::object o;
+  bool ok = true;
+  for (auto& s : streams()) {
+    auto r = s->verify();
+    json::array errs;
+    for (auto& e : r.errors) errs.emplace_back(e);
+    ok = ok && r.ok();
+    o[s->config().name] = json::object{{"segments", r.segments}, {"records", r.records}, {"bytes", r.bytes}, {"errors", errs}};
+  }
+  o["ok"] = ok;
+  return o;
+}
+
+}  // namespace rstratix

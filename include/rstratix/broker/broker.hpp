@@ -1,0 +1,182 @@
+#pragma once
+#include <atomic>
+#include <boost/json.hpp>
+#include <condition_variable>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "rstratix/broker/connections.hpp"
+#include "rstratix/broker/consumer_group.hpp"
+#include "rstratix/broker/errors.hpp"
+#include "rstratix/broker/exchange.hpp"
+#include "rstratix/broker/pipeline.hpp"
+#include "rstratix/broker/queue.hpp"
+#include "rstratix/broker/stream.hpp"
+#include "rstratix/broker/subscription_index.hpp"
+#include "rstratix/common/config.hpp"
+#include "rstratix/storage/meta_store.hpp"
+
+namespace rstratix {
+
+struct PublishResult {
+  std::size_t subscribers = 0;              // core subscribers that received it
+  std::vector<PublishAck> stream_acks;      // persisted copies
+  std::vector<std::pair<std::string, std::uint64_t>> queued;  // (queue, seq)
+  std::vector<Error> errors;                // per-destination failures
+  bool routed() const { return subscribers || !stream_acks.empty() || !queued.empty(); }
+};
+
+// The broker engine: owns every resource and implements all messaging models on a
+// single routing core. Transport layers (TCP, HTTP, WebSocket) are thin adapters.
+// All public methods are thread-safe.
+class Broker {
+ public:
+  explicit Broker(Config cfg);
+  ~Broker();
+  Broker(const Broker&) = delete;
+  Broker& operator=(const Broker&) = delete;
+
+  // Embedded mode: spawns its own scheduler + pipeline threads. The daemon instead runs
+  // the same work as supervised services through the run_* entry points below.
+  void start();
+  void stop();   // flushes everything; idempotent
+
+  void run_timers(std::int64_t now_ms);        // queue timers, interval fsync
+  void run_housekeeping(std::int64_t now_ms);  // retention, compaction, expiry, metadata
+  bool run_pipelines_once();                   // true if any pipeline made progress
+  void wait_pipeline_work(std::chrono::milliseconds max, std::stop_token st = {});
+  void wake_pipelines();
+
+  // -------- core subject messaging (pub/sub, request/reply, queue groups)
+  Result<PublishResult> publish(Message m);
+  std::uint64_t subscribe(SubscriptionPtr sub);
+  bool unsubscribe(std::uint64_t id);
+  bool has_responders(std::string_view subject) const;
+
+  // -------- exchanges (AMQP-style routing). Exchange "" is the default direct
+  // exchange that routes to the queue named by the routing key.
+  Result<PublishResult> publish_exchange(const std::string& exchange, Message m);
+  Result<void> declare_exchange(const ExchangeConfig& cfg);
+  Result<void> delete_exchange(const std::string& name);
+  Result<void> bind(const std::string& exchange, const Binding& b);
+  Result<void> unbind(const std::string& exchange, const Binding& b);
+  std::shared_ptr<Exchange> exchange(const std::string& name) const;
+  std::vector<std::shared_ptr<Exchange>> exchanges() const;
+
+  // -------- streams
+  Result<void> create_stream(const StreamConfig& cfg);
+  Result<void> update_stream(const StreamConfig& cfg);
+  Result<void> delete_stream(const std::string& name);
+  Result<void> purge_stream(const std::string& name);
+  std::shared_ptr<Stream> stream(const std::string& name) const;
+  std::vector<std::shared_ptr<Stream>> streams() const;
+  Result<PublishAck> publish_stream(const std::string& stream, Message m, std::optional<std::uint32_t> partition);
+  Result<std::vector<Message>> fetch(const std::string& stream, std::uint32_t partition, std::uint64_t offset,
+                                     std::size_t max_msgs, std::size_t max_bytes) const;
+  // Long-poll support: `fn` runs once when partition end > offset. Returns waiter id.
+  std::uint64_t add_waiter(const std::string& stream, std::uint32_t partition, std::uint64_t offset,
+                           std::function<void()> fn);
+  void cancel_waiter(std::uint64_t id);
+
+  // -------- queues
+  Result<void> create_queue(const QueueConfig& cfg);
+  Result<void> update_queue(const QueueConfig& cfg);
+  Result<void> delete_queue(const std::string& name);
+  Result<std::size_t> purge_queue(const std::string& name);
+  std::shared_ptr<Queue> queue(const std::string& name) const;
+  std::vector<std::shared_ptr<Queue>> queues() const;
+  Result<std::uint64_t> publish_queue(const std::string& queue, Message m);
+
+  // -------- consumer groups & pipelines
+  GroupCoordinator& groups() { return *groups_; }
+  ConnectionRegistry& connections() { return connections_; }
+  std::vector<SubscriptionPtr> subscriptions() const { return subs_.all(); }
+  Result<void> create_pipeline(const PipelineConfig& cfg);
+  Result<void> delete_pipeline(const std::string& name);
+  boost::json::array pipelines() const;
+
+  // -------- lifecycle of client connections
+  std::uint64_t new_owner_id() { return next_owner_.fetch_add(1); }
+  void on_disconnect(std::uint64_t owner);
+
+  // -------- administration
+  Config config() const;
+  Result<void> set_config(const std::string& key, const std::string& value);
+  boost::json::object overview() const;
+  boost::json::object verify();  // CRC-verify every persistent log
+  void compact_metadata();
+  const std::string& node_id() const { return node_id_; }
+
+ private:
+  struct PipelineState {
+    PipelineConfig cfg;
+    std::vector<std::unique_ptr<StreamProcessor>> chain;
+    std::map<std::uint32_t, std::uint64_t> positions;
+    std::uint64_t processed = 0, emitted = 0;
+    std::string last_error;
+  };
+  struct Waiter {
+    std::uint64_t id;
+    std::uint64_t offset;
+    std::function<void()> fn;
+  };
+
+  void replay_metadata();
+  void persist(const std::string& kind, boost::json::object v);
+  storage::LogConfig log_defaults() const;
+  Result<void> open_stream_locked(const StreamConfig& cfg);
+  Result<void> open_queue_locked(const QueueConfig& cfg);
+  void wire_queue(const std::shared_ptr<Queue>& q);
+  void add_capture_locked(const std::string& target, const std::vector<std::string>& filters);
+  void remove_capture_locked(const std::string& target);
+  void dead_letter(const QueueConfig& from, Message m, const std::string& reason);
+  Result<PublishResult> route_exchange(const std::string& exchange, Message& m, int depth,
+                                       std::vector<std::string>& visited);
+  void on_stream_append(const std::string& stream, std::uint32_t partition, std::uint64_t end);
+  void tick_loop(std::stop_token st);
+  void processing_loop(std::stop_token st);
+  bool run_pipeline(PipelineState& p);
+  std::filesystem::path stream_dir(const std::string& n) const;
+  std::filesystem::path queue_dir(const std::string& n) const;
+
+  std::string node_id_;
+  mutable std::mutex cfg_mu_;
+  Config cfg_;
+  std::unique_ptr<storage::MetaStore> meta_;
+  SubscriptionIndex subs_;
+  SubscriptionIndex captures_;  // stream/queue subject capture
+
+  mutable std::shared_mutex mu_;  // registries below
+  std::map<std::string, std::shared_ptr<Stream>> streams_;
+  std::map<std::string, std::shared_ptr<Queue>> queues_;
+  std::map<std::string, std::shared_ptr<Exchange>> exchanges_;
+  std::map<std::string, std::uint64_t> capture_ids_;  // target -> capture subscription ids (one per filter)
+  std::multimap<std::string, std::uint64_t> capture_subs_;
+
+  std::unique_ptr<GroupCoordinator> groups_;
+  ConnectionRegistry connections_;
+
+  mutable std::mutex pipe_mu_;
+  std::map<std::string, std::unique_ptr<PipelineState>> pipelines_;
+  std::mutex pipe_cv_mu_;
+  std::condition_variable_any pipe_cv_;
+  std::atomic<bool> pipe_dirty_{false};
+
+  std::mutex wait_mu_;
+  std::map<std::pair<std::string, std::uint32_t>, std::vector<Waiter>> waiters_;
+  std::map<std::uint64_t, std::pair<std::string, std::uint32_t>> waiter_index_;
+  std::uint64_t next_waiter_ = 1;
+
+  std::atomic<std::uint64_t> next_owner_{1};
+  std::jthread ticker_, processor_;
+  std::atomic<bool> stopped_{false};
+  std::int64_t last_retention_ = 0;
+  std::uint64_t collector_id_ = 0;
+};
+
+}  // namespace rstratix

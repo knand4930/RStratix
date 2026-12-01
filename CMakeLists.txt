@@ -1,0 +1,262 @@
+cmake_minimum_required(VERSION 3.24)
+project(rstratix VERSION 0.2.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+endif()
+
+option(RSTRATIX_FETCH_BOOST "Download Boost when no system Boost is found" ON)
+option(RSTRATIX_BUILD_TESTS "Build tests" ON)
+option(RSTRATIX_SANITIZE "Build with ASan+UBSan" OFF)
+option(RSTRATIX_STATIC_LIBSTDCXX "Link libstdc++/libgcc statically (portable packages for older distributions)" OFF)
+
+# ---------------------------------------------------------------- Boost
+find_package(Boost 1.83 CONFIG QUIET COMPONENTS json)
+if(Boost_FOUND)
+  message(STATUS "rstratix: using system Boost ${Boost_VERSION}")
+  add_library(rstratix_boost INTERFACE)
+  target_link_libraries(rstratix_boost INTERFACE Boost::headers Boost::json)
+elseif(RSTRATIX_FETCH_BOOST)
+  message(STATUS "rstratix: system Boost not found, fetching Boost 1.89")
+  include(FetchContent)
+  set(BOOST_INCLUDE_LIBRARIES asio beast json)
+  set(BOOST_ENABLE_CMAKE ON)
+  FetchContent_Declare(Boost
+    URL https://github.com/boostorg/boost/releases/download/boost-1.89.0/boost-1.89.0-cmake.tar.xz
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    EXCLUDE_FROM_ALL)
+  FetchContent_MakeAvailable(Boost)
+  add_library(rstratix_boost INTERFACE)
+  target_link_libraries(rstratix_boost INTERFACE Boost::asio Boost::beast Boost::json)
+else()
+  message(FATAL_ERROR "Boost >= 1.83 not found (install libboost-all-dev or enable RSTRATIX_FETCH_BOOST)")
+endif()
+
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------- warnings
+add_library(rstratix_options INTERFACE)
+target_compile_options(rstratix_options INTERFACE -Wall -Wextra -Wpedantic -Wno-unused-parameter -Wno-missing-field-initializers)
+target_compile_definitions(rstratix_options INTERFACE BOOST_ASIO_NO_DEPRECATED RSTRATIX_VERSION="${PROJECT_VERSION}")
+if(RSTRATIX_STATIC_LIBSTDCXX)
+  target_link_options(rstratix_options INTERFACE -static-libstdc++ -static-libgcc)
+endif()
+if(RSTRATIX_SANITIZE)
+  target_compile_options(rstratix_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rstratix_options INTERFACE -fsanitize=address,undefined)
+endif()
+
+# ---------------------------------------------------------------- core library
+add_library(rstratix_core
+  src/common/crc32c.cpp
+  src/common/log.cpp
+  src/common/metrics.cpp
+  src/common/config.cpp
+  src/common/message.cpp
+  src/common/config_validate.cpp
+  src/storage/segment.cpp
+  src/storage/log.cpp
+  src/storage/meta_store.cpp
+  src/storage/partition_store.cpp
+  src/broker/strategies.cpp
+  src/broker/dedup.cpp
+  src/broker/subject.cpp
+  src/broker/subscription_index.cpp
+  src/broker/stream.cpp
+  src/broker/queue.cpp
+  src/broker/exchange.cpp
+  src/broker/consumer_group.cpp
+  src/broker/pipeline.cpp
+  src/broker/broker.cpp
+  src/broker/connections.cpp
+  src/broker/admin.cpp
+  src/auth/auth.cpp
+  src/auth/token_store.cpp
+  src/net/codec.cpp
+  src/ops/sysinfo.cpp
+  src/ops/service.cpp
+)
+target_include_directories(rstratix_core PUBLIC include)
+target_link_libraries(rstratix_core PUBLIC rstratix_boost Threads::Threads OpenSSL::Crypto PRIVATE rstratix_options)
+target_compile_definitions(rstratix_core PUBLIC RSTRATIX_VERSION="${PROJECT_VERSION}")
+
+add_library(rstratix_server_lib
+  src/net/tcp_server.cpp
+  src/node/runtime.cpp
+  src/node/sampler.cpp
+  src/node/cluster.cpp
+  src/node/alerts.cpp
+  src/node/diagnostics.cpp
+  src/node/control_plane.cpp
+  src/http/http_server.cpp
+  src/http/dashboard.cpp
+)
+target_link_libraries(rstratix_server_lib PUBLIC rstratix_core rstratix_client OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
+
+add_library(rstratix_client src/client/client.cpp src/net/http_client.cpp)
+target_link_libraries(rstratix_client PUBLIC rstratix_core OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
+
+add_executable(rstratixd src/server/main.cpp)
+target_link_libraries(rstratixd PRIVATE rstratix_server_lib rstratix_options)
+
+add_executable(rsxctl src/cli/rsxctl.cpp)
+target_link_libraries(rsxctl PRIVATE rstratix_client rstratix_options)
+
+add_executable(rstratix src/cli/rstratix.cpp)
+target_link_libraries(rstratix PRIVATE rstratix_client rstratix_options)
+
+add_executable(rstratix-bench bench/bench.cpp)
+target_link_libraries(rstratix-bench PRIVATE rstratix_server_lib rstratix_client rstratix_options)
+
+
+
+# ---------------------------------------------------------------- tests
+if(RSTRATIX_BUILD_TESTS)
+  enable_testing()
+  add_executable(rstratix_tests
+    tests/main.cpp
+    tests/test_common.cpp
+    tests/test_storage.cpp
+    tests/test_subject.cpp
+    tests/test_queue.cpp
+    tests/test_stream.cpp
+    tests/test_exchange.cpp
+    tests/test_consumer_group.cpp
+    tests/test_broker.cpp
+    tests/test_auth.cpp
+    tests/test_integration.cpp
+    tests/test_fault.cpp
+    tests/test_tls.cpp
+    tests/test_tokens.cpp
+    tests/test_logging.cpp
+    tests/test_services.cpp
+    tests/test_control_plane.cpp
+    tests/test_cluster.cpp
+    tests/test_auth_policies.cpp
+    tests/test_install.cpp
+  )
+  target_include_directories(rstratix_tests PRIVATE tests)
+  target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)
+  target_compile_definitions(rstratix_tests PRIVATE RSTRATIX_CLI_PATH="$<TARGET_FILE:rstratix>")
+  add_dependencies(rstratix_tests rstratix rstratixd)
+  add_test(NAME rstratix_tests COMMAND rstratix_tests)
+endif()
+
+set_target_properties(rstratixd PROPERTIES ENABLE_EXPORTS ON)  # plugins resolve registry symbols
+target_link_libraries(rstratixd PRIVATE ${CMAKE_DL_LIBS})
+
+option(RSTRATIX_BUILD_EXAMPLES "Build example plugin" ON)
+if(RSTRATIX_BUILD_EXAMPLES)
+  add_library(rstratix_example_plugin MODULE examples/plugins/uppercase_processor.cpp)
+  target_include_directories(rstratix_example_plugin PRIVATE include)
+  target_link_libraries(rstratix_example_plugin PRIVATE rstratix_boost)
+  set_target_properties(rstratix_example_plugin PROPERTIES PREFIX "lib")
+endif()
+
+# ---------------------------------------------------------------- installation & packaging
+# Native packages are the primary distribution format:
+#   cmake -B build-pkg -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DRSTRATIX_BUILD_TESTS=OFF
+#   cmake --build build-pkg && (cd build-pkg && cpack)
+# produces rstratix_<ver>_<arch>.deb plus optional component packages, an .rpm set when
+# rpmbuild is available, and a binary .tar.gz.
+include(GNUInstallDirs)
+set(RSTRATIX_SYSCONFDIR "/etc/rstratix" CACHE PATH "configuration directory")
+set(RSTRATIX_UNITDIR "${CMAKE_INSTALL_PREFIX}/lib/systemd/system" CACHE PATH "systemd unit directory")
+
+add_executable(rstratix-export-dashboard tools/export_dashboard.cpp)
+target_link_libraries(rstratix-export-dashboard PRIVATE rstratix_server_lib rstratix_options)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/share/dashboard/index.html
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/share/dashboard
+  COMMAND rstratix-export-dashboard ${CMAKE_BINARY_DIR}/share/dashboard/index.html
+  DEPENDS rstratix-export-dashboard)
+add_custom_target(rstratix_dashboard_asset ALL DEPENDS ${CMAKE_BINARY_DIR}/share/dashboard/index.html)
+
+# core: one process, minimal profile, systemd units, CLI
+install(TARGETS rstratixd rstratix rsxctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT core)
+install(FILES packaging/systemd/rstratix.service packaging/systemd/rstratix@.service DESTINATION ${RSTRATIX_UNITDIR} COMPONENT core)
+install(FILES packaging/config/rstratix.conf DESTINATION ${RSTRATIX_SYSCONFDIR} COMPONENT core)
+install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR} COMPONENT core)
+install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR} COMPONENT core FILES_MATCHING PATTERN "*.md")
+# optional components (each only adds a conf.d drop-in and its assets)
+install(FILES ${CMAKE_BINARY_DIR}/share/dashboard/index.html DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/dashboard COMPONENT dashboard)
+install(FILES packaging/config/conf.d/50-dashboard.conf DESTINATION ${RSTRATIX_SYSCONFDIR}/conf.d COMPONENT dashboard)
+install(FILES packaging/config/conf.d/50-monitoring.conf DESTINATION ${RSTRATIX_SYSCONFDIR}/conf.d COMPONENT monitoring)
+install(FILES deploy/grafana/rstratix-dashboard.json deploy/prometheus/prometheus.yml DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/monitoring COMPONENT monitoring)
+install(FILES packaging/config/conf.d/50-logging.conf DESTINATION ${RSTRATIX_SYSCONFDIR}/conf.d COMPONENT logging)
+install(TARGETS rstratix-bench RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT cluster-tools)
+install(FILES packaging/config/cluster.conf.example DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/cluster COMPONENT cluster-tools)
+install(DIRECTORY deploy/docker/ DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/docker COMPONENT docker)
+install(DIRECTORY deploy/k8s/ DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/kubernetes/manifests COMPONENT kubernetes)
+install(DIRECTORY deploy/helm/ DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/kubernetes/helm COMPONENT kubernetes)
+
+set(CPACK_PACKAGE_NAME rstratix)
+set(CPACK_PACKAGE_VENDOR "RStratix")
+set(CPACK_PACKAGE_CONTACT "RStratix maintainers <maintainers@rstratix.invalid>")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "RStratix messaging, event streaming and task distribution")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_COMPONENTS_ALL core dashboard monitoring logging cluster-tools docker kubernetes)
+set(CPACK_GENERATOR "DEB")
+set(CPACK_STRIP_FILES ON)
+find_program(RPMBUILD rpmbuild)
+if(RPMBUILD)
+  list(APPEND CPACK_GENERATOR RPM)
+endif()
+# deb
+set(CPACK_DEB_COMPONENT_INSTALL ON)
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_SECTION net)
+set(CPACK_DEBIAN_CORE_PACKAGE_NAME rstratix)
+set(CPACK_DEBIAN_CORE_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_CORE_DESCRIPTION "RStratix node, CLI and systemd units (lightweight minimal profile)")
+file(WRITE ${CMAKE_BINARY_DIR}/deb/core/conffiles "${RSTRATIX_SYSCONFDIR}/rstratix.conf\n")
+configure_file(packaging/deb/postinst ${CMAKE_BINARY_DIR}/deb/core/postinst COPYONLY)
+configure_file(packaging/deb/prerm ${CMAKE_BINARY_DIR}/deb/core/prerm COPYONLY)
+configure_file(packaging/deb/postrm ${CMAKE_BINARY_DIR}/deb/core/postrm COPYONLY)
+set(CPACK_DEBIAN_CORE_PACKAGE_CONTROL_EXTRA "${CMAKE_BINARY_DIR}/deb/core/conffiles;${CMAKE_BINARY_DIR}/deb/core/postinst;${CMAKE_BINARY_DIR}/deb/core/prerm;${CMAKE_BINARY_DIR}/deb/core/postrm")
+foreach(comp dashboard monitoring logging cluster-tools docker kubernetes)
+  string(TOUPPER ${comp} COMP)
+  string(REPLACE "-" "_" COMP ${COMP})
+  set(CPACK_DEBIAN_${COMP}_PACKAGE_NAME rstratix-${comp})
+  set(CPACK_DEBIAN_${COMP}_PACKAGE_DEPENDS "rstratix (= ${PROJECT_VERSION})")
+  set(CPACK_DEBIAN_${COMP}_PACKAGE_ARCHITECTURE all)
+  set(CPACK_RPM_${COMP}_PACKAGE_NAME rstratix-${comp})
+  set(CPACK_RPM_${COMP}_PACKAGE_REQUIRES "rstratix = ${PROJECT_VERSION}")
+  set(CPACK_RPM_${COMP}_PACKAGE_ARCHITECTURE noarch)
+  if(comp STREQUAL "dashboard" OR comp STREQUAL "monitoring" OR comp STREQUAL "logging")
+    file(WRITE ${CMAKE_BINARY_DIR}/deb/${comp}/conffiles "${RSTRATIX_SYSCONFDIR}/conf.d/50-${comp}.conf\n")
+    configure_file(packaging/deb/component-postinst ${CMAKE_BINARY_DIR}/deb/${comp}/postinst COPYONLY)
+    set(CPACK_DEBIAN_${COMP}_PACKAGE_CONTROL_EXTRA "${CMAKE_BINARY_DIR}/deb/${comp}/conffiles;${CMAKE_BINARY_DIR}/deb/${comp}/postinst")
+  endif()
+endforeach()
+set(CPACK_DEBIAN_CLUSTER_TOOLS_PACKAGE_ARCHITECTURE ${CMAKE_SYSTEM_PROCESSOR})  # contains rstratix-bench
+set(CPACK_DEBIAN_CLUSTER_TOOLS_PACKAGE_SHLIBDEPS ON)
+# rpm
+set(CPACK_RPM_COMPONENT_INSTALL ON)
+set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+set(CPACK_RPM_CORE_PACKAGE_NAME rstratix)
+set(CPACK_RPM_PACKAGE_LICENSE "Proprietary")
+set(CPACK_RPM_CORE_POST_INSTALL_SCRIPT_FILE ${CMAKE_SOURCE_DIR}/packaging/rpm/post.sh)
+set(CPACK_RPM_CORE_PRE_UNINSTALL_SCRIPT_FILE ${CMAKE_SOURCE_DIR}/packaging/rpm/preun.sh)
+set(CPACK_RPM_CORE_POST_UNINSTALL_SCRIPT_FILE ${CMAKE_SOURCE_DIR}/packaging/rpm/postun.sh)
+set(CPACK_RPM_USER_FILELIST "%config(noreplace) ${RSTRATIX_SYSCONFDIR}/rstratix.conf" "%config(noreplace) ${RSTRATIX_SYSCONFDIR}/conf.d/50-dashboard.conf"
+    "%config(noreplace) ${RSTRATIX_SYSCONFDIR}/conf.d/50-monitoring.conf" "%config(noreplace) ${RSTRATIX_SYSCONFDIR}/conf.d/50-logging.conf")
+set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION /etc /usr/lib/systemd /usr/lib/systemd/system /usr/share/doc)
+include(CPack)
+
+# Standalone binary tarball (generic Linux): `cmake --build build-pkg --target binary-tarball`
+add_custom_target(binary-tarball
+  COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_BINARY_DIR}/tarball
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:rstratixd> $<TARGET_FILE:rstratix> $<TARGET_FILE:rsxctl> ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/
+  COMMAND strip ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratixd ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratix ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rsxctl
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/packaging ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/packaging
+  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/share/dashboard/index.html ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/share/rstratix/dashboard/index.html
+  COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_BINARY_DIR}/tarball tar -czf ${CMAKE_BINARY_DIR}/rstratix-${PROJECT_VERSION}-linux-${CMAKE_SYSTEM_PROCESSOR}.tar.gz rstratix-${PROJECT_VERSION}
+  DEPENDS rstratixd rstratix rsxctl rstratix_dashboard_asset
+  COMMENT "binary tarball: install with ./rstratix-${PROJECT_VERSION}/bin/rstratix install")

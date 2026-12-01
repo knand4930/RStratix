@@ -1,0 +1,363 @@
+#include "rstratix/common/config.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstdlib>
+#include <format>
+#include <fstream>
+#include <filesystem>
+#include <functional>
+
+extern char** environ;
+
+namespace rstratix {
+
+std::vector<std::string> split(const std::string& s, char sep) {
+  std::vector<std::string> out;
+  std::size_t start = 0;
+  for (;;) {
+    auto pos = s.find(sep, start);
+    out.push_back(s.substr(start, pos - start));
+    if (pos == std::string::npos) break;
+    start = pos + 1;
+  }
+  return out;
+}
+
+std::string trim(std::string s) {
+  auto ws = [](unsigned char c) { return std::isspace(c); };
+  s.erase(s.begin(), std::find_if_not(s.begin(), s.end(), ws));
+  s.erase(std::find_if_not(s.rbegin(), s.rend(), ws).base(), s.end());
+  return s;
+}
+
+namespace {
+
+template <class T>
+bool parse_num(const std::string& v, T& out) {
+  auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), out);
+  return ec == std::errc{} && p == v.data() + v.size();
+}
+bool parse_bool(const std::string& v, bool& out) {
+  if (v == "true" || v == "1" || v == "yes" || v == "on") return out = true, true;
+  if (v == "false" || v == "0" || v == "no" || v == "off") return out = false, true;
+  return false;
+}
+
+struct Field {
+  Config::KeyInfo info;
+  std::function<bool(Config&, const std::string&)> set;
+  std::function<std::string(const Config&)> get;
+};
+
+template <class T>
+Field num(const char* n, T Config::*m, bool dyn, const char* d) {
+  return {{n, d, dyn},
+          [m](Config& c, const std::string& v) { return parse_num(v, c.*m); },
+          [m](const Config& c) { return std::to_string(c.*m); }};
+}
+Field str(const char* n, std::string Config::*m, bool dyn, const char* d) {
+  return {{n, d, dyn}, [m](Config& c, const std::string& v) { return c.*m = v, true; },
+          [m](const Config& c) { return c.*m; }};
+}
+Field boolean(const char* n, bool Config::*m, bool dyn, const char* d) {
+  return {{n, d, dyn}, [m](Config& c, const std::string& v) { return parse_bool(v, c.*m); },
+          [m](const Config& c) { return std::string(c.*m ? "true" : "false"); }};
+}
+
+std::vector<Field> surface_fields();
+
+const std::vector<Field>& fields() {
+  static const std::vector<Field> f = [] {
+  std::vector<Field> f = {
+      str("node_id", &Config::node_id, false, "unique node name"),
+      str("data_dir", &Config::data_dir, false, "root directory for logs and metadata"),
+      str("tcp_host", &Config::tcp_host, false, "binary protocol listen address"),
+      num("tcp_port", &Config::tcp_port, false, "binary protocol port"),
+      boolean("tcp_enabled", &Config::tcp_enabled, false, "enable binary protocol listener"),
+      str("http_host", &Config::http_host, false, "HTTP/WebSocket listen address"),
+      num("http_port", &Config::http_port, false, "HTTP/WebSocket port"),
+      boolean("http_enabled", &Config::http_enabled, false, "enable HTTP management/WebSocket listener"),
+      num("listen_backlog", &Config::listen_backlog, false, "accept backlog"),
+      boolean("tcp_nodelay", &Config::tcp_nodelay, true, "disable Nagle on client sockets"),
+      num("socket_send_buffer", &Config::socket_send_buffer, true, "SO_SNDBUF bytes (0 = OS default)"),
+      num("socket_recv_buffer", &Config::socket_recv_buffer, true, "SO_RCVBUF bytes (0 = OS default)"),
+      num("read_buffer_bytes", &Config::read_buffer_bytes, true, "initial per-connection read buffer"),
+      num("io_threads", &Config::io_threads, false, "I/O threads (0 = all cores)"),
+      str("cpu_affinity", &Config::cpu_affinity, false, "pin I/O threads to CPUs, e.g. 0-7"),
+      num("tick_interval_ms", &Config::tick_interval_ms, false, "scheduler tick for delays/redelivery"),
+      num("max_connections", &Config::max_connections, true, "max client connections (0 = unlimited)"),
+      num("max_payload", &Config::max_payload, true, "max message payload bytes (0 = unlimited)"),
+      num("max_pending_bytes", &Config::max_pending_bytes, true, "per-connection outbound buffer (0 = unlimited)"),
+      str("slow_consumer_policy", &Config::slow_consumer_policy, true, "disconnect | drop when max_pending_bytes is hit"),
+      num("publish_rate", &Config::publish_rate, true, "per-connection msgs/sec (0 = unlimited)"),
+      num("publish_burst", &Config::publish_burst, true, "rate limiter burst (0 = publish_rate)"),
+      num("max_streams", &Config::max_streams, true, "0 = unlimited"),
+      num("max_queues", &Config::max_queues, true, "0 = unlimited"),
+      num("max_exchanges", &Config::max_exchanges, true, "0 = unlimited"),
+      num("max_subscriptions", &Config::max_subscriptions, true, "per connection, 0 = unlimited"),
+      num("segment_bytes", &Config::segment_bytes, true, "default log segment size for new streams/queues"),
+      num("index_interval_bytes", &Config::index_interval_bytes, true, "sparse index density"),
+      num("max_record_bytes", &Config::max_record_bytes, true, "max stored record (0 = unlimited)"),
+      num("read_chunk_bytes", &Config::read_chunk_bytes, true, "storage read-ahead chunk"),
+      {{"fsync", "always | interval | never", true},
+       [](Config& c, const std::string& v) {
+         if (v == "always") c.fsync = FsyncPolicy::always;
+         else if (v == "interval") c.fsync = FsyncPolicy::interval;
+         else if (v == "never") c.fsync = FsyncPolicy::never;
+         else return false;
+         return true;
+       },
+       [](const Config& c) {
+         return std::string(c.fsync == FsyncPolicy::always ? "always" : c.fsync == FsyncPolicy::interval ? "interval" : "never");
+       }},
+      num("fsync_interval_ms", &Config::fsync_interval_ms, true, "fsync period with fsync=interval"),
+      num("retention_check_ms", &Config::retention_check_ms, true, "retention enforcement period"),
+      str("auth_file", &Config::auth_file, false, "users/roles file; empty disables auth"),
+      str("auth_provider", &Config::auth_provider, false, "registered AuthProvider name"),
+      str("tls_cert", &Config::tls_cert, false, "PEM certificate chain for TLS"),
+      str("tls_key", &Config::tls_key, false, "PEM private key"),
+      str("tls_ca", &Config::tls_ca, false, "CA bundle for verifying client certs (mTLS)"),
+      boolean("tls_verify_client", &Config::tls_verify_client, false, "require client certificates (mTLS)"),
+      str("plugin_dir", &Config::plugin_dir, false, "directory of plugin shared objects"),
+      str("log_level", &Config::log_level, true, "trace|debug|info|warn|error|off"),
+      boolean("audit_log", &Config::audit_log, true, "emit AUDIT lines for security events"),
+      str("log_dir", &Config::log_dir, false, "structured log directory (default <data_dir>/logs)"),
+      num("log_file_max_bytes", &Config::log_file_max_bytes, true, "rotate log files at this size"),
+      num("log_max_files", &Config::log_max_files, true, "rotated log files kept (0 = unlimited)"),
+      num("log_retention_ms", &Config::log_retention_ms, true, "delete log files older than this (0 = never)"),
+      num("log_ring_capacity", &Config::log_ring_capacity, true, "records kept in memory for fast queries / live tail"),
+      boolean("log_stderr", &Config::log_stderr, true, "also write logs to stderr"),
+      boolean("log_json", &Config::log_json, true, "stderr format: JSON lines instead of text"),
+      boolean("alerts_enabled", &Config::alerts_enabled, false, "run the alert engine (rule evaluation, notifications)"),
+      boolean("pipelines_enabled", &Config::pipelines_enabled, false, "run the stream-processing pipeline worker"),
+      boolean("log_files", &Config::log_files, true, "write the structured log store under log_dir (false: stderr/journald only)"),
+      str("dashboard_file", &Config::dashboard_file, true, "serve the dashboard from this HTML file instead of the built-in page"),
+      boolean("auth_required", &Config::auth_required, false, "require credentials even without auth_file (token-only security)"),
+      boolean("bootstrap_token", &Config::bootstrap_token, false, "create a one-time super_admin token file when auth is required and none exists"),
+      num("auth_history_size", &Config::auth_history_size, true, "authentication events kept in memory"),
+      num("metrics_interval_ms", &Config::metrics_interval_ms, true, "metrics sampling period"),
+      num("metrics_history", &Config::metrics_history, true, "metric samples kept for charts"),
+      num("alert_interval_ms", &Config::alert_interval_ms, true, "alert rule evaluation period"),
+      num("idle_connection_ms", &Config::idle_connection_ms, true, "connections without traffic this long count as idle"),
+      boolean("crash_dumps", &Config::crash_dumps, false, "write a backtrace to <data_dir>/crash on fatal signals"),
+      str("disabled_services", &Config::disabled_services, false, "comma list of services not started at boot"),
+      str("cluster_name", &Config::cluster_name, false, "cluster identifier (token cluster scope)"),
+      str("cluster_secret", &Config::cluster_secret, false, "shared secret for node-to-node HMAC; empty = standalone"),
+      str("cluster_seeds", &Config::cluster_seeds, true, "comma list of peer URLs, e.g. http://node-2:8222"),
+      str("advertise_url", &Config::advertise_url, false, "URL peers use to reach this node"),
+      num("heartbeat_interval_ms", &Config::heartbeat_interval_ms, true, "cluster heartbeat period"),
+      num("suspect_after_ms", &Config::suspect_after_ms, true, "mark a node suspect after this long without heartbeat"),
+      num("dead_after_ms", &Config::dead_after_ms, true, "mark a node dead after this long without heartbeat"),
+      num("cluster_rpc_timeout_ms", &Config::cluster_rpc_timeout_ms, true, "timeout for node-to-node calls"),
+      str("cluster_tls_ca", &Config::cluster_tls_ca, false, "CA bundle for https peer URLs"),
+      boolean("allow_unauthenticated_exposure", &Config::allow_unauthenticated_exposure, false,
+              "permit auth=none/optional on listeners bound to non-loopback addresses without an allowlist"),
+      boolean("task_enabled", &Config::task_enabled, false, "run a dedicated task-distribution listener (task_host/task_port)"),
+      num("auth_lockout_failures", &Config::auth_lockout_failures, true, "lock a user after this many failed passwords (0 = never)"),
+      num("auth_lockout_ms", &Config::auth_lockout_ms, true, "how long a locked user stays locked"),
+      num("password_memory_kib", &Config::password_memory_kib, true, "Argon2id memory cost for new password hashes"),
+      num("password_iterations", &Config::password_iterations, true, "Argon2id time cost for new password hashes"),
+      str("profile", &Config::profile, false, "deployment profile applied first: standalone|cluster|production|management|custom"),
+      str("enabled_services", &Config::enabled_services, false, "comma list of services to start (empty = all)"),
+  };
+  auto extra = surface_fields();
+  f.insert(f.end(), extra.begin(), extra.end());
+  return f;
+  }();
+  return f;
+}
+
+std::vector<Field> surface_fields() {
+  std::vector<Field> f;
+  auto listener_names = http_surfaces();
+  listener_names.push_back("task");
+  listener_names.push_back("broker");
+  for (auto& sname : listener_names) {
+    std::string n = sname;
+    f.push_back({{n + "_enabled", "enable the " + n + " surface", false},
+                 [n](Config& c, const std::string& v) {
+                   if (!parse_bool(v, c.listeners[n].enabled)) return false;
+                   if (n == "dashboard") c.dashboard_enabled = c.listeners[n].enabled;  // one key for both
+                   return true;
+                 },
+                 [n](const Config& c) { auto it = c.listeners.find(n); return std::string(it == c.listeners.end() || it->second.enabled ? "true" : "false"); }});
+    f.push_back({{n + "_host", "bind address for " + n + " (empty = inherit)", false},
+                 [n](Config& c, const std::string& v) { return c.listeners[n].host = v, true; },
+                 [n](const Config& c) { auto it = c.listeners.find(n); return it == c.listeners.end() ? std::string() : it->second.host; }});
+    f.push_back({{n + "_port", "port for " + n + " (0 = inherit / shared)", false},
+                 [n](Config& c, const std::string& v) { return parse_num(v, c.listeners[n].port); },
+                 [n](const Config& c) { auto it = c.listeners.find(n); return std::to_string(it == c.listeners.end() ? 0 : it->second.port); }});
+    f.push_back({{n + "_allow", "comma list of IPs/CIDRs allowed to connect to " + n, true},
+                 [n](Config& c, const std::string& v) { return c.listeners[n].allow = v, true; },
+                 [n](const Config& c) { auto it = c.listeners.find(n); return it == c.listeners.end() ? std::string() : it->second.allow; }});
+    f.push_back({{n + "_tls", "use TLS on the " + n + " listener when a certificate is configured", false},
+                 [n](Config& c, const std::string& v) { return parse_bool(v, c.listeners[n].tls); },
+                 [n](const Config& c) { auto it = c.listeners.find(n); return std::string(it == c.listeners.end() || it->second.tls ? "true" : "false"); }});
+  }
+  for (auto& sname : auth_surfaces()) {
+    std::string n = sname;
+    f.push_back({{"auth_" + n, "authentication for " + n + ": inherit|required|optional|none", true},
+                 [n](Config& c, const std::string& v) {
+                   if (v != "inherit" && v != "required" && v != "optional" && v != "none") return false;
+                   return c.auth_modes[n] = v, true;
+                 },
+                 [n](const Config& c) {
+                   auto it = c.auth_modes.find(n);
+                   return it == c.auth_modes.end() ? std::string("inherit") : it->second;
+                 }});
+    f.push_back({{"auth_methods_" + n, "allowed methods for " + n + ": token,password,mtls (empty = all)", true},
+                 [n](Config& c, const std::string& v) {
+                   for (auto& m : split(v, ','))
+                     if (auto t = trim(m); !t.empty() && t != "token" && t != "password" && t != "mtls") return false;
+                   return c.auth_methods[n] = v, true;
+                 },
+                 [n](const Config& c) {
+                   auto it = c.auth_methods.find(n);
+                   return it == c.auth_methods.end() ? std::string() : it->second;
+                 }});
+  }
+  return f;
+}
+
+const Field* find(const std::string& k) {
+  for (auto& f : fields())
+    if (f.info.name == k) return &f;
+  return nullptr;
+}
+
+}  // namespace
+
+bool Config::set(const std::string& key, const std::string& v) {
+  auto f = find(key);
+  return f && f->set(*this, v);
+}
+
+std::optional<std::string> Config::get(const std::string& key) const {
+  auto f = find(key);
+  if (!f) return std::nullopt;
+  return f->get(*this);
+}
+
+bool Config::is_dynamic(const std::string& key) {
+  auto f = find(key);
+  return f && f->info.dynamic;
+}
+
+const std::vector<Config::KeyInfo>& Config::keys() {
+  static const std::vector<KeyInfo> k = [] {
+    std::vector<KeyInfo> v;
+    for (auto& f : fields()) v.push_back(f.info);
+    return v;
+  }();
+  return k;
+}
+
+std::map<std::string, std::string> Config::dump() const {
+  std::map<std::string, std::string> m;
+  for (auto& f : fields()) m[f.info.name] = f.get(*this);
+  m.erase("tls_key");
+  if (!cluster_secret.empty()) m["cluster_secret"] = "********";
+  return m;
+}
+
+std::vector<int> parse_cpu_list(const std::string& s) {
+  std::vector<int> out;
+  for (auto& part : split(s, ',')) {
+    auto p = trim(part);
+    if (p.empty()) continue;
+    auto dash = p.find('-');
+    int a = 0, b = 0;
+    if (dash == std::string::npos) {
+      if (parse_num(p, a)) out.push_back(a);
+    } else if (parse_num(p.substr(0, dash), a) && parse_num(p.substr(dash + 1), b)) {
+      for (int i = a; i <= b; ++i) out.push_back(i);
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> Config::load(Config& out, int argc, const char* const* argv) {
+  std::vector<std::pair<std::string, std::string>> flags;
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (!a.starts_with("--")) return "unexpected argument: " + a;
+    auto eq = a.find('=');
+    if (eq == std::string::npos) return "flags must be --key=value: " + a;
+    auto k = a.substr(2, eq - 2);
+    std::replace(k.begin(), k.end(), '-', '_');
+    flags.emplace_back(k, a.substr(eq + 1));
+  }
+  // A profile (flag, env or config-file key) provides starting values; everything else overrides it.
+  std::string profile;
+  for (auto& [k, v] : flags)
+    if (k == "profile") profile = v;
+  if (auto* e = std::getenv("RSTRATIX_PROFILE"); e && profile.empty()) profile = e;
+  if (profile.empty())
+    for (auto& [k, v] : flags)
+      if (k == "config") {
+        std::ifstream pin(v);
+        for (std::string line; std::getline(pin, line);) {
+          auto t = trim(line);
+          if (t.starts_with("profile")) {
+            auto eq = t.find('=');
+            if (eq != std::string::npos && trim(t.substr(0, eq)) == "profile") profile = trim(t.substr(eq + 1));
+          }
+        }
+      }
+  if (!profile.empty() && !apply_profile(out, profile)) return "unknown profile '" + profile + "' (standalone|cluster|production|management|custom)";
+  auto read_file = [&](const std::string& v) -> std::optional<std::string> {
+    std::ifstream in(v);
+    if (!in) return "cannot open config file " + v;
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line)) {
+      ++n;
+      line = trim(line);
+      if (line.empty() || line[0] == '#') continue;
+      auto eq = line.find('=');
+      if (eq == std::string::npos) return std::format("{}:{}: expected key = value", v, n);
+      auto key = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
+      if (key == "profile") continue;  // applied first
+      if (!out.set(key, val)) return std::format("{}:{}: invalid setting {}", v, n, key);
+    }
+    return std::nullopt;
+  };
+  for (auto& [k, v] : flags) {
+    if (k == "config_dir") out.config_dir = v;
+    if (k != "config") continue;
+    out.config_file = v;
+    if (out.config_dir.empty()) {  // <dir of config>/conf.d is picked up automatically
+      auto d = std::filesystem::path(v).parent_path() / "conf.d";
+      if (std::filesystem::is_directory(d)) out.config_dir = d.string();
+    }
+    if (auto e = read_file(v)) return e;
+  }
+  // drop-ins: <config_dir>/*.conf in name order (packages / components add files here)
+  if (!out.config_dir.empty()) {
+    std::vector<std::string> drop;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator(out.config_dir, ec))
+      if (e.path().extension() == ".conf") drop.push_back(e.path().string());
+    std::sort(drop.begin(), drop.end());
+    for (auto& f : drop)
+      if (auto e = read_file(f)) return e;
+  }
+  for (char** e = environ; e && *e; ++e) {
+    std::string kv = *e;
+    if (!kv.starts_with("RSTRATIX_")) continue;
+    auto eq = kv.find('=');
+    auto key = kv.substr(9, eq - 9);
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (!find(key)) continue;  // ignore unrelated RSTRATIX_* variables
+    if (!out.set(key, kv.substr(eq + 1))) return "invalid environment setting " + kv.substr(0, eq);
+  }
+  for (auto& [k, v] : flags) {
+    if (k == "config" || k == "config_dir" || k == "profile") continue;
+    if (!out.set(k, v)) return "invalid flag --" + k;
+  }
+  return std::nullopt;
+}
+
+}  // namespace rstratix

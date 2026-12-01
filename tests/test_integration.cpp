@@ -1,0 +1,318 @@
+// End-to-end tests: real broker + TCP/HTTP/WebSocket listeners on ephemeral ports.
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/beast/websocket.hpp>
+#include <fstream>
+#include <mutex>
+#include <set>
+
+#include "fixture.hpp"
+
+using namespace rstratix;
+namespace beast = boost::beast;
+namespace json = boost::json;
+using namespace std::chrono_literals;
+
+namespace {
+
+std::pair<unsigned, std::string> http_req(std::uint16_t port, boost::beast::http::verb verb, const std::string& target,
+                                          const std::string& body = {}, const std::string& token = {},
+                                          const std::string& content_type = "application/json") {
+  asio::io_context io;
+  beast::tcp_stream s(io);
+  s.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port));
+  beast::http::request<beast::http::string_body> req{verb, target, 11};
+  req.set(beast::http::field::host, "localhost");
+  if (!token.empty()) req.set(beast::http::field::authorization, "Bearer " + token);
+  if (!body.empty()) {
+    req.set(beast::http::field::content_type, content_type);
+    req.body() = body;
+  }
+  req.prepare_payload();
+  beast::http::write(s, req);
+  beast::flat_buffer buf;
+  beast::http::response<beast::http::string_body> res;
+  beast::http::read(s, buf, res);
+  return {res.result_int(), res.body()};
+}
+
+Message msg(std::string subject, std::string payload) {
+  Message m;
+  m.subject = std::move(subject);
+  m.payload = std::move(payload);
+  return m;
+}
+
+}  // namespace
+
+TEST("integration/pub-sub, queue groups, request-reply, no responders") {
+  TestServer srv;
+  auto pub = srv.client();
+  auto sub = srv.client();
+  std::mutex mu;
+  std::vector<std::string> got;
+  REQUIRE_OK(sub->subscribe("greet.*", [&](Message m) {
+    std::lock_guard lk(mu);
+    got.push_back(m.payload);
+  }));
+  std::atomic<int> w1{0}, w2{0};
+  REQUIRE_OK(sub->subscribe("work", [&](Message) { ++w1; }, "pool"));
+  REQUIRE_OK(pub->subscribe("work", [&](Message) { ++w2; }, "pool"));
+  REQUIRE_OK(sub->flush());
+  auto ack = REQUIRE_OK(pub->publish(msg("greet.world", "hello")));
+  CHECK_EQ(ack.subscribers, 1u);
+  for (int i = 0; i < 100; ++i) REQUIRE_OK(pub->publish_async(msg("work", "x")));
+  REQUIRE_OK(pub->flush());
+  CHECK(rtest::eventually([&] { return w1 + w2 == 100; }));
+  CHECK(w1 > 10 && w2 > 10);  // load-balanced, each message to one member
+  CHECK(rtest::eventually([&] {
+    std::lock_guard lk(mu);
+    return got.size() == 1 && got[0] == "hello";
+  }));
+
+  auto* sp = sub.get();
+  REQUIRE_OK(sub->subscribe("svc.time", [sp](Message m) {
+    (void)sp->publish_async(msg(m.reply_to, "pong:" + m.payload));
+  }));
+  REQUIRE_OK(sub->flush());
+  auto reply = REQUIRE_OK(pub->request("svc.time", "ping", 2s));
+  CHECK_EQ(reply.payload, "pong:ping");
+  auto none = pub->request("svc.nobody", "x", 2s);
+  CHECK(!none);
+  CHECK(none.error().code == Errc::no_responders);
+}
+
+TEST("integration/streams: publish, batch, fetch, long-poll, offsets") {
+  TestServer srv;
+  auto c = srv.client();
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "events"}, {"subjects", {"events.>"}}, {"partitions", 2}}}}));
+  auto a = REQUIRE_OK(c->publish(msg("events.a", "via-subject")));
+  CHECK_EQ(a.streams.size(), 1u);
+  auto k = msg("events", "keyed");
+  k.key = "user-1";
+  auto ka = REQUIRE_OK(c->publish_stream("events", k));
+  std::vector<Message> batch;
+  for (int i = 0; i < 100; ++i) {
+    auto m = msg("events.batch", std::to_string(i));
+    m.key = "user-1";
+    batch.push_back(m);
+  }
+  auto acks = REQUIRE_OK(c->publish_batch("events", batch));
+  CHECK_EQ(acks.size(), 100u);
+  for (auto& x : acks) CHECK_EQ(x.partition, ka.streams[0].partition);
+  auto p = ka.streams[0].partition;
+  auto msgs = REQUIRE_OK(c->fetch("events", p, 0, 1000));
+  CHECK(msgs.size() >= 101);
+  auto offs = REQUIRE_OK(c->offsets("events", p, -2));
+  CHECK_EQ(offs.partitions, 2u);
+  // long-poll: fetch at the end blocks until a new message arrives
+  auto c2 = srv.client();
+  std::thread later([&] {
+    std::this_thread::sleep_for(150ms);
+    auto m = msg("events", "late");
+    m.key = "user-1";
+    (void)c2->publish_stream("events", m);
+  });
+  auto t0 = std::chrono::steady_clock::now();
+  auto waited = REQUIRE_OK(c->fetch("events", p, offs.end, 10, 1 << 20, 3000));
+  auto took = std::chrono::steady_clock::now() - t0;
+  later.join();
+  CHECK_EQ(waited.size(), 1u);
+  CHECK_EQ(waited[0].payload, "late");
+  CHECK(took >= 100ms && took < 2500ms);
+  auto empty = REQUIRE_OK(c->fetch("events", p, offs.end + 1, 10, 1 << 20, 100));
+  CHECK(empty.empty());
+}
+
+TEST("integration/queues: push consumers, nack redelivery, pull, priorities") {
+  TestServer srv;
+  auto c = srv.client();
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "tasks"}, {"max_priority", 5}, {"ack_wait_ms", 5000}}}}));
+  std::mutex mu;
+  std::vector<client::Delivery> seen;
+  auto* cp = c.get();
+  REQUIRE_OK(c->consume("tasks", 10, [&, cp](client::Delivery d) {
+    {
+      std::lock_guard lk(mu);
+      seen.push_back(d);
+    }
+    if (d.msg.payload == "retry-me" && d.delivery_count == 1) (void)cp->nack("tasks", d.tag, true, 0);
+    else (void)cp->ack("tasks", d.tag);
+  }));
+  for (int i = 0; i < 20; ++i) REQUIRE_OK(c->publish_queue("tasks", msg("", "t" + std::to_string(i))));
+  REQUIRE_OK(c->publish_queue("tasks", msg("", "retry-me")));
+  CHECK(rtest::eventually([&] {
+    std::lock_guard lk(mu);
+    return seen.size() == 22;
+  }));
+  {
+    std::lock_guard lk(mu);
+    int retries = 0;
+    for (auto& d : seen)
+      if (d.msg.payload == "retry-me") ++retries, CHECK_EQ(d.delivery_count, static_cast<std::uint32_t>(retries));
+    CHECK_EQ(retries, 2);
+  }
+  CHECK(rtest::eventually([&] {
+    auto info = REQUIRE_OK(c->admin({{"op", "queue.info"}, {"name", "tasks"}}));
+    return info.as_object().at("unacked").to_number<std::uint64_t>() == 0 &&
+           info.as_object().at("acked").to_number<std::uint64_t>() == 21;
+  }));
+
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "pull"}, {"max_priority", 9}}}}));
+  for (int p : {1, 9, 5}) {
+    auto m = msg("", "p" + std::to_string(p));
+    m.priority = static_cast<std::uint8_t>(p);
+    REQUIRE_OK(c->publish_queue("pull", m));
+  }
+  auto got = REQUIRE_OK(c->get("pull", 3));
+  CHECK_EQ(got.size(), 3u);
+  CHECK_EQ(got[0].msg.payload, "p9");
+  CHECK_EQ(got[2].msg.payload, "p1");
+  for (auto& d : got) REQUIRE_OK(c->ack("pull", d.tag, false, true));
+  CHECK(!c->ack("pull", got[0].tag, false, true));
+}
+
+TEST("integration/consumer group rebalances and commits") {
+  TestServer srv;
+  auto admin = srv.client();
+  REQUIRE_OK(admin->admin({{"op", "stream.create"}, {"config", {{"name", "clicks"}, {"partitions", 4}}}}));
+  std::vector<Message> batch;
+  for (int i = 0; i < 400; ++i) {
+    auto m = msg("clicks", std::to_string(i));
+    m.key = "k" + std::to_string(i);
+    batch.push_back(m);
+  }
+  REQUIRE_OK(admin->publish_batch("clicks", batch));
+
+  std::mutex mu;
+  std::set<std::string> seen;
+  std::atomic<int> dupes{0};
+  auto run = [&](std::stop_token st) {
+    auto c = srv.client();
+    client::GroupConsumerOptions o;
+    o.group = "analytics";
+    o.streams = {"clicks"};
+    o.wait_ms = 50;
+    o.session_timeout_ms = 3000;
+    (void)c->run_group_consumer(o, [&](const Message& m, std::uint32_t) {
+      std::lock_guard lk(mu);
+      if (!seen.insert(m.payload).second) ++dupes;
+      return true;
+    }, st);
+  };
+  std::jthread a(run), b(run);
+  CHECK(rtest::eventually([&] {
+    std::lock_guard lk(mu);
+    return seen.size() == 400;
+  }, 15s));
+  a.request_stop();
+  b.request_stop();
+  a.join();
+  b.join();
+  auto desc = REQUIRE_OK(admin->admin({{"op", "group.describe"}, {"group", "analytics"}}));
+  std::uint64_t committed = 0;
+  for (auto& o : desc.as_object().at("offsets").as_array()) committed += o.as_object().at("offset").to_number<std::uint64_t>();
+  CHECK_EQ(committed, 400u);
+  CHECK_EQ(dupes.load(), 0);  // cooperative rebalancing: no partition is ever read twice
+}
+
+TEST("integration/authentication and authorization over TCP and HTTP") {
+  rtest::TempDir authdir;
+  auto file = authdir.path / "auth.json";
+  {
+    std::ofstream f(file);
+    f << json::serialize(json::object{
+        {"roles", {{"admin", {{"admin", true}}}, {"pub", {{"publish", {"allowed.>"}}, {"subscribe", {"_INBOX.>"}}}}}},
+        {"users", {{{"name", "root"}, {"token", auth::hash_secret("root-token", 1000)}, {"roles", {"admin"}}},
+                   {{"name", "app"}, {"password", auth::hash_secret("app-pw", 1000)}, {"roles", {"pub"}}}}}});
+  }
+  TestServer srv([&](Config& c) { c.auth_file = file.string(); });
+  client::Options o;
+  o.port = srv.tcp_port();
+  auto anon = client::Client::connect(o);
+  CHECK(!anon);
+  CHECK(anon.error().code == Errc::unauthenticated);
+  o.user = "app";
+  o.password = "wrong";
+  CHECK(!client::Client::connect(o));
+  o.password = "app-pw";
+  auto app = REQUIRE_OK(client::Client::connect(o));
+  REQUIRE_OK(app->publish(msg("allowed.x", "ok")));
+  auto denied = app->publish(msg("secret.x", "no"));
+  CHECK(!denied);
+  CHECK(denied.error().code == Errc::forbidden);
+  CHECK(!app->admin({{"op", "stream.create"}, {"config", {{"name", "x"}}}}));
+
+  CHECK_EQ(http_req(srv.http_port(), beast::http::verb::get, "/api/v1/streams").first, 401u);
+  CHECK_EQ(http_req(srv.http_port(), beast::http::verb::get, "/api/v1/streams", {}, "bad").first, 401u);
+  CHECK_EQ(http_req(srv.http_port(), beast::http::verb::get, "/api/v1/streams", {}, "root-token").first, 200u);
+  CHECK_EQ(http_req(srv.http_port(), beast::http::verb::get, "/healthz").first, 200u);  // probes stay open
+}
+
+TEST("integration/http management api, publish and websocket gateway") {
+  TestServer srv;
+  auto port = srv.http_port();
+  using beast::http::verb;
+  auto [st, body] = http_req(port, verb::post, "/api/v1/streams", R"({"name":"web","subjects":["web.>"]})");
+  CHECK_EQ(st, 200u);
+  CHECK_EQ(http_req(port, verb::post, "/api/v1/publish/web.page", "raw-body", {}, "text/plain").first, 200u);
+  auto [st2, body2] = http_req(port, verb::post, "/api/v1/streams/web/messages", R"({"data":"json-body","headers":{"h":"v"}})");
+  CHECK_EQ(st2, 200u);
+  auto [st3, msgs] = http_req(port, verb::get, "/api/v1/streams/web/messages?offset=0&max=10");
+  CHECK_EQ(st3, 200u);
+  auto arr = json::parse(msgs).as_object().at("messages").as_array();
+  CHECK_EQ(arr.size(), 2u);
+  CHECK_EQ(arr[0].as_object().at("data").as_string(), "raw-body");
+  CHECK_EQ(arr[1].as_object().at("headers").as_object().at("h").as_string(), "v");
+  CHECK_EQ(http_req(port, verb::get, "/api/v1/streams/nope").first, 404u);
+  CHECK_EQ(http_req(port, verb::post, "/api/v1/streams", R"({"name":"bad name"})").first, 400u);
+  CHECK_EQ(http_req(port, verb::put, "/api/v1/config/log_level", R"({"value":"warn"})").first, 200u);
+  auto [mst, metrics] = http_req(port, verb::get, "/metrics");
+  CHECK_EQ(mst, 200u);
+  CHECK(metrics.find("rstratix_messages_published_total") != std::string::npos);
+  CHECK(metrics.find("rstratix_stream_messages{stream=\"web\"} 2") != std::string::npos);
+  auto [dst, html] = http_req(port, verb::get, "/");
+  CHECK_EQ(dst, 200u);
+  CHECK(html.find("<title>") != std::string::npos && html.find("RStratix") != std::string::npos);
+
+  // WebSocket: subscribe, receive a message published over TCP, and publish back.
+  asio::io_context io;
+  beast::websocket::stream<beast::tcp_stream> ws(io);
+  beast::get_lowest_layer(ws).connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port));
+  ws.handshake("localhost", "/ws");
+  auto send = [&](json::object o) { ws.write(asio::buffer(json::serialize(o))); };
+  auto recv = [&] {
+    beast::flat_buffer b;
+    ws.read(b);
+    return json::parse(beast::buffers_to_string(b.data())).as_object();
+  };
+  send({{"op", "sub"}, {"subject", "chat.>"}, {"sid", 7}, {"id", 1}});
+  CHECK_EQ(recv().at("type").as_string(), "ok");
+  auto c = srv.client();
+  REQUIRE_OK(c->publish(msg("chat.room1", "hi from tcp")));
+  auto m = recv();
+  CHECK_EQ(m.at("type").as_string(), "msg");
+  CHECK_EQ(m.at("sid").as_int64(), 7);
+  CHECK_EQ(m.at("data").as_string(), "hi from tcp");
+  send({{"op", "pub"}, {"subject", "chat.room2"}, {"data", "hi from ws"}, {"id", 2}});
+  bool acked = false, echoed = false;
+  for (int i = 0; i < 2; ++i) {
+    auto r = recv();
+    if (r.at("type") == "ok") acked = true;
+    if (r.at("type") == "msg" && r.at("data") == "hi from ws") echoed = true;
+  }
+  CHECK(acked && echoed);
+  ws.close(beast::websocket::close_code::normal);
+}
+
+TEST("integration/rate limiting applies backpressure") {
+  TestServer srv([](Config& c) {
+    c.publish_rate = 200;
+    c.publish_burst = 10;
+  });
+  auto c = srv.client();
+  auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 60; ++i) REQUIRE_OK(c->publish(msg("rl.x", "x")));
+  auto took = std::chrono::steady_clock::now() - t0;
+  CHECK(took >= 200ms);  // (60-10)/200 s = 250 ms
+}

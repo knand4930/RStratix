@@ -1,0 +1,694 @@
+#include "rstratix/client/client.hpp"
+
+#include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
+#include <format>
+#include <random>
+
+#include "rstratix/common/json_util.hpp"
+#include "rstratix/common/log.hpp"
+
+namespace rstratix::client {
+
+namespace asio = boost::asio;
+namespace json = boost::json;
+using tcp = asio::ip::tcp;
+using proto::Op;
+
+struct Client::Impl {
+  asio::io_context io;
+  asio::strand<asio::io_context::executor_type> strand{io.get_executor()};
+  std::unique_ptr<asio::ssl::context> ssl_ctx;
+  std::unique_ptr<tcp::socket> plain;
+  std::unique_ptr<asio::ssl::stream<tcp::socket>> tls;
+  asio::steady_timer signal{strand};
+  std::mutex out_mu;
+  std::string out;
+  bool scheduled = false;
+  std::thread thread;
+
+  tcp::socket& lowest() { return tls ? tls->next_layer() : *plain; }
+};
+
+Client::Client(Options o) : opts_(std::move(o)), impl_(std::make_unique<Impl>()) {}
+
+Client::~Client() { close(); }
+
+void Client::close() {
+  if (closed_.exchange(true)) {
+    if (impl_->thread.joinable() && impl_->thread.get_id() != std::this_thread::get_id()) impl_->thread.join();
+    return;
+  }
+  asio::post(impl_->strand, [this] {
+    boost::system::error_code ec;
+    impl_->lowest().shutdown(tcp::socket::shutdown_both, ec);
+    impl_->lowest().close(ec);
+    impl_->signal.cancel();
+  });
+  if (impl_->thread.joinable() && impl_->thread.get_id() != std::this_thread::get_id()) impl_->thread.join();
+  {
+    std::lock_guard lk(pend_mu_);
+    for (auto& [_, p] : pending_) {
+      std::string b;
+      Writer w(b);
+      proto::encode_error(w, Errc::unavailable, "connection closed");
+      p.set_value({Op::ERR, b});
+    }
+    pending_.clear();
+  }
+  cb_thread_.request_stop();
+  cb_cv_.notify_all();
+}
+
+Result<std::unique_ptr<Client>> Client::connect(Options opts) {
+  std::unique_ptr<Client> c(new Client(std::move(opts)));
+  auto& I = *c->impl_;
+  I.signal.expires_at(asio::steady_timer::time_point::max());
+  try {
+    tcp::resolver res(I.io);
+    auto eps = res.resolve(c->opts_.host, std::to_string(c->opts_.port));
+    if (c->opts_.tls) {
+      I.ssl_ctx = std::make_unique<asio::ssl::context>(asio::ssl::context::tls_client);
+      if (!c->opts_.tls_ca.empty()) I.ssl_ctx->load_verify_file(c->opts_.tls_ca);
+      else I.ssl_ctx->set_default_verify_paths();
+      if (!c->opts_.tls_cert.empty()) {
+        I.ssl_ctx->use_certificate_chain_file(c->opts_.tls_cert);
+        I.ssl_ctx->use_private_key_file(c->opts_.tls_key, asio::ssl::context::pem);
+      }
+      I.tls = std::make_unique<asio::ssl::stream<tcp::socket>>(I.strand, *I.ssl_ctx);
+      I.tls->set_verify_mode(c->opts_.tls_verify ? asio::ssl::verify_peer : asio::ssl::verify_none);
+      if (c->opts_.tls_verify) I.tls->set_verify_callback(asio::ssl::host_name_verification(c->opts_.host));
+      SSL_set_tlsext_host_name(I.tls->native_handle(), c->opts_.host.c_str());
+      asio::connect(I.tls->next_layer(), eps);
+      I.tls->handshake(asio::ssl::stream_base::client);
+    } else {
+      I.plain = std::make_unique<tcp::socket>(I.strand);
+      asio::connect(*I.plain, eps);
+    }
+    I.lowest().set_option(tcp::no_delay(true));
+  } catch (const std::exception& e) {
+    return err(Errc::unavailable, std::format("connect {}:{}: {}", c->opts_.host, c->opts_.port, e.what()));
+  }
+
+  Client* self = c.get();
+  // reader
+  asio::co_spawn(I.strand, [self]() -> asio::awaitable<void> {
+    auto& I = *self->impl_;
+    std::string in;
+    char tmp[64 * 1024];
+    try {
+      for (;;) {
+        std::size_t n = I.tls ? co_await I.tls->async_read_some(asio::buffer(tmp), asio::use_awaitable)
+                              : co_await I.plain->async_read_some(asio::buffer(tmp), asio::use_awaitable);
+        in.append(tmp, n);
+        std::size_t off = 0;
+        for (;;) {
+          proto::FrameView f;
+          auto used = proto::parse_frame(std::string_view(in).substr(off), f);
+          if (!used) break;
+          self->on_frame(f.op, f.corr, f.body);
+          off += used;
+        }
+        in.erase(0, off);
+      }
+    } catch (const std::exception&) {
+    }
+    if (!self->closed_.exchange(true)) {
+      std::lock_guard lk(self->pend_mu_);
+      for (auto& [_, p] : self->pending_) {
+        std::string b;
+        Writer w(b);
+        proto::encode_error(w, Errc::unavailable, "connection lost");
+        p.set_value({Op::ERR, b});
+      }
+      self->pending_.clear();
+    }
+    I.signal.cancel();
+  }, asio::detached);
+  // writer
+  asio::co_spawn(I.strand, [self]() -> asio::awaitable<void> {
+    auto& I = *self->impl_;
+    std::string local;
+    while (!self->closed_) {
+      {
+        std::lock_guard lk(I.out_mu);
+        if (I.out.empty()) I.scheduled = false;
+        else local.swap(I.out);
+      }
+      if (local.empty()) {
+        boost::system::error_code ec;
+        co_await I.signal.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        continue;
+      }
+      boost::system::error_code ec;
+      if (I.tls) co_await asio::async_write(*I.tls, asio::buffer(local), asio::redirect_error(asio::use_awaitable, ec));
+      else co_await asio::async_write(*I.plain, asio::buffer(local), asio::redirect_error(asio::use_awaitable, ec));
+      if (ec) co_return;
+      local.clear();
+    }
+  }, asio::detached);
+  I.thread = std::thread([self] { self->impl_->io.run(); });
+  c->cb_thread_ = std::jthread([self](std::stop_token st) { self->dispatch_loop(st); });
+
+  json::object hello{{"user", c->opts_.user}, {"password", c->opts_.password}, {"token", c->opts_.token},
+                     {"client_id", c->opts_.client_id}, {"protocol", proto::kVersion}};
+  auto r = c->call(Op::CONNECT, json::serialize(hello), c->opts_.connect_timeout);
+  if (!r) return std::unexpected(r.error());
+  boost::system::error_code ec;
+  auto v = json::parse(*r, ec);
+  if (!ec && v.is_object()) c->info_ = v.as_object();
+  std::random_device rd;
+  c->inbox_prefix_ = std::format("_INBOX.{:016x}{:08x}", (static_cast<std::uint64_t>(rd()) << 32) | rd(), rd());
+  return c;
+}
+
+void Client::dispatch(std::function<void()> fn) {
+  {
+    std::lock_guard lk(cb_mu_);
+    cb_q_.push_back(std::move(fn));
+  }
+  cb_cv_.notify_one();
+}
+
+void Client::dispatch_loop(std::stop_token st) {
+  for (;;) {
+    std::function<void()> fn;
+    {
+      std::unique_lock lk(cb_mu_);
+      cb_cv_.wait(lk, st, [&] { return !cb_q_.empty(); });
+      if (cb_q_.empty()) return;
+      fn = std::move(cb_q_.front());
+      cb_q_.pop_front();
+    }
+    try {
+      fn();
+    } catch (const std::exception& e) {
+      log::error("client callback threw: {}", e.what());
+    }
+  }
+}
+
+void Client::on_frame(Op op, std::uint32_t corr, std::string_view body) {
+  if (op == Op::MSG) {
+    Reader r(body);
+    auto sid = r.varint();
+    auto m = decode_message(r);
+    std::function<void(Message)> h;
+    {
+      std::lock_guard lk(sub_mu_);
+      if (auto it = subs_.find(sid); it != subs_.end()) h = it->second;
+    }
+    if (h) dispatch([h, m = std::move(m)]() mutable { h(std::move(m)); });
+    return;
+  }
+  if (op == Op::DELIVER) {
+    Reader r(body);
+    auto d = proto::decode_deliver(r);
+    Delivery dl{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)};
+    std::lock_guard lk(sub_mu_);
+    if (auto it = consumers_.find(dl.consumer); it != consumers_.end()) {
+      auto h = it->second;
+      dispatch([h, dl = std::move(dl)]() mutable { h(std::move(dl)); });
+    } else {
+      orphans_[dl.consumer].push_back(std::move(dl));
+    }
+    return;
+  }
+  if (corr == 0) return;
+  std::lock_guard lk(pend_mu_);
+  auto it = pending_.find(corr);
+  if (it == pending_.end()) return;
+  it->second.set_value({op, std::string(body)});
+  pending_.erase(it);
+}
+
+void Client::send_nowait(Op op, std::string_view body) {
+  auto& I = *impl_;
+  bool schedule = false;
+  {
+    std::lock_guard lk(I.out_mu);
+    proto::append_frame(I.out, op, 0, body);
+    if (!I.scheduled) schedule = I.scheduled = true;
+  }
+  if (schedule) asio::post(I.strand, [&I] { I.signal.cancel(); });
+}
+
+Result<std::string> Client::call(Op op, std::string_view body, std::chrono::milliseconds timeout) {
+  if (closed_) return err(Errc::unavailable, "connection closed");
+  auto corr = next_corr_.fetch_add(1);
+  if (corr == 0) corr = next_corr_.fetch_add(1);
+  std::future<std::pair<Op, std::string>> fut;
+  {
+    std::lock_guard lk(pend_mu_);
+    fut = pending_[corr].get_future();
+  }
+  auto& I = *impl_;
+  bool schedule = false;
+  {
+    std::lock_guard lk(I.out_mu);
+    proto::append_frame(I.out, op, corr, body);
+    if (!I.scheduled) schedule = I.scheduled = true;
+  }
+  if (schedule) asio::post(I.strand, [&I] { I.signal.cancel(); });
+  if (fut.wait_for(timeout) != std::future_status::ready) {
+    std::lock_guard lk(pend_mu_);
+    pending_.erase(corr);
+    return err(Errc::unavailable, "request timed out");
+  }
+  auto [rop, rbody] = fut.get();
+  if (rop == Op::ERR) {
+    Reader r(rbody);
+    return std::unexpected(proto::decode_error(r));
+  }
+  return rbody;
+}
+
+namespace {
+Result<proto::PubAckBody> parse_puback(Result<std::string> r) {
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  return proto::decode_puback(rd);
+}
+Result<json::object> parse_obj(Result<std::string> r) {
+  if (!r) return std::unexpected(r.error());
+  boost::system::error_code ec;
+  auto v = json::parse(*r, ec);
+  if (ec || !v.is_object()) return err(Errc::internal, "malformed JSON reply");
+  return v.as_object();
+}
+Result<void> as_void(Result<std::string> r) {
+  if (!r) return std::unexpected(r.error());
+  return {};
+}
+}  // namespace
+
+Result<proto::PubAckBody> Client::publish(Message m) {
+  std::string b;
+  Writer w(b);
+  encode_message(w, m);
+  return parse_puback(call(Op::PUB, b, opts_.request_timeout));
+}
+
+Result<void> Client::publish_async(Message m) {
+  if (closed_) return err(Errc::unavailable, "connection closed");
+  std::string b;
+  Writer w(b);
+  encode_message(w, m);
+  send_nowait(Op::PUB, b);
+  return {};
+}
+
+Result<std::uint64_t> Client::subscribe(const std::string& filter, std::function<void(Message)> handler,
+                                        const std::string& group, std::uint64_t max_msgs) {
+  auto sid = next_sid_.fetch_add(1);
+  {
+    std::lock_guard lk(sub_mu_);
+    subs_[sid] = std::move(handler);
+  }
+  std::string b;
+  Writer w(b);
+  w.str(filter);
+  w.str(group);
+  w.varint(max_msgs);
+  w.varint(sid);
+  if (auto r = call(Op::SUB, b, opts_.request_timeout); !r) {
+    std::lock_guard lk(sub_mu_);
+    subs_.erase(sid);
+    return std::unexpected(r.error());
+  }
+  return sid;
+}
+
+Result<void> Client::unsubscribe(std::uint64_t sid) {
+  std::string b;
+  Writer w(b);
+  w.varint(sid);
+  auto r = call(Op::UNSUB, b, opts_.request_timeout);
+  std::lock_guard lk(sub_mu_);
+  subs_.erase(sid);
+  return as_void(r);
+}
+
+Result<Message> Client::request(const std::string& subject, std::string payload, std::chrono::milliseconds timeout,
+                                Headers headers) {
+  Result<void> sub_ok;
+  std::call_once(inbox_once_, [&] {
+    auto r = subscribe(inbox_prefix_ + ".*", [this](Message m) {
+      std::lock_guard lk(req_mu_);
+      if (auto it = requests_.find(m.subject); it != requests_.end()) {
+        it->second.set_value(std::move(m));
+        requests_.erase(it);
+      }
+    });
+    if (!r) sub_ok = std::unexpected(r.error());
+  });
+  if (!sub_ok) return std::unexpected(sub_ok.error());
+  auto inbox = std::format("{}.{}", inbox_prefix_, next_req_.fetch_add(1));
+  std::future<Message> fut;
+  {
+    std::lock_guard lk(req_mu_);
+    fut = requests_[inbox].get_future();
+  }
+  Message m;
+  m.subject = subject;
+  m.reply_to = inbox;
+  m.payload = std::move(payload);
+  m.headers = std::move(headers);
+  if (auto r = publish_async(std::move(m)); !r) return std::unexpected(r.error());
+  if (fut.wait_for(timeout) != std::future_status::ready) {
+    std::lock_guard lk(req_mu_);
+    requests_.erase(inbox);
+    return err(Errc::unavailable, "request timed out");
+  }
+  auto reply = fut.get();
+  if (auto* s = reply.header("status"); s && *s == "503") return err(Errc::no_responders, "no responders for " + subject);
+  return reply;
+}
+
+Result<void> Client::flush() { return as_void(call(Op::PING, {}, opts_.request_timeout)); }
+
+Result<proto::PubAckBody> Client::publish_stream(const std::string& stream, Message m, std::optional<std::uint32_t> partition) {
+  std::string b;
+  Writer w(b);
+  w.str(stream);
+  w.svarint(partition ? static_cast<std::int64_t>(*partition) : -1);
+  encode_message(w, m);
+  return parse_puback(call(Op::PUB_STREAM, b, opts_.request_timeout));
+}
+
+Result<std::vector<proto::PubAckBody::StreamAck>> Client::publish_batch(const std::string& stream, std::vector<Message> msgs) {
+  std::string b;
+  Writer w(b);
+  w.str(stream);
+  w.varint(msgs.size());
+  for (auto& m : msgs) encode_message(w, m);
+  auto r = call(Op::PUB_BATCH, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  std::vector<proto::PubAckBody::StreamAck> out;
+  auto n = rd.varint();
+  for (std::uint64_t i = 0; i < n; ++i) {
+    proto::PubAckBody::StreamAck a;
+    a.stream = stream;
+    a.partition = static_cast<std::uint32_t>(rd.varint());
+    a.offset = rd.varint();
+    a.duplicate = rd.u8() != 0;
+    out.push_back(std::move(a));
+  }
+  return out;
+}
+
+Result<std::vector<Message>> Client::fetch(const std::string& stream, std::uint32_t partition, std::uint64_t offset,
+                                           std::uint32_t max_msgs, std::uint32_t max_bytes, std::uint32_t wait_ms) {
+  std::string b;
+  Writer w(b);
+  w.str(stream);
+  w.varint(partition);
+  w.varint(offset);
+  w.varint(max_msgs);
+  w.varint(max_bytes);
+  w.varint(wait_ms);
+  auto r = call(Op::FETCH, b, opts_.request_timeout + std::chrono::milliseconds(wait_ms));
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  std::vector<Message> out;
+  auto n = rd.varint();
+  out.reserve(n);
+  for (std::uint64_t i = 0; i < n; ++i) out.push_back(decode_message(rd));
+  return out;
+}
+
+Result<Offsets> Client::offsets(const std::string& stream, std::uint32_t partition, std::int64_t ts) {
+  std::string b;
+  Writer w(b);
+  w.str(stream);
+  w.varint(partition);
+  w.svarint(ts);
+  auto r = call(Op::OFFSETS, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  Offsets o;
+  o.start = rd.varint();
+  o.end = rd.varint();
+  o.at = rd.varint();
+  o.partitions = static_cast<std::uint32_t>(rd.varint());
+  return o;
+}
+
+Result<std::uint64_t> Client::publish_queue(const std::string& queue, Message m) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  encode_message(w, m);
+  auto r = parse_puback(call(Op::PUB_QUEUE, b, opts_.request_timeout));
+  if (!r) return std::unexpected(r.error());
+  return r->queued.empty() ? 0 : r->queued.front().second;
+}
+
+Result<proto::PubAckBody> Client::publish_exchange(const std::string& exchange, Message m) {
+  std::string b;
+  Writer w(b);
+  w.str(exchange);
+  encode_message(w, m);
+  return parse_puback(call(Op::PUB_EXCHANGE, b, opts_.request_timeout));
+}
+
+Result<std::uint64_t> Client::consume(const std::string& queue, std::uint32_t prefetch, std::function<void(Delivery)> handler) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(prefetch);
+  auto r = call(Op::Q_CONSUME, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  auto cid = rd.varint();
+  // Deliveries may arrive before this reply; on_frame parks them in orphans_. Replay them
+  // (in order, under the same lock on_frame uses) before any later delivery is dispatched.
+  std::lock_guard lk(sub_mu_);
+  auto& h = consumers_[cid] = std::move(handler);
+  if (auto it = orphans_.find(cid); it != orphans_.end()) {
+    for (auto& d : it->second) dispatch([h, d = std::move(d)]() mutable { h(std::move(d)); });
+    orphans_.erase(it);
+  }
+  return cid;
+}
+
+Result<void> Client::cancel(const std::string& queue, std::uint64_t consumer) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(consumer);
+  auto r = call(Op::Q_CANCEL, b, opts_.request_timeout);
+  std::lock_guard lk(sub_mu_);
+  consumers_.erase(consumer);
+  orphans_.erase(consumer);
+  return as_void(r);
+}
+
+Result<std::vector<Delivery>> Client::get(const std::string& queue, std::uint32_t max) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(max);
+  auto r = call(Op::Q_GET, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  std::vector<Delivery> out;
+  auto n = rd.varint();
+  for (std::uint64_t i = 0; i < n; ++i) {
+    auto d = proto::decode_deliver(rd);
+    out.push_back(Delivery{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
+  }
+  return out;
+}
+
+namespace {
+std::string tag_body(const std::string& q, std::uint64_t tag) {
+  std::string b;
+  Writer w(b);
+  w.str(q);
+  w.varint(tag);
+  return b;
+}
+}  // namespace
+
+Result<void> Client::ack(const std::string& queue, std::uint64_t tag, bool multiple, bool wait) {
+  auto b = tag_body(queue, tag);
+  Writer(b).u8(multiple);
+  if (!wait) return send_nowait(Op::Q_ACK, b), Result<void>{};
+  return as_void(call(Op::Q_ACK, b, opts_.request_timeout));
+}
+
+Result<void> Client::nack(const std::string& queue, std::uint64_t tag, bool requeue, std::int64_t delay_ms, bool wait) {
+  auto b = tag_body(queue, tag);
+  Writer w(b);
+  w.u8(requeue);
+  w.svarint(delay_ms);
+  if (!wait) return send_nowait(Op::Q_NACK, b), Result<void>{};
+  return as_void(call(Op::Q_NACK, b, opts_.request_timeout));
+}
+
+Result<void> Client::term(const std::string& queue, std::uint64_t tag, bool wait) {
+  auto b = tag_body(queue, tag);
+  if (!wait) return send_nowait(Op::Q_TERM, b), Result<void>{};
+  return as_void(call(Op::Q_TERM, b, opts_.request_timeout));
+}
+
+Result<void> Client::in_progress(const std::string& queue, std::uint64_t tag, bool wait) {
+  auto b = tag_body(queue, tag);
+  if (!wait) return send_nowait(Op::Q_PROGRESS, b), Result<void>{};
+  return as_void(call(Op::Q_PROGRESS, b, opts_.request_timeout));
+}
+
+Result<void> Client::set_prefetch(const std::string& queue, std::uint64_t consumer, std::uint32_t prefetch) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(consumer);
+  w.varint(prefetch);
+  return as_void(call(Op::Q_PREFETCH, b, opts_.request_timeout));
+}
+
+Result<json::object> Client::group_join(const json::object& req) {
+  return parse_obj(call(Op::G_JOIN, json::serialize(req), opts_.request_timeout));
+}
+Result<json::object> Client::group_heartbeat(const std::string& group, const std::string& member) {
+  return parse_obj(call(Op::G_HEARTBEAT, json::serialize(json::object{{"group", group}, {"member_id", member}}), opts_.request_timeout));
+}
+Result<void> Client::group_leave(const std::string& group, const std::string& member) {
+  return as_void(call(Op::G_LEAVE, json::serialize(json::object{{"group", group}, {"member_id", member}}), opts_.request_timeout));
+}
+
+Result<void> Client::commit(const std::string& group, const std::string& stream, std::uint32_t partition,
+                            std::uint64_t offset, std::uint64_t generation, const std::string& member) {
+  std::string b;
+  Writer w(b);
+  w.str(group);
+  w.str(stream);
+  w.varint(partition);
+  w.varint(offset);
+  w.varint(generation);
+  w.str(member);
+  return as_void(call(Op::G_COMMIT, b, opts_.request_timeout));
+}
+
+Result<std::optional<std::uint64_t>> Client::committed(const std::string& group, const std::string& stream,
+                                                       std::uint32_t partition) {
+  std::string b;
+  Writer w(b);
+  w.str(group);
+  w.str(stream);
+  w.varint(partition);
+  auto r = call(Op::G_OFFSET, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  bool has = rd.u8() != 0;
+  auto off = rd.varint();
+  return has ? std::optional<std::uint64_t>(off) : std::nullopt;
+}
+
+Result<void> Client::run_group_consumer(const GroupConsumerOptions& o,
+                                        const std::function<bool(const Message&, std::uint32_t)>& handler,
+                                        std::stop_token st) {
+  json::object join{{"group", o.group},       {"client_id", opts_.client_id}, {"streams", jsonu::to_array(o.streams)},
+                    {"assignor", o.assignor}, {"exclusive", o.exclusive},    {"session_timeout_ms", o.session_timeout_ms}};
+  auto state = group_join(join);
+  if (!state) return std::unexpected(state.error());
+  std::string member = jsonu::str(*state, "member_id");
+  join["member_id"] = member;
+  auto last_hb = std::chrono::steady_clock::now();
+  struct Pos {
+    std::string stream;
+    std::uint32_t partition;
+    std::uint64_t next;
+  };
+  std::vector<Pos> owned;
+  std::uint64_t generation = 0;
+
+  auto load_assignment = [&](const json::object& s) -> Result<void> {
+    generation = jsonu::num<std::uint64_t>(s, "generation");
+    owned.clear();
+    if (auto* a = s.if_contains("assignment"); a && a->is_array())
+      for (auto& e : a->as_array()) {
+        auto& eo = e.as_object();
+        Pos p{jsonu::str(eo, "stream"), jsonu::num<std::uint32_t>(eo, "partition"), 0};
+        auto c = committed(o.group, p.stream, p.partition);
+        if (!c) return std::unexpected(c.error());
+        if (*c) p.next = **c;
+        else {
+          auto off = offsets(p.stream, p.partition, o.start == "latest" ? -2 : -1);
+          if (!off) return std::unexpected(off.error());
+          p.next = off->at;
+        }
+        owned.push_back(std::move(p));
+      }
+    return {};
+  };
+  if (auto r = load_assignment(*state); !r) return r;
+
+  while (!st.stop_requested() && !closed_) {
+    auto hb_every = std::chrono::milliseconds(std::max<std::int64_t>(50, std::min<std::int64_t>(o.session_timeout_ms / 3, 1000)));
+    if (std::chrono::steady_clock::now() - last_hb > hb_every) {
+      auto hb = group_heartbeat(o.group, member);
+      if (!hb) {  // session lost: rejoin as a new member
+        join["member_id"] = "";
+        hb = group_join(join);
+        if (!hb) return std::unexpected(hb.error());
+        member = jsonu::str(*hb, "member_id");
+        join["member_id"] = member;
+      }
+      bool changed = jsonu::num<std::uint64_t>(*hb, "generation") != generation;
+      if (!changed) {
+        auto* a = hb->if_contains("assignment");
+        std::size_t n = a && a->is_array() ? a->as_array().size() : 0;
+        changed = n != owned.size();  // partitions released to us by a previous owner
+      }
+      if (changed)
+        if (auto r = load_assignment(*hb); !r) return r;
+      last_hb = std::chrono::steady_clock::now();
+    }
+    if (owned.empty()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(o.wait_ms));
+      last_hb = {};  // force a heartbeat to pick up new assignments
+      continue;
+    }
+    bool any = false;
+    for (auto& p : owned) {
+      auto wait = owned.size() == 1 ? o.wait_ms : 0;
+      auto msgs = fetch(p.stream, p.partition, p.next, static_cast<std::uint32_t>(o.max_batch), 4 << 20,
+                        static_cast<std::uint32_t>(wait));
+      if (!msgs) return std::unexpected(msgs.error());
+      if (msgs->empty()) continue;
+      any = true;
+      for (auto& m : *msgs) {
+        if (!handler(m, p.partition)) {
+          (void)commit(o.group, p.stream, p.partition, m.offset + 1, generation, member);
+          (void)group_leave(o.group, member);
+          return {};
+        }
+        p.next = m.offset + 1;
+      }
+      if (auto c = commit(o.group, p.stream, p.partition, p.next, generation, member); !c) {
+        if (c.error().code == Errc::conflict) {  // rebalanced underneath us
+          last_hb = {};
+          break;
+        }
+        return c;
+      }
+    }
+    if (!any && owned.size() > 1) std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::uint64_t>(o.wait_ms, 50)));
+  }
+  (void)group_leave(o.group, member);
+  return {};
+}
+
+Result<json::value> Client::admin(const json::object& req) {
+  auto r = call(Op::ADMIN, json::serialize(req), opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  boost::system::error_code ec;
+  auto v = json::parse(*r, ec);
+  if (ec) return err(Errc::internal, "malformed JSON reply");
+  return v;
+}
+
+}  // namespace rstratix::client

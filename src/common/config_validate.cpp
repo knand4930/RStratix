@@ -1,0 +1,241 @@
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/network_v4.hpp>
+#include <boost/asio/ip/network_v6.hpp>
+#include <format>
+#include <map>
+#include <set>
+
+#include "rstratix/common/config.hpp"
+
+namespace rstratix {
+
+namespace ip = boost::asio::ip;
+
+ListenerConfig Config::listener(const std::string& s) const {
+  ListenerConfig l;
+  if (auto it = listeners.find(s); it != listeners.end()) l = it->second;
+  if (s == "task") {
+    if (l.host.empty()) l.host = tcp_host;
+    l.enabled = task_enabled && l.enabled;
+    return l;
+  }
+  if (s == "broker") {
+    if (l.host.empty()) l.host = tcp_host;
+    if (!l.port) l.port = tcp_port;
+    l.enabled = tcp_enabled && l.enabled;
+    return l;
+  }
+  if (l.host.empty()) l.host = http_host;
+  if (!l.port) l.port = http_port;
+  l.enabled = l.enabled && http_enabled;
+  return l;
+}
+
+std::string Config::auth_mode(const std::string& s) const {
+  auto get = [&](const std::string& k) {
+    auto it = auth_modes.find(k);
+    return it == auth_modes.end() ? std::string("inherit") : it->second;
+  };
+  auto m = get(s);
+  if (m == "inherit" && (s == "producer" || s == "consumer" || s == "task")) m = get("broker");
+  if (m == "inherit") m = auth_default_required() ? "required" : "none";
+  return m;
+}
+
+std::vector<std::string> Config::auth_method_list(const std::string& s) const {
+  std::vector<std::string> out;
+  auto it = auth_methods.find(s);
+  if (it == auth_methods.end() && (s == "producer" || s == "consumer" || s == "task")) it = auth_methods.find("broker");
+  if (it != auth_methods.end())
+    for (auto& m : split(it->second, ','))
+      if (auto t = trim(m); !t.empty()) out.push_back(t);
+  if (out.empty()) out = {"token", "password", "mtls"};
+  return out;
+}
+
+namespace {
+bool parse_addr(const std::string& h, ip::address& out) {
+  boost::system::error_code ec;
+  out = ip::make_address(h, ec);
+  return !ec;
+}
+bool valid_allow(const std::string& csv, std::string& bad) {
+  for (auto& part : split(csv, ',')) {
+    auto c = trim(part);
+    if (c.empty()) continue;
+    boost::system::error_code ec;
+    if (c.find('/') == std::string::npos) ip::make_address(c, ec);
+    else if (c.find(':') != std::string::npos) ip::make_network_v6(c, ec);
+    else ip::make_network_v4(c, ec);
+    if (ec) return bad = c, false;
+  }
+  return true;
+}
+bool overlaps(const ip::address& a, const ip::address& b) {
+  return a == b || a.is_unspecified() || b.is_unspecified();
+}
+}  // namespace
+
+ConfigReport Config::validate() const {
+  ConfigReport r;
+  auto err = [&](std::string m) { r.errors.push_back(std::move(m)); };
+  auto warn = [&](std::string m) { r.warnings.push_back(std::move(m)); };
+
+  if (std::find(profiles().begin(), profiles().end(), profile) == profiles().end()) err("unknown profile '" + profile + "'");
+  struct L {
+    std::string name, proto;  // proto: http | tcp
+    std::vector<std::string> surfaces;
+    ip::address addr;
+    std::string host;
+    std::uint16_t port;
+    bool tls;
+    std::string allow;
+  };
+  std::vector<L> ls;
+  auto add = [&](const std::string& surface, const std::string& proto, const ListenerConfig& lc) {
+    ip::address a;
+    if (!parse_addr(lc.host, a)) return err(std::format("{}: invalid bind address '{}'", surface, lc.host));
+    std::string bad;
+    if (!valid_allow(lc.allow, bad)) return err(std::format("{}: invalid entry '{}' in {}_allow", surface, bad, surface));
+    bool tls = lc.tls && !tls_cert.empty();
+    if (proto == "http") {
+      for (auto& l : ls)
+        if (l.proto == "http" && l.host == lc.host && l.port == lc.port && (l.port != 0 || surface != "")) {
+          if (l.tls != tls) return err(std::format("{} and {} share {}:{} but disagree on TLS", surface, l.surfaces.front(), lc.host, lc.port));
+          if (l.allow != lc.allow)
+            warn(std::format("{} shares {}:{} with {}: the listener uses the allowlist of the first surface", surface, lc.host, lc.port, l.surfaces.front()));
+          l.surfaces.push_back(surface);
+          return;
+        }
+    }
+    ls.push_back({surface, proto, {surface}, a, lc.host, lc.port, tls, lc.allow});
+  };
+  if (auto b = listener("broker"); b.enabled) add("broker", "tcp", b);
+  if (task_enabled) {
+    auto t = listener("task");
+    if (!t.port) err("task_enabled=true requires task_port");
+    else add("task", "tcp", t);
+  }
+  for (auto& s : http_surfaces()) {
+    auto l = listener(s);
+    if (l.enabled) add(s, "http", l);
+  }
+  // conflicts between distinct listeners (port 0 = ephemeral, never conflicts)
+  for (std::size_t i = 0; i < ls.size(); ++i)
+    for (std::size_t j = i + 1; j < ls.size(); ++j) {
+      auto& a = ls[i];
+      auto& b = ls[j];
+      if (!a.port || a.port != b.port || !overlaps(a.addr, b.addr)) continue;
+      err(std::format("port conflict: {} ({}:{}) and {} ({}:{}) cannot both bind", a.surfaces.front(), a.host, a.port,
+                      b.surfaces.front(), b.host, b.port));
+    }
+  // exposure: unauthenticated surfaces must not be reachable from anywhere
+  for (auto& l : ls) {
+    for (auto& s : l.surfaces) {
+      std::vector<std::string> classes{s};
+      if (s == "broker") classes = {"broker", "producer", "consumer", "task"};
+      for (auto& c : classes) {
+        auto mode = auth_mode(c);
+        if (mode == "required" || c == "dashboard" || c == "internal") continue;
+        bool restricted = l.addr.is_loopback() || !trim(l.allow).empty() || (l.tls && tls_verify_client);
+        if (restricted) continue;
+        auto msg = std::format("auth_{}={} but {} listens on {}:{} without an allowlist or mutual TLS", c, mode, l.surfaces.front(),
+                               l.host, l.port);
+        if (allow_unauthenticated_exposure) warn(msg + " (allowed by allow_unauthenticated_exposure)");
+        else err(msg + ": bind to 127.0.0.1, set " + l.surfaces.front() + "_allow, enable mTLS, require auth, or set allow_unauthenticated_exposure=true");
+      }
+    }
+  }
+  if (!tls_cert.empty() && tls_key.empty()) err("tls_cert is set but tls_key is missing");
+  if (tls_verify_client && tls_ca.empty()) err("tls_verify_client=true requires tls_ca");
+  if (!cluster_secret.empty()) {
+    if (cluster_secret.size() < 16) err("cluster_secret must be at least 16 characters");
+    if (!listener("internal").enabled) warn("cluster_secret is set but the internal surface is disabled: this node cannot receive heartbeats");
+    if (dead_after_ms <= suspect_after_ms) err("dead_after_ms must be greater than suspect_after_ms");
+    if (suspect_after_ms < 2 * heartbeat_interval_ms) warn("suspect_after_ms is less than two heartbeat intervals: expect false suspicions");
+  } else if (!trim(cluster_seeds).empty()) {
+    err("cluster_seeds requires cluster_secret (node-to-node calls are always authenticated)");
+  }
+  for (auto& [k, v] : auth_modes)
+    if (std::find(auth_surfaces().begin(), auth_surfaces().end(), k) == auth_surfaces().end()) err("unknown auth surface " + k);
+  if (password_memory_kib < 8192) warn("password_memory_kib below 8 MiB weakens Argon2id");
+  if (!enabled_services.empty() && trim(enabled_services).empty()) err("enabled_services is blank");
+  return r;
+}
+
+const std::vector<std::string>& Config::profiles() {
+  static const std::vector<std::string> p = {"minimal", "standard", "full", "standalone", "cluster", "production", "management", "custom"};
+  return p;
+}
+
+bool Config::apply_profile(Config& c, const std::string& name) {
+  c.profile = name;
+  auto off = [&](std::initializer_list<const char*> surfaces) {
+    for (auto* s : surfaces) c.listeners[s].enabled = false;
+  };
+  if (name == "minimal") {
+    // Low-resource servers: broker + task queues + storage + CLI management on loopback.
+    // No dashboard, monitoring endpoint, log store, WebSocket, alerting or pipelines.
+    c.io_threads = 2;
+    c.read_buffer_bytes = 4096;
+    c.log_files = false;  // stderr -> journald
+    c.log_ring_capacity = 2000;
+    c.metrics_history = 60;
+    c.metrics_interval_ms = 10'000;
+    c.dashboard_enabled = false;
+    off({"dashboard", "monitoring", "logging", "websocket"});
+    c.alerts_enabled = false;
+    c.pipelines_enabled = false;
+    c.segment_bytes = 64 * 1024 * 1024;
+    return true;
+  }
+  if (name == "standard") {
+    // Broker, tasks, storage, cluster communication, management API, metrics endpoint;
+    // logs to journald; no dashboard or WebSocket gateway.
+    c.log_files = false;
+    c.dashboard_enabled = false;
+    off({"dashboard", "logging", "websocket"});
+    return true;
+  }
+  if (name == "full" || name == "standalone" || name == "custom") return true;  // every surface available
+  if (name == "cluster") {
+    c.tcp_host = c.http_host = "0.0.0.0";
+    c.auth_required = true;
+    c.heartbeat_interval_ms = 1000;
+    return true;
+  }
+  if (name == "production") {
+    c.tcp_host = c.http_host = "0.0.0.0";
+    c.auth_required = true;
+    c.fsync = FsyncPolicy::interval;
+    c.log_json = true;
+    c.crash_dumps = true;
+    c.listeners["management"].host = "0.0.0.0";
+    c.listeners["dashboard"].host = "0.0.0.0";
+    c.listeners["monitoring"].host = "0.0.0.0";
+    return true;
+  }
+  if (name == "management") {  // dedicated management server: no client data plane
+    c.tcp_enabled = false;
+    c.http_host = "0.0.0.0";
+    c.auth_required = true;
+    c.disabled_services = "scheduler,housekeeping";
+    c.pipelines_enabled = false;
+    return true;
+  }
+  return false;
+}
+
+std::string Config::to_file() const {
+  std::string out = "# RStratix configuration (key = value). Generated by rstratix config.\n";
+  for (auto& k : keys()) {
+    auto v = get(k.name);
+    if (!v) continue;
+    Config defaults;
+    if (defaults.get(k.name) == v && k.name != "profile") continue;  // only non-default values
+    out += std::format("{} = {}\n", k.name, *v);
+  }
+  return out;
+}
+
+}  // namespace rstratix

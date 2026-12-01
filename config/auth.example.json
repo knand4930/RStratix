@@ -1,0 +1,20 @@
+{
+  "_comment": "Hashes are produced with: rsxctl hash-password <secret>. Replace every REPLACE_ME before use.",
+  "roles": {
+    "admin":    { "admin": true },
+    "producer": { "publish": ["orders.>", "orders-*"], "subscribe": ["_INBOX.>"] },
+    "worker":   { "subscribe": ["_INBOX.>"], "consume": ["orders-*", "jobs*"] },
+    "tenant-acme": {
+      "publish":   ["acme.>"], "subscribe": ["acme.>", "_INBOX.>"],
+      "consume":   ["acme-*"], "manage":    ["acme-*"],
+      "deny_publish": ["acme.internal.>"]
+    }
+  },
+  "users": [
+    { "name": "ops",        "token":    "REPLACE_ME", "roles": ["admin"] },
+    { "name": "order-svc",  "password": "REPLACE_ME", "roles": ["producer"] },
+    { "name": "worker",     "token":    "REPLACE_ME", "roles": ["worker"] },
+    { "name": "acme-app",   "token":    "REPLACE_ME", "roles": ["tenant-acme"], "tenant": "acme" },
+    { "name": "edge-device", "tls_subject": "O=acme,CN=device-17", "roles": ["tenant-acme"], "tenant": "acme" }
+  ]
+}

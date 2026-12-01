@@ -1,0 +1,1047 @@
+#include "rstratix/net/tcp_server.hpp"
+
+#include <openssl/x509.h>
+
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <unordered_map>
+
+#include "rstratix/broker/admin.hpp"
+#include "rstratix/broker/subject.hpp"
+#include "rstratix/common/clock.hpp"
+#include "rstratix/common/ids.hpp"
+#include "rstratix/broker/connections.hpp"
+#include "rstratix/common/json_util.hpp"
+#include "rstratix/common/log.hpp"
+#include "rstratix/common/metrics.hpp"
+#include "rstratix/net/protocol.hpp"
+
+namespace rstratix::net {
+
+namespace json = boost::json;
+using asio::awaitable;
+using asio::use_awaitable;
+using tcp = asio::ip::tcp;
+using proto::Op;
+
+namespace {
+auto& m_conn_total = metrics::Registry::global().counter("rstratix_connections_total", "", "Accepted client connections");
+auto& m_conn_open = metrics::Registry::global().gauge("rstratix_connections", "", "Open client connections");
+auto& m_bytes_in = metrics::Registry::global().counter("rstratix_net_bytes_in_total", "", "Bytes received");
+auto& m_bytes_out = metrics::Registry::global().counter("rstratix_net_bytes_out_total", "", "Bytes sent");
+auto& m_slow = metrics::Registry::global().counter("rstratix_slow_consumers_total", "", "Slow consumer events");
+}  // namespace
+
+void ServerLimits::refresh(const Config& c) {
+  max_payload = c.max_payload;
+  max_pending = c.max_pending_bytes;
+  max_connections = c.max_connections;
+  max_subscriptions = c.max_subscriptions;
+  publish_rate = c.publish_rate;
+  publish_burst = c.publish_burst ? c.publish_burst : c.publish_rate;
+  drop_slow = c.slow_consumer_policy == "drop";
+  nodelay = c.tcp_nodelay;
+  sndbuf = c.socket_send_buffer;
+  rcvbuf = c.socket_recv_buffer;
+  read_buffer = std::max<std::size_t>(4096, c.read_buffer_bytes);
+}
+
+std::string peer_subject(SSL* ssl) {
+  if (!ssl) return {};
+  X509* cert = SSL_get1_peer_certificate(ssl);
+  if (!cert) return {};
+  BIO* bio = BIO_new(BIO_s_mem());
+  X509_NAME_print_ex(bio, X509_get_subject_name(cert), 0, XN_FLAG_RFC2253);
+  char* data = nullptr;
+  auto n = BIO_get_mem_data(bio, &data);
+  std::string s(data, static_cast<std::size_t>(n));
+  BIO_free(bio);
+  X509_free(cert);
+  return s;
+}
+
+std::shared_ptr<asio::ssl::context> make_server_tls(const std::string& cert, const std::string& key,
+                                                   const std::string& ca, bool verify_client) {
+  auto ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_server);
+  ctx->set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
+                   asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
+  ctx->use_certificate_chain_file(cert);
+  ctx->use_private_key_file(key, asio::ssl::context::pem);
+  if (!ca.empty()) ctx->load_verify_file(ca);
+  if (verify_client) ctx->set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
+  return ctx;
+}
+
+// Operation class of a binary-protocol op ("" = always allowed: CONNECT, PING).
+std::string op_class(Op op) {
+  switch (op) {
+    case Op::PUB: case Op::PUB_EXCHANGE: case Op::PUB_STREAM: case Op::PUB_BATCH: return "producer";
+    case Op::PUB_QUEUE: case Op::Q_CONSUME: case Op::Q_CANCEL: case Op::Q_ACK: case Op::Q_NACK: case Op::Q_TERM:
+    case Op::Q_PROGRESS: case Op::Q_GET: case Op::Q_PREFETCH: return "task";
+    case Op::SUB: case Op::UNSUB: case Op::FETCH: case Op::OFFSETS: case Op::G_JOIN: case Op::G_HEARTBEAT: case Op::G_LEAVE:
+    case Op::G_COMMIT: case Op::G_OFFSET: return "consumer";
+    case Op::ADMIN: return "management";
+    default: return "";
+  }
+}
+
+// ===================================================================== sessions
+class SessionBase : public std::enable_shared_from_this<SessionBase> {
+ public:
+  virtual ~SessionBase() = default;
+  virtual void close() = 0;
+  virtual void close_with(std::string reason) = 0;
+  virtual void revalidate() = 0;
+};
+
+template <class Stream>
+class Session final : public SessionBase {
+ public:
+  Session(TcpServer& srv, Stream s)
+      : srv_(srv), b_(srv.broker()), stream_(std::move(s)), signal_(stream_.get_executor()),
+        owner_(b_.new_owner_id()) {
+    signal_.expires_at(asio::steady_timer::time_point::max());
+  }
+
+  void start() {
+    boost::system::error_code ec;
+    auto ep = lowest().remote_endpoint(ec);
+    peer_ = ec ? std::string("?") : ep.address().to_string();
+    conn_ = b_.connections().open(owner_, std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls", peer_);
+    srv_.register_session(owner_, weak_from_this());
+    m_conn_total.inc();
+    m_conn_open.add(1);
+    auto self = std::static_pointer_cast<Session>(shared_from_this());
+    asio::co_spawn(stream_.get_executor(), [self]() -> awaitable<void> { co_await self->run(); }, asio::detached);
+  }
+
+  ~Session() override { m_conn_open.add(-1); }
+
+  void close() override { close_with("server closed connection"); }
+
+  void close_with(std::string reason) override {
+    auto self = std::static_pointer_cast<Session>(shared_from_this());
+    asio::post(stream_.get_executor(), [self, reason = std::move(reason)] {
+      if (self->close_reason_.empty()) self->close_reason_ = reason;
+      self->do_close();
+    });
+  }
+
+  // Closes the session if its credentials were revoked or expired (token sessions).
+  void revalidate() override {
+    if (authed_ && !srv_.principal_valid(principal_)) {
+      log::emit(log::Level::warn, "auth", "closing session: access token revoked or expired",
+                {{"connection", std::to_string(owner_)}, {"principal", principal_.name}, {"token_id", principal_.token_id}});
+      close_with("token revoked or expired");
+    }
+  }
+
+ private:
+  // ------------------------------------------------------------- lifecycle
+  awaitable<void> run() {
+    auto self = std::static_pointer_cast<Session>(shared_from_this());
+    try {
+      if constexpr (!std::is_same_v<Stream, tcp::socket>) {
+        co_await stream_.async_handshake(asio::ssl::stream_base::server, use_awaitable);
+        tls_subject_ = peer_subject(stream_.native_handle());
+      }
+      asio::co_spawn(stream_.get_executor(), [self]() -> awaitable<void> { co_await self->writer(); }, asio::detached);
+      co_await reader();
+      co_await drain(std::chrono::seconds(1));  // protocol-level close: deliver the final ERR first
+    } catch (const boost::system::system_error& e) {
+      if (close_reason_.empty())
+        close_reason_ = e.code() == asio::error::eof ? "client closed connection" : e.code().message();
+      if (e.code() != asio::error::eof && e.code() != asio::error::operation_aborted &&
+          e.code() != asio::error::connection_reset)
+        log::debug("connection {}: {}", owner_, e.what());
+    } catch (const std::exception& e) {
+      if (close_reason_.empty()) close_reason_ = std::string("protocol error: ") + e.what();
+      log::emit(log::Level::warn, "protocol", "protocol error, closing connection",
+                {{"connection", std::to_string(owner_)}, {"remote", peer_}, {"error", e.what()}});
+    }
+    do_close();
+  }
+
+  void do_close() {
+    if (closed_) return;
+    closed_ = true;
+    boost::system::error_code ec;
+    lowest().shutdown(tcp::socket::shutdown_both, ec);
+    lowest().close(ec);
+    signal_.cancel();
+    b_.on_disconnect(owner_);
+    srv_.unregister_session(owner_);
+    b_.connections().close(owner_, close_reason_.empty() ? "closed" : close_reason_);
+  }
+
+  awaitable<void> drain(std::chrono::milliseconds max) {
+    auto deadline = std::chrono::steady_clock::now() + max;
+    asio::steady_timer t(stream_.get_executor());
+    while (!closed_ && std::chrono::steady_clock::now() < deadline) {
+      {
+        std::lock_guard lk(out_mu_);
+        if (out_buf_.empty() && !writing_) co_return;
+      }
+      t.expires_after(std::chrono::milliseconds(2));
+      boost::system::error_code ec;
+      co_await t.async_wait(asio::redirect_error(use_awaitable, ec));
+    }
+  }
+
+  tcp::socket::lowest_layer_type& lowest() {
+    if constexpr (std::is_same_v<Stream, tcp::socket>) return stream_;
+    else return stream_.lowest_layer();
+  }
+
+  // ------------------------------------------------------------- outbound path
+  // Thread-safe: called from broker threads (deliveries) and the session strand.
+  void send(Op op, std::uint32_t corr, std::string_view body, bool droppable = false) {
+    bool schedule = false, overflow = false;
+    {
+      std::lock_guard lk(out_mu_);
+      if (closed_out_) return;
+      auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+      if (conn_) conn_->frames_out.fetch_add(1, std::memory_order_relaxed);
+      if (max && out_buf_.size() + body.size() + proto::kFrameHeader > max) {
+        m_slow.inc();
+        if (droppable && srv_.limits().drop_slow.load(std::memory_order_relaxed)) return;
+        overflow = true;
+        closed_out_ = true;
+      } else {
+        proto::append_frame(out_buf_, op, corr, body);
+        if (!write_scheduled_) schedule = write_scheduled_ = true;
+      }
+    }
+    auto self = std::static_pointer_cast<Session>(shared_from_this());
+    if (overflow) {
+      log::emit(log::Level::warn, "flow-control", "slow consumer disconnected: outbound buffer exceeded max_pending_bytes",
+                {{"connection", std::to_string(owner_)}, {"principal", principal_.name}, {"remote", peer_}});
+      close_with("slow consumer (max_pending_bytes exceeded)");
+    } else if (schedule) {
+      asio::post(stream_.get_executor(), [self] { self->signal_.cancel(); });
+    }
+  }
+
+  awaitable<void> writer() {
+    auto self = shared_from_this();
+    std::string local;
+    while (!closed_) {
+      {
+        std::lock_guard lk(out_mu_);
+        if (out_buf_.empty()) write_scheduled_ = false;
+        else local.swap(out_buf_);
+        writing_ = !local.empty();
+      }
+      if (local.empty()) {
+        boost::system::error_code ec;
+        co_await signal_.async_wait(asio::redirect_error(use_awaitable, ec));
+        continue;
+      }
+      boost::system::error_code ec;
+      auto n = co_await asio::async_write(stream_, asio::buffer(local), asio::redirect_error(use_awaitable, ec));
+      if (ec) {
+        do_close();
+        co_return;
+      }
+      m_bytes_out.inc(n);
+      if (conn_) conn_->bytes_out.fetch_add(n, std::memory_order_relaxed);
+      if (local.capacity() > (4u << 20)) std::string().swap(local);
+      else local.clear();
+      {
+        std::lock_guard lk(out_mu_);
+        writing_ = false;
+      }
+    }
+  }
+
+  void reply_ok(std::uint32_t corr, std::string_view body = {}) {
+    if (corr) send(Op::OK, corr, body);
+  }
+  void reply_err(std::uint32_t corr, const Error& e) {
+    std::string b;
+    Writer w(b);
+    proto::encode_error(w, e.code, e.message);
+    send(Op::ERR, corr, b);
+  }
+  void reply_json(std::uint32_t corr, const json::value& v) { reply_ok(corr, json::serialize(v)); }
+
+  // ------------------------------------------------------------- inbound path
+  awaitable<void> reader() {
+    std::string in;
+    std::vector<char> tmp(srv_.limits().read_buffer.load());
+    for (;;) {
+      auto n = co_await stream_.async_read_some(asio::buffer(tmp), use_awaitable);
+      m_bytes_in.inc(n);
+      if (conn_) {
+        conn_->bytes_in.fetch_add(n, std::memory_order_relaxed);
+        conn_->last_activity.store(now_ms(), std::memory_order_relaxed);
+      }
+      in.append(tmp.data(), n);
+      std::size_t off = 0;
+      for (;;) {
+        std::string_view view(in);
+        view.remove_prefix(off);
+        if (view.size() >= 4) {
+          auto len = proto::peek_length(view);
+          std::size_t limit = 0;
+          if (!authed_ && srv_.policy("broker").mode == "required") limit = proto::kPreAuthMaxFrame;
+          else if (auto mp = srv_.limits().max_payload.load(); mp) limit = mp + (1u << 20);
+          if (limit && len > limit) {
+            reply_err(0, {Errc::limit_exceeded, "frame exceeds limit"});
+            co_return;
+          }
+        }
+        proto::FrameView f;
+        auto used = proto::parse_frame(view, f);
+        if (!used) break;
+        if (conn_) conn_->frames_in.fetch_add(1, std::memory_order_relaxed);
+        if (!co_await handle(f)) co_return;
+        off += used;
+        if (closed_) co_return;
+      }
+      in.erase(0, off);
+    }
+  }
+
+  awaitable<void> throttle(std::uint64_t n) {
+    auto rate = srv_.limits().publish_rate.load(std::memory_order_relaxed);
+    if (!rate) co_return;
+    auto burst = static_cast<double>(std::max<std::uint64_t>(1, srv_.limits().publish_burst.load()));
+    auto now = mono_us();
+    if (!last_refill_) tokens_ = burst, last_refill_ = now;
+    tokens_ = std::min(burst, tokens_ + static_cast<double>(now - last_refill_) * static_cast<double>(rate) / 1e6);
+    last_refill_ = now;
+    tokens_ -= static_cast<double>(n);
+    if (tokens_ < 0) {  // backpressure: stop reading until tokens accrue
+      asio::steady_timer t(stream_.get_executor());
+      t.expires_after(std::chrono::microseconds(static_cast<std::int64_t>(-tokens_ * 1e6 / static_cast<double>(rate))));
+      co_await t.async_wait(use_awaitable);
+    }
+  }
+
+  static json::object parse_json(std::string_view body) {
+    boost::system::error_code ec;
+    auto v = json::parse(body, ec);
+    if (ec || !v.is_object()) throw DecodeError("expected JSON object body");
+    return v.as_object();
+  }
+
+  void deny(std::uint32_t corr, std::string_view action, std::string_view target) {
+    log::audit(principal_.name, action, target, false);
+    reply_err(corr, {Errc::forbidden, std::format("{} not permitted on {}", action, target)});
+  }
+
+  void send_puback(std::uint32_t corr, const PublishResult& r) {
+    if (!corr) return;
+    proto::PubAckBody a;
+    a.subscribers = static_cast<std::uint32_t>(r.subscribers);
+    for (auto& s : r.stream_acks) a.streams.push_back({s.stream, s.partition, s.offset, s.duplicate});
+    a.queued = r.queued;
+    std::string b;
+    Writer w(b);
+    proto::encode(w, a);
+    reply_ok(corr, b);
+  }
+
+  // Returns false to close the connection.
+  awaitable<bool> handle(const proto::FrameView& f) {
+    log::set_thread_service("tcp-listener");
+    // Per operation class authentication policy (producer / consumer / task / management).
+    auto cls = op_class(f.op);
+    const auth::Principal* P = &principal_;
+    if (!cls.empty()) {
+      if (!srv_.serves(cls)) {
+        reply_err(f.corr, {Errc::invalid_argument, std::format("{} operations are not served on this listener", cls)});
+        co_return true;
+      }
+      auto pol = srv_.policy(cls);
+      if (pol.mode == "none") P = &anonymous(cls);
+      else if (!authed_) {
+        if (pol.mode == "required") {
+          reply_err(f.corr, {Errc::unauthenticated, std::format("credentials required for {} operations: send CONNECT with a token or user/password", cls)});
+          co_return false;
+        }
+        P = &anonymous(cls);
+      }
+    }
+    Reader r(f.body);
+    switch (f.op) {
+      case Op::PING: send(Op::PONG, f.corr, {}); break;
+      case Op::PONG: break;
+      case Op::CONNECT: co_return on_connect(f.corr, f.body);
+
+      case Op::PUB: {
+        co_await throttle(1);
+        auto m = decode_message(r);
+        if (!P->can_publish(m.subject)) {
+          deny(f.corr, "publish", m.subject);
+          break;
+        }
+        auto reply_to = m.reply_to;
+        auto res = b_.publish(std::move(m));
+        if (!res) {
+          if (f.corr) reply_err(f.corr, res.error());
+          break;
+        }
+        if (!reply_to.empty() && !res->routed() && valid_subject(reply_to)) {
+          Message status;
+          status.subject = reply_to;
+          status.headers.emplace_back("status", "503");
+          status.headers.emplace_back("description", "no responders");
+          (void)b_.publish(std::move(status));
+        }
+        send_puback(f.corr, *res);
+        break;
+      }
+      case Op::PUB_EXCHANGE: {
+        co_await throttle(1);
+        auto ex = r.str();
+        auto m = decode_message(r);
+        if (!P->can_publish(ex.empty() ? m.subject : ex)) {
+          deny(f.corr, "publish", ex);
+          break;
+        }
+        auto res = b_.publish_exchange(ex, std::move(m));
+        if (!res) reply_err(f.corr, res.error());
+        else send_puback(f.corr, *res);
+        break;
+      }
+      case Op::PUB_STREAM: {
+        co_await throttle(1);
+        auto st = r.str();
+        auto part = r.svarint();
+        auto m = decode_message(r);
+        if (!P->can_publish(st)) {
+          deny(f.corr, "publish", st);
+          break;
+        }
+        auto res = b_.publish_stream(st, std::move(m),
+                                     part < 0 ? std::nullopt : std::optional<std::uint32_t>(static_cast<std::uint32_t>(part)));
+        if (!res) {
+          reply_err(f.corr, res.error());
+          break;
+        }
+        PublishResult pr;
+        pr.stream_acks.push_back(*res);
+        send_puback(f.corr, pr);
+        break;
+      }
+      case Op::PUB_QUEUE: {
+        co_await throttle(1);
+        auto qn = r.str();
+        auto m = decode_message(r);
+        if (!P->can_publish(qn)) {
+          deny(f.corr, "publish", qn);
+          break;
+        }
+        auto res = b_.publish_queue(qn, std::move(m));
+        if (!res) {
+          reply_err(f.corr, res.error());
+          break;
+        }
+        PublishResult pr;
+        pr.queued.emplace_back(qn, *res);
+        send_puback(f.corr, pr);
+        break;
+      }
+      case Op::PUB_BATCH: {
+        auto st = r.str();
+        auto n = r.varint();
+        co_await throttle(n);
+        if (!P->can_publish(st)) {
+          deny(f.corr, "publish", st);
+          break;
+        }
+        auto s = b_.stream(st);
+        if (!s) {
+          reply_err(f.corr, {Errc::not_found, "unknown stream " + st});
+          break;
+        }
+        std::vector<Message> msgs;
+        msgs.reserve(std::min<std::uint64_t>(n, r.remaining()));
+        for (std::uint64_t i = 0; i < n; ++i) {
+          msgs.push_back(decode_message(r));
+          if (msgs.back().subject.empty()) msgs.back().subject = st;
+        }
+        auto res = s->publish_batch(std::move(msgs));
+        if (!res) {
+          reply_err(f.corr, res.error());
+          break;
+        }
+        std::string body;
+        Writer w(body);
+        w.varint(res->size());
+        for (auto& a : *res) {
+          w.varint(a.partition);
+          w.varint(a.offset);
+          w.u8(a.duplicate);
+        }
+        reply_ok(f.corr, body);
+        break;
+      }
+
+      case Op::SUB: {
+        auto filter = r.str();
+        auto group = r.str();
+        auto max_msgs = r.varint();
+        auto sid = r.varint();
+        if (!valid_filter(filter)) {
+          reply_err(f.corr, {Errc::invalid_argument, "invalid subject filter"});
+          break;
+        }
+        if (!P->can_subscribe(filter)) {
+          deny(f.corr, "subscribe", filter);
+          break;
+        }
+        if (auto lim = srv_.limits().max_subscriptions.load(); lim && subs_.size() >= lim) {
+          reply_err(f.corr, {Errc::limit_exceeded, "max_subscriptions reached"});
+          break;
+        }
+        auto sub = std::make_shared<Subscription>();
+        sub->owner = owner_;
+        sub->filter = filter;
+        sub->queue_group = group;
+        sub->max_msgs = max_msgs;
+        std::weak_ptr<SessionBase> weak = weak_from_this();
+        sub->deliver = [weak, sid](const Message& m) {
+          auto s = std::static_pointer_cast<Session>(weak.lock());
+          if (!s) return;
+          std::string body;
+          Writer w(body);
+          w.varint(sid);
+          encode_message(w, m);
+          s->send(Op::MSG, 0, body, true);
+        };
+        if (auto old = subs_.find(sid); old != subs_.end()) b_.unsubscribe(old->second);
+        subs_[sid] = b_.subscribe(sub);
+        if (conn_) conn_->subscriptions = subs_.size();
+        reply_ok(f.corr);
+        break;
+      }
+      case Op::UNSUB: {
+        auto sid = r.varint();
+        if (auto it = subs_.find(sid); it != subs_.end()) {
+          b_.unsubscribe(it->second);
+          subs_.erase(it);
+        }
+        reply_ok(f.corr);
+        break;
+      }
+
+      case Op::FETCH: {
+        auto st = r.str();
+        auto part = static_cast<std::uint32_t>(r.varint());
+        auto off = r.varint();
+        auto max = r.varint();
+        auto max_bytes = r.varint();
+        auto wait_ms = r.varint();
+        if (!P->can_consume(st)) {
+          deny(f.corr, "consume", st);
+          break;
+        }
+        auto self = std::static_pointer_cast<Session>(shared_from_this());
+        asio::co_spawn(stream_.get_executor(),
+                       [self, st, part, off, max, max_bytes, wait_ms, corr = f.corr]() -> awaitable<void> {
+                         co_await self->do_fetch(corr, st, part, off, max ? max : 1000,
+                                                 max_bytes ? max_bytes : (1u << 20), wait_ms);
+                       },
+                       asio::detached);
+        break;
+      }
+      case Op::OFFSETS: {
+        auto st = r.str();
+        auto part = static_cast<std::uint32_t>(r.varint());
+        auto ts = r.svarint();
+        if (!P->can_consume(st)) {
+          deny(f.corr, "consume", st);
+          break;
+        }
+        auto s = b_.stream(st);
+        if (!s || part >= s->partition_count()) {
+          reply_err(f.corr, {Errc::not_found, "unknown stream/partition"});
+          break;
+        }
+        std::uint64_t at = ts == -1 ? s->start_offset(part) : ts == -2 ? s->end_offset(part) : *s->offset_for_timestamp(part, ts);
+        std::string body;
+        Writer w(body);
+        w.varint(s->start_offset(part));
+        w.varint(s->end_offset(part));
+        w.varint(at);
+        w.varint(s->partition_count());
+        reply_ok(f.corr, body);
+        break;
+      }
+
+      case Op::Q_CONSUME: {
+        auto qn = r.str();
+        auto prefetch = static_cast<std::uint32_t>(r.varint());
+        if (!P->can_consume(qn)) {
+          deny(f.corr, "consume", qn);
+          break;
+        }
+        auto q = b_.queue(qn);
+        if (!q) {
+          reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        std::weak_ptr<SessionBase> weak = weak_from_this();
+        if (conn_) conn_->consumers.fetch_add(1);
+        auto cid = q->add_consumer(owner_, prefetch, [weak](Delivery d) {
+          auto s = std::static_pointer_cast<Session>(weak.lock());
+          if (!s) return;
+          std::string body;
+          Writer w(body);
+          proto::encode(w, proto::DeliverBody{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
+          s->send(Op::DELIVER, 0, body, false);
+        });
+        std::string body;
+        Writer w(body);
+        w.varint(cid);
+        reply_ok(f.corr, body);
+        break;
+      }
+      case Op::Q_CANCEL: {
+        auto qn = r.str();
+        auto cid = r.varint();
+        if (auto q = b_.queue(qn)) q->remove_consumer(cid);
+        reply_ok(f.corr);
+        break;
+      }
+      case Op::Q_ACK: case Op::Q_NACK: case Op::Q_TERM: case Op::Q_PROGRESS: {
+        auto qn = r.str();
+        auto tag = r.varint();
+        if (!P->can_consume(qn)) {
+          deny(f.corr, "consume", qn);
+          break;
+        }
+        auto q = b_.queue(qn);
+        if (!q) {
+          reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        Result<void> res;
+        if (f.op == Op::Q_ACK) res = q->ack(tag, r.u8() != 0);
+        else if (f.op == Op::Q_NACK) {
+          bool requeue = r.u8() != 0;
+          res = q->nack(tag, requeue, r.svarint());
+        } else if (f.op == Op::Q_TERM) res = q->term(tag);
+        else res = q->in_progress(tag);
+        if (!res) {
+          if (f.corr) reply_err(f.corr, res.error());
+        } else reply_ok(f.corr);
+        break;
+      }
+      case Op::Q_GET: {
+        auto qn = r.str();
+        auto max = r.varint();
+        if (!P->can_consume(qn)) {
+          deny(f.corr, "consume", qn);
+          break;
+        }
+        auto q = b_.queue(qn);
+        if (!q) {
+          reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        auto ds = q->pull(owner_, max ? max : 1);
+        std::string body;
+        Writer w(body);
+        w.varint(ds.size());
+        for (auto& d : ds) proto::encode(w, proto::DeliverBody{d.queue, 0, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
+        reply_ok(f.corr, body);
+        break;
+      }
+      case Op::Q_PREFETCH: {
+        auto qn = r.str();
+        auto cid = r.varint();
+        auto pf = static_cast<std::uint32_t>(r.varint());
+        auto q = b_.queue(qn);
+        if (!q) {
+          reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        if (auto res = q->set_prefetch(cid, pf); !res) reply_err(f.corr, res.error());
+        else reply_ok(f.corr);
+        break;
+      }
+
+      case Op::G_JOIN: case Op::G_HEARTBEAT: case Op::G_LEAVE: {
+        auto o = parse_json(f.body);
+        auto group = jsonu::str(o, "group");
+        if (!P->can_consume(group)) {
+          deny(f.corr, "consume", group);
+          break;
+        }
+        Result<GroupState> st;
+        if (f.op == Op::G_JOIN) {
+          GroupJoin j;
+          j.group = group;
+          j.member_id = jsonu::str(o, "member_id");
+          j.client_id = jsonu::str(o, "client_id");
+          j.streams = jsonu::strs(o, "streams");
+          j.session_timeout_ms = jsonu::num<std::int64_t>(o, "session_timeout_ms", 10'000);
+          j.assignor = jsonu::str(o, "assignor", "range");
+          j.exclusive = jsonu::boolean(o, "exclusive", false);
+          j.owner = owner_;
+          bool ok = true;
+          for (auto& s : j.streams) ok = ok && P->can_consume(s);
+          if (!ok) {
+            deny(f.corr, "consume", "streams");
+            break;
+          }
+          st = b_.groups().join(j);
+        } else if (f.op == Op::G_HEARTBEAT) {
+          st = b_.groups().heartbeat(group, jsonu::str(o, "member_id"));
+        } else {
+          auto res = b_.groups().leave(group, jsonu::str(o, "member_id"));
+          if (!res) reply_err(f.corr, res.error());
+          else reply_ok(f.corr);
+          break;
+        }
+        if (!st) {
+          reply_err(f.corr, st.error());
+          break;
+        }
+        json::array a;
+        for (auto& tp : st->assignment) a.push_back(json::object{{"stream", tp.stream}, {"partition", tp.partition}});
+        reply_json(f.corr, json::object{{"group", st->group}, {"member_id", st->member_id}, {"generation", st->generation},
+                                        {"assignment", std::move(a)}, {"members", jsonu::to_array(st->members)}});
+        break;
+      }
+      case Op::G_COMMIT: {
+        auto group = r.str();
+        auto st = r.str();
+        auto part = static_cast<std::uint32_t>(r.varint());
+        auto off = r.varint();
+        auto gen = r.varint();
+        auto member = r.str();
+        if (!P->can_consume(group)) {
+          deny(f.corr, "consume", group);
+          break;
+        }
+        if (auto res = b_.groups().commit(group, st, part, off, gen, member); !res) reply_err(f.corr, res.error());
+        else reply_ok(f.corr);
+        break;
+      }
+      case Op::G_OFFSET: {
+        auto group = r.str();
+        auto st = r.str();
+        auto part = static_cast<std::uint32_t>(r.varint());
+        if (!P->can_consume(group)) {
+          deny(f.corr, "consume", group);
+          break;
+        }
+        auto off = b_.groups().committed(group, st, part);
+        std::string body;
+        Writer w(body);
+        w.u8(off.has_value());
+        w.varint(off.value_or(0));
+        reply_ok(f.corr, body);
+        break;
+      }
+
+      case Op::ADMIN: {
+        auto o = parse_json(f.body);
+        AdminContext ctx{random_hex(16), random_hex(8), peer_, std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls"};
+        if (auto tp = jsonu::str(o, "traceparent"); !tp.empty())
+          if (auto id = trace_id_from_traceparent(tp); !id.empty()) ctx.trace_id = id;
+        if (auto rid = jsonu::str(o, "request_id"); !rid.empty() && rid.size() <= 128) ctx.request_id = rid;
+        log::Scope scope("admin", ctx.trace_id, ctx.request_id);
+        auto res = srv_.admin(*P, o, ctx);
+        if (!res) reply_err(f.corr, res.error());
+        else reply_json(f.corr, *res);
+        break;
+      }
+      default:
+        reply_err(f.corr, {Errc::invalid_argument, std::format("unknown op {}", static_cast<int>(f.op))});
+    }
+    co_return true;
+  }
+
+  bool on_connect(std::uint32_t corr, std::string_view body) {
+    auto o = parse_json(body);
+    auth::Credentials c;
+    c.user = jsonu::str(o, "user");
+    c.password = jsonu::str(o, "password");
+    c.token = jsonu::str(o, "token");
+    c.tls_subject = tls_subject_;
+    c.peer_ip = peer_;
+    c.channel = std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls";
+    client_id_ = jsonu::str(o, "client_id");
+    c.surface = "broker";
+    bool has_creds = !c.user.empty() || !c.token.empty() || !c.tls_subject.empty();
+    auto pol = srv_.policy("broker");
+    std::string method = !c.token.empty() ? "token" : !c.user.empty() ? "password" : "mtls";
+    // Anonymous sessions are allowed when the broker or any operation class permits them;
+    // every operation is then checked against its own class policy.
+    bool any_anonymous = pol.mode != "required";
+    for (auto* cls : {"producer", "consumer", "task"}) any_anonymous |= srv_.policy(cls).mode != "required";
+    if (pol.mode == "none" || (!has_creds && any_anonymous)) {
+      reply_json(corr, server_info());
+      b_.connections().identify(conn_, "anonymous", client_id_, "", "");
+      return true;
+    }
+    if (has_creds && !pol.allows(method)) {
+      b_.connections().reject("authentication method not allowed");
+      close_reason_ = "method " + method + " not allowed";
+      reply_err(corr, {Errc::unauthenticated, std::format("authentication method '{}' is not allowed on the broker (allowed: {})", method,
+                                                          [&] { std::string a; for (auto& m : pol.methods) a += (a.empty() ? "" : ",") + m; return a; }())});
+      return false;
+    }
+    auto res = srv_.auth().authenticate(c);
+    if (!res) {
+      b_.connections().reject("authentication failed");
+      log::audit(c.user.empty() ? peer_ : c.user, "connect", peer_, false);
+      close_reason_ = "authentication failed";
+      reply_err(corr, res.error());
+      return false;
+    }
+    principal_ = *res;
+    authed_ = true;
+    b_.connections().identify(conn_, principal_.name, client_id_, principal_.token_id, principal_.tenant);
+    log::audit(principal_.name, "connect", peer_, true, {{"method", principal_.method}, {"token_id", principal_.token_id}});
+    reply_json(corr, server_info());
+    return true;
+  }
+
+  json::object server_info() const {
+    return json::object{{"server", "rstratix"}, {"version", RSTRATIX_VERSION}, {"protocol", proto::kVersion},
+                        {"node_id", b_.node_id()}, {"principal", principal_.name}, {"connection_id", owner_},
+                        {"max_payload", srv_.limits().max_payload.load()}, {"tls", !tls_subject_.empty()}};
+  }
+
+  awaitable<void> do_fetch(std::uint32_t corr, std::string st, std::uint32_t part, std::uint64_t off,
+                           std::uint64_t max, std::uint64_t max_bytes, std::uint64_t wait_ms) {
+    auto res = b_.fetch(st, part, off, max, max_bytes);
+    if (res && res->empty() && wait_ms > 0) {
+      auto timer = std::make_shared<asio::steady_timer>(stream_.get_executor());
+      timer->expires_after(std::chrono::milliseconds(wait_ms));
+      auto ex = stream_.get_executor();
+      auto wid = b_.add_waiter(st, part, off, [timer, ex] { asio::post(ex, [timer] { timer->cancel(); }); });
+      boost::system::error_code ec;
+      co_await timer->async_wait(asio::redirect_error(use_awaitable, ec));
+      if (wid) b_.cancel_waiter(wid);
+      res = b_.fetch(st, part, off, max, max_bytes);
+    }
+    if (!res) {
+      reply_err(corr, res.error());
+      co_return;
+    }
+    std::string body;
+    Writer w(body);
+    w.varint(res->size());
+    for (auto& m : *res) encode_message(w, m);
+    reply_ok(corr, body);
+  }
+
+  TcpServer& srv_;
+  Broker& b_;
+  Stream stream_;
+  asio::steady_timer signal_;
+  std::uint64_t owner_;
+  bool closed_ = false;
+
+  std::mutex out_mu_;
+  std::string out_buf_;
+  bool write_scheduled_ = false, closed_out_ = false, writing_ = false;
+
+  bool authed_ = false;
+  auth::Principal principal_;
+  std::string tls_subject_, client_id_, peer_, close_reason_;
+  std::map<std::string, auth::Principal> anon_;
+  const auth::Principal& anonymous(const std::string& cls) {
+    auto it = anon_.find(cls);
+    if (it == anon_.end()) it = anon_.emplace(cls, auth::surface_principal(cls)).first;
+    return it->second;
+  }
+  std::shared_ptr<ConnectionStats> conn_;
+  std::unordered_map<std::uint64_t, std::uint64_t> subs_;  // client sid -> broker sub id
+  double tokens_ = 0;
+  std::int64_t last_refill_ = 0;
+};
+
+// ===================================================================== server
+TcpServer::TcpServer(asio::io_context& io, Broker& broker, auth::AuthProvider& auth,
+                     std::shared_ptr<asio::ssl::context> tls)
+    : io_(io), broker_(broker), auth_(auth), tls_(std::move(tls)), refresh_timer_(io) {
+  limits_.refresh(broker_.config());
+}
+
+TcpServer::~TcpServer() {
+  shutdown_ = true;
+  stop();
+  refresh_timer_.cancel();
+}
+
+void TcpServer::start(const std::string& host, std::uint16_t port, int backlog) {
+  host_ = host;
+  backlog_ = backlog;
+  if (running_) return;
+  // A fresh acceptor per start (SO_REUSEPORT) makes stop/start safe from any thread,
+  // including an I/O thread serving the admin request: nothing waits on the I/O pool.
+  auto acc = std::make_shared<tcp::acceptor>(asio::make_strand(io_));
+  tcp::endpoint ep(asio::ip::make_address(host), port ? port : port_);
+  acc->open(ep.protocol());
+  acc->set_option(asio::socket_base::reuse_address(true));
+  acc->set_option(asio::detail::socket_option::boolean<SOL_SOCKET, SO_REUSEPORT>(true));
+  acc->bind(ep);
+  acc->listen(backlog);
+  port_ = acc->local_endpoint().port();
+  {
+    std::lock_guard lk(mu_);
+    acceptor_ = acc;
+  }
+  running_ = true;
+  asio::co_spawn(acc->get_executor(), accept_loop(acc), asio::detached);
+  if (!refresh_started_.exchange(true)) asio::co_spawn(io_, refresh_loop(), asio::detached);
+  started_at_ = now_ms();
+  log::emit(log::Level::info, "listener", std::format("binary protocol listening on {}:{}{}", host, port_, tls_ ? " (TLS)" : ""),
+            {{"port", std::to_string(port_)}});
+}
+
+void TcpServer::restart() {
+  stop();
+  start(host_, port_, backlog_);
+}
+
+void TcpServer::stop(bool close_sessions) {
+  std::shared_ptr<tcp::acceptor> acc;
+  {
+    std::lock_guard lk(mu_);
+    acc = std::move(acceptor_);
+  }
+  running_ = false;
+  if (acc) asio::post(acc->get_executor(), [acc] {
+      boost::system::error_code ec;
+      acc->close(ec);
+    });
+  if (!close_sessions) return;
+  std::vector<std::shared_ptr<SessionBase>> live;
+  {
+    std::lock_guard lk(mu_);
+    for (auto& [_, w] : sessions_)
+      if (auto s = w.lock()) live.push_back(std::move(s));
+  }
+  for (auto& s : live) s->close_with("listener stopped");
+}
+
+std::size_t TcpServer::connections() const {
+  std::lock_guard lk(mu_);
+  return sessions_.size();
+}
+
+void TcpServer::register_session(std::uint64_t id, std::weak_ptr<SessionBase> s) {
+  std::lock_guard lk(mu_);
+  sessions_[id] = std::move(s);
+}
+
+void TcpServer::unregister_session(std::uint64_t id) {
+  std::lock_guard lk(mu_);
+  sessions_.erase(id);
+}
+
+bool TcpServer::principal_valid(const auth::Principal& p) const { return !validator_ || validator_(p); }
+
+auth::AuthPolicy TcpServer::policy(const std::string& surface) const {
+  if (policy_) return policy_(surface);
+  auth::AuthPolicy p;
+  p.mode = auth_.required() ? "required" : "none";
+  return p;
+}
+
+bool TcpServer::serves(const std::string& cls) const {
+  std::lock_guard lk(mu_);
+  return classes_.empty() || classes_.contains(cls) || cls == "management";
+}
+
+Result<json::value> TcpServer::admin(const auth::Principal& p, const json::object& req, const AdminContext& ctx) {
+  if (admin_) return admin_(p, req, ctx);
+  return admin_call(broker_, p, req);
+}
+
+std::size_t TcpServer::close_where(const std::function<bool(std::uint64_t)>& pred, const std::string& reason) {
+  std::vector<std::shared_ptr<SessionBase>> victims;
+  {
+    std::lock_guard lk(mu_);
+    for (auto& [id, w] : sessions_)
+      if (pred(id))
+        if (auto s = w.lock()) victims.push_back(std::move(s));
+  }
+  for (auto& s : victims) s->close_with(reason);
+  return victims.size();
+}
+
+awaitable<void> TcpServer::refresh_loop() {
+  while (!shutdown_) {
+    refresh_timer_.expires_after(std::chrono::seconds(1));
+    boost::system::error_code ec;
+    co_await refresh_timer_.async_wait(asio::redirect_error(use_awaitable, ec));
+    if (shutdown_) break;
+    limits_.refresh(broker_.config());
+    std::vector<std::shared_ptr<SessionBase>> live;
+    {
+      std::lock_guard lk(mu_);
+      for (auto& [_, w] : sessions_)
+        if (auto s = w.lock()) live.push_back(std::move(s));
+    }
+    for (auto& s : live) s->revalidate();
+  }
+}
+
+awaitable<void> TcpServer::accept_loop(std::shared_ptr<tcp::acceptor> acc) {
+  for (;;) {
+    tcp::socket sock(asio::make_strand(io_));
+    boost::system::error_code ec;
+    co_await acc->async_accept(sock, asio::redirect_error(use_awaitable, ec));
+    if (ec) {
+      if (ec == asio::error::operation_aborted || !acc->is_open()) break;
+      log::emit(log::Level::warn, "listener", "accept failed", {{"error", ec.message()}});
+      continue;
+    }
+    {
+      boost::system::error_code pe;
+      auto ep = sock.remote_endpoint(pe);
+      std::vector<std::string> allow;
+      {
+        std::lock_guard lk(mu_);
+        allow = allow_;
+      }
+      if (!allow.empty() && (pe || !auth::ip_allowed(allow, ep.address().to_string()))) {
+        broker_.connections().reject("ip not in listener allowlist");
+        log::emit(log::Level::warn, "listener", "connection refused: address not in allowlist",
+                  {{"remote", pe ? std::string("?") : ep.address().to_string()}, {"port", std::to_string(port_)}});
+        sock.close(ec);
+        continue;
+      }
+    }
+    if (draining_) {
+      broker_.connections().reject("node draining");
+      std::string f;
+      Writer w(f);
+      proto::encode_error(w, Errc::unavailable, "node " + broker_.node_id() + " is draining; connect to another node");
+      std::string frame;
+      proto::append_frame(frame, Op::ERR, 0, f);
+      asio::write(sock, asio::buffer(frame), ec);
+      sock.close(ec);
+      continue;
+    }
+    if (auto max = limits_.max_connections.load(); max && connections() >= max) {
+      broker_.connections().reject("max_connections");
+      log::emit(log::Level::warn, "listener", "connection rejected: max_connections reached", {{"limit", std::to_string(max)}});
+      sock.close(ec);
+      continue;
+    }
+    sock.set_option(tcp::no_delay(limits_.nodelay.load()), ec);
+    if (auto n = limits_.sndbuf.load()) sock.set_option(asio::socket_base::send_buffer_size(static_cast<int>(n)), ec);
+    if (auto n = limits_.rcvbuf.load()) sock.set_option(asio::socket_base::receive_buffer_size(static_cast<int>(n)), ec);
+    if (tls_) {
+      auto s = std::make_shared<Session<asio::ssl::stream<tcp::socket>>>(
+          *this, asio::ssl::stream<tcp::socket>(std::move(sock), *tls_));
+      s->start();
+    } else {
+      auto s = std::make_shared<Session<tcp::socket>>(*this, std::move(sock));
+      s->start();
+    }
+  }
+}
+
+}  // namespace rstratix::net

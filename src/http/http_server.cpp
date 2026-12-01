@@ -1,0 +1,896 @@
+#include "rstratix/http/http_server.hpp"
+
+#include <boost/beast/core.hpp>
+#include <boost/beast/core/detail/base64.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/beast/ssl.hpp>
+#include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
+#include <charconv>
+#include <deque>
+#include <unordered_map>
+
+#include "rstratix/broker/admin.hpp"
+#include "rstratix/broker/subject.hpp"
+#include "rstratix/common/clock.hpp"
+#include "rstratix/common/ids.hpp"
+#include "rstratix/common/json_util.hpp"
+#include "rstratix/common/log.hpp"
+#include "rstratix/common/metrics.hpp"
+#include "rstratix/net/tcp_server.hpp"
+
+namespace rstratix::http {
+
+namespace beast = boost::beast;
+namespace bhttp = beast::http;
+namespace ws = beast::websocket;
+namespace json = boost::json;
+using asio::awaitable;
+using asio::use_awaitable;
+using tcp = asio::ip::tcp;
+using Request = bhttp::request<bhttp::string_body>;
+using Response = bhttp::response<bhttp::string_body>;
+
+namespace {
+
+auto& m_http_requests = metrics::Registry::global().counter("rstratix_http_requests_total", "", "HTTP requests");
+auto& m_ws_sessions = metrics::Registry::global().gauge("rstratix_websocket_sessions", "", "Open WebSocket sessions");
+
+std::string b64_encode(std::string_view s) {
+  std::string out(beast::detail::base64::encoded_size(s.size()), '\0');
+  out.resize(beast::detail::base64::encode(out.data(), s.data(), s.size()));
+  return out;
+}
+std::string b64_decode(std::string_view s) {
+  std::string out(beast::detail::base64::decoded_size(s.size()), '\0');
+  auto r = beast::detail::base64::decode(out.data(), s.data(), s.size());
+  out.resize(r.first);
+  return out;
+}
+
+std::string url_decode(std::string_view s, bool plus_is_space = true) {
+  std::string out;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '%' && i + 2 < s.size()) {
+      unsigned v = 0;
+      std::from_chars(s.data() + i + 1, s.data() + i + 3, v, 16);
+      out.push_back(static_cast<char>(v));
+      i += 2;
+    } else if (s[i] == '+' && plus_is_space) out.push_back(' ');
+    else out.push_back(s[i]);
+  }
+  return out;
+}
+
+struct Target {
+  std::vector<std::string> parts;
+  std::unordered_map<std::string, std::string> query;
+  std::string q(const std::string& k, std::string def = {}) const {
+    auto it = query.find(k);
+    return it == query.end() ? def : it->second;
+  }
+  std::uint64_t qn(const std::string& k, std::uint64_t def) const {
+    auto v = q(k);
+    std::uint64_t out = def;
+    if (!v.empty()) std::from_chars(v.data(), v.data() + v.size(), out);
+    return out;
+  }
+};
+
+Target parse_target(std::string_view t) {
+  Target out;
+  auto qpos = t.find('?');
+  auto path = t.substr(0, qpos);
+  for (auto& p : split(std::string(path), '/'))
+    if (!p.empty()) out.parts.push_back(url_decode(p, false));  // '+' is literal in paths
+  if (qpos != std::string_view::npos)
+    for (auto& kv : split(std::string(t.substr(qpos + 1)), '&')) {
+      auto eq = kv.find('=');
+      if (eq == std::string::npos) out.query[url_decode(kv)] = "";
+      else out.query[url_decode(kv.substr(0, eq))] = url_decode(kv.substr(eq + 1));
+    }
+  return out;
+}
+
+// Which surface a request belongs to (drives listener routing and auth policy).
+std::string surface_of(const std::vector<std::string>& P) {
+  if (P.empty() || (P.size() == 1 && P[0] == "index.html")) return "dashboard";
+  if (P[0] == "healthz" || P[0] == "readyz") return "probe";
+  if (P[0] == "metrics") return "monitoring";
+  if (P[0] == "ws") return "websocket";
+  if (P[0] == "internal") return "internal";
+  if (P.size() >= 3 && P[0] == "api" && P[1] == "v1") {
+    if (P[2] == "logs") return "logging";
+    if (P[2] == "metrics" || P[2] == "health") return "monitoring";
+  }
+  return "management";
+}
+
+unsigned status_for(Errc c) {
+  switch (c) {
+    case Errc::not_found: return 404;
+    case Errc::already_exists: case Errc::conflict: return 409;
+    case Errc::invalid_argument: return 400;
+    case Errc::limit_exceeded: return 413;
+    case Errc::forbidden: return 403;
+    case Errc::unauthenticated: return 401;
+    case Errc::no_responders: return 503;
+    case Errc::rejected: return 429;
+    case Errc::unavailable: return 503;
+    default: return 500;
+  }
+}
+
+json::object message_json(const Message& m) {
+  json::object o;
+  o["subject"] = m.subject;
+  o["offset"] = m.offset;
+  o["timestamp_ms"] = m.timestamp_ms;
+  if (!m.key.empty()) o["key"] = m.key;
+  if (!m.reply_to.empty()) o["reply_to"] = m.reply_to;
+  if (!m.msg_id.empty()) o["msg_id"] = m.msg_id;
+  if (m.priority) o["priority"] = m.priority;
+  json::object h;
+  for (auto& [k, v] : m.headers) h[k] = v;
+  if (!h.empty()) o["headers"] = std::move(h);
+  bool printable = true;
+  for (unsigned char c : m.payload)
+    if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') {
+      printable = false;
+      break;
+    }
+  if (printable) o["data"] = m.payload;
+  else o["data_b64"] = b64_encode(m.payload);
+  return o;
+}
+
+Message message_from_json(const json::object& o) {
+  Message m;
+  m.subject = jsonu::str(o, "subject");
+  m.key = jsonu::str(o, "key");
+  m.reply_to = jsonu::str(o, "reply_to");
+  m.msg_id = jsonu::str(o, "msg_id");
+  m.priority = jsonu::num<std::uint8_t>(o, "priority", 0);
+  if (auto d = jsonu::num<std::int64_t>(o, "delay_ms", 0)) m.deliver_at_ms = now_ms() + d;
+  if (auto t = jsonu::num<std::int64_t>(o, "ttl_ms", 0)) m.expires_at_ms = now_ms() + t;
+  for (auto& [k, v] : jsonu::obj(o, "headers"))
+    if (v.is_string()) m.headers.emplace_back(std::string(k), std::string(v.as_string()));
+  if (o.contains("data_b64")) m.payload = b64_decode(jsonu::str(o, "data_b64"));
+  else m.payload = jsonu::str(o, "data");
+  return m;
+}
+
+json::object puback_json(const PublishResult& r) {
+  json::array s, q;
+  for (auto& a : r.stream_acks)
+    s.push_back(json::object{{"stream", a.stream}, {"partition", a.partition}, {"offset", a.offset}, {"duplicate", a.duplicate}});
+  for (auto& [name, seq] : r.queued) q.push_back(json::object{{"queue", name}, {"seq", seq}});
+  return json::object{{"ok", true}, {"subscribers", r.subscribers}, {"streams", std::move(s)}, {"queues", std::move(q)}};
+}
+
+}  // namespace
+
+// ===================================================================== WebSocket session
+template <class WsStream>
+class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
+ public:
+  WsSession(HttpServer& srv, WsStream ws, auth::Principal p, bool authed, std::string peer)
+      : srv_(srv), b_(srv.broker()), ws_(std::move(ws)), signal_(ws_.get_executor()), owner_(b_.new_owner_id()),
+        principal_(std::move(p)), authed_(authed), peer_(std::move(peer)) {
+    conn_ = b_.connections().open(owner_, "ws", peer_);
+    b_.connections().identify(conn_, principal_.name, "websocket", principal_.token_id, principal_.tenant);
+    signal_.expires_at(asio::steady_timer::time_point::max());
+    max_pending_ = b_.config().max_pending_bytes;
+    m_ws_sessions.add(1);
+  }
+  ~WsSession() { m_ws_sessions.add(-1); }
+
+  awaitable<void> run(const Request& req) {
+    auto self = this->shared_from_this();
+    ws_.set_option(ws::stream_base::timeout::suggested(beast::role_type::server));
+    co_await ws_.async_accept(req, use_awaitable);
+    asio::co_spawn(ws_.get_executor(), [self]() -> awaitable<void> { co_await self->writer(); }, asio::detached);
+    try {
+      beast::flat_buffer buf;
+      for (;;) {
+        co_await ws_.async_read(buf, use_awaitable);
+        auto text = beast::buffers_to_string(buf.data());
+        buf.consume(buf.size());
+        if (conn_) {
+          conn_->frames_in++;
+          conn_->bytes_in += text.size();
+          conn_->last_activity = now_ms();
+        }
+        handle(text);
+      }
+    } catch (const std::exception& e) {
+      log::debug("websocket {} closed: {}", owner_, e.what());
+    }
+    closed_ = true;
+    if (log_sub_) log::unsubscribe(log_sub_);
+    signal_.cancel();
+    b_.on_disconnect(owner_);
+    b_.connections().close(owner_, "websocket closed");
+  }
+
+ private:
+  void send(json::object o, bool droppable = false) {
+    auto s = json::serialize(o);
+    bool schedule = false;
+    {
+      std::lock_guard lk(mu_);
+      if (max_pending_ && pending_ + s.size() > max_pending_) {
+        if (droppable) return;
+        overflow_ = true;
+      } else {
+        pending_ += s.size();
+        out_.push_back(std::move(s));
+      }
+      if (!scheduled_) schedule = scheduled_ = true;
+    }
+    if (schedule) {
+      auto self = this->shared_from_this();
+      asio::post(ws_.get_executor(), [self] { self->signal_.cancel(); });
+    }
+  }
+
+  awaitable<void> writer() {
+    auto self = this->shared_from_this();
+    while (!closed_) {
+      std::deque<std::string> batch;
+      bool overflow;
+      {
+        std::lock_guard lk(mu_);
+        batch.swap(out_);
+        pending_ = 0;
+        overflow = overflow_;
+        if (batch.empty()) scheduled_ = false;
+      }
+      if (overflow) {
+        boost::system::error_code ec;
+        co_await ws_.async_close(ws::close_code::policy_error, asio::redirect_error(use_awaitable, ec));
+        co_return;
+      }
+      if (batch.empty()) {
+        boost::system::error_code ec;
+        co_await signal_.async_wait(asio::redirect_error(use_awaitable, ec));
+        continue;
+      }
+      for (auto& m : batch) {
+        boost::system::error_code ec;
+        ws_.text(true);
+        co_await ws_.async_write(asio::buffer(m), asio::redirect_error(use_awaitable, ec));
+        if (ec) co_return;
+      }
+    }
+  }
+
+  void error(const json::object& req, const Error& e) {
+    send(json::object{{"type", "error"}, {"id", req.contains("id") ? req.at("id") : json::value()},
+                      {"code", errc_name(e.code)}, {"message", e.message}});
+  }
+  void ok(const json::object& req, json::object extra = {}) {
+    extra["type"] = "ok";
+    if (req.contains("id")) extra["id"] = req.at("id");
+    send(std::move(extra));
+  }
+
+  void handle(const std::string& text) {
+    boost::system::error_code ec;
+    auto v = json::parse(text, ec);
+    if (ec || !v.is_object()) {
+      send(json::object{{"type", "error"}, {"message", "expected JSON object"}});
+      return;
+    }
+    auto& o = v.as_object();
+    auto op = jsonu::str(o, "op");
+    if (op == "connect") {
+      auth::Credentials c{jsonu::str(o, "user"), jsonu::str(o, "password"), jsonu::str(o, "token"), {}, peer_, "ws"};
+      auto r = srv_.auth().authenticate(c);
+      log::audit(c.user, "ws.connect", "websocket", r.has_value());
+      if (!r) return error(o, r.error());
+      principal_ = *r;
+      authed_ = true;
+      return ok(o, json::object{{"principal", principal_.name}});
+    }
+    if (!authed_) return error(o, {Errc::unauthenticated, "send {\"op\":\"connect\"} first"});
+    if (op == "pub") {
+      auto m = message_from_json(o);
+      if (!principal_.can_publish(m.subject)) return error(o, {Errc::forbidden, "publish not permitted"});
+      auto r = b_.publish(std::move(m));
+      if (!r) return error(o, r.error());
+      return ok(o, puback_json(*r));
+    }
+    if (op == "sub") {
+      auto subject = jsonu::str(o, "subject");
+      auto sid = jsonu::num<std::uint64_t>(o, "sid", next_sid_++);
+      if (!valid_filter(subject)) return error(o, {Errc::invalid_argument, "invalid subject"});
+      if (!principal_.can_subscribe(subject)) return error(o, {Errc::forbidden, "subscribe not permitted"});
+      auto sub = std::make_shared<Subscription>();
+      sub->owner = owner_;
+      sub->filter = subject;
+      sub->queue_group = jsonu::str(o, "queue_group");
+      sub->max_msgs = jsonu::num<std::uint64_t>(o, "max_msgs", 0);
+      std::weak_ptr<WsSession> weak = this->shared_from_this();
+      sub->deliver = [weak, sid](const Message& m) {
+        if (auto s = weak.lock()) {
+          auto j = message_json(m);
+          j["type"] = "msg";
+          j["sid"] = sid;
+          s->send(std::move(j), true);
+        }
+      };
+      subs_[sid] = b_.subscribe(sub);
+      return ok(o, json::object{{"sid", sid}});
+    }
+    if (op == "unsub") {
+      auto sid = jsonu::num<std::uint64_t>(o, "sid", 0);
+      if (auto it = subs_.find(sid); it != subs_.end()) b_.unsubscribe(it->second), subs_.erase(it);
+      return ok(o);
+    }
+    if (op == "consume") {
+      auto qn = jsonu::str(o, "queue");
+      if (!principal_.can_consume(qn)) return error(o, {Errc::forbidden, "consume not permitted"});
+      auto q = b_.queue(qn);
+      if (!q) return error(o, {Errc::not_found, "unknown queue"});
+      std::weak_ptr<WsSession> weak = this->shared_from_this();
+      auto cid = q->add_consumer(owner_, jsonu::num<std::uint32_t>(o, "prefetch", 1), [weak](Delivery d) {
+        if (auto s = weak.lock()) {
+          auto j = message_json(d.msg);
+          j["type"] = "deliver";
+          j["queue"] = d.queue;
+          j["tag"] = d.tag;
+          j["consumer"] = d.consumer;
+          j["delivery_count"] = d.delivery_count;
+          j["redelivered"] = d.redelivered;
+          s->send(std::move(j));
+        }
+      });
+      return ok(o, json::object{{"consumer", cid}});
+    }
+    if (op == "ack" || op == "nack" || op == "term" || op == "progress") {
+      auto qn = jsonu::str(o, "queue");
+      if (!principal_.can_consume(qn)) return error(o, {Errc::forbidden, "consume not permitted"});
+      auto q = b_.queue(qn);
+      if (!q) return error(o, {Errc::not_found, "unknown queue"});
+      auto tag = jsonu::num<std::uint64_t>(o, "tag", 0);
+      Result<void> r = op == "ack"    ? q->ack(tag, jsonu::boolean(o, "multiple"))
+                       : op == "nack" ? q->nack(tag, jsonu::boolean(o, "requeue", true), jsonu::num<std::int64_t>(o, "delay_ms", -1))
+                       : op == "term" ? q->term(tag)
+                                      : q->in_progress(tag);
+      if (!r) return error(o, r.error());
+      return ok(o);
+    }
+    if (op == "fetch") {
+      auto st = jsonu::str(o, "stream");
+      if (!principal_.can_consume(st)) return error(o, {Errc::forbidden, "consume not permitted"});
+      auto r = b_.fetch(st, jsonu::num<std::uint32_t>(o, "partition", 0), jsonu::num<std::uint64_t>(o, "offset", 0),
+                        jsonu::num<std::size_t>(o, "max", 100), jsonu::num<std::size_t>(o, "max_bytes", 1 << 20));
+      if (!r) return error(o, r.error());
+      json::array a;
+      for (auto& m : *r) a.push_back(message_json(m));
+      return ok(o, json::object{{"messages", std::move(a)}});
+    }
+    if (!srv_.auth().required() || principal_.token_id.empty() || srv_.principal_still_valid(principal_)) {
+    } else {
+      return error(o, {Errc::unauthenticated, "access token revoked or expired"});
+    }
+    if (op == "logs.follow") {
+      if (!principal_.has(auth::cap::logs_read)) return error(o, {Errc::forbidden, "logs.read capability required"});
+      log::Query q;
+      q.service = jsonu::str(o, "service");
+      q.node = jsonu::str(o, "node");
+      q.component = jsonu::str(o, "component");
+      q.search = jsonu::str(o, "search");
+      q.trace_id = jsonu::str(o, "trace_id");
+      q.min_level = log::parse_level(jsonu::str(o, "level", "trace"));
+      if (log_sub_) log::unsubscribe(log_sub_);
+      std::weak_ptr<WsSession> weak = this->shared_from_this();
+      log_sub_ = log::subscribe([weak, q](const log::Record& r) {
+        if (!log::matches(r, q)) return;
+        if (auto s = weak.lock()) {
+          boost::system::error_code ec;
+          auto rec = json::parse(r.to_json(), ec);
+          s->send(json::object{{"type", "log"}, {"record", std::move(rec)}}, true);
+        }
+      });
+      return ok(o);
+    }
+    if (op == "logs.unfollow") {
+      if (log_sub_) log::unsubscribe(log_sub_), log_sub_ = 0;
+      return ok(o);
+    }
+    if (op == "admin") {
+      auto r = srv_.admin(principal_, jsonu::obj(o, "request"), AdminContext{random_hex(16), random_hex(8), peer_, "ws"});
+      if (!r) return error(o, r.error());
+      return ok(o, json::object{{"result", *r}});
+    }
+    error(o, {Errc::invalid_argument, "unknown op " + op});
+  }
+
+  HttpServer& srv_;
+  Broker& b_;
+  WsStream ws_;
+  asio::steady_timer signal_;
+  std::uint64_t owner_;
+  auth::Principal principal_;
+  bool authed_;
+  std::string peer_;
+  std::shared_ptr<ConnectionStats> conn_;
+  std::uint64_t log_sub_ = 0;
+  bool closed_ = false;
+  std::mutex mu_;
+  std::deque<std::string> out_;
+  std::size_t pending_ = 0, max_pending_ = 0;
+  bool scheduled_ = false, overflow_ = false;
+  std::unordered_map<std::uint64_t, std::uint64_t> subs_;
+  std::uint64_t next_sid_ = 1;
+};
+
+// ===================================================================== HTTP session
+template <class Stream>
+class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
+ public:
+  HttpSession(HttpServer& srv, Stream s) : srv_(srv), b_(srv.broker()), stream_(std::move(s)) {}
+
+  awaitable<void> run() {
+    auto self = this->shared_from_this();
+    try {
+      if constexpr (!std::is_same_v<Stream, beast::tcp_stream>) {
+        beast::get_lowest_layer(stream_).expires_after(std::chrono::seconds(30));
+        co_await stream_.async_handshake(asio::ssl::stream_base::server, use_awaitable);
+      }
+      beast::flat_buffer buf;
+      for (;;) {
+        beast::get_lowest_layer(stream_).expires_after(std::chrono::seconds(60));
+        bhttp::request_parser<bhttp::string_body> parser;
+        auto mp = b_.config().max_payload;
+        parser.body_limit(mp ? mp + 4096 : std::numeric_limits<std::uint64_t>::max());
+        co_await bhttp::async_read(stream_, buf, parser, use_awaitable);
+        auto req = parser.release();
+        m_http_requests.inc();
+        if (ws::is_upgrade(req)) {
+          auto target = parse_target(req.target());
+          if (target.parts.size() == 1 && target.parts[0] == "ws") {
+            beast::get_lowest_layer(stream_).expires_never();
+            if (!srv_.serves("websocket")) break;
+            auto [p, authed] = principal_for(req, "ws", "websocket");
+            auto peer = peer_ip();
+            auto wss = std::make_shared<WsSession<ws::stream<Stream>>>(srv_, ws::stream<Stream>(std::move(stream_)), p, authed, peer);
+            co_await wss->run(req);
+            co_return;
+          }
+        }
+        // Request / trace correlation: honour incoming ids, otherwise create them.
+        ctx_ = AdminContext{};
+        ctx_.request_id = std::string(req["X-Request-Id"]);
+        if (ctx_.request_id.empty() || ctx_.request_id.size() > 128) ctx_.request_id = random_hex(8);
+        ctx_.trace_id = trace_id_from_traceparent(req["traceparent"]);
+        if (ctx_.trace_id.empty()) ctx_.trace_id = random_hex(16);
+        ctx_.peer_ip = peer_ip();
+        ctx_.channel = "http";
+        Response res;
+        {
+          log::set_thread_service("http-listener");
+          log::Scope scope("http", ctx_.trace_id, ctx_.request_id);
+          res = route(req);
+        }
+        res.set("X-Request-Id", ctx_.request_id);
+        res.set("traceparent", make_traceparent(ctx_.trace_id));
+        res.keep_alive(req.keep_alive());
+        res.prepare_payload();
+        co_await bhttp::async_write(stream_, res, use_awaitable);
+        if (!res.keep_alive()) break;
+      }
+    } catch (const std::exception& e) {
+      log::debug("http session ended: {}", e.what());
+    }
+    boost::system::error_code ec;
+    beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_send, ec);
+  }
+
+ private:
+  std::string peer_ip() {
+    boost::system::error_code ec;
+    auto ep = beast::get_lowest_layer(stream_).socket().remote_endpoint(ec);
+    return ec ? std::string("?") : ep.address().to_string();
+  }
+
+  // Credentials, when presented, are always verified (even on an open node), so a bad or
+  // revoked token is reported instead of silently treated as anonymous.
+  // Applies the surface's authentication policy. Credentials, when presented on a
+  // required/optional surface, are always verified (a bad or revoked token is reported,
+  // never silently treated as anonymous).
+  std::pair<auth::Principal, bool> principal_for(const Request& req, const char* channel = "http", std::string surface = "management") {
+    auto pol = srv_.policy(surface);
+    if (pol.mode == "none") return {auth::surface_principal(surface), true};
+    auth::Credentials c;
+    c.peer_ip = peer_ip();
+    c.channel = channel;
+    c.surface = surface;
+    auto h = req[bhttp::field::authorization];
+    if (h.starts_with("Bearer ")) c.token = std::string(h.substr(7));
+    else if (h.starts_with("Basic ")) {
+      auto dec = b64_decode(h.substr(6));
+      auto colon = dec.find(':');
+      c.user = dec.substr(0, colon);
+      if (colon != std::string::npos) c.password = dec.substr(colon + 1);
+    } else if (auto t = parse_target(req.target()).q("token"); !t.empty()) {
+      c.token = t;  // for browsers' WebSocket API which cannot set headers
+    }
+    if constexpr (!std::is_same_v<Stream, beast::tcp_stream>) {
+      if (pol.allows("mtls")) c.tls_subject = net::peer_subject(stream_.native_handle());
+    }
+    if (c.token.empty() && c.user.empty() && c.tls_subject.empty()) {
+      if (pol.mode == "optional") return {auth::surface_principal(surface), true};
+      auto anon = srv_.auth().authenticate(c);  // e.g. an auth file granting anonymous access
+      if (anon) return {*anon, true};
+      return {auth::Principal{}, false};
+    }
+    std::string method = !c.token.empty() ? "token" : !c.user.empty() ? "password" : "mtls";
+    if (!pol.allows(method)) {
+      b_.connections().reject("method not allowed on " + surface);
+      log::audit(c.user.empty() ? method : c.user, "http.auth", surface, false, {{"reason", "method " + method + " not allowed"}});
+      return {auth::Principal{}, false};
+    }
+    auto r = srv_.auth().authenticate(c);
+    if (!r) {
+      b_.connections().reject("http authentication failed");
+      // never log the target: it may carry ?token=
+      log::audit(c.user.empty() ? "token" : c.user, "http.auth", surface, false);
+      return {auth::Principal{}, false};
+    }
+    return {*r, true};
+  }
+
+  Response reply(unsigned status, std::string body, std::string_view type = "application/json") {
+    Response res{static_cast<bhttp::status>(status), 11};
+    res.set(bhttp::field::server, "rstratix");
+    res.set(bhttp::field::content_type, type);
+    res.set(bhttp::field::cache_control, "no-store");
+    res.body() = std::move(body);
+    return res;
+  }
+  Response reply_json(unsigned status, const json::value& v) { return reply(status, json::serialize(v)); }
+  Response reply_err(const Error& e) {
+    return reply_json(status_for(e.code), json::object{{"error", errc_name(e.code)}, {"message", e.message}});
+  }
+  Response admin(const auth::Principal& p, json::object req) {
+    auto r = srv_.admin(p, req, ctx_);
+    if (!r) return reply_err(r.error());
+    return reply_json(200, *r);
+  }
+
+  Response route(const Request& req) {
+    auto t = parse_target(req.target());
+    auto method = req.method();
+    auto& P = t.parts;
+    auto surface = surface_of(P);
+    if (surface != "probe" && !srv_.serves(surface))
+      return reply_json(404, json::object{{"error", "not_found"}, {"message", "the " + surface + " surface is not served on this port"}});
+    if (P.empty() || (P.size() == 1 && P[0] == "index.html")) {
+      if (!b_.config().dashboard_enabled) return reply(404, "{}");
+      return reply(200, srv_.dashboard_page(), "text/html; charset=utf-8");
+    }
+    if (P.size() == 1 && P[0] == "healthz") return reply_json(200, json::object{{"status", "ok"}});
+    if (P.size() == 1 && P[0] == "readyz")
+      return srv_.ready() ? reply_json(200, json::object{{"status", "ready"}})
+                          : reply_json(503, json::object{{"status", "not ready"}, {"reason", "node draining or stopping"}});
+    if (P.size() == 1 && P[0] == "metrics") {
+      if (!principal_for(req, "http", "monitoring").second) {
+        auto res = reply_err({Errc::unauthenticated, "monitoring requires authentication"});
+        res.set(bhttp::field::www_authenticate, "Bearer");
+        return res;
+      }
+      return reply(200, metrics::Registry::global().render_prometheus(), "text/plain; version=0.0.4");
+    }
+    if (auto& api = srv_.api_handler(); api && !P.empty() && (P[0] == "api" || P[0] == "internal")) {
+      ApiRequest ar;
+      ar.method = std::string(req.method_string());
+      ar.parts = P;
+      ar.query = {t.query.begin(), t.query.end()};
+      for (auto& f : req) {
+        std::string n(f.name_string());
+        std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return std::tolower(c); });
+        ar.headers[n] = std::string(f.value());
+      }
+      ar.body = req.body();
+      ar.ctx = ctx_;
+      for (auto& p : P) ar.path += "/" + p;
+      auto authenticate = [&] { return principal_for(req, "http", surface); };
+      if (auto r = api(ar, authenticate)) {
+        auto res = reply(r->status, std::move(r->body), r->content_type);
+        for (auto& [k, v] : r->headers) res.set(k, v);
+        return res;
+      }
+    }
+    if (P.size() < 2 || P[0] != "api" || P[1] != "v1") return reply_err({Errc::not_found, "no such endpoint"});
+
+    auto [principal, authed] = principal_for(req, "http", surface);
+    if (!authed) {
+      auto res = reply_err({Errc::unauthenticated, "authentication required"});
+      res.set(bhttp::field::www_authenticate, "Bearer");
+      return res;
+    }
+    json::object body;
+    if (!req.body().empty() && req[bhttp::field::content_type].starts_with("application/json")) {
+      boost::system::error_code ec;
+      auto v = json::parse(req.body(), ec);
+      if (ec || !v.is_object()) return reply_err({Errc::invalid_argument, "body must be a JSON object"});
+      body = v.as_object();
+    }
+    std::vector<std::string> R(P.begin() + 2, P.end());  // resource path
+    auto is = [&](bhttp::verb v, std::size_t n, const char* a = nullptr, const char* c = nullptr) {
+      return method == v && R.size() == n && (!a || R[0] == a) && (!c || (R.size() > 2 && R[2] == c));
+    };
+
+    // generic admin endpoint: POST /api/v1/admin {"op": ...}
+    if (is(bhttp::verb::post, 1, "admin")) return admin(principal, body);
+    if (is(bhttp::verb::get, 1, "overview")) return admin(principal, {{"op", "overview"}});
+    if (is(bhttp::verb::post, 1, "verify")) return admin(principal, {{"op", "verify"}});
+    if (is(bhttp::verb::get, 1, "whoami")) return admin(principal, {{"op", "whoami"}});
+    if (is(bhttp::verb::get, 1, "strategies")) return admin(principal, {{"op", "strategies.list"}});
+
+    // config
+    if (is(bhttp::verb::get, 1, "config")) return admin(principal, {{"op", "config.get"}});
+    if (method == bhttp::verb::put && R.size() == 2 && R[0] == "config")
+      return admin(principal, {{"op", "config.set"}, {"key", R[1]}, {"value", jsonu::str(body, "value", req.body())}});
+
+    // streams / queues / pipelines: list, create, get, update, delete
+    for (const char* kind : {"streams", "queues", "pipelines"}) {
+      std::string k = kind, single = k.substr(0, k.size() - 1);
+      if (R.empty() || R[0] != k) continue;
+      if (is(bhttp::verb::get, 1)) return admin(principal, {{"op", single + ".list"}});
+      if (is(bhttp::verb::post, 1)) return admin(principal, {{"op", single + ".create"}, {"config", body}});
+      if (R.size() == 2) {
+        if (method == bhttp::verb::get) return admin(principal, {{"op", single + ".info"}, {"name", R[1]}});
+        if (method == bhttp::verb::put) {
+          body["name"] = R[1];
+          return admin(principal, {{"op", single + ".update"}, {"config", body}});
+        }
+        if (method == bhttp::verb::delete_) return admin(principal, {{"op", single + ".delete"}, {"name", R[1]}});
+      }
+      if (R.size() == 3 && method == bhttp::verb::post && (R[2] == "purge" || R[2] == "compact"))
+        return admin(principal, {{"op", single + "." + R[2]}, {"name", R[1]}});
+    }
+
+    // stream messages: GET /streams/{s}/messages?partition=&offset=&max=   POST = publish
+    if (R.size() == 3 && R[0] == "streams" && R[2] == "messages") {
+      if (method == bhttp::verb::get) {
+        if (!principal.can_consume(R[1])) return reply_err({Errc::forbidden, "consume not permitted"});
+        std::uint64_t offset = t.qn("offset", 0);
+        auto part = static_cast<std::uint32_t>(t.qn("partition", 0));
+        if (auto ts = t.q("since_ms"); !ts.empty()) {
+          if (auto s = b_.stream(R[1])) {
+            auto o = s->offset_for_timestamp(part, static_cast<std::int64_t>(t.qn("since_ms", 0)));
+            if (o) offset = *o;
+          }
+        }
+        auto r = b_.fetch(R[1], part, offset, t.qn("max", 100), t.qn("max_bytes", 1 << 20));
+        if (!r) return reply_err(r.error());
+        json::array a;
+        for (auto& m : *r) a.push_back(message_json(m));
+        return reply_json(200, json::object{{"messages", std::move(a)}});
+      }
+      if (method == bhttp::verb::post) {
+        if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+        auto m = message_from_req(req, body, R[1]);
+        std::optional<std::uint32_t> part;
+        if (auto p = t.q("partition"); !p.empty()) part = static_cast<std::uint32_t>(t.qn("partition", 0));
+        auto r = b_.publish_stream(R[1], std::move(m), part);
+        if (!r) return reply_err(r.error());
+        PublishResult pr;
+        pr.stream_acks.push_back(*r);
+        return reply_json(200, puback_json(pr));
+      }
+    }
+    // queue messages: POST publish, GET pull (?max=N), POST /queues/{q}/ack/{tag} etc.
+    if (R.size() == 3 && R[0] == "queues" && R[2] == "messages") {
+      if (method == bhttp::verb::post) {
+        if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+        auto r = b_.publish_queue(R[1], message_from_req(req, body, R[1]));
+        if (!r) return reply_err(r.error());
+        return reply_json(200, json::object{{"ok", true}, {"seq", *r}});
+      }
+      if (method == bhttp::verb::get) {
+        if (!principal.can_consume(R[1])) return reply_err({Errc::forbidden, "consume not permitted"});
+        auto q = b_.queue(R[1]);
+        if (!q) return reply_err({Errc::not_found, "unknown queue"});
+        json::array a;
+        for (auto& d : q->pull(0, t.qn("max", 1))) {
+          auto j = message_json(d.msg);
+          j["tag"] = d.tag;
+          j["delivery_count"] = d.delivery_count;
+          j["redelivered"] = d.redelivered;
+          a.push_back(std::move(j));
+        }
+        return reply_json(200, json::object{{"messages", std::move(a)}});
+      }
+    }
+    if (R.size() == 4 && R[0] == "queues" && method == bhttp::verb::post &&
+        (R[2] == "ack" || R[2] == "nack" || R[2] == "term" || R[2] == "progress")) {
+      if (!principal.can_consume(R[1])) return reply_err({Errc::forbidden, "consume not permitted"});
+      auto q = b_.queue(R[1]);
+      if (!q) return reply_err({Errc::not_found, "unknown queue"});
+      std::uint64_t tag = 0;
+      std::from_chars(R[3].data(), R[3].data() + R[3].size(), tag);
+      auto r = R[2] == "ack"    ? q->ack(tag, t.q("multiple") == "true")
+               : R[2] == "nack" ? q->nack(tag, t.q("requeue", "true") == "true", static_cast<std::int64_t>(t.qn("delay_ms", static_cast<std::uint64_t>(-1))))
+               : R[2] == "term" ? q->term(tag)
+                                : q->in_progress(tag);
+      if (!r) return reply_err(r.error());
+      return reply_json(200, json::object{{"ok", true}});
+    }
+
+    // exchanges
+    if (!R.empty() && R[0] == "exchanges") {
+      if (is(bhttp::verb::get, 1)) return admin(principal, {{"op", "exchange.list"}});
+      if (is(bhttp::verb::post, 1)) return admin(principal, {{"op", "exchange.declare"}, {"config", body}});
+      if (R.size() == 2 && method == bhttp::verb::delete_) return admin(principal, {{"op", "exchange.delete"}, {"name", R[1]}});
+      if (R.size() == 3 && R[2] == "bindings" && (method == bhttp::verb::post || method == bhttp::verb::delete_))
+        return admin(principal, {{"op", method == bhttp::verb::post ? "bind" : "unbind"}, {"exchange", R[1]}, {"binding", body}});
+      if (R.size() == 3 && R[2] == "publish" && method == bhttp::verb::post) {
+        if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+        auto m = message_from_req(req, body, t.q("routing_key"));
+        if (!t.q("routing_key").empty()) m.subject = t.q("routing_key");
+        auto r = b_.publish_exchange(R[1], std::move(m));
+        if (!r) return reply_err(r.error());
+        return reply_json(200, puback_json(*r));
+      }
+    }
+    // consumer groups
+    if (!R.empty() && R[0] == "groups") {
+      if (is(bhttp::verb::get, 1)) return admin(principal, {{"op", "group.list"}});
+      if (R.size() == 2 && method == bhttp::verb::get) return admin(principal, {{"op", "group.describe"}, {"group", R[1]}});
+      if (R.size() == 2 && method == bhttp::verb::delete_) return admin(principal, {{"op", "group.delete"}, {"group", R[1]}});
+      if (R.size() == 3 && R[2] == "offsets" && method == bhttp::verb::post) {
+        body["op"] = "group.reset_offset";
+        body["group"] = R[1];
+        return admin(principal, body);
+      }
+    }
+    // core publish: POST /api/v1/publish/{subject}
+    if (R.size() == 2 && R[0] == "publish" && method == bhttp::verb::post) {
+      if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
+      auto r = b_.publish(message_from_req(req, body, R[1]));
+      if (!r) return reply_err(r.error());
+      return reply_json(200, puback_json(*r));
+    }
+    return reply_err({Errc::not_found, "no such endpoint"});
+  }
+
+  // Message from an HTTP request: JSON body {"data":..,"headers":..} when content-type is
+  // JSON and `?raw` is absent; otherwise the raw body is the payload and metadata comes
+  // from X-RStratix-* headers. Any "X-Header-<Name>" header becomes a message header.
+  static Message message_from_req(const Request& req, const json::object& body, const std::string& subject) {
+    Message m;
+    if (!body.empty() && (body.contains("data") || body.contains("data_b64"))) m = message_from_json(body);
+    else m.payload = req.body();
+    if (m.subject.empty()) m.subject = subject;
+    auto hdr = [&](const char* n) { return std::string(req[n]); };
+    if (auto v = hdr("X-RStratix-Key"); !v.empty()) m.key = v;
+    if (auto v = hdr("X-RStratix-Msg-Id"); !v.empty()) m.msg_id = v;
+    if (auto v = hdr("X-RStratix-Reply-To"); !v.empty()) m.reply_to = v;
+    if (auto v = hdr("X-RStratix-Priority"); !v.empty()) m.priority = static_cast<std::uint8_t>(std::stoi(v));
+    if (auto v = hdr("X-RStratix-Delay-Ms"); !v.empty()) m.deliver_at_ms = now_ms() + std::stoll(v);
+    if (auto v = hdr("X-RStratix-TTL-Ms"); !v.empty()) m.expires_at_ms = now_ms() + std::stoll(v);
+    for (auto& f : req) {
+      auto name = f.name_string();
+      if (name.size() > 9 && beast::iequals(name.substr(0, 9), "X-Header-"))
+        m.headers.emplace_back(std::string(name.substr(9)), std::string(f.value()));
+    }
+    return m;
+  }
+
+  HttpServer& srv_;
+  Broker& b_;
+  Stream stream_;
+  AdminContext ctx_;
+};
+
+// ===================================================================== server
+HttpServer::HttpServer(asio::io_context& io, Broker& broker, auth::AuthProvider& auth,
+                       std::shared_ptr<asio::ssl::context> tls)
+    : io_(io), broker_(broker), auth_(auth), tls_(std::move(tls)) {}
+
+HttpServer::~HttpServer() { stop(); }
+
+Result<json::value> HttpServer::admin(const auth::Principal& p, const json::object& req, const AdminContext& ctx) {
+  if (admin_) return admin_(p, req, ctx);
+  return admin_call(broker_, p, req);
+}
+
+bool HttpServer::principal_still_valid(const auth::Principal& p) const { return !validator_ || validator_(p); }
+
+auth::AuthPolicy HttpServer::policy(const std::string& surface) const {
+  if (policy_) return policy_(surface);
+  auth::AuthPolicy p;
+  p.mode = auth_.required() ? "required" : "none";
+  return p;
+}
+
+bool HttpServer::serves(const std::string& surface) const {
+  std::lock_guard lk(cfg_mu_);
+  return surfaces_.empty() || surfaces_.contains(surface);
+}
+
+std::vector<std::string> HttpServer::allowlist() const {
+  std::lock_guard lk(cfg_mu_);
+  return allow_;
+}
+
+void HttpServer::start(const std::string& host, std::uint16_t port) {
+  host_ = host;
+  if (running_) return;
+  auto acc = std::make_shared<tcp::acceptor>(asio::make_strand(io_));
+  tcp::endpoint ep(asio::ip::make_address(host), port ? port : port_);
+  acc->open(ep.protocol());
+  acc->set_option(asio::socket_base::reuse_address(true));
+  acc->set_option(asio::detail::socket_option::boolean<SOL_SOCKET, SO_REUSEPORT>(true));
+  acc->bind(ep);
+  acc->listen(asio::socket_base::max_listen_connections);
+  port_ = acc->local_endpoint().port();
+  {
+    std::lock_guard lk(mu_);
+    acceptor_ = acc;
+  }
+  running_ = true;
+  stopping_ = false;
+  asio::co_spawn(acc->get_executor(), accept_loop(acc), asio::detached);
+  log::emit(log::Level::info, "listener", std::format("HTTP/WebSocket listening on {}:{}{}", host, port_, tls_ ? " (TLS)" : ""),
+            {{"port", std::to_string(port_)}});
+}
+
+void HttpServer::restart() {
+  stop();
+  start(host_, port_);
+}
+
+// Stops accepting new HTTP connections. In-flight requests and open keep-alive /
+// WebSocket sessions finish normally (so stopping it from a dashboard request works).
+void HttpServer::stop() {
+  std::shared_ptr<tcp::acceptor> acc;
+  {
+    std::lock_guard lk(mu_);
+    acc = std::move(acceptor_);
+  }
+  running_ = false;
+  stopping_ = true;
+  if (acc) asio::post(acc->get_executor(), [acc] {
+      boost::system::error_code ec;
+      acc->close(ec);
+    });
+}
+
+awaitable<void> HttpServer::accept_loop(std::shared_ptr<tcp::acceptor> acc) {
+  for (;;) {
+    tcp::socket sock(asio::make_strand(io_));
+    boost::system::error_code ec;
+    co_await acc->async_accept(sock, asio::redirect_error(use_awaitable, ec));
+    if (ec) {
+      if (ec == asio::error::operation_aborted || !acc->is_open()) break;
+      continue;
+    }
+    {
+      boost::system::error_code pe;
+      auto ep = sock.remote_endpoint(pe);
+      auto allow = allowlist();
+      if (!allow.empty() && (pe || !auth::ip_allowed(allow, ep.address().to_string()))) {
+        broker_.connections().reject("ip not in listener allowlist");
+        sock.close(ec);
+        continue;
+      }
+    }
+    auto ex = sock.get_executor();
+    if (tls_) {
+      auto s = std::make_shared<HttpSession<beast::ssl_stream<beast::tcp_stream>>>(
+          *this, beast::ssl_stream<beast::tcp_stream>(beast::tcp_stream(std::move(sock)), *tls_));
+      asio::co_spawn(ex, [s]() -> awaitable<void> { co_await s->run(); }, asio::detached);
+    } else {
+      auto s = std::make_shared<HttpSession<beast::tcp_stream>>(*this, beast::tcp_stream(std::move(sock)));
+      asio::co_spawn(ex, [s]() -> awaitable<void> { co_await s->run(); }, asio::detached);
+    }
+  }
+}
+
+}  // namespace rstratix::http

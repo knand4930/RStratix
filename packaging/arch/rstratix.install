@@ -1,0 +1,9 @@
+post_install() {
+  getent group rstratix >/dev/null || groupadd -r rstratix
+  getent passwd rstratix >/dev/null || useradd -r -g rstratix -d /var/lib/rstratix -s /usr/bin/nologin rstratix
+  install -d -o rstratix -g rstratix -m 0750 /var/lib/rstratix /var/log/rstratix
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  echo "RStratix installed. Start it with: sudo rstratix start   (enable at boot: sudo rstratix enable)"
+}
+post_upgrade() { systemctl daemon-reload >/dev/null 2>&1 || true; }
+pre_remove() { systemctl disable --now rstratix.service >/dev/null 2>&1 || true; }

@@ -1,0 +1,32 @@
+[Unit]
+Description=RStratix node instance %i
+Documentation=file:///usr/share/doc/rstratix/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+
+# Additional nodes on the same host (e.g. a dedicated management server next to a data
+# node): /etc/rstratix/%i.conf with its own data_dir and ports, then
+#   systemctl enable --now rstratix@%i
+[Service]
+Type=simple
+User=rstratix
+Group=rstratix
+ExecStart=/usr/bin/rstratixd --config=/etc/rstratix/%i.conf --config_dir=/etc/rstratix/%i.conf.d
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=60
+LimitNOFILE=1048576
+# fewer glibc malloc arenas: lower RSS on small servers, memory returned after spikes
+Environment=MALLOC_ARENA_MAX=2
+StateDirectory=rstratix/%i
+LogsDirectory=rstratix/%i
+RuntimeDirectory=rstratix-%i
+WorkingDirectory=/var/lib/rstratix/%i
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

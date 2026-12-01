@@ -1,0 +1,39 @@
+[Unit]
+Description=RStratix messaging, streaming and task-distribution node
+Documentation=file:///usr/share/doc/rstratix/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rstratix
+Group=rstratix
+# Drop-ins in /etc/rstratix/conf.d are read after rstratix.conf (components add files there).
+ExecStart=/usr/bin/rstratixd --config=/etc/rstratix/rstratix.conf --config_dir=/etc/rstratix/conf.d
+# `systemctl reload rstratix` / `rstratix reload`: re-read config + conf.d, apply dynamic keys
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+# graceful shutdown flushes logs and compacts metadata; give it time
+TimeoutStopSec=60
+KillSignal=SIGTERM
+LimitNOFILE=1048576
+# fewer glibc malloc arenas: lower RSS on small servers, memory returned after spikes
+Environment=MALLOC_ARENA_MAX=2
+StateDirectory=rstratix
+LogsDirectory=rstratix
+RuntimeDirectory=rstratix
+WorkingDirectory=/var/lib/rstratix
+# hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+# Resource controls are deliberately not capped here; set them with a drop-in, e.g.
+#   systemctl edit rstratix  ->  [Service]  MemoryMax=900M  CPUAffinity=0-1
+
+[Install]
+WantedBy=multi-user.target

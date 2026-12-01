@@ -1,0 +1,250 @@
+# RStratix architecture
+
+Audience: engineers operating, extending or reviewing the broker. Each section says
+whether it describes **implemented** behaviour (v0.1) or a **design** that is planned.
+
+## 1. System overview
+
+```
+             clients: C++ SDK · rsxctl · HTTP · WebSocket · (planned: Kafka/AMQP/NATS/MQTT gateways)
+                    │                       │
+     ┌──────────────▼─────────┐  ┌──────────▼────────────────────────┐
+     │ net::TcpServer         │  │ http::HttpServer (Beast)           │
+     │ binary protocol, TLS,  │  │ REST admin, publish/consume, /ws,  │
+     │ rate limit, backpressure│ │ /metrics, /healthz, dashboard      │
+     └──────────────┬─────────┘  └──────────┬────────────────────────┘
+                    │  authn: auth::AuthProvider · authz: Principal (RBAC)
+                    ▼                       ▼
+     ┌──────────────────────────────────────────────────────────────────┐
+     │ Broker (routing core)              admin_call(): one management  │
+     │  SubscriptionIndex  ── core pub/sub, queue groups, request/reply │
+     │  capture index      ── subject → streams / queues                │
+     │  Exchanges          ── direct/topic/fanout/headers/consistent-hash│
+     │  Streams ─ partitions ─ PartitionStore (file | memory | plugin)  │
+     │  Queues  ─ ready/delayed/in-flight state ─ WAL + ack journal     │
+     │  GroupCoordinator   ── membership, cooperative assignment, offsets│
+     │  Pipelines          ── processor chains on stream tails           │
+     │  MetaStore          ── durable metadata journal                  │
+     │  tick thread (timers, fsync, retention) · processing thread      │
+     └──────────────────────────────────────────────────────────────────┘
+                    │
+              data_dir/  streams/<name>/<partition>/*.log|.idx
+                         queues/<name>/messages/*.log, acks.wal
+                         meta/journal
+```
+
+### Mapping to the requested engines
+
+| Requested engine | v0.1 module | Notes |
+|---|---|---|
+| Core Broker Engine | `broker/broker.*` | single routing core for all models |
+| Task Distribution Engine | `broker/queue.*`, dispatch strategies | push (prefetch) + pull |
+| Message Routing Engine | `broker/subscription_index.*`, `broker/exchange.*`, `broker/subject.*` | |
+| Stream Processing Engine | `broker/pipeline.*` + processing thread | stateless operators; stateful windows planned |
+| Persistent Storage Engine | `storage/segment.*`, `storage/log.*`, `storage/partition_store.*` | |
+| Replication Engine | *planned* (§6) | local mirroring through pipelines today |
+| Cluster Coordination Engine | *planned* (§6) | |
+| Consumer Management Engine | `broker/consumer_group.*`, queue consumers | |
+| Transaction Management Engine | *planned* (§6.5) | idempotent publish (dedup) implemented |
+| Authentication & Authorization Engine | `auth/auth.*` | |
+| Monitoring & Observability Engine | `common/metrics.*`, `common/log.*` (audit) | tracing planned |
+| Management API | `broker/admin.*` + HTTP routes + `ADMIN` op | |
+| CLI | `src/cli/rsxctl.cpp` | |
+| Web Dashboard | `src/http/dashboard.cpp` | |
+
+In v0.1 the engines are separate libraries/modules linked into one process
+(`rstratix_core`, `rstratix_server_lib`, `rstratix_client`). They talk to each other
+only through the interfaces listed above. The broker itself has no knowledge of
+transports, so the TCP and HTTP servers can be split into separate gateway processes
+once the cluster RPC exists (§6).
+
+## 2. Threading and concurrency
+
+| Thread(s) | Work |
+|---|---|
+| I/O pool (`io_threads`, optionally pinned with `cpu_affinity`) | Asio `io_context`; every connection runs C++20 coroutines on its own strand |
+| tick thread (`tick_interval_ms`) | queue timers (delays, ack-wait expiry, TTL), interval fsync, retention, compaction, group session expiry, queue auto-delete/expiry |
+| processing thread | pipelines; woken by stream append hooks |
+
+- **Hot path.** A publish is decoded on the connection strand and runs synchronously
+  through the broker. The subscription trie takes a shared lock with a per-subject match
+  cache. Each stream partition has its own lock (single writer, concurrent readers), and
+  each queue has its own mutex.
+- **Callbacks never run under a lock.** A queue collects deliveries and dead-letters
+  while holding its mutex and runs them after unlocking. That is why a consumer can ack
+  from inside its delivery callback, and why a queue can dead-letter into itself or into
+  a DLQ that dead-letters back.
+- **Outbound path.** Frames for a connection are appended to one per-connection buffer.
+  A single writer coroutine swaps that buffer and writes it with one syscall per wake-up,
+  so bursts are coalesced. The buffer is bounded by `max_pending_bytes`. When a slow
+  consumer hits that bound, the connection is disconnected, or its core messages are
+  dropped (`slow_consumer_policy`).
+- **Hot-path limits are atomics.** Runtime limits are cached in atomics and refreshed
+  every second, so dynamic configuration changes apply without restarting and without
+  taking the config mutex on the hot path.
+- **Lock order.** Broker registry lock → object lock. The group coordinator may call the
+  broker's partition lookup, so the broker never calls the coordinator while holding its
+  registry lock.
+
+## 3. Storage architecture (implemented)
+
+### 3.1 Partition log (write-ahead log)
+
+Every stream partition and every durable queue is a segmented append-only log:
+
+```
+<dir>/00000000000000000000.log   active or sealed segment, named by base offset
+<dir>/00000000000000000000.idx   sparse index, written when the segment is sealed
+```
+
+Record framing: `[u32 body_len][u32 crc32c(body)][body]`. The body is the compact
+message encoding (`flags, offset, timestamp, subject, [key], [headers], [reply],
+[msg_id], [deliver_at], [expires_at], [priority], payload`, varint-packed). CRC-32C uses
+the SSE4.2 instruction when the CPU has it.
+
+- **Appends.** A batch is framed into one buffer and written with a single positional
+  `pwrite` at the segment end, then indexed every `index_interval_bytes`. Segments roll
+  at `segment_bytes`.
+- **Durability.** `fsync=always` calls `fdatasync` before acknowledging. `interval` calls
+  it at most every `fsync_interval_ms`, from the append path or the tick thread. `never`
+  leaves flushing to the OS. Each stream and queue can override the policy.
+- **Reads.** Sealed segments are `mmap`ed read-only (`MADV_SEQUENTIAL`); the active
+  segment is read with `pread`. A read seeks through the sparse index, then scans a
+  `read_chunk_bytes` chunk and verifies every record's CRC.
+- **Crash recovery.** On open, the last segment is always rescanned. A torn or corrupt
+  tail is truncated at the last intact record. Sealed segments trust their `.idx` only if
+  its CRC and the recorded log size both match; otherwise they are rescanned.
+  Interrupted index writes or compactions (`*.tmp`, `*.cleaned`) are removed. The
+  SIGKILL test in `tests/test_fault.cpp` checks that no acknowledged append is lost.
+- **Retention.** By bytes, by age, by message count (`max_msgs`), by consumer interest
+  (`retention=interest` truncates below the slowest committed group offset), or by
+  explicit purge. Only whole sealed segments are deleted; the logical start offset can
+  sit in the middle of a segment.
+- **Compaction (`compact=true`).** Kafka-style: keeps the newest record per key in sealed
+  segments. Offsets are preserved, never reused. Segments are rewritten to
+  `.log.cleaned`, fsynced and renamed into place.
+- **Integrity checks.** `verify` (API/CLI) rescans every segment, checks CRCs and offset
+  monotonicity, and reports errors.
+- **Pluggable.** Storage sits behind `storage::PartitionStore`. `memory` gives
+  non-persistent streams, and plugins can add backends (for example tiered or object
+  storage).
+
+### 3.2 Durable queues
+
+A queue's messages go into its own partition log (sequence number = offset). Removals
+(ack, term, expiry, dead-letter, drop) go into `acks.wal` as `[u64 seq][u32 crc]`
+records. Recovery replays the log, skips removed sequence numbers and restores
+everything else as ready (or delayed, if `deliver_at` is still in the future). Periodic
+compaction truncates the log below the lowest live sequence and rewrites the ack
+journal. In `lazy` mode only metadata stays in RAM; payloads are read back from the log
+on dispatch.
+
+### 3.3 Metadata
+
+`data_dir/meta/journal` is a CRC-framed JSON journal of streams, queues, exchanges,
+bindings, pipelines (with checkpoints) and consumer-group offsets. It is replayed at
+startup, and a torn tail is truncated. It is compacted into a snapshot at startup, at
+shutdown and every 100k entries (write temp file → fsync → rename → fsync directory).
+
+## 4. Networking and communication (implemented)
+
+| Interface | Transport | Use |
+|---|---|---|
+| Binary protocol ([PROTOCOL.md](PROTOCOL.md)) | TCP, optional TLS/mTLS | SDK and CLI; all messaging operations; `ADMIN` op |
+| HTTP/1.1 REST ([API.md](API.md)) | Beast, keep-alive | management, publish, fetch, pull and ack |
+| WebSocket `/ws` | Beast | JSON pub/sub, queue consumption, fetch, admin |
+| `/metrics`, `/healthz`, `/readyz` | HTTP | Prometheus scraping, probes |
+
+**Flow control and backpressure:**
+
+- Queue push consumers use credit-based flow control: `prefetch` is the window, and acks
+  return credit.
+- Stream consumers pull, with long-poll `wait_ms`.
+- Publishers are paced by an optional per-connection token bucket (`publish_rate`,
+  `publish_burst`). When the bucket is empty, the server stops reading from that socket,
+  so TCP pushes back on the producer.
+- Slow consumers are bounded by `max_pending_bytes`.
+- Until a client authenticates, frames are capped at 64 KB. After that the cap follows
+  `max_payload` (0 = unlimited).
+
+**Zero-copy status.** Sealed segments are mmapped, outbound frames are coalesced into one
+write, and fetch replies are built directly from the log bytes after the CRC check.
+`sendfile`/`splice` from segments to sockets is planned (it needs a raw-batch fetch
+format; see the roadmap).
+
+## 5. Consumer coordination (implemented)
+
+- **Consumer groups.** The coordinator assigns partitions server-side (as in KIP-848)
+  with a pluggable assignor: `range`, `round_robin`, `sticky`, or `failover` (Pulsar
+  failover). Rebalancing is **cooperative**: a partition is released to its new owner
+  only after the previous owner has heartbeated and dropped it. Commits are fenced by
+  ownership, so two members never process the same partition at once (the integration
+  test checks for zero duplicates). Sessions expire after `session_timeout_ms` without a
+  heartbeat. `exclusive` groups admit a single member (Pulsar exclusive subscription).
+- **Queue dispatch.** A pluggable policy chooses among consumers that have credit:
+  `round_robin`, `least_loaded`, `key_shared` (per-key affinity, Pulsar Key_Shared) or
+  `single_active` (RabbitMQ single-active-consumer).
+- **Retry.** `BackoffPolicy` (`fixed`, `linear`, `exponential` with jitter, or an
+  explicit `schedule` like JetStream's `backoff` list) applies to nacks without an
+  explicit delay and to ack-wait expiry. Once `max_deliveries` is reached the message is
+  dead-lettered with `x-death-*` headers.
+
+## 6. Distributed clustering and replication (design, planned for phases 3–4)
+
+None of this exists in v0.1. It is the target design the code is structured for.
+
+### 6.1 Topology
+- Nodes form a cluster with a **Raft metadata group** (3 or 5 voters) that owns
+  everything currently in `MetaStore`: streams, queues, exchanges, bindings, ACLs,
+  group offsets and partition placement. The journal format is already an ordered log
+  of idempotent entries, so it becomes the Raft state machine's log.
+- Every stream partition and every queue is a **replication group** with its own
+  leader. The design follows Redpanda and JetStream: one Raft group per partition, run
+  by a multi-Raft engine that batches heartbeats.
+
+### 6.2 Data replication
+- The leader appends to its local `Log` and replicates record batches (already framed
+  and CRC'd, so they can be shipped without re-encoding) to followers.
+- **Acknowledgement levels** per publish: `leader` (fast, acks=1) or `quorum` (default,
+  acks=all for the Raft majority). This maps to Kafka `acks` and RabbitMQ quorum queues.
+- Queue state transitions (deliver, ack, nack) are replicated as small log entries, so a
+  new queue leader resumes the exact in-flight state. This is how quorum queues and
+  mirroring will work.
+- **Leader election:** Raft with pre-vote and leader leases (for local linearizable
+  reads). **Failover:** clients reconnect through a cluster-aware SDK that follows
+  `NOT_LEADER` redirects.
+
+### 6.3 Placement, rebalancing and scaling
+- A placement controller on the metadata leader spreads partition replicas across nodes
+  and racks/zones (rack awareness). When nodes join or leave it rebalances, moving
+  replicas by adding a learner, catching it up, then transferring leadership.
+- Horizontal scaling: increase the number of partitions (already supported locally) and
+  nodes. The routing core forwards publishes to the owning leader.
+
+### 6.4 Cross-cluster and geo-replication
+- **Mirrors and sources** (JetStream-style): pipelines whose source or sink is a remote
+  cluster connection, checkpointed in metadata and deduplicated by deterministic message
+  IDs. The same mechanism already gives effectively-once local mirroring.
+- **Active-active geo-replication** (Pulsar-style): per-namespace replication policies
+  with origin-cluster headers to prevent loops.
+
+### 6.5 Transactions (design)
+- Kafka-style transactional producers: a transaction coordinator (a Raft-replicated
+  partition of transaction state), `begin` → buffered appends tagged with a producer
+  epoch → two-phase commit markers written to every touched partition.
+- `read_committed` consumers filter aborted batches using the markers.
+- Cross-model transactions (stream append + queue publish + offset commit) use the same
+  markers.
+
+## 7. Security (implemented)
+
+- **Authentication.** PBKDF2-SHA256 hashed passwords and tokens (the server never stores
+  secrets in plaintext), TLS 1.2+ and mTLS identity mapping (RFC 2253 subject →
+  principal). Anonymous access is opt-in. Auth providers are pluggable (LDAP or OIDC as
+  plugins) and hot-reloaded on `SIGHUP`.
+- **Authorization.** Role-based: roles grant `publish` / `subscribe` (subject filters)
+  and `consume` / `manage` (resource globs); `deny_*` rules always win; `admin` grants
+  everything. Multi-tenancy uses namespace conventions: a tenant role confines a
+  principal to `acme.>` subjects and `acme-*` resources. Per-tenant quotas are planned.
+- **Audit.** Every authentication attempt, admin mutation and denial is logged as a
+  structured `AUDIT` line (`audit_log`).

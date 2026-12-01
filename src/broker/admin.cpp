@@ -1,0 +1,210 @@
+#include "rstratix/broker/admin.hpp"
+
+#include "rstratix/common/json_util.hpp"
+#include "rstratix/common/log.hpp"
+#include "rstratix/storage/partition_store.hpp"
+
+namespace rstratix {
+
+namespace json = boost::json;
+
+namespace {
+
+Result<json::value> ok() { return json::value(json::object{{"ok", true}}); }
+
+template <class T>
+Result<json::value> wrap(Result<T> r) {
+  if (!r) return std::unexpected(r.error());
+  if constexpr (std::is_void_v<T>) return ok();
+  else return json::value(json::object{{"ok", true}, {"result", *r}});
+}
+
+Result<void> require(bool allowed, const auth::Principal& who, std::string_view action, std::string_view target) {
+  log::audit(who.name, action, target, allowed);
+  if (!allowed) return err(Errc::forbidden, std::format("{} is not permitted to {} {}", who.name, action, target));
+  return {};
+}
+
+}  // namespace
+
+Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json::object& req) {
+  auto op = jsonu::str(req, "op");
+  auto name = jsonu::str(req, "name");
+  auto cfg = jsonu::obj(req, "config");
+  if (cfg.empty() == false && name.empty()) name = jsonu::str(cfg, "name");
+
+  // ----- read-only, any authenticated principal
+  if (op == "ping") return json::value(json::object{{"ok", true}, {"node_id", b.node_id()}});
+  if (op == "whoami")
+    return json::value(json::object{{"name", who.name}, {"roles", jsonu::to_array(who.roles)},
+                                    {"tenant", who.tenant}, {"permissions", who.perms.to_json()}});
+  if (op == "strategies.list") {
+    return json::value(json::object{
+        {"partitioners", jsonu::to_array(Partitioners::instance().names())},
+        {"assignors", jsonu::to_array(Assignors::instance().names())},
+        {"backoff", jsonu::to_array(Backoffs::instance().names())},
+        {"dispatch", jsonu::to_array(Dispatchers::instance().names())},
+        {"processors", jsonu::to_array(Processors::instance().names())},
+        {"storage", jsonu::to_array(storage::StorageBackends::instance().names())},
+        {"auth_providers", jsonu::to_array(auth::AuthProviders::instance().names())}});
+  }
+
+  // ----- streams
+  if (op == "stream.create" || op == "stream.update") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    auto c = StreamConfig::from_json(cfg);
+    if (!c) return std::unexpected(c.error());
+    return wrap(op == "stream.create" ? b.create_stream(*c) : b.update_stream(*c));
+  }
+  if (op == "stream.delete" || op == "stream.purge" || op == "stream.compact") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    if (op == "stream.delete") return wrap(b.delete_stream(name));
+    if (op == "stream.purge") return wrap(b.purge_stream(name));
+    auto s = b.stream(name);
+    if (!s) return err(Errc::not_found, "unknown stream " + name);
+    return json::value(json::object{{"ok", true}, {"removed", s->compact()}});
+  }
+  if (op == "stream.info") {
+    if (!who.can_consume(name) && !who.can_manage(name) && !who.has(auth::cap::messaging_read)) return err(Errc::forbidden, "not permitted");
+    auto s = b.stream(name);
+    if (!s) return err(Errc::not_found, "unknown stream " + name);
+    return json::value(s->info());
+  }
+  if (op == "stream.list") {
+    json::array a;
+    for (auto& s : b.streams()) {
+      auto n = s->config().name;
+      if (who.can_consume(n) || who.can_manage(n) || who.has(auth::cap::messaging_read)) a.push_back(s->info());
+    }
+    return json::value(std::move(a));
+  }
+
+  // ----- queues
+  if (op == "queue.create" || op == "queue.update") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    auto c = QueueConfig::from_json(cfg);
+    if (!c) return std::unexpected(c.error());
+    return wrap(op == "queue.create" ? b.create_queue(*c) : b.update_queue(*c));
+  }
+  if (op == "queue.delete") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    return wrap(b.delete_queue(name));
+  }
+  if (op == "queue.purge") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    auto n = b.purge_queue(name);
+    if (!n) return std::unexpected(n.error());
+    return json::value(json::object{{"ok", true}, {"purged", *n}});
+  }
+  if (op == "queue.info") {
+    if (!who.can_consume(name) && !who.can_manage(name) && !who.has(auth::cap::messaging_read)) return err(Errc::forbidden, "not permitted");
+    auto q = b.queue(name);
+    if (!q) return err(Errc::not_found, "unknown queue " + name);
+    return json::value(q->info());
+  }
+  if (op == "queue.list") {
+    json::array a;
+    for (auto& q : b.queues()) {
+      auto n = q->config().name;
+      if (who.can_consume(n) || who.can_manage(n) || who.has(auth::cap::messaging_read)) a.push_back(q->info());
+    }
+    return json::value(std::move(a));
+  }
+
+  // ----- exchanges & bindings
+  if (op == "exchange.declare") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    auto c = ExchangeConfig::from_json(cfg);
+    if (!c) return std::unexpected(c.error());
+    return wrap(b.declare_exchange(*c));
+  }
+  if (op == "exchange.delete") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    return wrap(b.delete_exchange(name));
+  }
+  if (op == "exchange.list") {
+    json::array a;
+    for (auto& e : b.exchanges()) {
+      auto c = e->config().to_json();
+      json::array bs;
+      for (auto& bi : e->bindings()) bs.push_back(bi.to_json());
+      c["bindings"] = std::move(bs);
+      a.push_back(std::move(c));
+    }
+    return json::value(std::move(a));
+  }
+  if (op == "bind" || op == "unbind") {
+    auto ex = jsonu::str(req, "exchange");
+    auto bnd = Binding::from_json(jsonu::obj(req, "binding"));
+    if (!bnd) return std::unexpected(bnd.error());
+    if (auto r = require(who.can_manage(ex) && who.can_manage(bnd->destination), who, op, ex); !r)
+      return std::unexpected(r.error());
+    return wrap(op == "bind" ? b.bind(ex, *bnd) : b.unbind(ex, *bnd));
+  }
+
+  // ----- pipelines
+  if (op == "pipeline.create") {
+    auto c = PipelineConfig::from_json(cfg);
+    if (!c) return std::unexpected(c.error());
+    bool allowed = who.can_manage(c->name) && who.can_consume(c->source_stream);
+    if (auto r = require(allowed, who, op, c->name); !r) return std::unexpected(r.error());
+    return wrap(b.create_pipeline(*c));
+  }
+  if (op == "pipeline.delete") {
+    if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    return wrap(b.delete_pipeline(name));
+  }
+  if (op == "pipeline.list") return json::value(b.pipelines());
+
+  // ----- consumer groups
+  auto group = jsonu::str(req, "group");
+  if (op == "group.list") return json::value(b.groups().list());
+  if (op == "group.describe") {
+    if (!who.can_consume(group) && !who.can_manage(group) && !who.has(auth::cap::messaging_read)) return err(Errc::forbidden, "not permitted");
+    return json::value(b.groups().describe(group));
+  }
+  if (op == "group.delete") {
+    if (auto r = require(who.can_manage(group), who, op, group); !r) return std::unexpected(r.error());
+    return wrap(b.groups().delete_group(group));
+  }
+  if (op == "group.reset_offset") {
+    if (auto r = require(who.can_manage(group), who, op, group); !r) return std::unexpected(r.error());
+    auto stream = jsonu::str(req, "stream");
+    auto s = b.stream(stream);
+    if (!s) return err(Errc::not_found, "unknown stream " + stream);
+    auto part = jsonu::num<std::uint32_t>(req, "partition");
+    std::uint64_t off;
+    auto to = jsonu::str(req, "to");
+    if (to == "earliest") off = s->start_offset(part);
+    else if (to == "latest") off = s->end_offset(part);
+    else if (req.contains("timestamp_ms")) {
+      auto o = s->offset_for_timestamp(part, jsonu::num<std::int64_t>(req, "timestamp_ms"));
+      if (!o) return std::unexpected(o.error());
+      off = *o;
+    } else off = jsonu::num<std::uint64_t>(req, "offset");
+    return wrap(b.groups().commit(group, stream, part, off));
+  }
+
+  // ----- node administration (admin only)
+  if (op == "overview" || op == "config.get" || op == "config.set" || op == "verify" || op == "metadata.compact") {
+    if (auto r = require(who.is_admin(), who, op, "node"); !r) return std::unexpected(r.error());
+    if (op == "overview") return json::value(b.overview());
+    if (op == "verify") return json::value(b.verify());
+    if (op == "metadata.compact") {
+      b.compact_metadata();
+      return ok();
+    }
+    if (op == "config.get") {
+      json::object values;
+      for (auto& [k, v] : b.config().dump()) values[k] = v;
+      json::array keys;
+      for (auto& k : Config::keys())
+        keys.push_back(json::object{{"name", k.name}, {"dynamic", k.dynamic}, {"description", k.description}});
+      return json::value(json::object{{"values", std::move(values)}, {"keys", std::move(keys)}});
+    }
+    return wrap(b.set_config(jsonu::str(req, "key"), jsonu::str(req, "value")));
+  }
+  return err(Errc::invalid_argument, "unknown admin op: " + op);
+}
+
+}  // namespace rstratix

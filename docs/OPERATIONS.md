@@ -1,0 +1,131 @@
+# Operating RStratix
+
+> Installation, systemd, profiles, components, upgrades and sizing: see [INSTALL.md](INSTALL.md).
+> Tokens, users, per-service authentication and the `rstratix` CLI: see [ADMIN.md](ADMIN.md).
+> Note: since v0.2 listeners bind `127.0.0.1` by default; expose them explicitly with authentication or an allowlist.
+
+## Configuration
+
+Sources, from lowest to highest precedence: built-in defaults → `--config=FILE`
+(`key = value`) → `RSTRATIX_<KEY>` environment variables → `--key=value` flags.
+`rstratixd --help` lists every key with its description and marks the ones that can
+change at runtime. See [`config/rstratix.conf`](../config/rstratix.conf) for an example.
+
+- **Unlimited by default.** Every limit uses `0` for unlimited: `max_connections`,
+  `max_payload`, `max_record_bytes`, `max_streams`, `max_queues`, `max_exchanges`,
+  `max_subscriptions` and `publish_rate`.
+- **The finite defaults are safeguards.** `max_pending_bytes = 64 MiB` bounds the
+  per-connection outbound buffer so one slow consumer cannot exhaust memory. Set it to
+  `0` to disable. Frames sent before authentication are capped at 64 KB, so
+  unauthenticated peers cannot make the server allocate large buffers.
+- **Runtime changes.** Dynamic keys (log level, rate limits, buffer limits, fsync
+  policy for new logs, and others) can be changed without a restart:
+  `rsxctl config set publish_rate 5000` or `PUT /api/v1/config/publish_rate`. The
+  network layer picks them up within one second.
+- **Per-object overrides.** Each stream and queue can override `segment_bytes`, `fsync`,
+  retention, deduplication and its strategies.
+
+### Durability levels
+
+| `fsync` | Guarantee when the ack is sent | Typical use |
+|---|---|---|
+| `always` | on stable storage (`fdatasync`) before the ack | financial, ledger, task queues that must not lose work |
+| `interval` (default, `fsync_interval_ms=50`) | in the OS page cache; at most ~50 ms lost on power failure (none on a process crash) | general streaming |
+| `never` | page cache only, flushed by the OS | caches, metrics, replayable data |
+
+A process crash (SIGKILL, OOM) never loses acknowledged data in any mode, because the
+data is already in the kernel page cache. Only a power or kernel failure can lose the
+unsynced window.
+
+## Security
+
+1. **Authentication.** Create users and roles from
+   [`config/auth.example.json`](../config/auth.example.json). Generate secret hashes
+   with `rsxctl hash-password '<secret>'`, then start with `auth_file=/path/auth.json`.
+   Without an `auth_file` the broker runs open and logs a warning at startup.
+2. **TLS.** Set `tls_cert`, `tls_key` (PEM). For mutual TLS also set
+   `tls_ca` and `tls_verify_client=true`, then map certificate subjects to users with
+   `"tls_subject": "O=acme,CN=device-17"` (RFC 2253, most specific attribute first).
+   Both listeners share the TLS context.
+3. **Rotating users or keys.** Edit the auth file and send `SIGHUP`, or `kill -HUP
+   $(pidof rstratixd)`. Open connections keep their session; new ones use the new rules.
+4. **Multi-tenancy.** Give each tenant a role scoped to its own subject prefix
+   (`acme.>`) and resource glob (`acme-*`). Add `deny_*` entries for reserved prefixes.
+5. **Audit.** `AUDIT principal=… action=… target=… result=allow|deny` lines go to
+   stderr. Ship them with your log pipeline.
+
+## Deployment
+
+### Bare metal / VM
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+sudo install build/rstratixd build/rsxctl /usr/local/bin/
+rstratixd --config=/etc/rstratix/rstratix.conf
+```
+Raise the file-descriptor limit (`LimitNOFILE=1048576` in systemd) for large connection
+counts. Put `data_dir` on a dedicated XFS or ext4 volume.
+
+### Docker
+`docker compose -f deploy/docker/docker-compose.yml up --build` starts RStratix with
+Prometheus (`:9090`) and Grafana (`:3000`, with the "RStratix overview" dashboard
+provisioned). The image runs as non-root UID 10001, uses `tini` as PID 1, keeps data in
+the `/data` volume and has a `/healthz` health check. Settings can be overridden with
+`RSTRATIX_*` environment variables.
+
+### Kubernetes
+`kubectl apply -f deploy/k8s/rstratix.yaml` (and `servicemonitor.yaml` if you run the
+Prometheus Operator) creates:
+- a StatefulSet with a persistent volume, readiness and liveness probes, and a hardened
+  security context (read-only root filesystem, all capabilities dropped);
+- the config as a ConfigMap and the auth file as a Secret;
+- client and headless Services, and a PodDisruptionBudget.
+
+**Keep `replicas: 1` in v0.1.** Clustering is not implemented, and extra replicas would
+be independent brokers. Availability comes from fast, crash-safe restarts on durable
+storage. `terminationGracePeriodSeconds: 60` gives the broker time to flush and compact
+its metadata on SIGTERM.
+
+## Monitoring
+
+Main metrics (`/metrics`):
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `rstratix_messages_published_total`, `rstratix_bytes_published_total` | counter | ingress |
+| `rstratix_publish_latency_seconds` | histogram | broker-side publish processing |
+| `rstratix_core_deliveries_total` | counter | core pub/sub deliveries |
+| `rstratix_connections`, `rstratix_websocket_sessions` | gauge | open sessions |
+| `rstratix_net_bytes_in_total`, `_out_total` | counter | network I/O |
+| `rstratix_queue_depth{queue}`, `rstratix_queue_unacked{queue}` | gauge | backlog / in-flight |
+| `rstratix_stream_messages{stream}`, `rstratix_stream_bytes{stream}` | gauge | retained data |
+| `rstratix_slow_consumers_total`, `rstratix_auth_failures_total`, `rstratix_dead_lettered_total`, `rstratix_unroutable_total` | counter | protection and error signals |
+
+Suggested alerts:
+- `rstratix_queue_depth` growing for more than 10 minutes;
+- `rate(rstratix_dead_lettered_total[5m]) > 0`;
+- `rate(rstratix_slow_consumers_total[5m]) > 0`;
+- `rate(rstratix_auth_failures_total[5m])` spikes;
+- p99 of `rstratix_publish_latency_seconds` above your SLO;
+- the volume more than 80% full.
+
+## Backup and recovery
+
+- **Consistent cold backup.** Stop the broker (SIGTERM flushes everything), then copy
+  `data_dir`.
+- **Hot backup.** Snapshot the volume (LVM, ZFS, EBS or CSI snapshot). On restore, crash
+  recovery truncates any torn tails, the same way it would after a power loss. Then run
+  `rsxctl verify`.
+- **Integrity check.** `rsxctl verify` re-reads every segment and checks CRCs and offset
+  order. Run it after restores or storage incidents.
+- **Logical export.** `rsxctl stream read <name> --from earliest`, or a pipeline whose
+  output is another stream or subject.
+
+## Tuning
+
+| Goal | Settings |
+|---|---|
+| Lowest latency | `tcp_nodelay=true` (default), `io_threads` ≈ physical cores, `cpu_affinity` to isolated cores, small batches |
+| Highest throughput | `PUB_BATCH` / `publish_batch`, larger `read_chunk_bytes`, `fsync=interval`, larger `socket_*_buffer` |
+| Many idle connections | lower `read_buffer_bytes` (per-connection read buffer) |
+| Very large queues | `lazy=true` (payloads stay on disk) |
+| Strict durability | `fsync=always` per stream or queue, on NVMe with power-loss protection |

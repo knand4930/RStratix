@@ -1,0 +1,254 @@
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <fstream>
+
+#include "rstratix/common/clock.hpp"
+#include "rstratix/storage/log.hpp"
+#include "rstratix/storage/meta_store.hpp"
+#include "rstratix/storage/partition_store.hpp"
+#include "test.hpp"
+
+using namespace rstratix;
+using namespace rstratix::storage;
+namespace fs = std::filesystem;
+
+namespace {
+Message msg(std::string payload, std::string key = {}) {
+  Message m;
+  m.subject = "s";
+  m.payload = std::move(payload);
+  m.key = std::move(key);
+  return m;
+}
+LogConfig small() {
+  LogConfig c;
+  c.segment_bytes = 4096;
+  c.fsync = FsyncPolicy::never;
+  c.index_interval = 256;
+  return c;
+}
+fs::path last_segment(const fs::path& dir) {
+  fs::path best;
+  for (auto& e : fs::directory_iterator(dir))
+    if (e.path().extension() == ".log" && (best.empty() || e.path() > best)) best = e.path();
+  return best;
+}
+}  // namespace
+
+TEST("storage/append read across segments") {
+  rtest::TempDir d;
+  auto log = Log::open(d.path, small());
+  for (int i = 0; i < 500; ++i) {
+    auto m = msg("payload-" + std::to_string(i));
+    CHECK_EQ(log->append(m), static_cast<std::uint64_t>(i));
+  }
+  CHECK(log->segment_count() >= 3);
+  CHECK_EQ(log->end_offset(), 500u);
+  auto all = log->read(0, 1000, 1 << 30);
+  CHECK_EQ(all.size(), 500u);
+  for (int i = 0; i < 500; ++i) CHECK_EQ(all[i].payload, "payload-" + std::to_string(i));
+  auto mid = log->read(337, 5, 1 << 20);
+  CHECK_EQ(mid.size(), 5u);
+  CHECK_EQ(mid.front().offset, 337u);
+  // max_bytes respected but always at least one message
+  CHECK_EQ(log->read(10, 100, 1).size(), 1u);
+  CHECK(log->verify().ok());
+}
+
+TEST("storage/batch append is contiguous") {
+  rtest::TempDir d;
+  auto log = Log::open(d.path, small());
+  std::vector<Message> batch;
+  for (int i = 0; i < 50; ++i) batch.push_back(msg(std::to_string(i)));
+  CHECK_EQ(log->append(batch), 0u);
+  CHECK_EQ(batch.back().offset, 49u);
+  CHECK_EQ(log->read(0, 100).size(), 50u);
+}
+
+TEST("storage/reopen recovers state and index") {
+  rtest::TempDir d;
+  {
+    auto log = Log::open(d.path, small());
+    for (int i = 0; i < 300; ++i) {
+      auto m = msg(std::string(40, 'a' + i % 26));
+      log->append(m);
+    }
+  }
+  auto log = Log::open(d.path, small());
+  CHECK_EQ(log->end_offset(), 300u);
+  CHECK_EQ(log->read(299, 1).at(0).offset, 299u);
+  auto m = msg("after");
+  CHECK_EQ(log->append(m), 300u);
+  CHECK_EQ(log->read(300, 1).at(0).payload, "after");
+  CHECK_EQ(log->read(0, 1).at(0).payload, std::string(40, 'a'));  // head not overwritten
+  CHECK(log->verify().ok());
+}
+
+TEST("storage/torn write at tail is truncated on recovery") {
+  rtest::TempDir d;
+  {
+    auto log = Log::open(d.path, small());
+    for (int i = 0; i < 20; ++i) {
+      auto m = msg("x" + std::to_string(i));
+      log->append(m);
+    }
+  }
+  auto seg = last_segment(d.path);
+  auto size = fs::file_size(seg);
+  {  // simulate a crash mid-write: half a record header + garbage
+    std::ofstream f(seg, std::ios::app | std::ios::binary);
+    f.write("\x40\x00\x00\x00\x11\x22", 6);
+  }
+  auto log = Log::open(d.path, small());
+  CHECK_EQ(fs::file_size(seg), size);
+  CHECK_EQ(log->end_offset(), 20u);
+  auto m = msg("new");
+  CHECK_EQ(log->append(m), 20u);
+  CHECK_EQ(log->read(20, 1).at(0).payload, "new");
+}
+
+TEST("storage/corrupt record detected and truncated") {
+  rtest::TempDir d;
+  {
+    auto log = Log::open(d.path, small());
+    for (int i = 0; i < 10; ++i) {
+      auto m = msg("record-" + std::to_string(i));
+      log->append(m);
+    }
+  }
+  auto seg = last_segment(d.path);
+  {  // flip a byte inside the 6th record's payload
+    int fd = ::open(seg.c_str(), O_RDWR);
+    auto size = fs::file_size(seg);
+    char c;
+    auto pos = static_cast<off_t>(size * 6 / 10);
+    CHECK(::pread(fd, &c, 1, pos) == 1);
+    c ^= 0x5a;
+    CHECK(::pwrite(fd, &c, 1, pos) == 1);
+    ::close(fd);
+  }
+  auto log = Log::open(d.path, small());
+  CHECK(log->end_offset() < 10u);
+  CHECK(log->end_offset() >= 4u);
+  CHECK(log->verify().ok());
+}
+
+TEST("storage/retention by size and prefix truncation") {
+  rtest::TempDir d;
+  auto cfg = small();
+  cfg.retention_bytes = 8192;
+  auto log = Log::open(d.path, cfg);
+  for (int i = 0; i < 1000; ++i) {
+    auto m = msg(std::string(30, 'z'));
+    log->append(m);
+  }
+  CHECK(log->enforce_retention(now_ms()) > 0);
+  CHECK(log->size_bytes() <= 8192 + 4096);
+  CHECK(log->start_offset() > 0);
+  CHECK_EQ(log->read(0, 1).at(0).offset, log->start_offset());
+  auto before = log->segment_count();
+  log->truncate_prefix(log->end_offset() - 10);
+  CHECK(log->segment_count() <= before);
+  CHECK(log->start_offset() >= log->end_offset() - 10);
+}
+
+TEST("storage/retention by age") {
+  rtest::TempDir d;
+  auto cfg = small();
+  cfg.retention_ms = 1000;
+  auto log = Log::open(d.path, cfg);
+  for (int i = 0; i < 300; ++i) {
+    auto m = msg(std::string(30, 'q'));
+    m.timestamp_ms = now_ms() - 10'000;  // old
+    log->append(m);
+  }
+  for (int i = 0; i < 5; ++i) {
+    auto m = msg("fresh");
+    log->append(m);
+  }
+  CHECK(log->enforce_retention(now_ms()) > 0);
+  CHECK_EQ(log->read(log->end_offset() - 1, 1).at(0).payload, "fresh");
+}
+
+TEST("storage/key compaction keeps newest per key") {
+  rtest::TempDir d;
+  auto cfg = small();
+  cfg.segment_bytes = 512;  // only sealed segments are compacted (as in Kafka)
+  auto log = Log::open(d.path, cfg);
+  for (int round = 0; round < 20; ++round)
+    for (int k = 0; k < 5; ++k) {
+      auto m = msg("v" + std::to_string(round), "key" + std::to_string(k));
+      log->append(m);
+    }
+  auto removed = log->compact();
+  CHECK(removed > 0);
+  auto all = log->read(0, 1000, 1 << 30);
+  CHECK(all.size() < 100u);
+  std::map<std::string, std::string> latest;
+  for (auto& m : all) latest[m.key] = m.payload;
+  CHECK_EQ(latest.size(), 5u);
+  for (auto& [k, v] : latest) CHECK_EQ(v, "v19");
+  for (std::size_t i = 1; i < all.size(); ++i) CHECK(all[i].offset > all[i - 1].offset);
+  CHECK_EQ(log->end_offset(), 100u);  // offsets are preserved, never reused
+  auto reopened = Log::open(d.path, cfg);  // compacted segments must recover
+  CHECK_EQ(reopened->read(0, 1000, 1 << 30).size(), all.size());
+}
+
+TEST("storage/offset for timestamp") {
+  rtest::TempDir d;
+  auto log = Log::open(d.path, small());
+  for (int i = 0; i < 100; ++i) {
+    auto m = msg("t");
+    m.timestamp_ms = 1000 + i * 10;
+    log->append(m);
+  }
+  CHECK_EQ(*log->offset_for_timestamp(1500), 50u);
+  CHECK_EQ(*log->offset_for_timestamp(0), 0u);
+  CHECK(!log->offset_for_timestamp(99999));
+}
+
+TEST("storage/memory backend") {
+  rtest::TempDir d;
+  LogConfig c;
+  c.retention_bytes = 2000;
+  auto s = StorageBackends::instance().create("memory", d.path, c);
+  for (int i = 0; i < 100; ++i) {
+    auto m = msg(std::string(50, 'm'));
+    s->append(std::span<Message>(&m, 1));
+  }
+  CHECK(!s->persistent());
+  CHECK(s->size_bytes() <= 2000);
+  CHECK(s->start_offset() > 0);
+  CHECK_EQ(s->end_offset(), 100u);
+  CHECK_EQ(s->read(s->start_offset(), 1, 1 << 20).at(0).offset, s->start_offset());
+}
+
+TEST("storage/metastore journal replay, torn tail, compaction") {
+  rtest::TempDir d;
+  auto file = d.path / "meta" / "journal";
+  {
+    MetaStore m(file);
+    CHECK(m.load().empty());
+    m.append("a", {{"x", 1}});
+    m.append("b", {{"y", "two"}});
+  }
+  {
+    std::ofstream f(file, std::ios::app | std::ios::binary);
+    f.write("\x10\x00\x00\x00garbage", 11);
+  }
+  {
+    MetaStore m(file);
+    auto e = m.load();
+    CHECK_EQ(e.size(), 2u);
+    CHECK_EQ(e[1].first, "b");
+    m.append("c", {});
+    m.compact({{"only", {{"z", true}}}});
+    m.append("after", {});
+  }
+  MetaStore m(file);
+  auto e = m.load();
+  CHECK_EQ(e.size(), 2u);
+  CHECK_EQ(e[0].first, "only");
+  CHECK_EQ(e[1].first, "after");
+}

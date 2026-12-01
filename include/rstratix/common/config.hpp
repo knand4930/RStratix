@@ -1,0 +1,176 @@
+#pragma once
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace rstratix {
+
+enum class FsyncPolicy { always, interval, never };
+
+// Network surfaces. HTTP surfaces sharing a host:port are served by one listener;
+// different ports give fully separate listeners (e.g. a dedicated management server).
+inline const std::vector<std::string>& http_surfaces() {
+  static const std::vector<std::string> v = {"management", "dashboard", "monitoring", "logging", "websocket", "internal"};
+  return v;
+}
+// Authentication surfaces (HTTP surfaces + binary-protocol operation classes).
+inline const std::vector<std::string>& auth_surfaces() {
+  static const std::vector<std::string> v = {"management", "dashboard", "monitoring", "logging", "websocket",
+                                             "broker", "producer", "consumer", "task"};
+  return v;
+}
+
+struct ListenerConfig {
+  bool enabled = true;
+  std::string host;         // empty = inherit (http_host / tcp_host)
+  std::uint16_t port = 0;   // 0 = inherit (http_port / tcp_port); task: own port required
+  std::string allow;        // comma list of IPs/CIDRs allowed to connect (empty = any)
+  bool tls = true;          // use the node TLS certificate when configured
+  std::size_t max_connections = 0;
+};
+
+struct ConfigReport {
+  std::vector<std::string> errors, warnings;
+  bool ok() const { return errors.empty(); }
+};
+
+// Broker configuration. Every limit uses 0 to mean "unlimited" unless noted.
+// Sources, lowest to highest precedence:
+//   defaults -> config file (key = value) -> RSTRATIX_* environment -> --key=value flags
+// and, for keys marked dynamic, PUT /api/v1/config at runtime.
+struct Config {
+  // identity / networking
+  std::string node_id = "node-1";
+  std::string data_dir = "./data";
+  std::string tcp_host = "127.0.0.1";  // secure default: expose explicitly
+  std::uint16_t tcp_port = 4222;
+  std::string http_host = "127.0.0.1";
+  std::uint16_t http_port = 8222;
+  bool http_enabled = true;
+  bool tcp_enabled = true;
+  bool dashboard_enabled = true;
+  int listen_backlog = 4096;
+  bool tcp_nodelay = true;
+  std::size_t socket_send_buffer = 0;  // 0 = OS default
+  std::size_t socket_recv_buffer = 0;  // 0 = OS default
+  std::size_t read_buffer_bytes = 64 * 1024;
+
+  // threading / resources
+  unsigned io_threads = 0;       // 0 = hardware_concurrency
+  std::string cpu_affinity;      // e.g. "0-7" or "0,2,4"; empty = OS scheduling
+  std::uint32_t tick_interval_ms = 10;  // timer wheel for delays/redelivery/fsync
+
+  // limits / overload protection (0 = unlimited)
+  std::size_t max_connections = 0;
+  std::size_t max_payload = 0;
+  std::size_t max_pending_bytes = 64 * 1024 * 1024;  // per-connection outbound buffer; slow-consumer guard
+  std::string slow_consumer_policy = "disconnect";   // disconnect | drop
+  std::uint64_t publish_rate = 0;                    // msgs/sec per connection
+  std::uint64_t publish_burst = 0;                   // token bucket burst; 0 = publish_rate
+  std::uint64_t max_streams = 0, max_queues = 0, max_exchanges = 0, max_subscriptions = 0;
+
+  // storage defaults (each stream/queue may override)
+  std::size_t segment_bytes = 256 * 1024 * 1024;
+  std::size_t index_interval_bytes = 4096;
+  std::size_t max_record_bytes = 0;
+  std::size_t read_chunk_bytes = 256 * 1024;
+  FsyncPolicy fsync = FsyncPolicy::interval;
+  std::uint32_t fsync_interval_ms = 50;
+  std::uint32_t retention_check_ms = 30'000;
+
+  // security
+  std::string auth_file;    // users/roles; empty = authentication disabled
+  std::string auth_provider = "file";  // name of a registered AuthProvider plugin
+  std::string tls_cert, tls_key, tls_ca;
+  bool tls_verify_client = false;
+  std::string plugin_dir;   // shared objects loaded at startup (see docs/PLUGINS.md)
+
+  std::string log_level = "info";
+  bool audit_log = true;
+
+  // per-surface listeners and authentication policies
+  std::map<std::string, ListenerConfig> listeners;   // keys: http surfaces + "task"
+  std::map<std::string, std::string> auth_modes;      // surface -> inherit|required|optional|none
+  std::map<std::string, std::string> auth_methods;    // surface -> "token,password,mtls" (empty = all)
+  bool allow_unauthenticated_exposure = false;        // permit auth=none on non-loopback, unrestricted listeners
+  bool task_enabled = false;                          // dedicated task-distribution listener (task_host/task_port)
+  std::uint32_t auth_lockout_failures = 5;
+  std::int64_t auth_lockout_ms = 300'000;
+  std::uint32_t password_memory_kib = 19456;
+  std::uint32_t password_iterations = 2;
+  std::string profile = "standalone";  // minimal | standard | full | standalone | cluster | production | management | custom
+  std::string enabled_services;                       // comma list: start only these services (empty = all)
+
+  // centralized logging (log_dir empty = <data_dir>/logs)
+  std::string log_dir;
+  std::size_t log_file_max_bytes = 64ull << 20;
+  std::size_t log_max_files = 20;
+  std::int64_t log_retention_ms = 7ll * 24 * 3600 * 1000;
+  std::size_t log_ring_capacity = 50'000;
+  bool log_stderr = true;
+  bool log_json = false;
+  bool log_files = true;
+  bool alerts_enabled = true;
+  bool pipelines_enabled = true;                   // false: stderr / journald only (no file sink, no duplicate logs)
+  std::string dashboard_file;              // serve the dashboard from this file (rstratix-dashboard package)
+  std::string config_file, config_dir;     // where this configuration was loaded from (for reload)
+
+  // authentication bootstrap
+  bool auth_required = false;   // require credentials even without an auth_file
+  bool bootstrap_token = true;  // when auth is required and no admin exists, write a one-time super_admin token file
+  std::size_t auth_history_size = 10'000;
+
+  // observability / control plane
+  std::uint32_t metrics_interval_ms = 2000;
+  std::size_t metrics_history = 900;       // samples kept for charts (900 x 2s = 30 min)
+  std::uint32_t alert_interval_ms = 5000;
+  std::int64_t idle_connection_ms = 60'000;
+  bool crash_dumps = true;
+  std::string disabled_services;           // comma list, applied at startup
+
+  // cluster membership
+  std::string cluster_name = "rstratix";
+  std::string cluster_secret;              // shared HMAC secret; empty = standalone node
+  std::string cluster_seeds;               // comma list of peer HTTP URLs (http://host:8222)
+  std::string advertise_url;               // how peers reach this node; default http://<hostname>:<http_port>
+  std::uint32_t heartbeat_interval_ms = 1000;
+  std::uint32_t suspect_after_ms = 5000;
+  std::uint32_t dead_after_ms = 15000;
+  std::uint32_t cluster_rpc_timeout_ms = 5000;
+  std::string cluster_tls_ca;              // CA for https peers
+
+  // Parse argv; returns error string on failure. `--config=path` loads a file first.
+  static std::optional<std::string> load(Config& out, int argc, const char* const* argv);
+  // Apply a single key; returns false if unknown or invalid.
+  bool set(const std::string& key, const std::string& value);
+  std::optional<std::string> get(const std::string& key) const;
+  std::map<std::string, std::string> dump() const;
+  // Keys that may be changed at runtime through the management API.
+  static bool is_dynamic(const std::string& key);
+  struct KeyInfo {
+    std::string name, description;
+    bool dynamic;
+  };
+  static const std::vector<KeyInfo>& keys();
+
+  ListenerConfig listener(const std::string& surface) const;   // with inheritance resolved
+  std::string auth_mode(const std::string& surface) const;     // resolved: required|optional|none
+  std::vector<std::string> auth_method_list(const std::string& surface) const;
+  bool auth_default_required() const { return auth_required || !auth_file.empty(); }
+  // Validates addresses, ports, listener conflicts, TLS and exposure rules.
+  ConfigReport validate() const;
+  // Applies a deployment profile's starting values (every value stays overridable).
+  static bool apply_profile(Config& c, const std::string& name);
+  static const std::vector<std::string>& profiles();
+  // Renders as a key = value file (secrets included; caller controls file permissions).
+  std::string to_file() const;
+};
+
+std::vector<std::string> split(const std::string& s, char sep);
+std::string trim(std::string s);
+// Parses "0-3,6,8-9" into a CPU list.
+std::vector<int> parse_cpu_list(const std::string& s);
+
+}  // namespace rstratix

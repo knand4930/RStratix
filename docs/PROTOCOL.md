@@ -1,0 +1,96 @@
+# RStratix binary protocol v1
+
+Audience: client-library authors. The C++ SDK (`src/client/client.cpp`) is the
+reference implementation; `include/rstratix/net/protocol.hpp` holds the constants.
+
+## Framing
+
+All integers are little-endian. `varint` is unsigned LEB128, `svarint` is zig-zag
+LEB128, and `str` is `varint length` followed by raw bytes.
+
+```
+frame = u32 len | u8 op | u32 corr | body        (len = 5 + |body|)
+```
+
+- `corr` (correlation id) pairs a request with its reply (`OK` or `ERR`, same `corr`).
+  `corr = 0` means "no reply wanted" (fire-and-forget). The server pushes `MSG` and
+  `DELIVER` frames with `corr = 0`.
+- Requests on one connection are processed in order, except `FETCH` with `wait_ms > 0`,
+  which completes asynchronously. Clients may pipeline any number of requests.
+- Before `CONNECT` succeeds, only `CONNECT` and `PING` are accepted and frames are capped
+  at 64 KB. After that the cap follows `max_payload` (0 = unlimited).
+- A protocol violation closes the connection after the final `ERR` frame is flushed.
+
+### Message encoding (`msg`)
+
+```
+u8 flags | varint offset | svarint timestamp_ms | str subject
+[str key]                      flags & 0x01
+[varint n, n × (str k, str v)] flags & 0x02   headers
+[str reply_to]                 flags & 0x04
+[str msg_id]                   flags & 0x08   dedup id
+[svarint deliver_at_ms]        flags & 0x10   delayed delivery (absolute ms)
+[svarint expires_at_ms]        flags & 0x20   TTL (absolute ms)
+[u8 priority]                  flags & 0x40
+str payload
+```
+
+The same encoding is used on disk, inside CRC-framed records.
+
+### Errors
+
+`ERR` body: `u8 code | str message`. Codes: 1 not_found, 2 already_exists,
+3 invalid_argument, 4 limit_exceeded, 5 forbidden, 6 conflict, 7 no_responders,
+8 rejected, 9 unavailable, 10 internal, 11 unauthenticated.
+
+## Operations
+
+| Op | Code | Request body | `OK` reply body |
+|---|---|---|---|
+| CONNECT | 1 | JSON `{user, password, token, client_id, protocol}` | JSON server info `{server, version, protocol, node_id, principal, connection_id, max_payload, tls}` |
+| PING / PONG | 2 / 3 | – | PONG |
+| PUB | 10 | `msg` | `puback` |
+| PUB_EXCHANGE | 11 | `str exchange, msg` (subject = routing key; `""` = default exchange) | `puback` |
+| PUB_STREAM | 12 | `str stream, svarint partition (-1 = partitioner), msg` | `puback` |
+| PUB_QUEUE | 13 | `str queue, msg` | `puback` |
+| PUB_BATCH | 14 | `str stream, varint n, n × msg` | `varint n, n × (varint partition, varint offset, u8 duplicate)` |
+| SUB | 20 | `str filter, str queue_group, varint max_msgs, varint sid` | – |
+| MSG (push) | 21 | – | `varint sid, msg` |
+| UNSUB | 22 | `varint sid` | – |
+| FETCH | 30 | `str stream, varint partition, varint offset, varint max_msgs, varint max_bytes, varint wait_ms` | `varint n, n × msg` |
+| OFFSETS | 31 | `str stream, varint partition, svarint ts (-1 earliest, -2 latest, else time)` | `varint start, varint end, varint at, varint partitions` |
+| Q_CONSUME | 40 | `str queue, varint prefetch (0 = unlimited)` | `varint consumer_id` |
+| DELIVER (push) | 41 | – | `str queue, varint consumer, varint tag, varint delivery_count, u8 redelivered, msg` |
+| Q_CANCEL | 42 | `str queue, varint consumer_id` | – |
+| Q_ACK | 43 | `str queue, varint tag, u8 multiple` | – |
+| Q_NACK | 44 | `str queue, varint tag, u8 requeue, svarint delay_ms (-1 = backoff policy)` | – |
+| Q_TERM | 45 | `str queue, varint tag` | – |
+| Q_PROGRESS | 46 | `str queue, varint tag` (resets the ack deadline) | – |
+| Q_GET | 47 | `str queue, varint max` | `varint n, n × deliver-body` |
+| Q_PREFETCH | 48 | `str queue, varint consumer_id, varint prefetch` | – |
+| G_JOIN | 50 | JSON `{group, member_id?, client_id, streams[], session_timeout_ms, assignor, exclusive}` | JSON group state |
+| G_HEARTBEAT | 51 | JSON `{group, member_id}` | JSON group state |
+| G_LEAVE | 52 | JSON `{group, member_id}` | – |
+| G_COMMIT | 53 | `str group, str stream, varint partition, varint offset, varint generation, str member_id` | – |
+| G_OFFSET | 54 | `str group, str stream, varint partition` | `u8 has, varint offset` |
+| ADMIN | 60 | JSON admin request ([API.md](API.md#admin-operations)) | JSON result |
+
+`puback` = `varint subscribers, varint n, n × (str stream, varint partition, varint
+offset, u8 duplicate), varint m, m × (str queue, varint seq)`.
+
+Group state JSON: `{group, member_id, generation, assignment: [{stream, partition}],
+members: [...]}`. `assignment` contains only partitions the member owns *now*. With
+cooperative rebalancing, newly assigned partitions appear in a later heartbeat, once
+the previous owner has released them. Members should commit with their `member_id`;
+commits for partitions they no longer own fail with `conflict`.
+
+## Semantics notes
+
+- **Request/reply.** The requester subscribes to an inbox (`_INBOX.<random>.*`) and
+  publishes with `reply_to` set. If a request matches no subscriber, stream or queue,
+  the server publishes a message with header `status: 503` to `reply_to`.
+- **Queue groups.** Within one core subscription group, each message goes to exactly
+  one member.
+- **Delivery tags** are unique per queue and are equal to the queue sequence number.
+- **Ordering.** A partition and a FIFO queue (per priority level) preserve publish
+  order. Redelivered messages keep their original position.

@@ -1,0 +1,159 @@
+# HTTP, WebSocket and admin API
+
+Base URL `http://<host>:8222` (HTTPS when `tls_cert` is set). When authentication is
+enabled, send `Authorization: Bearer <token>` or HTTP Basic credentials. Browsers'
+WebSocket clients can pass `?token=` instead. Errors are returned as
+`{"error": "<code>", "message": "..."}` with these HTTP statuses: 400 invalid_argument,
+401 unauthenticated, 403 forbidden, 404 not_found, 409 conflict/already_exists,
+413 limit_exceeded, 429 rejected, 503 unavailable/no_responders.
+
+## Probes and metrics (no authentication)
+
+| Method | Path | |
+|---|---|---|
+| GET | `/healthz` | process is alive |
+| GET | `/readyz` | accepting traffic (503 while shutting down) |
+| GET | `/metrics` | Prometheus text format |
+| GET | `/` | web dashboard (`dashboard_enabled`) |
+
+## REST resources (`/api/v1`)
+
+| Method | Path | Body / query | Action |
+|---|---|---|---|
+| GET | `/overview` | | everything (admin) |
+| GET | `/whoami` | | principal and permissions |
+| GET | `/strategies` | | registered partitioners, assignors, backoff, dispatch, processors, storage, auth providers |
+| GET / PUT | `/config`, `/config/{key}` | `{"value": "..."}` | read config / change a dynamic key (admin) |
+| POST | `/verify` | | CRC-verify all persistent logs (admin) |
+| GET / POST | `/streams` | stream config | list / create |
+| GET / PUT / DELETE | `/streams/{name}` | stream config | info / update / delete |
+| POST | `/streams/{name}/purge`, `/compact` | | |
+| GET | `/streams/{name}/messages` | `partition, offset, since_ms, max, max_bytes` | read |
+| POST | `/streams/{name}/messages` | raw body or `{"data"\|"data_b64", "headers", "key", "msg_id"}`; `?partition=` | append |
+| GET / POST | `/queues` | queue config | list / declare |
+| GET / PUT / DELETE | `/queues/{name}` | | info / update / delete |
+| POST | `/queues/{name}/purge` | | |
+| POST | `/queues/{name}/messages` | message | enqueue |
+| GET | `/queues/{name}/messages?max=N` | | pull (deliveries must be acked) |
+| POST | `/queues/{name}/ack/{tag}` (`?multiple=true`), `/nack/{tag}` (`?requeue=&delay_ms=`), `/term/{tag}`, `/progress/{tag}` | | settle |
+| GET / POST | `/exchanges` | exchange config | list / declare |
+| DELETE | `/exchanges/{name}` | | |
+| POST / DELETE | `/exchanges/{name}/bindings` | binding | bind / unbind |
+| POST | `/exchanges/{name}/publish?routing_key=` | message | publish via exchange |
+| GET | `/groups`, `/groups/{group}` | | list / describe |
+| DELETE | `/groups/{group}` | | delete (no active members) |
+| POST | `/groups/{group}/offsets` | `{"stream", "partition", "to": "earliest"\|"latest"}` or `"offset"` or `"timestamp_ms"` | reset offset |
+| GET / POST / DELETE | `/pipelines`, `/pipelines/{name}` | pipeline config | |
+| POST | `/publish/{subject}` | message | core publish (subscribers + capturing streams/queues) |
+| POST | `/admin` | `{"op": ...}` | any admin operation (below) |
+
+Metadata for raw-body publishes comes from these headers: `X-RStratix-Key`,
+`X-RStratix-Msg-Id`, `X-RStratix-Reply-To`, `X-RStratix-Priority`,
+`X-RStratix-Delay-Ms`, `X-RStratix-TTL-Ms`. Any `X-Header-<Name>: v` header becomes the
+message header `<Name>: v`.
+
+### Configuration objects
+
+**Stream**: `name`, `description`, `subjects[]`, `partitions`, `storage`
+(`file`|`memory`|plugin), `retention_bytes`, `retention_ms`, `max_msgs`,
+`max_msg_size`, `retention` (`limits`|`interest`), `compact`, `dedup_window_ms`,
+`dedup_max_entries`, `partitioner`, `partitioner_params`, `segment_bytes`, `fsync`,
+`deny_purge`, `sealed`.
+
+**Queue**: `name`, `durable`, `lazy`, `auto_delete`, `subjects[]`, `message_ttl_ms`,
+`expires_ms`, `max_length`, `max_length_bytes`, `overflow`
+(`drop_head`|`reject_publish`|`reject_publish_dlx`), `dead_letter_queue`,
+`dead_letter_exchange`, `dead_letter_routing_key`, `max_deliveries`, `ack_wait_ms`,
+`backoff`, `backoff_params`, `max_priority`, `dispatch`, `dispatch_params`,
+`dedup_window_ms`, `dispatch_scan_limit`, `segment_bytes`, `fsync`.
+
+**Exchange**: `name`, `type` (`direct`|`topic`|`fanout`|`headers`|`consistent_hash`),
+`durable`, `auto_delete`, `internal`, `alternate_exchange`.
+**Binding**: `kind` (`queue`|`stream`|`exchange`), `destination`, `key` (routing key,
+pattern, or weight for `consistent_hash`), `args` (headers match; an empty value means
+"header present"), `match` (`all`|`any`).
+
+**Pipeline**: `name`, `source_stream`, `start` (`earliest`|`latest`),
+`steps: [{processor, params}]`, `output_stream` or `output_subject` (if both are
+omitted, each message is republished under its own, possibly mapped, subject; a loop
+back into the source stream is refused), `batch_size`, `exactly_once`.
+
+Built-in processors: `identity`; `filter {subject, headers, invert}`;
+`subject_map {from, to}` (`{{wildcard(n)}}`); `set_headers {headers}`;
+`drop_headers {names}`.
+
+Strategy parameters:
+- `backoff_params`: `fixed {delay_ms}`, `linear {base_ms, step_ms, max_ms}`,
+  `exponential {base_ms, factor, max_ms, jitter}`, `schedule {steps_ms: []}`.
+- `partitioner_params`: `header {header}`.
+
+## Admin operations
+
+Used by `POST /api/v1/admin`, the binary `ADMIN` op and `rsxctl admin`. Each operation
+is checked against the caller's permissions and audit-logged.
+
+| op | Arguments | Permission |
+|---|---|---|
+| `ping`, `whoami`, `strategies.list` | | any |
+| `stream.create` / `stream.update` | `config` | manage(name) |
+| `stream.delete` / `purge` / `compact` | `name` | manage(name) |
+| `stream.info` / `stream.list` | `name` | consume or manage |
+| `queue.create` / `update` / `delete` / `purge` | `config` or `name` | manage(name) |
+| `queue.info` / `queue.list` | | consume or manage |
+| `exchange.declare` / `exchange.delete` / `exchange.list` | | manage(name) |
+| `bind` / `unbind` | `exchange`, `binding` | manage(exchange) and manage(destination) |
+| `pipeline.create` / `delete` / `list` | | manage(name) and consume(source) |
+| `group.list` / `describe` / `delete` / `reset_offset` | `group`, … | consume or manage(group) |
+| `overview`, `verify`, `metadata.compact`, `config.get`, `config.set` | | admin |
+
+## WebSocket gateway (`/ws`)
+
+Messages are JSON text frames. Optional `id` fields are echoed back in replies.
+
+```jsonc
+→ {"op":"connect","token":"..."}                       // only if not authenticated via HTTP
+→ {"op":"sub","subject":"chat.>","sid":1,"queue_group":"","max_msgs":0}
+← {"type":"msg","sid":1,"subject":"chat.room","data":"hi","headers":{...},"offset":0,...}
+→ {"op":"unsub","sid":1}
+→ {"op":"pub","subject":"chat.room","data":"hi","headers":{"k":"v"},"key":"...","msg_id":"...","delay_ms":0,"ttl_ms":0}
+→ {"op":"consume","queue":"jobs","prefetch":10}
+← {"type":"deliver","queue":"jobs","tag":7,"delivery_count":1,"redelivered":false,"data":"..."}
+→ {"op":"ack"|"nack"|"term"|"progress","queue":"jobs","tag":7,"requeue":true,"delay_ms":-1}
+→ {"op":"fetch","stream":"orders","partition":0,"offset":0,"max":100}
+→ {"op":"admin","request":{"op":"stream.list"}}
+← {"type":"ok"|"error",...}
+```
+
+Binary payloads use `data_b64` in both directions.
+
+## Control-plane endpoints (v0.2)
+
+Each endpoint maps to one management operation. The same operations are reachable over
+`POST /api/v1/admin {"op": ...}`, the binary `ADMIN` op and the WebSocket `admin` op.
+Add `?node=<id>` to run a node-scoped operation on another cluster member: the call is
+forwarded over signed internal RPC.
+
+| Method | Path | Operation | Capability |
+|---|---|---|---|
+| GET | `/whoami` | `whoami` | any |
+| GET | `/system` | `system.info` (version, storage format, paths, profile) | node.read |
+| GET | `/cluster`, `/cluster/members`, `/cluster/events`, `/cluster/inspect` | `cluster.*` | cluster.read |
+| GET | `/nodes`, `/nodes/health`, `/nodes/{id}` | `node.list/health/inspect` | node.read |
+| POST | `/nodes/{id}/drain`, `/undrain`, `/shutdown` | `node.drain/undrain/shutdown` | node.write |
+| POST, DELETE | `/nodes/{id}/remove`, `/nodes/{id}` | `node.remove` | cluster.write |
+| GET | `/services`, `/services/health`, `/services/events`, `/services/{name}` | `service.*` | service.read |
+| POST | `/services/{name}/{start\|stop\|restart\|enable\|disable\|recover}` (aliases: broker, task-distribution, dashboard, management, ...) | `service.*` | service.control |
+| GET | `/logs` (`service, node, component, level, search, trace_id, request_id, since, until, after_seq, limit, history`), `/logs/stats`, `/logs/export` | `logs.*` | logs.read |
+| GET | `/metrics/{overview\|history\|throughput\|latency\|consumers\|storage\|replication\|errors\|tasks\|connections}` | `metrics.*` | metrics.read |
+| GET | `/consumers`, `/consumers/{id}`, `/connections`, `/partitions`, `/partitions/{id}`, `/topics`, `/topics/{name}` | inspection | messaging.read / metrics.read |
+| GET, POST | `/tokens`; `/tokens/{id}`; POST `/tokens/{id}/{revoke\|rotate}`; DELETE `/tokens/{id}` | `token.*` | token.read / token.manage |
+| GET, POST | `/roles`; PUT, DELETE `/roles/{name}` | `role.*` | token.read / role.manage |
+| GET, POST | `/users`; GET, PUT, DELETE `/users/{name}`; POST `/users/{name}/{disable\|enable\|password}` | `user.*` | token.read / token.manage |
+| GET | `/auth/status`, `/auth/methods`, `/auth/history?failures=true`, `/auth/sessions` | `auth.*` | token.read / audit.read |
+| PUT | `/auth/policies/{surface}` `{"mode": "required\|optional\|none", "methods": [...]}` | `auth.policy.set` | config.write |
+| GET | `/endpoints` | `endpoints.list` (listeners, URLs) | config.read |
+| GET, POST | `/alerts`, `/alerts/history`, `/alerts/{id}`, POST `/alerts/{id}/{ack\|resolve}`, `/alerts/rules`, `/alerts/channels`, POST `/alerts/channels/{name}/test` | `alerts.*` | alerts.read / alerts.manage |
+| GET | `/diagnostics?verify_storage=&probe_peers=`, `/diagnostics/report?download=true`, `/diagnostics/crashes`, `/diagnostics/connectivity` | `diagnostics.*` | diagnostics.run |
+| GET, PUT | `/config`, `/config/{key}`, `/config/validate`, `/config/history`, `/config/overrides`; DELETE `/config/overrides/{key}`; POST `/config/backup`, `/config/restore`, `/config/reload`; GET `/config/backups` | `config.*` | config.read / config.write |
+| GET | `/plugins` | `plugins.list` | config.read |
+| POST | `/internal/v1/gossip`, `/internal/v1/admin` | node-to-node (HMAC-signed, never user credentials) | — |

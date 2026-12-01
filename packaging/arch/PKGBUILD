@@ -1,0 +1,23 @@
+# Arch Linux package (optional). Build with: makepkg -si   (from a source checkout)
+pkgname=rstratix
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="RStratix messaging, event streaming and task distribution"
+arch=('x86_64' 'aarch64')
+license=('custom')
+depends=('openssl' 'gcc-libs')
+makedepends=('cmake' 'ninja' 'boost')
+backup=('etc/rstratix/rstratix.conf')
+install=rstratix.install
+source=()
+
+build() {
+  cmake -S "$startdir/../.." -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+        -DRSTRATIX_BUILD_TESTS=OFF -DRSTRATIX_BUILD_EXAMPLES=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build --component core
+  install -Dm644 /dev/null "$pkgdir/etc/rstratix/conf.d/.keep"
+}

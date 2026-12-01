@@ -1,0 +1,86 @@
+# Testing and benchmarking
+
+## Test suites
+
+`./build/rstratix_tests [filter]` runs everything (89 tests). The optional argument is a
+substring filter, for example `./build/rstratix_tests queue`. Set `RSTRATIX_TEST_LOG=1`
+for debug and audit output.
+
+| Suite | File | Covers |
+|---|---|---|
+| common | `tests/test_common.cpp` | CRC-32C vectors, varint / zig-zag, message codec (including every truncation point), config precedence and validation, metrics exposition |
+| storage | `tests/test_storage.cpp` | multi-segment append/read, reopen, torn-tail truncation, mid-record corruption, size/age retention, prefix truncation, compaction (and recovery of compacted segments), time index, memory backend, metadata journal |
+| subject | `tests/test_subject.cpp` | `*` `>` `#` matching, subject mapping, trie with queue groups |
+| queue | `tests/test_queue.cpp` | prefetch / credit, nack → max-deliveries → DLQ, priorities, delays, TTL, ack-wait redelivery with backoff, consumer cancel, overflow policies, key_shared, durable and lazy recovery, dedup |
+| stream | `tests/test_stream.cpp` | key partitioning and order, dedup across restart, batch, limits, sealed, purge, partition growth, memory streams |
+| exchange | `tests/test_exchange.cpp` | direct / topic / fanout / headers (all / any / presence), consistent-hash stability and weighting |
+| groups | `tests/test_consumer_group.cpp` | assignor balance, sticky, failover, cooperative rebalance, ownership fencing, session expiry, exclusive groups, offset persistence |
+| broker | `tests/test_broker.cpp` | unified routing, exchanges with alternate and cyclic e2e bindings, DLQ wiring, restart persistence, pipelines (filter / map / headers, loop guard), interest retention, admin RBAC |
+| auth | `tests/test_auth.cpp` | globs, PBKDF2 hashing, file provider roles / deny / tokens / TLS subject |
+| integration | `tests/test_integration.cpp` | real TCP / HTTP / WS listeners: pub/sub, queue groups, request/reply, no responders, streams and long-poll, queues end to end, two-member consumer group (zero duplicates), auth over TCP and HTTP, REST, metrics, dashboard, WebSocket, rate limiting |
+| fault | `tests/test_fault.cpp` | SIGKILL of a writer process with `fsync=always` (every acked message recovered), garbage / oversized / undecodable frames, slow-consumer disconnect, consumer death returning in-flight work, on-disk corruption repair |
+| tls | `tests/test_tls.cpp` | TLS with CA verification, mandatory client certificates, cert subject → RBAC principal, wrong-CA rejection |
+| tokens | `tests/test_tokens.cpp` | create/verify/expire/revoke, secrets never on disk, rotation with grace, IP and cluster scope, custom roles, LWW replication |
+| logging | `tests/test_logging.cpp` | structured records, filters, trace scope, async rotating files, history beyond the ring, live subscription |
+| services | `tests/test_services.cpp` | lifecycle, dependencies, cascade, disable, crash detection and backoff restart with limit, /proc introspection |
+| control-plane | `tests/test_control_plane.cpp` | bootstrap token, RBAC, privilege escalation, revocation closes sessions, logs by request id, metrics, diagnostics, alerts + webhook, CLI binary |
+| cluster | `tests/test_cluster.cpp` | three nodes: membership, coordinator, token replication + revocation, forwarding, node scope, drain, log fan-out, failure detection, removal, forged RPC |
+| auth-policies | `tests/test_auth_policies.cpp` | Argon2id, users + lockout, config validation, per-surface policies, separate listeners, persisted config + restore, `generate --token` menu |
+| install | `tests/test_install.cpp` | data-dir lock, storage format guard, conf.d + reload, minimal profile, `--check-config`, CLI install/component/uninstall |
+
+**Sanitizers.**
+`cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
+runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
+detection). Before the TLS test existed, the other 62 tests passed clean under both.
+
+**Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
+the full network path. Planned for phase 2: libFuzzer harnesses for `parse_frame` and
+`decode_message`, plus 24-hour soak runs with periodic SIGKILL and recovery.
+
+## Benchmarks
+
+`rstratix-bench` starts an in-process node on loopback (or targets `--server=host:port`)
+and measures:
+
+- core fire-and-forget publish and end-to-end delivery;
+- acked batch stream appends and replay;
+- synchronous queue publish and consume + ack;
+- request/reply and persisted-publish latency percentiles.
+
+Reference run (v0.1, 12th Gen Intel i7-12700F, 20 hardware threads, NVMe, Linux,
+`fsync=interval`, 128-byte payloads, client and server on the same host):
+
+| Scenario | Result |
+|---|---|
+| core publish, at-most-once | 1.03 M msg/s |
+| core publish → subscriber, end to end | 0.84 M msg/s |
+| stream publish, acked batches of 500, 4 partitions | 1.39 M msg/s (178 MB/s) |
+| stream replay (fetch) | 1.98 M msg/s (253 MB/s) |
+| queue publish, one synchronous request per message | 31 k msg/s (round-trip bound) |
+| queue consume + ack, prefetch 1000 | 400 k msg/s |
+| request/reply round trip | p50 90 µs · p99 119 µs · p99.9 166 µs |
+| persisted publish ack (single message) | p50 28 µs · p99 65 µs · p99.9 102 µs |
+
+These numbers come from one machine with client and broker sharing its CPUs. They are a
+baseline for spotting regressions, not a competitive claim.
+
+### Comparing with NATS JetStream, Redpanda, Kafka, Pulsar and RabbitMQ
+
+No head-to-head runs have been done yet. For a fair comparison:
+
+1. **Use the same hardware.** Dedicated broker hosts, separate load-generator hosts,
+   the same disks, and a 10/25 GbE network. Pin versions.
+2. **Match durability.** Compare `fsync=always` against Kafka/Redpanda
+   `acks=all` + `flush.messages=1` (Redpanda fsyncs by default), JetStream file storage
+   with `sync_interval: always`, Pulsar `journalSyncData=true`, and RabbitMQ quorum
+   queues with publisher confirms. Compare `fsync=interval` against those systems'
+   default (page-cache) settings. Note that the others replicate (R=3) while RStratix
+   v0.1 is a single node; compare against their R=1 setups until phase 4.
+3. **Use the same workloads.** Use the OpenMessaging Benchmark workloads (1 KB / 100 B
+   payloads; 1 / 16 / 100 partitions; 1–16 producers and consumers; fixed-rate runs for
+   latency, max-rate runs for throughput). An OMB driver for RStratix is planned
+   alongside the phase 6 Kafka gateway. Until then, drive RStratix with
+   `rstratix-bench --server=...` using matching payload sizes and producer counts.
+4. **Report the whole picture.** Throughput at saturation, p50 / p99 / p99.9 / max
+   latency at 50% and 80% of saturation, CPU and RSS per broker, and recovery time after
+   SIGKILL.

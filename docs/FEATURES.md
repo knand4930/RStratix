@@ -1,0 +1,141 @@
+# Feature comparison and feature-to-module map
+
+Legend for **RStratix v0.1**: ✅ implemented and tested · 🟡 partial (limits stated) ·
+⏳ planned (see [ROADMAP.md](ROADMAP.md)).
+Reference columns show where each capability comes from (● native, ○ via plugin,
+companion product or protocol extension, – not offered). They reflect the platforms'
+documented feature sets in general terms, not a version-by-version audit.
+
+## 1. Messaging models
+
+| # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Module(s) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Publish / subscribe | ● | ● | ● | ● | ● | ✅ | `broker/broker`, `subscription_index` |
+| 2 | Distributed task queues | ● | ○ | ○ | ● | ● | ✅ single node | `broker/queue` |
+| 3 | Work queues / competing consumers | ● | ● | ● | ● | ● | ✅ queues + core queue groups | `queue`, `subscription_index` |
+| 4 | Pub/Sub fan-out | ● | ● | ● | ● | ● | ✅ | `subscription_index`, fanout exchange |
+| 5 | Request/reply (+ no-responders) | ● | – | – | – | ○ | ✅ | `net/tcp_server`, `client` |
+| 6 | Point-to-point | ● | ● | ● | ● | ● | ✅ default exchange / direct queue publish | `broker` |
+| 7 | Topic-based messaging | ● | ● | ● | ● | ● | ✅ | `subject`, topic exchange |
+| 8 | Partitioned topics | ● | ● | ● | ● | ○ | ✅ grow-only partition count | `broker/stream` |
+| 9 | Consumer groups | ● | ● | ● | ● | – | ✅ server-side, cooperative | `consumer_group` |
+| 10 | Ordering / sequencing | ● | ● | ● | ● | ● | ✅ per partition / per key / FIFO queue | `log`, partitioners |
+| 50 | Exchange routing (direct/topic/fanout/headers) | – | – | – | – | ● | ✅ + consistent-hash, alternate, e2e | `broker/exchange` |
+| 51 | Wildcard subscriptions | ● | ○ regex | ○ | ● regex | ● | ✅ `*`, `>`, `#` | `subject` |
+| 52 | Fanout | ● | ● | ● | ● | ● | ✅ | |
+| 53 | Header-based routing | ● | – | – | – | ● | ✅ headers exchange, pipeline filter | `exchange`, `pipeline` |
+| 49 | Message filtering | ● | – | ○ | – | ● | ✅ subject filters, header filter processor | `subject`, `pipeline` |
+| – | Subject mapping / transforms | ● | – | ○ WASM | ○ Functions | – | ✅ `subject_map` processor | `pipeline` |
+| – | Subscription types exclusive / shared / failover / key_shared | – | – | – | ● | ○ | ✅ `exclusive`, queues, `failover` assignor, `key_shared` dispatch | `consumer_group`, `strategies` |
+| – | Single active consumer | – | – | – | ● | ● | ✅ | `strategies` |
+
+## 2. Delivery semantics and reliability
+
+| # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Module(s) |
+|---|---|---|---|---|---|---|---|---|
+| 11 | Acknowledgements | ● | ● offsets | ● | ● | ● | ✅ ack / multiple / term / in-progress; offset commits | `queue`, `consumer_group` |
+| 12 | Negative acks | ● | – | – | ● | ● | ✅ requeue, delay, or dead-letter | `queue` |
+| 13 | Redelivery (ack timeout) | ● | – | – | ● | ● | ✅ `ack_wait_ms` | `queue` |
+| 14 | Retry with backoff | ● | ○ | ○ | ● | ○ | ✅ fixed / linear / exponential + jitter / schedule; pluggable | `strategies` |
+| 15 | Dead-letter queues | ○ | ○ | ○ | ● | ● | ✅ DLQ or DLX + routing key, `x-death-*` headers | `queue`, `broker` |
+| 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
+| 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
+| 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window, survives restart | `dedup`, `stream`, `queue` |
+| 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); no transactions yet | `dedup`, `pipeline` |
+| 20 | At-least-once | ● | ● | ● | ● | ● | ✅ | queues, groups |
+| 21 | At-most-once | ● | ● | ● | ● | ● | ✅ core subjects, fire-and-forget publish | |
+| 47 | Transactional messaging | – | ● | ● | ● | ○ | ⏳ design in ARCHITECTURE §6.5 | |
+| 48 | Distributed transactions | – | ● | ● | ● | – | ⏳ | |
+| – | Publisher confirms | ● | ● | ● | ● | ● | ✅ per-publish ack with offsets | `tcp_server` |
+
+## 3. Storage and data lifecycle
+
+| # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Module(s) |
+|---|---|---|---|---|---|---|---|---|
+| 22 | Persistent and non-persistent | ● | ● | ● | ● | ● | ✅ file / memory streams, durable / transient queues | `partition_store` |
+| 23 | Retention policies | ● | ● | ● | ● | ○ | ✅ bytes / age / count / interest / compaction | `log`, `stream` |
+| 24 | Replay / reprocessing | ● | ● | ● | ● | ● streams | ✅ by offset, by time, group offset reset | `log`, `admin` |
+| 25 | Event streaming | ● | ● | ● | ● | ● | ✅ | `stream` |
+| 26 | Event sourcing support | ● | ● | ● | ● | ○ | ✅ ordered per-key logs, compaction, replay by key/time | `stream` |
+| 55 | Message TTL | ● | – | – | ● | ● | ✅ per-queue and per-message | `queue` |
+| 56 | Queue expiration | – | – | – | ● | ● | ✅ idle `expires_ms`, `auto_delete` | `broker` |
+| 57 | Persistent storage | ● | ● | ● | ● | ● | ✅ | `storage` |
+| 58 | Write-ahead logging | ● | ● | ● | ● | ● | ✅ CRC-framed segment WAL + ack journal + metadata journal | `storage`, `queue` |
+| 59 | Crash recovery | ● | ● | ● | ● | ● | ✅ tested with SIGKILL | `segment`, `queue`, `meta_store` |
+| 60 | Data integrity verification | ● | ● | ● | ● | ● | ✅ CRC-32C per record, `verify` API | `segment`, `log` |
+| 61 | Memory and disk queues | ● | – | – | ● | ● | ✅ transient, durable, lazy | `queue` |
+| – | Log compaction | – | ● | ● | ● | – | ✅ | `log` |
+| – | Max-length / overflow policies | ● | – | – | ● | ● | ✅ drop_head / reject_publish / reject_publish_dlx | `queue` |
+| – | Sealed / deny-purge streams | ● | – | – | – | – | ✅ | `stream` |
+| – | Tiered / object storage | ○ | ● | ● | ● | – | ⏳ via `PartitionStore` plugin | |
+| – | KV / object store | ● | – | – | – | – | ⏳ (compacted streams cover keyed state today) | |
+
+## 4. Distribution and scale
+
+| # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 27 | Stream processing | ○ | ● Streams | ● transforms | ● Functions | – | 🟡 stateless pipelines (filter / map / route / mirror), plugins | `pipeline` |
+| 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 local mirrors via pipelines; replica sets ⏳ | |
+| 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ⏳ | design §6.4 |
+| 30 | Geo-replication | ● | ○ | ● | ● | ○ | ⏳ | |
+| 31 | High availability | ● | ● | ● | ● | ● | 🟡 node failure detection + systemd restart; data HA ⏳ | `node/cluster` |
+| 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | 🟡 coordinator election (lowest alive node); partition leaders ⏳ | `node/cluster` |
+| 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer rebalancing ✅; replica placement ⏳ | |
+| 34 | Automatic failover | ● | ● | ● | ● | ● | ⏳ | |
+| 35 | Horizontal scaling | ● | ● | ● | ● | ● | ⏳ (vertical: multi-core I/O pool) | |
+| 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ⏳ | |
+| 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs | `node/cluster`, `control_plane` |
+
+## 5. Flow control and performance
+
+| # | Capability | RStratix | Module |
+|---|---|---|---|
+| 36 | Backpressure | ✅ TCP read pause on rate limit; bounded outbound buffers | `tcp_server` |
+| 37 | Flow control | ✅ prefetch credit, long-poll fetch | `queue`, `tcp_server` |
+| 38 | Rate limiting | ✅ per-connection token bucket, runtime-tunable | `tcp_server` |
+| 39 | Consumer load balancing | ✅ 4 dispatch policies + 4 assignors, pluggable | `strategies` |
+| 44 | Compression | ⏳ (zstd / lz4 per batch; codec negotiated in CONNECT) | |
+| 62 | Zero-copy transfer | 🟡 mmap sealed segments, coalesced writes; sendfile ⏳ | `segment`, `tcp_server` |
+| 63 | Batch processing | ✅ batch append (one write), batch fetch, pipeline batches | `log`, `PUB_BATCH` |
+| 64 | Asynchronous I/O | ✅ Asio + C++20 coroutines | `net`, `http` |
+| 65 | Connection pooling / multiplexing | 🟡 one connection multiplexes all ops with correlation ids; client pool ⏳ | `client` |
+| – | NUMA / CPU pinning | 🟡 `cpu_affinity`; NUMA-local memory ⏳ | `server/main` |
+
+## 6. Security, operations, ecosystem
+
+| # | Capability | RStratix | Module |
+|---|---|---|---|
+| 40 | Multi-tenancy | 🟡 RBAC namespaces, tenant on tokens/users, per-tenant connection counts; quotas ⏳ | `auth` |
+| 41 | Authentication | ✅ tokens (hashed, scoped, expiring, revocable, rotatable), Argon2id users with lockout, mTLS, per-service policies | `auth`, `token_store` |
+| 42 | RBAC | ✅ roles, allow / deny on subjects and resources | `auth`, `admin` |
+| 43 | TLS / mutual TLS | ✅ binary protocol + HTTP | `tcp_server`, `http_server` |
+| 45 | Schema registry | ⏳ | |
+| 46 | Schema evolution | ⏳ | |
+| 66 | WebSocket | ✅ JSON gateway | `http_server` |
+| 67 | HTTP management API | ✅ | `http_server`, `admin` |
+| 69 | Metrics | ✅ Prometheus exposition | `metrics` |
+| 70 | Distributed tracing | 🟡 request/trace ids (`traceparent`) propagated across nodes and searchable in logs; span export ⏳ | `log`, `http_server`, `cluster` |
+| 71 | Health checks | ✅ `/healthz`, `/readyz` | `http_server` |
+| 72 | Audit logging | ✅ every admin mutation, denial and authentication | `log`, `control_plane` |
+| 73 | Dynamic configuration | ✅ `PUT /api/v1/config/<key>` (keys marked dynamic) | `config`, `broker` |
+| 74 | Plugin architecture | ✅ dlopen plugins, 7 registries | `plugin.hpp` |
+| 75 | Dashboard | ✅ nine views: overview, cluster, services, messaging, logs, alerts, diagnostics, access, config | `dashboard` |
+| 76 | CLI | ✅ `rsxctl` | `cli` |
+| 77 | Client SDKs | 🟡 C++ SDK; any language via HTTP / WebSocket; others ⏳ | `client` |
+| 78 | Kubernetes | ✅ optional package: manifests + Helm chart (single replica) | `deploy/k8s`, `deploy/helm` |
+| 79 | Docker | ✅ optional package: image + Compose stack | `deploy/docker` |
+| 80 | Prometheus + Grafana | ✅ metrics + provisioned dashboard | `deploy/` |
+| – | Wire compatibility (Kafka API, AMQP 0-9-1, NATS, MQTT, STOMP) | ⏳ protocol gateways onto the same broker core | |
+| – | Connectors (Kafka Connect / Pulsar IO style) | ⏳ as pipeline sources / sinks | |
+
+## 7. Installation and operations (v0.2)
+
+| Capability | RStratix | Module |
+|---|---|---|
+| Native packages | ✅ `.deb` core + 6 optional components; RPM configured (untested here); Arch PKGBUILD | `CMakeLists.txt`, `packaging/` |
+| systemd integration | ✅ units, reload via SIGHUP, CLI delegates to systemctl / journalctl | `packaging/systemd`, `rstratix_system.inc` |
+| Profiles | ✅ minimal, standard, full, cluster, production, management, custom | `config_validate.cpp` |
+| Install / uninstall / components | ✅ wizard, prefix installs, dry-run, levels, data preserved by default | `rstratix_system.inc` |
+| Upgrades | ✅ apt/dnf delegation; binary update with SHA-256, config pre-check, backup, health-checked rollback; storage format guard | `rstratix_system.inc`, `runtime.cpp` |
+| Service supervision | ✅ systemd for the process; in-process supervisor for worker threads | `ops/service` |
+| Windows / macOS | ❌ not supported (Linux-specific runtime) | |
