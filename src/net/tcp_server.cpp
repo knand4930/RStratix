@@ -77,7 +77,7 @@ std::shared_ptr<asio::ssl::context> make_server_tls(const std::string& cert, con
 std::string op_class(Op op) {
   switch (op) {
     case Op::PUB: case Op::PUB_EXCHANGE: case Op::PUB_STREAM: case Op::PUB_BATCH: return "producer";
-    case Op::PUB_QUEUE: case Op::Q_CONSUME: case Op::Q_CANCEL: case Op::Q_ACK: case Op::Q_NACK: case Op::Q_TERM:
+    case Op::PUB_QUEUE: case Op::PUB_QUEUE_BATCH: case Op::Q_ACK_BATCH: case Op::Q_CONSUME: case Op::Q_CANCEL: case Op::Q_ACK: case Op::Q_NACK: case Op::Q_TERM:
     case Op::Q_PROGRESS: case Op::Q_GET: case Op::Q_PREFETCH: return "task";
     case Op::SUB: case Op::UNSUB: case Op::FETCH: case Op::OFFSETS: case Op::G_JOIN: case Op::G_HEARTBEAT: case Op::G_LEAVE:
     case Op::G_COMMIT: case Op::G_OFFSET: return "consumer";
@@ -200,22 +200,39 @@ class Session final : public SessionBase {
   // ------------------------------------------------------------- outbound path
   // Thread-safe: called from broker threads (deliveries) and the session strand.
   void send(Op op, std::uint32_t corr, std::string_view body, bool droppable = false) {
+    send_encoded(op, corr, [&](Writer& w) { w.raw(body); }, droppable);
+  }
+
+  // Encodes a frame directly into the outbound buffer (no intermediate body string);
+  // the writer coroutine flushes everything queued with one write.
+  template <class Fill>
+  void send_encoded(Op op, std::uint32_t corr, Fill&& fill, bool droppable = false) {
     bool schedule = false, overflow = false;
     {
       std::lock_guard lk(out_mu_);
       if (closed_out_) return;
       auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
       if (conn_) conn_->frames_out.fetch_add(1, std::memory_order_relaxed);
-      if (max && out_buf_.size() + body.size() + proto::kFrameHeader > max) {
+      auto start = out_buf_.size();
+      Writer w(out_buf_);
+      w.fixed<std::uint32_t>(0);  // length, patched below
+      w.u8(static_cast<std::uint8_t>(op));
+      w.fixed(corr);
+      fill(w);
+      auto len = static_cast<std::uint32_t>(out_buf_.size() - start - 4);
+      if constexpr (std::endian::native == std::endian::big) len = std::byteswap(len);
+      std::memcpy(out_buf_.data() + start, &len, 4);
+      if (max && out_buf_.size() > max) {
+        out_buf_.resize(start);
         m_slow.inc();
         if (droppable && srv_.limits().drop_slow.load(std::memory_order_relaxed)) return;
         overflow = true;
         closed_out_ = true;
-      } else {
-        proto::append_frame(out_buf_, op, corr, body);
-        if (!write_scheduled_) schedule = write_scheduled_ = true;
+      } else if (!write_scheduled_) {
+        schedule = write_scheduled_ = true;
       }
     }
+    if (!overflow && !schedule) return;  // the writer is already scheduled: nothing else to do
     auto self = std::static_pointer_cast<Session>(shared_from_this());
     if (overflow) {
       log::emit(log::Level::warn, "flow-control", "slow consumer disconnected: outbound buffer exceeded max_pending_bytes",
@@ -312,6 +329,15 @@ class Session final : public SessionBase {
     return buf;
   }
 
+  const TcpServer::PolicySet& pols() {
+    auto gen = srv_.policy_generation();
+    if (!pol_ || gen != pol_gen_) {
+      pol_ = srv_.policy_set();
+      pol_gen_ = gen;
+    }
+    return *pol_;
+  }
+
   void on_bytes_in(std::size_t n) {
     m_bytes_in.inc(n);
     if (conn_) {
@@ -330,7 +356,7 @@ class Session final : public SessionBase {
         if (view.size() >= 4) {
           auto len = proto::peek_length(view);
           std::size_t limit = 0;
-          if (!authed_ && srv_.policy("broker").mode == "required") limit = proto::kPreAuthMaxFrame;
+          if (!authed_ && pols().policy("broker").mode == "required") limit = proto::kPreAuthMaxFrame;
           else if (auto mp = srv_.limits().max_payload.load(); mp) limit = mp + (1u << 20);
           if (limit && len > limit) {
             reply_err(0, {Errc::limit_exceeded, "frame exceeds limit"});
@@ -410,14 +436,22 @@ class Session final : public SessionBase {
 
   void send_puback(std::uint32_t corr, const PublishResult& r) {
     if (!corr) return;
-    proto::PubAckBody a;
-    a.subscribers = static_cast<std::uint32_t>(r.subscribers);
-    for (auto& s : r.stream_acks) a.streams.push_back({s.stream, s.partition, s.offset, s.duplicate});
-    a.queued = r.queued;
-    std::string b;
-    Writer w(b);
-    proto::encode(w, a);
-    reply_ok(corr, b);
+    // Encoded straight into the output buffer (same format as proto::PubAckBody).
+    send_encoded(Op::OK, corr, [&](Writer& w) {
+      w.varint(static_cast<std::uint32_t>(r.subscribers));
+      w.varint(r.stream_acks.size());
+      for (auto& s : r.stream_acks) {
+        w.str(s.stream);
+        w.varint(s.partition);
+        w.varint(s.offset);
+        w.u8(s.duplicate);
+      }
+      w.varint(r.queued.size());
+      for (auto& [q, seq] : r.queued) {
+        w.str(q);
+        w.varint(seq);
+      }
+    });
   }
 
   // Returns false to close the connection.
@@ -427,11 +461,12 @@ class Session final : public SessionBase {
     auto cls = op_class(f.op);
     const auth::Principal* P = &principal_;
     if (!cls.empty()) {
-      if (!srv_.serves(cls)) {
+      auto& ps = pols();
+      if (!ps.serves(cls)) {
         reply_err(f.corr, {Errc::invalid_argument, std::format("{} operations are not served on this listener", cls)});
         co_return true;
       }
-      auto pol = srv_.policy(cls);
+      const auto& pol = ps.policy(cls);
       if (pol.mode == "none") P = &anonymous(cls);
       else if (!authed_) {
         if (pol.mode == "required") {
@@ -527,6 +562,56 @@ class Session final : public SessionBase {
         PublishResult pr;
         pr.queued.emplace_back(qn, *res);
         after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(pr)] { send_puback(corr, pr); });
+        break;
+      }
+      case Op::PUB_QUEUE_BATCH: {
+        // str queue, varint n, n x msg  ->  varint n, n x (u8 code (0 = ok), varint seq)
+        auto qn = r.str();
+        auto n = r.varint();
+        co_await throttle(n);
+        if (!co_await admit_publish(f.corr)) break;
+        if (!P->can_publish(qn)) {
+          deny(f.corr, "publish", qn);
+          break;
+        }
+        std::vector<Message> msgs;
+        msgs.reserve(std::min<std::uint64_t>(n, r.remaining()));
+        for (std::uint64_t i = 0; i < n; ++i) msgs.push_back(decode_message(r));
+        storage::DeferScope ds;
+        auto res = b_.publish_queue_batch(qn, std::move(msgs));
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, res = std::move(res)] {
+          if (!corr) return;
+          send_encoded(Op::OK, corr, [&](Writer& w) {
+            w.varint(res.size());
+            for (auto& x : res) {
+              w.u8(x ? 0 : static_cast<std::uint8_t>(x.error().code));
+              w.varint(x ? *x : 0);
+            }
+          });
+        });
+        break;
+      }
+      case Op::Q_ACK_BATCH: {
+        // str queue, varint n, n x varint tag  ->  varint acked
+        auto qn = r.str();
+        auto n = r.varint();
+        if (!P->can_consume(qn)) {
+          deny(f.corr, "consume", qn);
+          break;
+        }
+        auto q = b_.queue(qn);
+        if (!q) {
+          reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        std::vector<std::uint64_t> tags;
+        tags.reserve(std::min<std::uint64_t>(n, r.remaining()));
+        for (std::uint64_t i = 0; i < n; ++i) tags.push_back(r.varint());
+        storage::DeferScope ds;
+        auto acked = q->ack_batch(tags);
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, acked] {
+          if (corr) send_encoded(Op::OK, corr, [&](Writer& w) { w.varint(acked); });
+        });
         break;
       }
       case Op::PUB_BATCH: {
@@ -676,10 +761,9 @@ class Session final : public SessionBase {
         auto cid = q->add_consumer(owner_, prefetch, [weak](Delivery d) {
           auto s = std::static_pointer_cast<Session>(weak.lock());
           if (!s) return;
-          std::string body;
-          Writer w(body);
-          proto::encode(w, proto::DeliverBody{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
-          s->send(Op::DELIVER, 0, body, false);
+          s->send_encoded(Op::DELIVER, 0, [&](Writer& w) {
+            proto::encode_deliver(w, d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, d.message());
+          });
         });
         if (!cid) {
           reply_err(f.corr, {Errc::limit_exceeded, std::format("worker limit reached on node {} ({} consumers, max_workers); retry later or use another node",
@@ -742,7 +826,7 @@ class Session final : public SessionBase {
         std::string body;
         Writer w(body);
         w.varint(ds.size());
-        for (auto& d : ds) proto::encode(w, proto::DeliverBody{d.queue, 0, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
+        for (auto& d : ds) proto::encode_deliver(w, d.queue, 0, d.tag, d.delivery_count, d.redelivered, d.message());
         reply_ok(f.corr, body);
         break;
       }
@@ -877,12 +961,12 @@ class Session final : public SessionBase {
     client_id_ = jsonu::str(o, "client_id");
     c.surface = "broker";
     bool has_creds = !c.user.empty() || !c.token.empty() || !c.tls_subject.empty();
-    auto pol = srv_.policy("broker");
+    const auto& pol = pols().policy("broker");
     std::string method = !c.token.empty() ? "token" : !c.user.empty() ? "password" : "mtls";
     // Anonymous sessions are allowed when the broker or any operation class permits them;
     // every operation is then checked against its own class policy.
     bool any_anonymous = pol.mode != "required";
-    for (auto* cls : {"producer", "consumer", "task"}) any_anonymous |= srv_.policy(cls).mode != "required";
+    for (auto* cls : {"producer", "consumer", "task"}) any_anonymous |= pols().policy(cls).mode != "required";
     if (pol.mode == "none" || (!has_creds && any_anonymous)) {
       reply_json(corr, server_info());
       b_.connections().identify(conn_, "anonymous", client_id_, "", "");
@@ -965,6 +1049,8 @@ class Session final : public SessionBase {
   std::shared_ptr<ConnectionStats> conn_;
   std::unordered_map<std::uint64_t, std::uint64_t> subs_;  // client sid -> broker sub id
   double tokens_ = 0;
+  std::shared_ptr<const TcpServer::PolicySet> pol_;  // cached auth policies (see TcpServer::PolicySet)
+  std::uint64_t pol_gen_ = 0;
   std::int64_t last_refill_ = 0;
 };
 
@@ -1055,6 +1141,27 @@ auth::AuthPolicy TcpServer::policy(const std::string& surface) const {
   auth::AuthPolicy p;
   p.mode = auth_.required() ? "required" : "none";
   return p;
+}
+
+const auth::AuthPolicy& TcpServer::PolicySet::policy(std::string_view cls) const {
+  static const auth::AuthPolicy none{"required", {}};
+  auto it = by_class.find(cls);
+  return it == by_class.end() ? none : it->second;
+}
+
+std::shared_ptr<const TcpServer::PolicySet> TcpServer::policy_set() const {
+  auto gen = policy_generation();
+  std::lock_guard lk(pol_mu_);
+  if (pol_cache_ && pol_cache_gen_ == gen) return pol_cache_;
+  auto s = std::make_shared<PolicySet>();
+  for (auto* cls : {"broker", "producer", "consumer", "task", "management"}) s->by_class.emplace(cls, policy(cls));
+  {
+    std::lock_guard lk2(mu_);
+    s->classes.insert(classes_.begin(), classes_.end());
+  }
+  pol_cache_ = std::move(s);
+  pol_cache_gen_ = gen;
+  return pol_cache_;
 }
 
 bool TcpServer::serves(const std::string& cls) const {

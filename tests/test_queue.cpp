@@ -100,10 +100,10 @@ TEST("queue/priority ordering") {
   REQUIRE_OK(q->publish(m("clamped", 200)));
   auto got = q->pull(1, 10);
   CHECK_EQ(got.size(), 4u);
-  CHECK_EQ(got[0].msg.payload, "high");
-  CHECK_EQ(got[1].msg.payload, "clamped");
-  CHECK_EQ(got[2].msg.payload, "mid");
-  CHECK_EQ(got[3].msg.payload, "low");
+  CHECK_EQ(got[0].message().payload, "high");
+  CHECK_EQ(got[1].message().payload, "clamped");
+  CHECK_EQ(got[2].message().payload, "mid");
+  CHECK_EQ(got[3].message().payload, "low");
 }
 
 TEST("queue/delayed delivery and ttl expiry") {
@@ -125,7 +125,7 @@ TEST("queue/delayed delivery and ttl expiry") {
   q->tick(now_ms());
   auto got = q->pull(1, 10);
   CHECK_EQ(got.size(), 1u);
-  CHECK_EQ(got[0].msg.payload, "later");
+  CHECK_EQ(got[0].message().payload, "later");
   CHECK_EQ(dead.size(), 1u);
   CHECK_EQ(dead[0], "expired");
 }
@@ -163,7 +163,7 @@ TEST("queue/consumer cancel returns unacked messages") {
   q->add_consumer(2, 5, b.fn());
   q->remove_consumer(ca);
   CHECK_EQ(b.size(), 3u);
-  CHECK_EQ(b.at(0).msg.payload, "0");  // original order preserved
+  CHECK_EQ(b.at(0).message().payload, "0");  // original order preserved
   CHECK(b.at(0).redelivered);
 }
 
@@ -175,7 +175,7 @@ TEST("queue/max length overflow policies") {
   for (int i = 0; i < 5; ++i) REQUIRE_OK(q->publish(m(std::to_string(i))));
   auto got = q->pull(1, 10);
   CHECK_EQ(got.size(), 3u);
-  CHECK_EQ(got[0].msg.payload, "2");  // drop_head discarded 0 and 1
+  CHECK_EQ(got[0].message().payload, "2");  // drop_head discarded 0 and 1
   cfg.name = "bounded2";
   cfg.overflow = Overflow::reject_publish;
   rtest::TempDir d2;
@@ -201,8 +201,8 @@ TEST("queue/key_shared keeps a key on one consumer") {
   }
   CHECK_EQ(a.size() + b.size(), 40u);
   std::map<std::string, std::set<int>> owner;
-  for (std::size_t i = 0; i < a.size(); ++i) owner[a.at(i).msg.key].insert(1);
-  for (std::size_t i = 0; i < b.size(); ++i) owner[b.at(i).msg.key].insert(2);
+  for (std::size_t i = 0; i < a.size(); ++i) owner[a.at(i).message().key].insert(1);
+  for (std::size_t i = 0; i < b.size(); ++i) owner[b.at(i).message().key].insert(2);
   for (auto& [k, s] : owner) CHECK_EQ(s.size(), 1u);
 }
 
@@ -221,7 +221,7 @@ TEST("queue/durable recovery keeps only unacked") {
   CHECK_EQ(q->depth(), 4u);
   auto got = q->pull(1, 10);
   CHECK_EQ(got.size(), 4u);
-  CHECK_EQ(got[0].msg.payload, "m1");
+  CHECK_EQ(got[0].message().payload, "m1");
   for (auto& g : got) CHECK(g.tag != acked_tag);
   for (auto& g : got) REQUIRE_OK(q->ack(g.tag));
   q->compact();
@@ -237,7 +237,7 @@ TEST("queue/lazy durable queue serves payloads from disk") {
   for (int i = 0; i < 100; ++i) REQUIRE_OK(q->publish(m(std::string(100, 'a' + i % 26))));
   auto got = q->pull(1, 100);
   CHECK_EQ(got.size(), 100u);
-  CHECK_EQ(got[27].msg.payload, std::string(100, 'b'));
+  CHECK_EQ(got[27].message().payload, std::string(100, 'b'));
 }
 
 TEST("queue/deduplication window") {
@@ -251,4 +251,63 @@ TEST("queue/deduplication window") {
   auto s2 = REQUIRE_OK(q->publish(x));
   CHECK_EQ(s1, s2);
   CHECK_EQ(q->depth(), 1u);
+}
+
+TEST("queue/publish_batch: one store write, per-message results, dedup, overflow, admission") {
+  rtest::TempDir d;
+  auto cfg = qc("batch", true);
+  cfg.dedup_window_ms = 60'000;
+  cfg.max_length = 6;
+  cfg.overflow = Overflow::reject_publish;
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  auto adm = std::make_shared<Admission>();
+  adm->max_tasks = 5;  // node-wide limit lower than the queue's
+  q->set_admission(adm);
+  std::vector<Message> batch;
+  for (int i = 0; i < 4; ++i) {
+    auto x = m("j" + std::to_string(i));
+    x.msg_id = "id" + std::to_string(i);
+    batch.push_back(x);
+  }
+  auto dup = m("dup");
+  dup.msg_id = "id1";  // duplicate inside the batch
+  batch.push_back(dup);
+  auto r = q->publish_batch(std::move(batch));
+  CHECK_EQ(r.size(), 5u);
+  for (int i = 0; i < 4; ++i) CHECK(r[i].has_value());
+  CHECK(r[4].has_value() && *r[4] == *r[1]);  // duplicate resolves to the original
+  CHECK_EQ(q->depth(), 4u);
+  CHECK_EQ(adm->tasks.load(), 4u);
+  // Next batch: 1 accepted (task limit 5), then refused with limit_exceeded.
+  std::vector<Message> more{m("a"), m("b"), m("c")};
+  more[0].msg_id = "id0";  // duplicate of an earlier batch
+  auto r2 = q->publish_batch(std::move(more));
+  CHECK(r2[0].has_value() && *r2[0] == *r[0]);
+  CHECK(r2[1].has_value());
+  CHECK(!r2[2].has_value() && r2[2].error().code == Errc::limit_exceeded);
+  CHECK_EQ(q->depth(), 5u);
+  // Survives a restart: the batch was written durably.
+  q.reset();
+  auto q2 = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  CHECK_EQ(q2->depth(), 5u);
+}
+
+TEST("queue/ack_batch: acks many tags, skips unknown or settled ones") {
+  rtest::TempDir d;
+  auto q = REQUIRE_OK(Queue::open(qc("acks", true), d.path, lc()));
+  Sink s;
+  q->add_consumer(1, 100, s.fn());
+  std::vector<Message> ms;
+  for (int i = 0; i < 20; ++i) ms.push_back(m(std::to_string(i)));
+  for (auto& r : q->publish_batch(std::move(ms))) CHECK(r.has_value());
+  CHECK_EQ(s.size(), 20u);
+  std::vector<std::uint64_t> tags;
+  for (std::size_t i = 0; i < 15; ++i) tags.push_back(s.at(i).tag);
+  tags.push_back(999'999);         // unknown
+  tags.push_back(s.at(0).tag);     // repeated
+  CHECK_EQ(q->ack_batch(tags), 15u);
+  CHECK_EQ(q->ack_batch(tags), 0u);  // idempotent
+  q.reset();
+  auto q2 = REQUIRE_OK(Queue::open(qc("acks", true), d.path, lc()));
+  CHECK_EQ(q2->depth(), 5u);  // the 15 acks were journaled with one write and survive
 }

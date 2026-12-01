@@ -68,13 +68,28 @@ class TcpServer {
 
   // Authentication policy per operation class (broker, producer, consumer, task, management).
   using PolicyFn = std::function<auth::AuthPolicy(const std::string& surface)>;
-  void set_policy(PolicyFn fn) { policy_ = std::move(fn); }
+  void set_policy(PolicyFn fn) {
+    policy_ = std::move(fn);
+    local_epoch_.fetch_add(1);
+  }
   auth::AuthPolicy policy(const std::string& surface) const;
+  // Hot path: sessions keep a snapshot of the per-class policies and listener classes
+  // and re-read it only when the generation changes (policy or security change), so
+  // a frame costs one atomic comparison instead of a locked map lookup and copies.
+  struct PolicySet {
+    std::map<std::string, auth::AuthPolicy, std::less<>> by_class;
+    std::set<std::string, std::less<>> classes;
+    const auth::AuthPolicy& policy(std::string_view cls) const;
+    bool serves(std::string_view cls) const { return classes.empty() || classes.contains(cls) || cls == "management"; }
+  };
+  std::uint64_t policy_generation() const { return local_epoch_.load(std::memory_order_relaxed) + (revision_ ? revision_() : 0); }
+  std::shared_ptr<const PolicySet> policy_set() const;
   // Restrict which operation classes this listener serves (empty = all); used for a
   // dedicated task-distribution listener.
   void set_classes(std::set<std::string> c) {
     std::lock_guard lk(mu_);
     classes_ = std::move(c);
+    local_epoch_.fetch_add(1);
   }
   bool serves(const std::string& cls) const;
   void set_allowlist(std::vector<std::string> cidrs) {
@@ -110,6 +125,10 @@ class TcpServer {
   std::atomic<std::int64_t> next_expiry_{std::numeric_limits<std::int64_t>::max()};
   AdminHandler admin_;
   PolicyFn policy_;
+  std::atomic<std::uint64_t> local_epoch_{1};
+  mutable std::mutex pol_mu_;
+  mutable std::shared_ptr<const PolicySet> pol_cache_;
+  mutable std::uint64_t pol_cache_gen_ = 0;
   std::set<std::string> classes_;
   std::vector<std::string> allow_;
   ServerLimits limits_;

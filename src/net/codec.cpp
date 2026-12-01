@@ -58,6 +58,16 @@ PubAckBody decode_puback(Reader& r) {
   return a;
 }
 
+void encode_deliver(Writer& w, std::string_view queue, std::uint64_t consumer, std::uint64_t tag, std::uint32_t delivery_count,
+                    bool redelivered, const Message& m) {
+  w.str(queue);
+  w.varint(consumer);
+  w.varint(tag);
+  w.varint(delivery_count);
+  w.u8(redelivered);
+  encode_message(w, m);
+}
+
 void encode(Writer& w, const DeliverBody& d) {
   w.str(d.queue);
   w.varint(d.consumer);

@@ -20,11 +20,11 @@ inline constexpr std::size_t kPreAuthMaxFrame = 64 * 1024;  // before CONNECT su
 
 enum class Op : std::uint8_t {
   CONNECT = 1, PING = 2, PONG = 3,
-  PUB = 10, PUB_EXCHANGE = 11, PUB_STREAM = 12, PUB_QUEUE = 13, PUB_BATCH = 14,
+  PUB = 10, PUB_EXCHANGE = 11, PUB_STREAM = 12, PUB_QUEUE = 13, PUB_BATCH = 14, PUB_QUEUE_BATCH = 15,
   SUB = 20, MSG = 21, UNSUB = 22,
   FETCH = 30, OFFSETS = 31,
   Q_CONSUME = 40, DELIVER = 41, Q_CANCEL = 42, Q_ACK = 43, Q_NACK = 44, Q_TERM = 45, Q_PROGRESS = 46,
-  Q_GET = 47, Q_PREFETCH = 48,
+  Q_GET = 47, Q_PREFETCH = 48, Q_ACK_BATCH = 49,
   G_JOIN = 50, G_HEARTBEAT = 51, G_LEAVE = 52, G_COMMIT = 53, G_OFFSET = 54,
   ADMIN = 60,
   OK = 100, ERR = 101,
@@ -67,6 +67,9 @@ struct DeliverBody {
   Message msg;
 };
 void encode(Writer& w, const DeliverBody& d);
+// Same wire format as DeliverBody, without building one (no copies on the hot path).
+void encode_deliver(Writer& w, std::string_view queue, std::uint64_t consumer, std::uint64_t tag, std::uint32_t delivery_count,
+                    bool redelivered, const Message& m);
 DeliverBody decode_deliver(Reader& r);
 
 void encode_error(Writer& w, Errc code, std::string_view message);

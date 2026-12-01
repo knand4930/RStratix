@@ -93,6 +93,8 @@ class Broker {
   std::shared_ptr<Queue> queue(const std::string& name) const;
   std::vector<std::shared_ptr<Queue>> queues() const;
   Result<std::uint64_t> publish_queue(const std::string& queue, Message m);
+  // One request, many jobs: one lock, one store write, one dispatch; a result per message.
+  std::vector<Result<std::uint64_t>> publish_queue_batch(const std::string& queue, std::vector<Message> ms);
 
   // -------- consumer groups & pipelines
   GroupCoordinator& groups() { return *groups_; }

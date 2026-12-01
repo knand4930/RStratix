@@ -278,11 +278,23 @@ void Queue::clear_state_locked(Entry& e) {
   e.state = State::none;
 }
 
+std::shared_ptr<const Message> Queue::load_shared_locked(const Entry& e) const {
+  if (e.msg) return e.msg;  // shared with the queue's entry: no copy
+  return std::make_shared<const Message>(load_locked(e));
+}
+
 Message Queue::load_locked(const Entry& e) const {
   if (e.msg) return *e.msg;
   auto v = store_->read(e.seq, 1, 1);
   if (v.empty() || v[0].offset != e.seq) throw std::runtime_error(std::format("queue {}: message {} missing from store", cfg_.name, e.seq));
   return std::move(v[0]);
+}
+
+void Queue::flush_journal_locked() {
+  if (journal_buf_.empty() || ack_fd_ < 0) return;
+  if (::write(ack_fd_, journal_buf_.data(), journal_buf_.size()) != static_cast<ssize_t>(journal_buf_.size()))
+    log::error("queue {}: ack journal write failed: {}", cfg_.name, std::strerror(errno));
+  journal_buf_.clear();
 }
 
 void Queue::journal_remove_locked(std::uint64_t seq) {
@@ -291,8 +303,12 @@ void Queue::journal_remove_locked(std::uint64_t seq) {
   Writer w(rec);
   w.fixed(seq);
   w.fixed(crc32c(0, rec.data(), 8));
-  if (::write(ack_fd_, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size()))
+  if (journal_batch_ && defaults_.fsync != FsyncPolicy::always) {
+    // fsync=always writes immediately: a sync ticket must never precede its data.
+    journal_buf_ += rec;  // written once by flush_journal_locked() (batch acks)
+  } else if (::write(ack_fd_, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size())) {
     log::error("queue {}: ack journal write failed: {}", cfg_.name, std::strerror(errno));
+  }
   ack_dirty_ = true;
   auto wseq = ack_sync_->note_write();
   if (defaults_.fsync == FsyncPolicy::always) {
@@ -413,16 +429,16 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
         remove_locked(seq, &fx, "expired");
         continue;
       }
-      Message msg;
+      std::shared_ptr<const Message> msgp;
       try {
-        msg = load_locked(e);
+        msgp = load_shared_locked(e);
       } catch (const std::exception& ex) {
         log::error("{}", ex.what());
         ++it;
         remove_locked(seq, nullptr, nullptr);
         continue;
       }
-      int idx = dispatcher_->pick(msg, views);
+      int idx = dispatcher_->pick(*msgp, views);
       if (idx < 0 || static_cast<std::size_t>(idx) >= consumers_.size()) {
         ++skipped;
         ++it;
@@ -445,90 +461,143 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       ++c.delivered;
       c.last_delivery_at = now;
       m_consumed.inc();
-      if (msg.timestamp_ms && now >= msg.timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msg.timestamp_ms) * 1000);
-      fx.deliveries.emplace_back(c.fn, Delivery{cfg_.name, seq, c.id, e.deliveries, e.deliveries > 1, std::move(msg)});
+      if (msgp->timestamp_ms && now >= msgp->timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
+      fx.deliveries.emplace_back(c.fn, Delivery{cfg_.name, seq, c.id, e.deliveries, e.deliveries > 1, Message{}, std::move(msgp)});
     }
   }
 }
 
 // ------------------------------------------------------------------ public API
 Result<std::uint64_t> Queue::publish(Message m) {
+  std::vector<Message> one;
+  one.push_back(std::move(m));
+  auto r = publish_batch(std::move(one));
+  return std::move(r.front());
+}
+
+// Publishes a batch under one lock with one store append (one write, one sync ticket)
+// and one dispatch. Each message gets its own result: its sequence number, the
+// sequence of the original for a duplicate id, or the reason it was refused.
+std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms) {
   Effects fx;
-  std::uint64_t seq = 0;
-  Result<std::uint64_t> result;
+  std::vector<Result<std::uint64_t>> results;
+  results.reserve(ms.size());
+  for (std::size_t i = 0; i < ms.size(); ++i) results.push_back(err(Errc::internal, "not processed"));
   {
     std::lock_guard lk(mu_);
     auto now = now_ms();
     last_activity_ = now;
-    if (!m.msg_id.empty() && dedup_.enabled())
-      if (auto hit = dedup_.check(m.msg_id, now)) {
-        ++duplicates_;
-        return hit->offset;
+    std::vector<std::size_t> accepted;
+    accepted.reserve(ms.size());
+    std::vector<std::uint64_t> sizes(ms.size(), 0);
+    std::unordered_map<std::string, std::size_t> batch_ids;  // duplicates within this batch
+    std::vector<std::pair<std::size_t, std::size_t>> dup_of;  // (index, original index)
+    std::uint64_t pending_n = 0, pending_bytes = 0;
+    for (std::size_t i = 0; i < ms.size(); ++i) {
+      auto& m = ms[i];
+      if (!m.msg_id.empty() && dedup_.enabled()) {
+        if (auto hit = dedup_.check(m.msg_id, now)) {
+          ++duplicates_;
+          results[i] = hit->offset;
+          continue;
+        }
+        if (auto it = batch_ids.find(m.msg_id); it != batch_ids.end()) {
+          ++duplicates_;
+          dup_of.emplace_back(i, it->second);
+          continue;
+        }
       }
-    auto sz = m.approx_bytes();
-    auto over = [&] {
-      return (cfg_.max_length && ready_n_ + delayed_n_ >= cfg_.max_length) ||
-             (cfg_.max_length_bytes && bytes_ + sz > cfg_.max_length_bytes);
-    };
-    if (over()) {
-      switch (cfg_.overflow) {
-        case Overflow::reject_publish: return err(Errc::rejected, "queue is full");
-        case Overflow::reject_publish_dlx:
+      auto sz = m.approx_bytes();
+      auto over = [&] {
+        return (cfg_.max_length && ready_n_ + delayed_n_ + pending_n >= cfg_.max_length) ||
+               (cfg_.max_length_bytes && bytes_ + pending_bytes + sz > cfg_.max_length_bytes);
+      };
+      if (over()) {
+        if (cfg_.overflow == Overflow::reject_publish) {
+          results[i] = err(Errc::rejected, "queue is full");
+          continue;
+        }
+        if (cfg_.overflow == Overflow::reject_publish_dlx) {
           m.headers.emplace_back("x-death-reason", "maxlen");
           m.headers.emplace_back("x-death-queue", cfg_.name);
           fx.dead.emplace_back(std::move(m), "maxlen");
           ++dead_lettered_;
-          result = err(Errc::rejected, "queue is full (dead-lettered)");
-          goto done;
-        case Overflow::drop_head:
-          while (over() && ready_n_ > 0) {
-            for (auto& [_, set] : ready_)
-              if (!set.empty()) {
-                ++dropped_;
-                remove_locked(*set.begin(), &fx, "maxlen");
-                break;
-              }
-          }
-          if (over()) return err(Errc::rejected, "queue is full (all messages in flight or delayed)");
+          results[i] = err(Errc::rejected, "queue is full (dead-lettered)");
+          continue;
+        }
+        // drop_head: discard the oldest ready messages to make room
+        while (over() && ready_n_ > 0) {
+          for (auto& [_, set] : ready_)
+            if (!set.empty()) {
+              ++dropped_;
+              remove_locked(*set.begin(), &fx, "maxlen");
+              break;
+            }
+        }
+        if (over()) {
+          results[i] = err(Errc::rejected, "queue is full (all messages in flight or delayed)");
+          continue;
+        }
+      }
+      if (cfg_.message_ttl_ms && !m.expires_at_ms) m.expires_at_ms = now + cfg_.message_ttl_ms;
+      m.priority = std::min(m.priority, cfg_.max_priority);
+      if (!m.timestamp_ms) m.timestamp_ms = now;
+      // Node-wide task admission (max_tasks): reserved before anything is stored, so the
+      // limit is never exceeded and a refused message was never accepted (nothing lost).
+      if (adm_ && !adm_->reserve_task()) {
+        results[i] = err(Errc::limit_exceeded, std::format("task limit reached ({} queued messages on this node, max_tasks); retry later or raise max_tasks",
+                                                           adm_->tasks.load()));
+        continue;
+      }
+      if (!m.msg_id.empty() && dedup_.enabled()) batch_ids.emplace(m.msg_id, i);
+      sizes[i] = sz;
+      accepted.push_back(i);
+      ++pending_n;
+      pending_bytes += sz;
+    }
+    if (!accepted.empty()) {
+      std::vector<Message> batch;
+      batch.reserve(accepted.size());
+      for (auto i : accepted) batch.push_back(std::move(ms[i]));
+      bool stored = true;
+      try {
+        if (store_) store_->append(std::span<Message>(batch));  // one write for the whole batch
+        else
+          for (auto& m : batch) m.offset = next_seq_++;
+      } catch (const std::exception& e) {
+        stored = false;
+        if (adm_) Admission::release(adm_->tasks, accepted.size());
+        for (auto i : accepted) results[i] = err(Errc::internal, std::string("queue append failed: ") + e.what());
+      }
+      if (stored) {
+        for (std::size_t k = 0; k < batch.size(); ++k) {
+          auto& m = batch[k];
+          auto seq = m.offset;
+          next_seq_ = std::max(next_seq_, seq + 1);
+          if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, seq, now);
+          Entry e;
+          e.seq = seq;
+          e.prio = m.priority;
+          e.expires_at = m.expires_at_ms;
+          e.bytes = sizes[accepted[k]];
+          e.timer = timers_.end();
+          e.enqueued_at = now;
+          auto deliver_at = m.deliver_at_ms;
+          if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
+          auto [it, _] = entries_.emplace(seq, std::move(e));
+          bytes_ += it->second.bytes;
+          ++published_;
+          if (deliver_at > now) make_delayed_locked(it->second, deliver_at);
+          else make_ready_locked(it->second);
+          results[accepted[k]] = seq;
+        }
       }
     }
-    if (cfg_.message_ttl_ms && !m.expires_at_ms) m.expires_at_ms = now + cfg_.message_ttl_ms;
-    m.priority = std::min(m.priority, cfg_.max_priority);
-    if (!m.timestamp_ms) m.timestamp_ms = now;
-    // Node-wide task admission (max_tasks): reserved before anything is stored, so the
-    // limit is never exceeded and a refused message was never accepted (nothing lost).
-    if (adm_ && !adm_->reserve_task())
-      return err(Errc::limit_exceeded, std::format("task limit reached ({} queued messages on this node, max_tasks); retry later or raise max_tasks",
-                                                   adm_->tasks.load()));
-    try {
-      if (store_) seq = store_->append(std::span<Message>(&m, 1));
-      else m.offset = seq = next_seq_;
-    } catch (const std::exception& e) {
-      if (adm_) Admission::release(adm_->tasks);
-      return err(Errc::internal, std::string("queue append failed: ") + e.what());
-    }
-    next_seq_ = seq + 1;
-    if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, seq, now);
-    Entry e;
-    e.seq = seq;
-    e.prio = m.priority;
-    e.expires_at = m.expires_at_ms;
-    e.bytes = sz;
-    e.timer = timers_.end();
-    e.enqueued_at = now;
-    auto deliver_at = m.deliver_at_ms;
-    if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
-    auto [it, _] = entries_.emplace(seq, std::move(e));
-    bytes_ += sz;
-    ++published_;
-    if (deliver_at > now) make_delayed_locked(it->second, deliver_at);
-    else make_ready_locked(it->second);
+    for (auto [i, orig] : dup_of) results[i] = results[orig];
     dispatch_locked(fx, now);
-    result = seq;
   }
-done:
   run_effects(fx);
-  return result;
+  return results;
 }
 
 std::uint64_t Queue::add_consumer(std::uint64_t owner, std::uint32_t prefetch, DeliverFn fn) {
@@ -627,9 +696,9 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
           remove_locked(seq, &fx, "expired");
           continue;
         }
-        Message msg;
+        std::shared_ptr<const Message> msgp;
         try {
-          msg = load_locked(e);
+          msgp = load_shared_locked(e);
         } catch (const std::exception& ex) {
           log::error("{}", ex.what());
           ++it;
@@ -647,9 +716,9 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
         ++delivered_;
         e.delivered_at_us = mono_us();
         m_consumed.inc();
-        if (msg.timestamp_ms && now >= msg.timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msg.timestamp_ms) * 1000);
+        if (msgp->timestamp_ms && now >= msgp->timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
         e.timer = cfg_.ack_wait_ms > 0 ? timers_.emplace(now + cfg_.ack_wait_ms, seq) : timers_.end();
-        out.push_back(Delivery{cfg_.name, seq, 0, e.deliveries, e.deliveries > 1, std::move(msg)});
+        out.push_back(Delivery{cfg_.name, seq, 0, e.deliveries, e.deliveries > 1, Message{}, std::move(msgp)});
       }
       if (out.size() >= max) break;
     }
@@ -681,6 +750,31 @@ Result<void> Queue::ack(std::uint64_t tag, bool multiple) {
   }
   run_effects(fx);
   return {};
+}
+
+// Acknowledges many deliveries under one lock with one ack-journal write. Unknown or
+// already-settled tags are skipped (acks are idempotent); returns how many were acked.
+std::size_t Queue::ack_batch(std::span<const std::uint64_t> tags) {
+  Effects fx;
+  std::size_t n = 0;
+  {
+    std::lock_guard lk(mu_);
+    journal_batch_ = true;
+    for (auto tag : tags) {
+      auto it = entries_.find(tag);
+      if (it == entries_.end() || it->second.state != State::inflight) continue;
+      credit_ack_locked(it->second, true, false);
+      remove_locked(tag, nullptr, nullptr);
+      ++acked_;
+      ++n;
+    }
+    journal_batch_ = false;
+    flush_journal_locked();
+    last_activity_ = now_ms();
+    dispatch_locked(fx, last_activity_);
+  }
+  run_effects(fx);
+  return n;
 }
 
 Result<void> Queue::nack(std::uint64_t tag, bool requeue, std::int64_t delay_ms) {

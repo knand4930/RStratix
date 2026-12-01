@@ -632,6 +632,41 @@ Result<std::uint64_t> Broker::publish_queue(const std::string& name, Message m) 
   return q->publish(std::move(m));
 }
 
+std::vector<Result<std::uint64_t>> Broker::publish_queue_batch(const std::string& name, std::vector<Message> ms) {
+  auto q = queue(name);
+  if (!q) {
+    std::vector<Result<std::uint64_t>> all;
+    for (std::size_t i = 0; i < ms.size(); ++i) all.push_back(err(Errc::not_found, "unknown queue " + name));
+    return all;
+  }
+  std::size_t max_payload;
+  {
+    std::lock_guard lk(cfg_mu_);
+    max_payload = cfg_.max_payload;
+  }
+  // Oversized messages are refused individually; the rest go in as one batch.
+  std::vector<Result<std::uint64_t>> out(ms.size(), err(Errc::internal, "not processed"));
+  std::vector<Message> ok;
+  std::vector<std::size_t> idx;
+  ok.reserve(ms.size());
+  std::uint64_t bytes = 0;
+  for (std::size_t i = 0; i < ms.size(); ++i) {
+    if (max_payload && ms[i].payload.size() > max_payload) {
+      out[i] = err(Errc::limit_exceeded, "payload exceeds max_payload");
+      continue;
+    }
+    if (ms[i].subject.empty()) ms[i].subject = name;
+    bytes += ms[i].payload.size();
+    idx.push_back(i);
+    ok.push_back(std::move(ms[i]));
+  }
+  m_published.inc(ok.size());
+  m_published_bytes.inc(bytes);
+  auto rs = q->publish_batch(std::move(ok));
+  for (std::size_t k = 0; k < rs.size(); ++k) out[idx[k]] = std::move(rs[k]);
+  return out;
+}
+
 // ------------------------------------------------------------------ exchanges
 Result<void> Broker::declare_exchange(const ExchangeConfig& cfg) {
   if (cfg.name.empty()) return err(Errc::invalid_argument, "the default exchange cannot be redeclared");

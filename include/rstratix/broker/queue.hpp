@@ -1,4 +1,5 @@
 #pragma once
+#include <span>
 #include <boost/json.hpp>
 #include <filesystem>
 #include <functional>
@@ -62,7 +63,9 @@ struct Delivery {
   std::uint64_t consumer = 0;
   std::uint32_t delivery_count = 0;
   bool redelivered = false;
-  Message msg;
+  Message msg;                            // set when `shared` is null (e.g. lazy queues)
+  std::shared_ptr<const Message> shared;  // the queue's in-memory message: no copy per delivery
+  const Message& message() const { return shared ? *shared : msg; }
 };
 using DeliverFn = std::function<void(Delivery)>;  // must not block
 
@@ -76,6 +79,8 @@ class Queue {
 
   void set_dead_letter(DeadLetterFn fn);
   Result<std::uint64_t> publish(Message m);
+  // Many messages under one lock, one store write, one dispatch; a result per message.
+  std::vector<Result<std::uint64_t>> publish_batch(std::vector<Message> ms);
   // Push consumer with prefetch window (credit-based flow control). 0 = unlimited.
   // Returns 0 when the node's worker limit (max_workers) is reached.
   std::uint64_t add_consumer(std::uint64_t owner, std::uint32_t prefetch, DeliverFn fn);
@@ -93,6 +98,8 @@ class Queue {
   std::vector<Delivery> pull(std::uint64_t owner, std::size_t max);
 
   Result<void> ack(std::uint64_t tag, bool multiple = false);
+  // Acks many tags with one ack-journal write; unknown/settled tags are skipped.
+  std::size_t ack_batch(std::span<const std::uint64_t> tags);
   // requeue=false dead-letters. delay_ms < 0 uses the backoff policy.
   Result<void> nack(std::uint64_t tag, bool requeue = true, std::int64_t delay_ms = -1);
   Result<void> term(std::uint64_t tag);          // drop without redelivery
@@ -151,6 +158,7 @@ class Queue {
   void requeue_locked(Entry& e, Effects& fx, std::int64_t delay_ms, std::int64_t now);
   void release_consumer_slot_locked(Entry& e);
   Message load_locked(const Entry& e) const;
+  std::shared_ptr<const Message> load_shared_locked(const Entry& e) const;
   void journal_remove_locked(std::uint64_t seq);
   void open_ack_journal();
   void touch() { last_activity_ = now_ms_cached(); }
@@ -163,6 +171,9 @@ class Queue {
   int ack_fd_ = -1;
   std::shared_ptr<storage::SyncHandle> ack_sync_;
   std::shared_ptr<Admission> adm_;
+  bool journal_batch_ = false;  // ack_batch: journal records collected, written once
+  std::string journal_buf_;
+  void flush_journal_locked();
   double proc_avg_us_ = 0;  // delivery-to-ack moving average
   std::uint64_t proc_samples_ = 0;  // group commit for the ack journal
   bool ack_dirty_ = false;

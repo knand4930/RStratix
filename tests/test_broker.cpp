@@ -104,8 +104,8 @@ TEST("broker/dead letter queue wiring") {
   REQUIRE_OK(b.queue("jobs")->nack(got[0].tag, true));
   auto dead = b.queue("jobs.dlq")->pull(1, 1);
   CHECK_EQ(dead.size(), 1u);
-  CHECK_EQ(dead[0].msg.payload, "work");
-  CHECK_EQ(*dead[0].msg.header("x-death-reason"), "max_deliveries");
+  CHECK_EQ(dead[0].message().payload, "work");
+  CHECK_EQ(*dead[0].message().header("x-death-reason"), "max_deliveries");
 }
 
 TEST("broker/metadata and data survive restart") {

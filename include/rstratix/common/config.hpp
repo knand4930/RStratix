@@ -58,7 +58,7 @@ struct Config {
   std::size_t read_buffer_bytes = 64 * 1024;
 
   // threading / resources
-  unsigned io_threads = 0;       // 0 = hardware_concurrency
+  unsigned io_threads = 0;       // 0 = automatic: core budget / 4, between 2 and 8
   std::string cpu_affinity;      // e.g. "0-7" or "0,2,4"; empty = OS scheduling
   // execution router (common/exec.hpp) and group commit (storage/sync.hpp)
   unsigned exec_blocking_threads = 0;        // 0 = automatic (cores/4, 2..4)

@@ -621,9 +621,11 @@ void Runtime::build_services() {
 
   CallbackService::Hooks ioh;
   ioh.start = [this] {
-    // io_threads = 0: one event loop per core of the node's core budget (max_cores,
-    // affinity, cgroup quota). Connections are multiplexed: threads never scale with them.
-    auto n = config().io_threads ? config().io_threads : resources_->core_budget();
+    // io_threads = 0: a quarter of the node's core budget, between 2 and 8 (connections
+    // are multiplexed; threads never scale with them). Measured: on 20 cores, 4 threads
+    // gave the same job throughput as 20 with 2.7x less CPU, because many threads
+    // mostly contend on the shared scheduler. Kafka defaults to 3 network threads.
+    auto n = config().io_threads ? config().io_threads : std::clamp(resources_->core_budget() / 4, 2u, 8u);
     io_thread_count_ = n;
     auto cpus = parse_cpu_list(config().cpu_affinity);
     work_.emplace(asio::make_work_guard(io_));

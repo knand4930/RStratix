@@ -351,7 +351,7 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
       std::weak_ptr<WsSession> weak = this->shared_from_this();
       auto cid = q->add_consumer(owner_, jsonu::num<std::uint32_t>(o, "prefetch", 1), [weak](Delivery d) {
         if (auto s = weak.lock()) {
-          auto j = message_json(d.msg);
+          auto j = message_json(d.message());
           j["type"] = "deliver";
           j["queue"] = d.queue;
           j["tag"] = d.tag;
@@ -751,7 +751,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
         if (!q) return reply_err({Errc::not_found, "unknown queue"});
         json::array a;
         for (auto& d : q->pull(0, t.qn("max", 1))) {
-          auto j = message_json(d.msg);
+          auto j = message_json(d.message());
           j["tag"] = d.tag;
           j["delivery_count"] = d.delivery_count;
           j["redelivered"] = d.redelivered;
