@@ -399,7 +399,7 @@ Messaging
   group list | describe NAME
 
 Metrics & health
-  metrics overview | throughput | latency | consumers | storage | replication | errors | tasks | connections
+  metrics overview | throughput | latency | consumers | storage | replication | errors | tasks | connections | exec
   health                           (diagnostics summary for the node)
 
 Logs
@@ -913,6 +913,25 @@ int main(int argc, char** argv) {
         rows.push_back(r);
       }
       table(rows, {{"METRIC", "metric"}, {"COUNT", "count"}, {"AVG", "avg_ms", ms_col}, {"P50", "p50_ms", ms_col}, {"P95", "p95_ms", ms_col}, {"P99", "p99_ms", ms_col}}, a);
+    } else if (view == "exec") {
+      json::array pools, wls;
+      for (auto& [name, p] : o["pools"].as_object()) {
+        auto r = p.as_object();
+        r["pool"] = name;
+        pools.push_back(std::move(r));
+      }
+      table(pools, {{"POOL", "pool"}, {"THREADS", "threads"}, {"QUEUED", "queued"}, {"RUNNING", "running"}, {"COMPLETED", "completed"},
+                    {"REJECTED", "rejected"}, {"AVG WAIT us", "avg_wait_us"}, {"AVG RUN us", "avg_run_us"}, {"WRITES/FSYNC", "writes_per_fdatasync"},
+                    {"AVG FSYNC us", "avg_sync_us"}}, a);
+      for (auto& [name, w] : o["workloads"].as_object()) {
+        auto r = w.as_object();
+        r["workload"] = name;
+        wls.push_back(std::move(r));
+      }
+      std::cout << "\n";
+      table(wls, {{"WORKLOAD", "workload"}, {"POOL", "pool"}, {"DEFAULT", "default_pool"}, {"COUNT", "count"}, {"REJECTED", "rejected"},
+                  {"DESCRIPTION", "description"}}, a);
+      if (auto* c = o.if_contains("compute")) std::cout << "\ncompute engine: " << json::serialize(*c) << "\n";
     } else if (view == "consumers") {
       kv(v, a, {{"Consumers", "consumers"}, {"Workers", "workers"}, {"Tasks", "tasks"}});
       table(o["group_lag"], {{"GROUP", "group"}, {"STREAM", "stream"}, {"PARTITION", "partition"}, {"LAG", "lag"}}, a, "(no consumer groups)");

@@ -293,6 +293,7 @@ class Runtime {
   void build_listeners();
   void refresh_policies();
   void apply_logging_config();
+  void apply_exec_config();
   void install_crash_handler();
   void make_bootstrap_token();
   Result<json::value> call_local(const auth::Principal& who, const json::object& req, const AdminContext& ctx);

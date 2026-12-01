@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <charconv>
+#include <system_error>
 #include <format>
 #include <mutex>
 #include <unordered_map>
@@ -44,6 +45,8 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
   if (l->segs_.empty()) l->segs_.emplace(0, Segment::open(dir, 0, true, cfg.index_interval, cfg.max_record_bytes));
   l->start_offset_ = l->segs_.begin()->first;
   l->last_flush_ms_ = now_ms();
+  l->sync_ = std::make_shared<SyncHandle>(dir.string());
+  l->sync_->set_fd(l->segs_.rbegin()->second->fd());
   return l;
 }
 
@@ -54,6 +57,7 @@ Log::~Log() {
   } catch (const std::exception& e) {
     log::error("log {}: flush on close failed: {}", dir_.string(), e.what());
   }
+  if (sync_) sync_->set_fd(-1);  // pending group-commit waiters complete: everything was flushed
 }
 
 Segment& Log::roll_if_needed(std::size_t incoming) {
@@ -62,6 +66,7 @@ Segment& Log::roll_if_needed(std::size_t incoming) {
   active.seal();
   auto base = active.next_offset();
   auto [it, _] = segs_.emplace(base, Segment::open(dir_, base, true, cfg_.index_interval, cfg_.max_record_bytes));
+  sync_->set_fd(it->second->fd());  // the sealed segment was flushed by seal()
   return *it->second;
 }
 
@@ -94,8 +99,19 @@ std::uint64_t Log::append(std::span<Message> msgs) {
   for (auto& ri : infos) ri.position += base_pos;
   seg.append(scratch_, infos);
   dirty_ = true;
-  if (cfg_.fsync == FsyncPolicy::always) flush_locked();
+  auto seq = sync_->note_write();
   if (scratch_.capacity() > (8u << 20)) std::string().swap(scratch_);
+  if (cfg_.fsync == FsyncPolicy::always) {
+    // Group commit, never under the log lock: a network caller (DeferScope) completes
+    // its reply when the sync threads report durability; other callers wait here.
+    if (auto* d = DeferScope::current()) {
+      d->add({sync_, seq});
+    } else {
+      lk.unlock();
+      if (int e = SyncService::instance().wait({sync_, seq}))
+        throw std::system_error(e, std::generic_category(), "fdatasync " + dir_.string());
+    }
+  }
   return first;
 }
 
@@ -195,8 +211,16 @@ void Log::flush() {
 
 void Log::tick(std::int64_t now) {
   if (cfg_.fsync != FsyncPolicy::interval) return;
-  std::unique_lock lk(mu_);
-  if (dirty_ && now - last_flush_ms_ >= cfg_.fsync_interval_ms) flush_locked();
+  std::uint64_t seq;
+  {
+    std::unique_lock lk(mu_);
+    if (!dirty_ || now - last_flush_ms_ < cfg_.fsync_interval_ms) return;
+    dirty_ = false;
+    last_flush_ms_ = now;
+    seq = sync_->written();
+  }
+  // Flushed by the sync threads: neither the ticker nor publishers wait for the disk.
+  SyncService::instance().request({{sync_, seq}}, [](int) {});
 }
 
 void Log::set_retention(std::uint64_t bytes, std::int64_t ms) {

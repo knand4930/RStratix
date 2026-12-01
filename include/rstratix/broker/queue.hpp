@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "rstratix/storage/sync.hpp"
 #include "rstratix/broker/dedup.hpp"
 #include "rstratix/broker/errors.hpp"
 #include "rstratix/broker/strategies.hpp"
@@ -156,6 +157,7 @@ class Queue {
   storage::LogConfig defaults_;
   std::unique_ptr<storage::PartitionStore> store_;  // null for transient queues
   int ack_fd_ = -1;
+  std::shared_ptr<storage::SyncHandle> ack_sync_;  // group commit for the ack journal
   bool ack_dirty_ = false;
   std::int64_t last_ack_sync_ = 0;
   std::unique_ptr<BackoffPolicy> backoff_;

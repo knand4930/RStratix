@@ -1,3 +1,5 @@
+#include "rstratix/common/exec.hpp"
+#include "rstratix/storage/sync.hpp"
 #include "rstratix/http/http_server.hpp"
 
 #include <boost/beast/core.hpp>
@@ -297,9 +299,18 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     if (op == "pub") {
       auto m = message_from_json(o);
       if (!principal_.can_publish(m.subject)) return error(o, {Errc::forbidden, "publish not permitted"});
+      storage::DeferScope ds;
       auto r = b_.publish(std::move(m));
       if (!r) return error(o, r.error());
-      return ok(o, puback_json(*r));
+      auto tickets = ds.take();
+      if (tickets.empty()) return ok(o, puback_json(*r));
+      // fsync=always: reply from the group-commit completion, not by blocking the loop
+      auto self = this->shared_from_this();
+      storage::SyncService::instance().request(std::move(tickets), [self, req = json::object(o), ack = puback_json(*r)](int err) mutable {
+        if (err) self->error(req, {Errc::internal, std::format("durable write failed: {}", std::strerror(err))});
+        else self->ok(req, std::move(ack));
+      });
+      return;
     }
     if (op == "sub") {
       auto subject = jsonu::str(o, "subject");
@@ -470,10 +481,26 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
         ctx_.peer_ip = peer_ip();
         ctx_.channel = "http";
         Response res;
-        {
-          log::set_thread_service("http-listener");
+        std::vector<storage::SyncTicket> tickets;
+        log::set_thread_service("http-listener");
+        // Heavy management requests run on the blocking pool (exec router); durable
+        // writes made by the request are awaited asynchronously before replying.
+        auto handle_req = [this, &req, &tickets] {
           log::Scope scope("http", ctx_.trace_id, ctx_.request_id);
-          res = route(req);
+          storage::DeferScope ds;
+          auto r = route(req);
+          tickets = ds.take();
+          return r;
+        };
+        try {
+          res = co_await exec::offload(exec::http_workload(req.method_string(), req.target()), std::move(handle_req));
+        } catch (const exec::Overloaded& e) {
+          res = reply_err({Errc::unavailable, e.what()});
+          res.set(bhttp::field::retry_after, "1");
+        }
+        if (!tickets.empty()) {
+          if (int err = co_await storage::async_durable(std::move(tickets), use_awaitable))
+            res = reply_err({Errc::internal, std::format("durable write failed: {}", std::strerror(err))});
         }
         res.set("X-Request-Id", ctx_.request_id);
         res.set("traceparent", make_traceparent(ctx_.trace_id));

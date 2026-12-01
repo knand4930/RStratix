@@ -1,3 +1,7 @@
+#include "rstratix/compute/engine.hpp"
+#include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/exec.hpp"
+#include "rstratix/storage/sync.hpp"
 #include "rstratix/node/runtime.hpp"
 
 #include <dlfcn.h>
@@ -112,6 +116,7 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
     else if (k == "config.reset") cfg_.set(key, base_cfg_.get(key).value_or(""));
   }
   apply_logging_config();
+  apply_exec_config();
   log::set_thread_service("main");
   for (auto& k : override_errors) log::emit(log::Level::warn, "config", "ignored invalid persisted override", {{"key", k}});
   auto report = cfg_.validate();
@@ -208,6 +213,19 @@ void Runtime::lock_data_dir() {
   }
 }
 
+// Execution pools and group commit are process-wide (one node per process in
+// production). Thread counts apply to pools that have not started yet (restart to
+// change them); routes and queue limits apply immediately.
+void Runtime::apply_exec_config() {
+  auto c = config();
+  std::string e;
+  if (!exec::Router::instance().configure({c.exec_blocking_threads, c.exec_compute_threads, c.exec_queue_limit, c.exec_routes}, &e))
+    log::emit(log::Level::warn, "config", "execution routes not applied", {{"error", e}});
+  storage::SyncService::instance().configure(c.sync_threads);
+  if (!compute::set_engine(c.compute_engine)) log::emit(log::Level::warn, "config", "compute_engine not applied", {{"value", c.compute_engine}});
+  if (!crc32c_set_impl(c.crc32c_impl)) log::emit(log::Level::warn, "config", "crc32c_impl not applied", {{"value", c.crc32c_impl}});
+}
+
 void Runtime::apply_logging_config() {
   Config c = config();
   log::Options o;
@@ -302,6 +320,7 @@ Result<void> Runtime::set_config(const std::string& key, const std::string& valu
         if (l.tcp) l.tcp->set_allowlist(cidrs);
       }
   if (key.starts_with("log_") || key == "audit_log") apply_logging_config();
+  if (key.starts_with("exec_") || key == "compute_engine" || key == "crc32c_impl") apply_exec_config();
   if (key == "auth_history_size") tokens_->set_history_capacity(config().auth_history_size);
   log::audit(actor, "config.set", key, true, {{"value", value}});
   return {};
@@ -561,6 +580,7 @@ Result<json::object> Runtime::reload_config(const std::string& actor) {
     }
   }
   apply_logging_config();
+  apply_exec_config();
   refresh_policies();
   if (auto r = auth_->reload(); !r) log::emit(log::Level::warn, "auth", "auth file reload failed", {{"error", r.error().message}});
   log::audit(actor, "config.reload", cur.config_file, true, {{"applied", std::to_string(applied.size())}, {"restart_required", std::to_string(restart.size())}});

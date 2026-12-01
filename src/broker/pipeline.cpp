@@ -1,3 +1,4 @@
+#include "rstratix/compute/aggregate.hpp"
 #include "rstratix/broker/pipeline.hpp"
 
 #include <algorithm>
@@ -138,6 +139,7 @@ void register_builtin_processors() {
       f->to = jsonu::str(p, "to");
       return f;
     });
+    compute::register_processors();  // aggregate (numeric windows; C++/Fortran kernels)
   });
 }
 

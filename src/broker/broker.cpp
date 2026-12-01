@@ -155,7 +155,17 @@ void Broker::replay_metadata() {
     if (!c) continue;
     auto st = std::make_unique<PipelineState>();
     st->cfg = *c;
-    for (auto& s : c->steps) st->chain.push_back(Processors::instance().create(s.processor, s.params));
+    bool ok = true;
+    for (auto& s : c->steps) {
+      auto p = Processors::instance().create(s.processor, s.params);
+      if (!p) {
+        log::error("pipeline {}: step '{}' cannot be created from its stored parameters; pipeline not started", name, s.processor);
+        ok = false;
+        break;
+      }
+      st->chain.push_back(std::move(p));
+    }
+    if (!ok) continue;
     st->positions = pipe_pos[name];
     std::lock_guard pl(pipe_mu_);
     pipelines_[name] = std::move(st);

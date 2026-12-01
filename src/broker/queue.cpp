@@ -146,6 +146,7 @@ Result<std::unique_ptr<Queue>> Queue::open(QueueConfig cfg, const std::filesyste
 Queue::~Queue() {
   if (ack_fd_ >= 0) {
     ::fdatasync(ack_fd_);
+    if (ack_sync_) ack_sync_->set_fd(-1);
     ::close(ack_fd_);
   }
 }
@@ -155,6 +156,8 @@ void Queue::open_ack_journal() {
   auto p = dir_ / "acks.wal";
   ack_fd_ = ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   if (ack_fd_ < 0) throw std::system_error(errno, std::generic_category(), "open " + p.string());
+  if (!ack_sync_) ack_sync_ = std::make_shared<storage::SyncHandle>(p.string());
+  ack_sync_->set_fd(ack_fd_);
 }
 
 // Ack journal record: [u64 seq][u32 crc32c(seq)]
@@ -278,8 +281,13 @@ void Queue::journal_remove_locked(std::uint64_t seq) {
   if (::write(ack_fd_, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size()))
     log::error("queue {}: ack journal write failed: {}", cfg_.name, std::strerror(errno));
   ack_dirty_ = true;
+  auto wseq = ack_sync_->note_write();
   if (defaults_.fsync == FsyncPolicy::always) {
-    ::fdatasync(ack_fd_);
+    // Never fsync under the queue lock. A network caller (DeferScope) replies once the
+    // ack is durable; internal removals (expiry, TTL) are flushed by the sync threads
+    // without waiting — losing one in a power failure only means a redelivery.
+    if (auto* d = storage::DeferScope::current()) d->add({ack_sync_, wseq});
+    else storage::SyncService::instance().request({{ack_sync_, wseq}}, [](int) {});
     ack_dirty_ = false;
   }
 }
@@ -725,7 +733,7 @@ void Queue::tick(std::int64_t now) {
     std::erase_if(ready_, [](auto& kv) { return kv.second.empty(); });
     if (ack_dirty_ && ack_fd_ >= 0 && defaults_.fsync == FsyncPolicy::interval &&
         now - last_ack_sync_ >= defaults_.fsync_interval_ms) {
-      ::fdatasync(ack_fd_);
+      storage::SyncService::instance().request({{ack_sync_, ack_sync_->written()}}, [](int) {});  // off the lock and thread
       ack_dirty_ = false;
       last_ack_sync_ = now;
     }
@@ -785,6 +793,7 @@ void Queue::flush() {
 
 void Queue::destroy() {
   std::lock_guard lk(mu_);
+  if (ack_sync_) ack_sync_->set_fd(-1);
   if (ack_fd_ >= 0) ::close(ack_fd_), ack_fd_ = -1;
   if (store_) store_->destroy(), store_.reset();
   entries_.clear();

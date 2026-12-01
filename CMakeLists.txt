@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(rstratix VERSION 0.2.0 LANGUAGES CXX)
+project(rstratix VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,8 +55,26 @@ if(RSTRATIX_SANITIZE)
   target_link_options(rstratix_options INTERFACE -fsanitize=address,undefined)
 endif()
 
+# ---------------------------------------------------------------- hardware kernels (assembly)
+# Hand-written kernels are used only where a benchmark shows a gain over the C++ version
+# (see docs/ENGINEERING.md). Portable C++ fallbacks are always compiled.
+set(RSTRATIX_ASM_SOURCES "")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  enable_language(ASM)
+  set(RSTRATIX_ASM_SOURCES src/common/crc32c_x86_64.S)
+endif()
+
+# ---------------------------------------------------------------- compute engine (Fortran, optional)
+# cmake/RStratixCompute.cmake sets RSTRATIX_COMPUTE_SOURCES, RSTRATIX_COMPUTE_LIBS and
+# RSTRATIX_COMPUTE_DEFS (RSTRATIX_HAVE_FORTRAN when a Fortran compiler is available).
+include(cmake/RStratixCompute.cmake)
+
 # ---------------------------------------------------------------- core library
 add_library(rstratix_core
+  ${RSTRATIX_ASM_SOURCES}
+  ${RSTRATIX_COMPUTE_SOURCES}
+  src/common/exec.cpp
+  src/storage/sync.cpp
   src/common/crc32c.cpp
   src/common/log.cpp
   src/common/metrics.cpp
@@ -86,7 +104,8 @@ add_library(rstratix_core
   src/ops/service.cpp
 )
 target_include_directories(rstratix_core PUBLIC include)
-target_link_libraries(rstratix_core PUBLIC rstratix_boost Threads::Threads OpenSSL::Crypto PRIVATE rstratix_options)
+target_link_libraries(rstratix_core PUBLIC rstratix_boost Threads::Threads OpenSSL::Crypto ${RSTRATIX_COMPUTE_LIBS} PRIVATE rstratix_options)
+target_compile_definitions(rstratix_core PUBLIC ${RSTRATIX_COMPUTE_DEFS})
 target_compile_definitions(rstratix_core PUBLIC RSTRATIX_VERSION="${PROJECT_VERSION}")
 
 add_library(rstratix_server_lib
@@ -114,7 +133,7 @@ target_link_libraries(rsxctl PRIVATE rstratix_client rstratix_options)
 add_executable(rstratix src/cli/rstratix.cpp)
 target_link_libraries(rstratix PRIVATE rstratix_client rstratix_options)
 
-add_executable(rstratix-bench bench/bench.cpp)
+add_executable(rstratix-bench bench/bench.cpp bench/bench_crc.cpp bench/bench_compute.cpp)
 target_link_libraries(rstratix-bench PRIVATE rstratix_server_lib rstratix_client rstratix_options)
 
 
@@ -143,6 +162,9 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_cluster.cpp
     tests/test_auth_policies.cpp
     tests/test_install.cpp
+    tests/test_crc.cpp
+    tests/test_compute.cpp
+    tests/test_exec.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)

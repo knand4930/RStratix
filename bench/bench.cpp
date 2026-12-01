@@ -21,14 +21,19 @@ using namespace rstratix;
 namespace asio = boost::asio;
 using clk = std::chrono::steady_clock;
 
+// Kernel micro-benchmarks (no node needed): --only=crc, --only=compute.
+int bench_crc(int argc, char** argv);      // bench/bench_crc.cpp
+int bench_compute(int argc, char** argv);  // bench/bench_compute.cpp
+
 namespace {
 
 struct Opts {
   std::string server;
   std::size_t msgs = 200'000, size = 128, batch = 500, producers = 1;
-  std::string fsync = "interval", only, data_dir = "/tmp/rstratix-bench";
+  std::string fsync = "interval", only, data_dir = "./rstratix-bench-data";  // real disk: /tmp is often tmpfs, where fsync is free;
   std::size_t connections = 10'000;
   int server_pid = 0;
+  unsigned io_threads = 0, partitions = 1;
 };
 
 std::unique_ptr<client::Client> connect(const std::string& host, std::uint16_t port) {
@@ -71,12 +76,16 @@ int main(int argc, char** argv) {
     else if (a.starts_with("--data-dir=")) o.data_dir = v();
     else if (a.starts_with("--connections=")) o.connections = std::stoull(v());
     else if (a.starts_with("--server-pid=")) o.server_pid = std::stoi(v());
+    else if (a.starts_with("--io-threads=")) o.io_threads = static_cast<unsigned>(std::stoul(v()));
+    else if (a.starts_with("--partitions=")) o.partitions = static_cast<unsigned>(std::stoul(v()));
     else {
       std::cout << "usage: rstratix-bench [--server=host:port] [--msgs=N] [--size=B] [--batch=N]\n"
-                   "                      [--producers=N] [--fsync=always|interval|never] [--only=core|stream|queue|latency]\n";
+                   "                      [--producers=N] [--fsync=always|interval|never] [--only=core|stream|queue|latency|durable|connections|crc|compute]\n";
       return a == "--help" ? 0 : 2;
     }
   }
+  if (o.only == "crc") return bench_crc(argc, argv);
+  if (o.only == "compute") return bench_compute(argc, argv);
   log::set_level(log::Level::warn);
   log::set_audit(false);
   std::string host = "127.0.0.1";
@@ -99,7 +108,8 @@ int main(int argc, char** argv) {
     tcp = std::make_unique<net::TcpServer>(io, *broker, *auth);
     tcp->start("127.0.0.1", 0);
     port = tcp->port();
-    for (unsigned i = 0; i < std::max(2u, std::thread::hardware_concurrency() / 2); ++i) threads.emplace_back([&] { io.run(); });
+    auto nio = o.io_threads ? o.io_threads : std::max(2u, std::thread::hardware_concurrency() / 2);
+    for (unsigned i = 0; i < nio; ++i) threads.emplace_back([&] { io.run(); });
     std::printf("in-process node, fsync=%s, %zu threads, data in %s\n", o.fsync.c_str(), threads.size(), o.data_dir.c_str());
   } else {
     auto colon = o.server.rfind(':');
@@ -257,6 +267,53 @@ int main(int argc, char** argv) {
       pub_us.push_back(std::chrono::duration<double, std::micro>(clk::now() - t0).count());
     }
     latency("persisted publish ack", pub_us);
+  }
+
+  if (o.only == "durable") {
+    // Durable publishing (run with --fsync=always): N producers each wait for every ack,
+    // while an unrelated connection measures PING round trips. A rising ping latency means
+    // disk syncs are stalling network threads that other clients share.
+    (void)admin->admin({{"op", "stream.create"},
+                        {"config", {{"name", "durable"}, {"subjects", {"bench.durable"}}, {"partitions", o.partitions}, {"dedup_window_ms", 0}}}});
+    std::atomic<bool> done{false};
+    std::vector<double> ping_us;
+    auto pinger = connect(host, port);
+    std::thread pt([&] {
+      while (!done) {
+        auto t0 = clk::now();
+        if (pinger->flush()) ping_us.push_back(std::chrono::duration<double, std::micro>(clk::now() - t0).count());
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+    });
+    std::vector<std::unique_ptr<client::Client>> pubs;
+    for (std::size_t p = 0; p < o.producers; ++p) pubs.push_back(connect(host, port));
+    std::vector<std::vector<double>> per(o.producers);
+    std::atomic<std::size_t> errors{0};
+    auto each = std::max<std::size_t>(1, o.msgs / o.producers);
+    auto t0 = clk::now();
+    std::vector<std::thread> ts;
+    for (std::size_t p = 0; p < o.producers; ++p)
+      ts.emplace_back([&, p] {
+        Message m;
+        m.subject = "bench.durable";
+        m.payload = payload;
+        per[p].reserve(each);
+        for (std::size_t i = 0; i < each; ++i) {
+          auto a0 = clk::now();
+          if (!pubs[p]->publish(m)) ++errors;
+          per[p].push_back(std::chrono::duration<double, std::micro>(clk::now() - a0).count());
+        }
+      });
+    for (auto& t : ts) t.join();
+    auto secs = std::chrono::duration<double>(clk::now() - t0).count();
+    done = true;
+    pt.join();
+    std::vector<double> all;
+    for (auto& v : per) all.insert(all.end(), v.begin(), v.end());
+    std::printf("durable publish: fsync=%s producers=%zu partitions=%u io_threads=%zu: %zu msgs in %.2fs = %.0f msg/s, %zu errors\n",
+                o.fsync.c_str(), o.producers, o.partitions, threads.size(), all.size(), secs, all.size() / secs, errors.load());
+    latency("publish ack (per producer, waits for durability)", all);
+    if (!ping_us.empty()) latency("PING on an unrelated connection during the load", ping_us);
   }
 
   admin.reset();

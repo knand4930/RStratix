@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <set>
 
+#include "rstratix/common/exec.hpp"
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/ids.hpp"
@@ -400,10 +401,19 @@ void AlertEngine::notify(const Incident& inc, const std::string& event, const st
     json::object payload{{"event", event}, {"cluster", rt_.config().cluster_name}, {"node", rt_.node_id()},
                          {"incident", inc.to_json()}, {"text", std::format("[RStratix {}] {} - {}", inc.severity, event, inc.message)}};
     net::HttpClientRequest req{c.url, "POST", json::serialize(payload), c.headers, std::chrono::milliseconds(5000)};
-    auto res = net::http_fetch(req);
-    if (!res || res->status >= 300)
-      log::emit(log::Level::error, "alerts", "alert notification failed",
-                {{"channel", c.name}, {"incident", inc.id}, {"error", res ? std::format("HTTP {}", res->status) : res.error().message}});
+    // Delivered on the blocking pool: a slow or unreachable endpoint (up to the 5 s
+    // timeout) must not delay the evaluation of other rules.
+    auto deliver = [req = std::move(req), channel = c.name, incident = inc.id]() {
+      auto res = net::http_fetch(req);
+      if (!res || res->status >= 300)
+        log::emit(log::Level::error, "alerts", "alert notification failed",
+                  {{"channel", channel}, {"incident", incident}, {"error", res ? std::format("HTTP {}", res->status) : res.error().message}});
+    };
+    try {
+      exec::Router::instance().post("webhook", std::move(deliver));
+    } catch (const exec::Overloaded& e) {
+      log::emit(log::Level::error, "alerts", "alert notification dropped", {{"channel", c.name}, {"incident", inc.id}, {"error", e.what()}});
+    }
   }
 }
 

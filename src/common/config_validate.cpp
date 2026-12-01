@@ -5,6 +5,9 @@
 #include <map>
 #include <set>
 
+#include "rstratix/compute/engine.hpp"
+#include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/exec.hpp"
 #include "rstratix/common/config.hpp"
 
 namespace rstratix {
@@ -82,6 +85,15 @@ ConfigReport Config::validate() const {
   auto warn = [&](std::string m) { r.warnings.push_back(std::move(m)); };
 
   if (std::find(profiles().begin(), profiles().end(), profile) == profiles().end()) err("unknown profile '" + profile + "'");
+  if (std::string e; !exec::Router::validate_routes(exec_routes, &e)) err(e);
+  if (compute_engine != "auto" && compute_engine != "cpp" && compute_engine != "fortran")
+    err("compute_engine must be auto, cpp or fortran");
+  else if (compute_engine == "fortran" && !compute::fortran_available())
+    err("compute_engine=fortran: this build has no Fortran engine (use auto or cpp)");
+  static const std::map<std::string, Crc32cImpl> crc_impls = {
+      {"auto", Crc32cImpl::Auto}, {"sw", Crc32cImpl::Sw}, {"hw1", Crc32cImpl::Hw1}, {"hw3", Crc32cImpl::Hw3}, {"asm3", Crc32cImpl::Asm3}};
+  if (auto it = crc_impls.find(crc32c_impl); it == crc_impls.end() || !crc32c_impl_supported(it->second))
+    err("crc32c_impl=" + crc32c_impl + " is not supported on this CPU/build (auto, sw, hw1, hw3, asm3)");
   struct L {
     std::string name, proto;  // proto: http | tcp
     std::vector<std::string> surfaces;
@@ -177,6 +189,9 @@ bool Config::apply_profile(Config& c, const std::string& name) {
     // Low-resource servers: broker + task queues + storage + CLI management on loopback.
     // No dashboard, monitoring endpoint, log store, WebSocket, alerting or pipelines.
     c.io_threads = 2;
+    c.exec_blocking_threads = 1;  // pools start only when used
+    c.exec_compute_threads = 1;
+    c.sync_threads = 1;
     c.read_buffer_bytes = 4096;
     c.log_files = false;  // stderr -> journald
     c.log_ring_capacity = 2000;

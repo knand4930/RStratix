@@ -5,6 +5,8 @@
 #include <memory>
 #include <optional>
 #include <shared_mutex>
+
+#include "rstratix/storage/sync.hpp"
 #include <span>
 #include <vector>
 
@@ -82,6 +84,7 @@ class Log {
   std::int64_t last_flush_ms_ = 0;
   bool dirty_ = false;
   std::string scratch_;
+  std::shared_ptr<SyncHandle> sync_;  // group commit for the active segment
 };
 
 }  // namespace rstratix::storage

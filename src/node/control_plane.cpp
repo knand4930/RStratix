@@ -7,6 +7,9 @@
 #include <filesystem>
 #include <thread>
 
+#include "rstratix/compute/engine.hpp"
+#include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/exec.hpp"
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/json_util.hpp"
@@ -627,6 +630,17 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
     };
     if (op == "overview") return admin_call(*broker_, auth::Principal::allow_all(who.name), req);
     if (op == "metrics.overview") return json::value(l);
+    if (op == "metrics.exec") {  // pools, workloads, group commit, kernel engines
+      auto o = exec::Router::instance().stats();
+      json::object kernels;
+      for (std::size_t k = 0; k < compute::kKernelCount; ++k) {
+        auto kk = static_cast<compute::Kernel>(k);
+        kernels[compute::kernel_name(kk)] = compute::engine_name(compute::engine_for(kk));
+      }
+      o["compute"] = json::object{{"mode", compute::engine_mode()}, {"fortran_built", compute::fortran_available()}, {"kernels", std::move(kernels)}};
+      o["crc32c"] = json::object{{"impl", crc32c_impl_name()}, {"auto", crc32c_impl_name(crc32c_auto_impl())}};
+      return json::value(std::move(o));
+    }
     if (op == "metrics.history") return json::value(sampler_->history(jsonu::num<std::size_t>(req, "points", 300), parse_since(jsonu::str(req, "since"))));
     if (op == "metrics.throughput") return json::value(pick({"messages", "network", "disk"}));
     if (op == "metrics.latency") {

@@ -76,6 +76,11 @@ class Segment {
 
   std::filesystem::path dir_, path_;
   int fd_ = -1;
+
+ public:
+  int fd() const { return fd_; }  // for the group-commit sync handle (dup'ed there)
+
+ private:
   std::uint64_t base_ = 0, next_ = 0, size_ = 0, count_ = 0;
   std::int64_t max_ts_ = 0;
   std::size_t index_interval_ = 4096;

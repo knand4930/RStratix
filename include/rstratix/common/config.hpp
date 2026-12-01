@@ -60,6 +60,14 @@ struct Config {
   // threading / resources
   unsigned io_threads = 0;       // 0 = hardware_concurrency
   std::string cpu_affinity;      // e.g. "0-7" or "0,2,4"; empty = OS scheduling
+  // execution router (common/exec.hpp) and group commit (storage/sync.hpp)
+  unsigned exec_blocking_threads = 0;        // 0 = automatic (cores/4, 2..4)
+  unsigned exec_compute_threads = 0;         // 0 = automatic (cores/2, 1..8)
+  std::uint64_t exec_queue_limit = 10'000;   // queued items per pool; 0 = unlimited
+  std::string exec_routes;                   // overrides: workload=inline|blocking|compute,...
+  unsigned sync_threads = 0;                 // group-commit fdatasync threads; 0 = automatic (cores/4, 1..4)
+  std::string compute_engine = "auto";       // numeric kernels: auto | cpp | fortran (auto = benchmark-chosen per kernel)
+  std::string crc32c_impl = "auto";          // CRC32C kernel: auto | sw | hw1 | hw3 | asm3
   std::uint32_t tick_interval_ms = 10;  // timer wheel for delays/redelivery/fsync
 
   // limits / overload protection (0 = unlimited)

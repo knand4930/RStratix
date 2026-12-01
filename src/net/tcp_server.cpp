@@ -1,3 +1,5 @@
+#include "rstratix/common/exec.hpp"
+#include "rstratix/storage/sync.hpp"
 #include "rstratix/net/tcp_server.hpp"
 
 #include <openssl/x509.h>
@@ -330,6 +332,18 @@ class Session final : public SessionBase {
     reply_err(corr, {Errc::forbidden, std::format("{} not permitted on {}", action, target)});
   }
 
+  // Completes a reply once the durable writes made by the request are on disk
+  // (fsync=always group commit). The event loop never waits for the disk: the reply is
+  // sent from the sync thread's completion (send() is thread-safe).
+  void after_durable(std::vector<storage::SyncTicket> t, std::uint32_t corr, std::move_only_function<void()> ok) {
+    if (t.empty()) return ok();
+    auto self = std::static_pointer_cast<Session>(this->shared_from_this());
+    storage::SyncService::instance().request(std::move(t), [self, corr, ok = std::move(ok)](int err) mutable {
+      if (!err) ok();
+      else if (corr) self->reply_err(corr, {Errc::internal, std::format("durable write failed: {}", std::strerror(err))});
+    });
+  }
+
   void send_puback(std::uint32_t corr, const PublishResult& r) {
     if (!corr) return;
     proto::PubAckBody a;
@@ -377,6 +391,7 @@ class Session final : public SessionBase {
           break;
         }
         auto reply_to = m.reply_to;
+        storage::DeferScope ds;
         auto res = b_.publish(std::move(m));
         if (!res) {
           if (f.corr) reply_err(f.corr, res.error());
@@ -389,7 +404,7 @@ class Session final : public SessionBase {
           status.headers.emplace_back("description", "no responders");
           (void)b_.publish(std::move(status));
         }
-        send_puback(f.corr, *res);
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(*res)] { send_puback(corr, pr); });
         break;
       }
       case Op::PUB_EXCHANGE: {
@@ -400,9 +415,10 @@ class Session final : public SessionBase {
           deny(f.corr, "publish", ex);
           break;
         }
+        storage::DeferScope ds;
         auto res = b_.publish_exchange(ex, std::move(m));
         if (!res) reply_err(f.corr, res.error());
-        else send_puback(f.corr, *res);
+        else after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(*res)] { send_puback(corr, pr); });
         break;
       }
       case Op::PUB_STREAM: {
@@ -414,6 +430,7 @@ class Session final : public SessionBase {
           deny(f.corr, "publish", st);
           break;
         }
+        storage::DeferScope ds;
         auto res = b_.publish_stream(st, std::move(m),
                                      part < 0 ? std::nullopt : std::optional<std::uint32_t>(static_cast<std::uint32_t>(part)));
         if (!res) {
@@ -422,7 +439,7 @@ class Session final : public SessionBase {
         }
         PublishResult pr;
         pr.stream_acks.push_back(*res);
-        send_puback(f.corr, pr);
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(pr)] { send_puback(corr, pr); });
         break;
       }
       case Op::PUB_QUEUE: {
@@ -433,6 +450,7 @@ class Session final : public SessionBase {
           deny(f.corr, "publish", qn);
           break;
         }
+        storage::DeferScope ds;
         auto res = b_.publish_queue(qn, std::move(m));
         if (!res) {
           reply_err(f.corr, res.error());
@@ -440,7 +458,7 @@ class Session final : public SessionBase {
         }
         PublishResult pr;
         pr.queued.emplace_back(qn, *res);
-        send_puback(f.corr, pr);
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(pr)] { send_puback(corr, pr); });
         break;
       }
       case Op::PUB_BATCH: {
@@ -462,6 +480,7 @@ class Session final : public SessionBase {
           msgs.push_back(decode_message(r));
           if (msgs.back().subject.empty()) msgs.back().subject = st;
         }
+        storage::DeferScope ds;
         auto res = s->publish_batch(std::move(msgs));
         if (!res) {
           reply_err(f.corr, res.error());
@@ -475,7 +494,7 @@ class Session final : public SessionBase {
           w.varint(a.offset);
           w.u8(a.duplicate);
         }
-        reply_ok(f.corr, body);
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, body = std::move(body)] { reply_ok(corr, body); });
         break;
       }
 
@@ -618,6 +637,7 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
+        storage::DeferScope ds;
         Result<void> res;
         if (f.op == Op::Q_ACK) res = q->ack(tag, r.u8() != 0);
         else if (f.op == Op::Q_NACK) {
@@ -627,7 +647,9 @@ class Session final : public SessionBase {
         else res = q->in_progress(tag);
         if (!res) {
           if (f.corr) reply_err(f.corr, res.error());
-        } else reply_ok(f.corr);
+        } else {
+          after_durable(ds.take(), f.corr, [this, corr = f.corr] { reply_ok(corr); });
+        }
         break;
       }
       case Op::Q_GET: {
@@ -745,8 +767,20 @@ class Session final : public SessionBase {
         if (auto tp = jsonu::str(o, "traceparent"); !tp.empty())
           if (auto id = trace_id_from_traceparent(tp); !id.empty()) ctx.trace_id = id;
         if (auto rid = jsonu::str(o, "request_id"); !rid.empty() && rid.size() <= 128) ctx.request_id = rid;
-        log::Scope scope("admin", ctx.trace_id, ctx.request_id);
-        auto res = srv_.admin(*P, o, ctx);
+        auto run = [this, P, o, ctx] {
+          log::Scope scope("admin", ctx.trace_id, ctx.request_id);
+          return srv_.admin(*P, o, ctx);
+        };
+        // Heavy operations (diagnostics, storage verify, log search, backups, webhook
+        // tests) run on the blocking pool; the event loop keeps serving other clients.
+        Result<json::value> res = std::unexpected(Error{Errc::unavailable, ""});
+        try {
+          auto node = jsonu::str(o, "node");  // answered by another node: synchronous cluster HTTP client
+          auto wl = !node.empty() && node != b_.node_id() ? std::string("forward") : exec::admin_workload(jsonu::str(o, "op"));
+          res = co_await exec::offload(std::move(wl), std::move(run));
+        } catch (const exec::Overloaded& e) {
+          res = std::unexpected(Error{Errc::unavailable, e.what()});
+        }
         if (!res) reply_err(f.corr, res.error());
         else reply_json(f.corr, *res);
         break;
