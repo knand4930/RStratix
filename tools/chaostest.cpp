@@ -535,10 +535,8 @@ void verify(Cluster& c, const std::string& q, Ledger& L, json::object& result) {
     for (;;) {
       auto ds = w->get(q, 5000);
       if (!ds || ds->empty()) break;
-      for (auto& d : *ds) {
-        remaining.insert(id_of(d.msg.payload));
-        (void)w->ack(q, d.tag, false, true);
-      }
+      for (auto& d : *ds) remaining.insert(id_of(d.msg.payload));
+      (void)w->ack(q, ds->back().tag, /*multiple=*/true, /*wait=*/true);  // one ack per batch
     }
   std::lock_guard lk(L.mu);
   std::uint64_t lost = 0, resurrected = 0, redelivered = 0;
