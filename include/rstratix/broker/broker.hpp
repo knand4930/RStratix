@@ -70,6 +70,10 @@ class Broker {
 
   // -------- core subject messaging (pub/sub, request/reply, queue groups)
   Result<PublishResult> publish(Message m);
+  // Many subject publishes at once: each distinct subject is matched once, every stream
+  // or queue capture is appended with one batched write, then subscribers get each
+  // message. Per message: subscribers reached (or the error).
+  std::vector<Result<std::uint32_t>> publish_batch(std::vector<Message> ms);
   std::uint64_t subscribe(SubscriptionPtr sub);
   bool unsubscribe(std::uint64_t id);
   bool has_responders(std::string_view subject) const;

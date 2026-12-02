@@ -396,11 +396,11 @@ int main(int argc, char** argv) {
     radmin = rsx::connect("bench-admin");
     if (jobs) {
       (void)radmin->admin({{"op", "queue.create"}, {"config", {{"name", queue}}}});
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < static_cast<int>(env_n("RSX_CONSUMERS", 4)); ++i) {
         auto c = rsx::connect("bench-worker");
         auto acker = c->ack_batcher(queue);
         auto* cp = c.get();
-        (void)c->consume(queue, 500, [&sink, acker, cp, rsx_batch, queue](rstratix::client::Delivery d) {
+        (void)c->consume(queue, static_cast<std::uint32_t>(env_n("RSX_PREFETCH", 500)), [&sink, acker, cp, rsx_batch, queue](rstratix::client::Delivery d) {
           sink.record(d.msg.payload.data(), d.msg.payload.size());
           if (rsx_batch) acker->ack(d.tag);
           else (void)cp->ack(queue, d.tag);
@@ -454,7 +454,16 @@ int main(int argc, char** argv) {
       ts.emplace_back([&] {
         auto c = rsx::connect("bench-pub");
         Sem win(static_cast<std::ptrdiff_t>(plan.window));
-        if (jobs && rsx_batch) {
+        if (!jobs && rsx_batch) {  // events: adaptive subject batching (PUB_MULTI)
+          auto prod = c->event_producer(1000, env_n("RSX_INFLIGHT", 4));
+          paced(plan, producers, [&](std::uint64_t) {
+            win.acquire();
+            rstratix::Message m;
+            m.subject = subject;
+            m.payload = payload(plan.size);
+            prod->publish(std::move(m), [&win](rstratix::Result<std::uint32_t>) { win.release(); });
+          });
+        } else if (jobs && rsx_batch) {
           auto prod = c->queue_producer(queue, 1000, env_n("RSX_INFLIGHT", 4));
           paced(plan, producers, [&](std::uint64_t) {
             win.acquire();

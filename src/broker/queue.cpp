@@ -388,6 +388,21 @@ void Queue::set_dead_letter(DeadLetterFn fn) {
 }
 
 // ------------------------------------------------------------------ state helpers
+void Queue::arm_lease_locked(Entry& e, std::int64_t deadline) {
+  e.lease_deadline = deadline;
+  if (!leases_.empty() && deadline < leases_.back().first) {  // out of order (capped lease): use the tree
+    e.timer = timers_.emplace(deadline, e.seq);
+    return;
+  }
+  leases_.emplace_back(deadline, e.seq);
+  if (leases_.size() > 2 * inflight_n_ + 4096) {  // mostly settled leases: compact (amortised O(1))
+    std::erase_if(leases_, [&](const auto& l) {
+      auto it = entries_.find(l.second);
+      return it == entries_.end() || it->second.state != State::inflight || it->second.lease_deadline != l.first;
+    });
+  }
+}
+
 void Queue::make_ready_locked(Entry& e) {
   e.state = State::ready;
   e.timer = timers_.end();
@@ -429,6 +444,7 @@ void Queue::clear_state_locked(Entry& e) {
     case State::none: break;
   }
   e.timer = timers_.end();
+  e.lease_deadline = 0;  // any queued lease entry for it is now stale
   e.state = State::none;
 }
 
@@ -610,7 +626,7 @@ void Queue::run_effects(Effects& fx) {
   }
   for (auto& [fn, d] : fx.deliveries) {
     try {
-      fn(std::move(d));
+      if (fn) (*fn)(std::move(d));
     } catch (const std::exception& e) {
       log::error("queue {}: consumer callback threw: {}", cfg_.name, e.what());
     }
@@ -679,7 +695,7 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       ++c.in_flight;
       ++views[static_cast<std::size_t>(idx)].in_flight;
       ++inflight_n_;
-      e.timer = cfg_.ack_wait_ms > 0 ? timers_.emplace(now + cfg_.ack_wait_ms, seq) : timers_.end();
+      if (cfg_.ack_wait_ms > 0) arm_lease_locked(e, now + cfg_.ack_wait_ms);
       e.delivered_at_us = mono_us();
       e.lease_start = now;
       ++delivered_;
@@ -722,7 +738,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
       if (auto v = validate_message(schemas_.get(), subject, ms[i]); !v) results[i] = std::unexpected(v.error()), invalid[i] = true;
   }
   {
-    std::lock_guard lk(mu_);
+    std::unique_lock lk(mu_);
     if (replicated_) {
       for (auto& r : results) r = err(Errc::invalid_argument, std::format("queue {} is replicated: publish to it directly, through its leader", cfg_.name));
       return results;
@@ -753,8 +769,8 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
       if (!invalid.empty() && invalid[i]) continue;  // results[i] holds the validation error
       auto sz = m.approx_bytes();
       auto over = [&] {
-        return (cfg_.max_length && ready_n_ + delayed_n_ + backlog_n_ + pending_n >= cfg_.max_length) ||
-               (cfg_.max_length_bytes && bytes_ + backlog_bytes_ + pending_bytes + sz > cfg_.max_length_bytes);
+        return (cfg_.max_length && ready_n_ + delayed_n_ + backlog_n_ + pending_pub_n_ + pending_n >= cfg_.max_length) ||
+               (cfg_.max_length_bytes && bytes_ + backlog_bytes_ + pending_pub_bytes_ + pending_bytes + sz > cfg_.max_length_bytes);
       };
       if (over()) {
         if (cfg_.overflow == Overflow::reject_publish) {
@@ -806,10 +822,32 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
       batch.reserve(accepted.size());
       for (auto i : accepted) batch.push_back(std::move(ms[i]));
       bool stored = true;
+      // Plain durable queues write to the store without holding the queue lock (the log
+      // has its own); dedup, lazy windows and replication keep the single-lock path.
+      bool unlocked = store_ && !dedup_.enabled() && !windowed() && !replicated_;
       try {
-        if (store_) store_->append(std::span<Message>(batch));  // one write for the whole batch
-        else
+        if (unlocked) {
+          ++publishing_;
+          pending_pub_n_ += pending_n;
+          pending_pub_bytes_ += pending_bytes;
+          auto* store = store_.get();
+          lk.unlock();
+          try {
+            store->append(std::span<Message>(batch));  // one write for the whole batch
+          } catch (...) {
+            lk.lock();
+            pending_pub_n_ -= pending_n, pending_pub_bytes_ -= pending_bytes;
+            if (--publishing_ == 0) pub_cv_.notify_all();
+            throw;
+          }
+          lk.lock();
+          pending_pub_n_ -= pending_n, pending_pub_bytes_ -= pending_bytes;
+          if (--publishing_ == 0) pub_cv_.notify_all();
+        } else if (store_) {
+          store_->append(std::span<Message>(batch));  // one write for the whole batch
+        } else {
           for (auto& m : batch) m.offset = next_seq_++;
+        }
       } catch (const std::exception& e) {
         stored = false;
         if (adm_) Admission::release(adm_->tasks, accepted.size());
@@ -848,7 +886,7 @@ std::uint64_t Queue::add_consumer(std::uint64_t owner, std::uint32_t prefetch, D
   {
     std::lock_guard lk(mu_);
     id = next_consumer_++;
-    consumers_.push_back({id, owner, prefetch, 0, std::move(fn), now_ms()});
+    consumers_.push_back({id, owner, prefetch, 0, std::make_shared<const DeliverFn>(std::move(fn)), now_ms()});
     had_consumer_ = true;
     last_activity_ = now_ms();
     dispatch_locked(fx, last_activity_);
@@ -960,7 +998,7 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
         e.lease_start = now;
         m_consumed.inc();
         if (msgp->timestamp_ms && now >= msgp->timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
-        e.timer = cfg_.ack_wait_ms > 0 ? timers_.emplace(now + cfg_.ack_wait_ms, seq) : timers_.end();
+        if (cfg_.ack_wait_ms > 0) arm_lease_locked(e, now + cfg_.ack_wait_ms);
         out.push_back(Delivery{cfg_.name, seq, 0, e.deliveries, e.deliveries > 1, Message{}, std::move(msgp)});
       }
       if (out.size() >= max) break;
@@ -1091,8 +1129,8 @@ Result<void> Queue::in_progress(std::uint64_t tag, std::uint64_t owner) {
     if (now >= cap) return err(Errc::rejected, std::format("lease of delivery {} reached max_lease_ms ({} ms)", tag, cfg_.max_lease_ms));
     deadline = std::min(deadline, cap);
   }
-  if (e.timer != timers_.end()) timers_.erase(e.timer);
-  e.timer = timers_.emplace(deadline, tag);
+  if (e.timer != timers_.end()) timers_.erase(e.timer), e.timer = timers_.end();
+  arm_lease_locked(e, deadline);
   return {};
 }
 
@@ -1156,6 +1194,17 @@ void Queue::tick(std::int64_t now) {
   Effects fx;
   {
     std::lock_guard lk(mu_);
+    while (!leases_.empty() && leases_.front().first <= now) {
+      auto [deadline, seq] = leases_.front();
+      leases_.pop_front();
+      auto it = entries_.find(seq);
+      if (it == entries_.end() || it->second.state != State::inflight || it->second.lease_deadline != deadline) continue;  // stale
+      auto& e = it->second;
+      credit_ack_locked(e, false, true);
+      log::emit(log::Level::debug, "delivery", "ack wait expired, redelivering",
+                {{"queue", cfg_.name}, {"tag", std::to_string(seq)}, {"deliveries", std::to_string(e.deliveries)}});
+      requeue_locked(e, fx, -1, now);
+    }
     while (!timers_.empty() && timers_.begin()->first <= now) {
       auto seq = timers_.begin()->second;
       auto& e = entries_.at(seq);
@@ -1239,6 +1288,8 @@ std::size_t Queue::purge() {
 void Queue::compact() {
   std::lock_guard lk(mu_);
   if (!store_) return;
+  // A batch appended but not yet indexed would look settled: try again next time.
+  if (publishing_) return;
   auto floor = backlog_n_ ? read_pos_ : next_seq_;
   for (auto& [seq, _] : entries_) floor = std::min(floor, seq);
   store_->truncate_prefix(floor);
@@ -1301,7 +1352,8 @@ void Queue::flush() {
 }
 
 void Queue::destroy() {
-  std::lock_guard lk(mu_);
+  std::unique_lock lk(mu_);
+  pub_cv_.wait(lk, [&] { return publishing_ == 0; });  // no append may outlive the store
   if (ack_sync_) ack_sync_->set_fd(-1);
   if (ack_fd_ >= 0) ::close(ack_fd_), ack_fd_ = -1;
   if (store_) store_->destroy(), store_.reset();
@@ -1313,6 +1365,7 @@ void Queue::destroy() {
   entries_.clear();
   ready_.clear();
   timers_.clear();
+  leases_.clear();
   consumers_.clear();
   std::error_code ec;
   std::filesystem::remove_all(dir_, ec);

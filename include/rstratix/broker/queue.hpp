@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <map>
 #include <memory>
@@ -212,6 +213,7 @@ class Queue {
     std::uint64_t consumer = 0, owner = 0;
     std::int64_t delivered_at_us = 0;  // monotonic, for processing-time metrics
     std::int64_t lease_start = 0;      // wall ms of the current delivery (max_lease_ms)
+    std::int64_t lease_deadline = 0;   // ack deadline while in flight (0 = none)
     std::int64_t enqueued_at = 0;      // wall ms, for backlog age
     std::multimap<std::int64_t, std::uint64_t>::iterator timer;
     std::shared_ptr<Message> msg;  // null when lazily stored
@@ -219,7 +221,7 @@ class Queue {
   struct Consumer {
     std::uint64_t id, owner;
     std::uint32_t prefetch, in_flight = 0;
-    DeliverFn fn;
+    std::shared_ptr<const DeliverFn> fn;  // shared: a delivery copies a pointer, not the function
     std::int64_t created_at = 0, last_delivery_at = 0, last_ack_at = 0, removed_at = 0;
     std::uint64_t delivered = 0, acked = 0, nacked = 0, timeouts = 0;
     bool paused = false;
@@ -227,7 +229,7 @@ class Queue {
   Consumer* consumer_locked(std::uint64_t id);
   void credit_ack_locked(const Entry& e, bool ok, bool timeout);
   struct Effects {
-    std::vector<std::pair<DeliverFn, Delivery>> deliveries;
+    std::vector<std::pair<std::shared_ptr<const DeliverFn>, Delivery>> deliveries;
     std::vector<std::pair<Message, std::string>> dead;
   };
 
@@ -294,7 +296,16 @@ class Queue {
   mutable std::mutex mu_;
   std::unordered_map<std::uint64_t, Entry> entries_;
   std::map<std::uint8_t, std::set<std::uint64_t>, std::greater<>> ready_;
-  std::multimap<std::int64_t, std::uint64_t> timers_;  // delayed deliver_at / inflight deadline
+  std::multimap<std::int64_t, std::uint64_t> timers_;  // delayed deliver_at, and capped lease deadlines
+  // Ack deadlines in time order (now + ack_wait only grows): no tree node per delivery.
+  // Entries of settled or renewed leases are skipped lazily; compacted when it outgrows
+  // the deliveries in flight.
+  std::deque<std::pair<std::int64_t, std::uint64_t>> leases_;
+  // Publishes appending to the store outside the queue lock (plain durable queues): the
+  // queue lock is released during the disk write, so consumers keep running.
+  std::uint64_t publishing_ = 0, pending_pub_n_ = 0, pending_pub_bytes_ = 0;
+  std::condition_variable_any pub_cv_;
+  void arm_lease_locked(Entry& e, std::int64_t deadline);
   std::vector<Consumer> consumers_;
   std::deque<Consumer> removed_consumers_;
   std::map<std::string, std::uint64_t> dead_reasons_;

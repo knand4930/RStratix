@@ -56,6 +56,7 @@ The same encoding is used on disk, inside CRC-framed records.
 | PUB_BATCH | 14 | `str stream, varint n, n × msg` | `varint n, n × (varint partition, varint offset, u8 duplicate)` |
 | PUB_QUEUE_BATCH | 15 | `str queue, varint n, n × msg` | `varint n, n × (u8 code, varint seq)`: per message, `code` 0 = enqueued (or a duplicate of `seq`), otherwise an error code (e.g. 4 limit_exceeded, 8 rejected) |
 | PUB_TXN | 16 | `varint n, n × (u8 kind (0 stream, 1 queue), str name, svarint partition (-1 = by key), msg)` | `varint n, n × (varint partition, varint offset, u8 duplicate)`. All or nothing: any invalid item, unknown destination or full queue refuses the whole transaction with ERR. A committed transaction survives a crash. Messages carry an `x-txn` header |
+| PUB_MULTI | 17 | `varint n, n × msg` (each message carries its subject) | `varint n, n × (u8 code, varint subscribers)`. Batched subject publishing: each distinct subject is matched once, stream and queue captures get one batched write, subscribers get every message. Subjects the caller may not publish to are refused individually |
 | SUB | 20 | `str filter, str queue_group, varint max_msgs, varint sid` | – |
 | MSG (push) | 21 | – | `varint sid, msg` |
 | UNSUB | 22 | `varint sid` | – |

@@ -14,6 +14,22 @@ through any particular application. The harness is `brokerbench`
 
 Measured on 2026-12-02 with RStratix built from `main` (commit `f175f33`).
 
+> **Update after this run (RStratix only, same harness and settings, 2026-12-02):**
+>
+> - **Events:** batched subject publishing (`PUB_MULTI`, used by `event_producer`) raised
+>   RStratix from 252k/s to **536k–587k/s**. That is ahead of Kafka (363k/s) and Redpanda
+>   (318k/s) in the table below. Broker CPU dropped from 3.33 to **0.87–0.92 core-s** per
+>   300k messages (Kafka: 0.64).
+> - **Jobs:** the queue now writes a batch to disk outside its lock, so consumers keep
+>   running meanwhile. That raised jobs from 495k/s to **545k–638k/s**. Kafka still leads
+>   with 1,195k/s over 8 partitions.
+>   - Remaining limit: one queue serializes its publishes, deliveries and acks. With publish
+>     alone at 1.37M/s and consume alone at 908k/s, one lock caps the mix near 550k/s.
+>   - The next step is sharded queues, to process in parallel as Kafka partitions do.
+>
+> The other brokers were not re-run with these changes; the table below is the original
+> interleaved run. A full four-way re-run on a quiet machine will replace it.
+
 ## Setup
 
 | | |

@@ -151,11 +151,15 @@ class Client {
   void call_async(proto::Op op, std::string_view body, ReplyFn done);
   class QueueProducer;
   class StreamProducer;
+  class EventProducer;
   class AckBatcher;
   // Adaptive batching producer for one queue: a message is sent at once while fewer than
   // `max_in_flight` batches await the broker (no added latency at low load); under load,
   // messages accumulate while batches are in flight and travel as one PUB_QUEUE_BATCH.
   // The client must outlive the producer.
+  // Adaptive batching for subject publishes (PUB_MULTI): streams capturing the subjects
+  // get one batched write, subscribers get every message. Done -> subscribers reached.
+  std::shared_ptr<EventProducer> event_producer(std::size_t max_batch = 1000, std::size_t max_in_flight = 4);
   // Same adaptive batching for a stream (PUB_BATCH): each batch is stored all-or-nothing.
   std::shared_ptr<StreamProducer> stream_producer(const std::string& stream, std::size_t max_batch = 1000,
                                                   std::size_t max_in_flight = 4);
@@ -260,6 +264,24 @@ class Client::StreamProducer : public std::enable_shared_from_this<Client::Strea
   void pump(std::unique_lock<std::mutex>& lk);
   Client& c_;
   std::string stream_;
+  std::size_t max_batch_, max_in_flight_;
+  std::mutex mu_;
+  std::deque<std::pair<Message, Done>> q_;
+  std::size_t in_flight_ = 0;
+};
+
+class Client::EventProducer : public std::enable_shared_from_this<Client::EventProducer> {
+ public:
+  using Done = std::function<void(Result<std::uint32_t>)>;
+  void publish(Message m, Done done);  // m.subject is required
+  std::future<Result<std::uint32_t>> publish(Message m);
+
+ private:
+  friend class Client;
+  EventProducer(Client& c, std::size_t max_batch, std::size_t max_in_flight)
+      : c_(c), max_batch_(std::max<std::size_t>(1, max_batch)), max_in_flight_(std::max<std::size_t>(1, max_in_flight)) {}
+  void pump(std::unique_lock<std::mutex>& lk);
+  Client& c_;
   std::size_t max_batch_, max_in_flight_;
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;

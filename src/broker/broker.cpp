@@ -392,6 +392,91 @@ Result<PublishResult> Broker::publish(Message m) {
   return r;
 }
 
+std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms) {
+  std::vector<Result<std::uint32_t>> out(ms.size(), 0u);
+  std::size_t max_payload;
+  {
+    std::lock_guard lk(cfg_mu_);
+    max_payload = cfg_.max_payload;
+  }
+  auto now = now_ms();
+  // capture targets per distinct subject (a batch usually repeats a few subjects)
+  std::map<std::string, std::vector<std::string>, std::less<>> captures_of;
+  std::map<std::string, std::vector<std::size_t>> to_stream, to_queue;  // target -> message indexes
+  std::vector<SubscriptionPtr> targets;
+  for (std::size_t i = 0; i < ms.size(); ++i) {
+    auto& m = ms[i];
+    if (!valid_subject(m.subject)) {
+      out[i] = err(Errc::invalid_argument, "invalid subject: " + m.subject);
+      continue;
+    }
+    if (max_payload && m.payload.size() > max_payload) {
+      out[i] = err(Errc::limit_exceeded, "payload exceeds max_payload");
+      continue;
+    }
+    if (!m.timestamp_ms) m.timestamp_ms = now;
+    auto it = captures_of.find(m.subject);
+    if (it == captures_of.end()) {
+      targets.clear();
+      captures_.match(m.subject, targets);
+      std::vector<std::string> names;
+      for (auto& t : targets)
+        if (std::find(names.begin(), names.end(), t->target) == names.end()) names.push_back(t->target);
+      it = captures_of.emplace(m.subject, std::move(names)).first;
+    }
+    for (auto& t : it->second) (t[0] == 's' ? to_stream : to_queue)[t.substr(2)].push_back(i);
+  }
+  // one batched append per captured stream / queue
+  for (auto& [name, idx] : to_stream) {
+    auto s = stream(name);
+    if (!s) continue;
+    std::vector<Message> copy;
+    copy.reserve(idx.size());
+    for (auto i : idx) copy.push_back(ms[i]);
+    if (auto r = s->publish_batch(std::move(copy)); !r)
+      for (auto i : idx)
+        if (out[i]) out[i] = std::unexpected(r.error());
+  }
+  for (auto& [name, idx] : to_queue) {
+    auto q = queue(name);
+    if (!q) continue;
+    std::vector<Message> copy;
+    copy.reserve(idx.size());
+    for (auto i : idx) copy.push_back(ms[i]);
+    auto rs = q->publish_batch(std::move(copy));
+    for (std::size_t k = 0; k < idx.size() && k < rs.size(); ++k)
+      if (!rs[k] && out[idx[k]]) out[idx[k]] = std::unexpected(rs[k].error());
+  }
+  // live subscribers, in publish order (match cached per subject)
+  std::map<std::string, std::vector<SubscriptionPtr>, std::less<>> subs_of;
+  std::uint64_t delivered = 0, bytes = 0;
+  for (std::size_t i = 0; i < ms.size(); ++i) {
+    if (!out[i]) continue;
+    auto& m = ms[i];
+    auto it = subs_of.find(m.subject);
+    if (it == subs_of.end()) {
+      std::vector<SubscriptionPtr> subs;
+      subs_.match(m.subject, subs);
+      it = subs_of.emplace(m.subject, std::move(subs)).first;
+    }
+    std::uint32_t n = 0;
+    for (auto& sp : it->second) {
+      auto k = sp->delivered.fetch_add(1) + 1;
+      if (sp->max_msgs && k > sp->max_msgs) continue;
+      sp->deliver(m);
+      ++n;
+      if (sp->max_msgs && k == sp->max_msgs) subs_.remove(sp->id);
+    }
+    out[i] = n;
+    delivered += n;
+    bytes += m.payload.size();
+  }
+  m_published.inc(ms.size());
+  m_published_bytes.inc(bytes);
+  m_delivered_core.inc(delivered);
+  return out;
+}
+
 std::uint64_t Broker::subscribe(SubscriptionPtr sub) { return subs_.add(std::move(sub)); }
 bool Broker::unsubscribe(std::uint64_t id) { return subs_.remove(id) != nullptr; }
 bool Broker::has_responders(std::string_view subject) const { return subs_.has_interest(subject); }

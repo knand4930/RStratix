@@ -77,7 +77,7 @@ std::shared_ptr<asio::ssl::context> make_server_tls(const std::string& cert, con
 // Operation class of a binary-protocol op ("" = always allowed: CONNECT, PING).
 std::string op_class(Op op) {
   switch (op) {
-    case Op::PUB: case Op::PUB_EXCHANGE: case Op::PUB_STREAM: case Op::PUB_BATCH: case Op::PUB_TXN: return "producer";
+    case Op::PUB: case Op::PUB_EXCHANGE: case Op::PUB_STREAM: case Op::PUB_BATCH: case Op::PUB_TXN: case Op::PUB_MULTI: return "producer";
     case Op::PUB_QUEUE: case Op::PUB_QUEUE_BATCH: case Op::Q_ACK_BATCH: case Op::Q_CONSUME: case Op::Q_CANCEL: case Op::Q_ACK: case Op::Q_NACK: case Op::Q_TERM:
     case Op::Q_PROGRESS: case Op::Q_GET: case Op::Q_PREFETCH: case Op::Q_CANCEL_JOB: case Op::Q_PAUSE: return "task";
     case Op::SUB: case Op::UNSUB: case Op::FETCH: case Op::OFFSETS: case Op::G_JOIN: case Op::G_HEARTBEAT: case Op::G_LEAVE:
@@ -682,6 +682,62 @@ class Session final : public SessionBase {
         after_durable(ds.take(), f.corr, [this, corr = f.corr, acked] {
           if (corr) send_encoded(Op::OK, corr, [&](Writer& w) { w.varint(acked); });
         });
+        break;
+      }
+      case Op::PUB_MULTI: {
+        // varint n, n x msg (each with its subject)  ->  varint n, n x (u8 code, varint subscribers)
+        auto n = r.varint();
+        co_await throttle(n);
+        if (!co_await admit_publish(f.corr)) break;
+        std::vector<Message> msgs;
+        msgs.reserve(std::min<std::uint64_t>(n, r.remaining()));
+        for (std::uint64_t i = 0; i < n; ++i) msgs.push_back(decode_message(r));
+        std::vector<std::size_t> denied;
+        std::uint64_t total = 0, largest = 0;
+        for (std::size_t i = 0; i < msgs.size(); ++i) {
+          total += msgs[i].approx_bytes(), largest = std::max<std::uint64_t>(largest, msgs[i].payload.size());
+          if (!P->can_publish(msgs[i].subject)) denied.push_back(i);
+        }
+        if (!tenant_ok(f.corr, total, largest)) break;
+        std::vector<Result<std::uint32_t>> res;
+        if (denied.empty()) {
+          storage::DeferScope ds;
+          res = b_.publish_batch(std::move(msgs));
+          after_durable(ds.take(), f.corr, [this, corr = f.corr, res = std::move(res)] {
+            if (!corr) return;
+            send_encoded(Op::OK, corr, [&](Writer& w) {
+              w.varint(res.size());
+              for (auto& x : res) {
+                w.u8(x ? 0 : static_cast<std::uint8_t>(x.error().code));
+                w.varint(x ? *x : 0);
+              }
+            });
+          });
+          break;
+        }
+        // any subject not permitted: refuse those, publish the rest
+        std::vector<Message> ok;
+        std::vector<std::size_t> pos;
+        for (std::size_t i = 0, d = 0; i < msgs.size(); ++i) {
+          if (d < denied.size() && denied[d] == i) {
+            ++d;
+            continue;
+          }
+          pos.push_back(i);
+          ok.push_back(std::move(msgs[i]));
+        }
+        for (auto i : denied) log::audit(principal_.name, "publish", msgs[i].subject, false);
+        res.assign(msgs.size(), err(Errc::forbidden, "publish not permitted"));
+        auto part = b_.publish_batch(std::move(ok));
+        for (std::size_t k = 0; k < pos.size(); ++k) res[pos[k]] = std::move(part[k]);
+        if (f.corr)
+          send_encoded(Op::OK, f.corr, [&](Writer& w) {
+            w.varint(res.size());
+            for (auto& x : res) {
+              w.u8(x ? 0 : static_cast<std::uint8_t>(x.error().code));
+              w.varint(x ? *x : 0);
+            }
+          });
         break;
       }
       case Op::PUB_TXN: {

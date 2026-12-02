@@ -463,6 +463,69 @@ void Client::StreamProducer::pump(std::unique_lock<std::mutex>& lk) {
   }
 }
 
+std::shared_ptr<Client::EventProducer> Client::event_producer(std::size_t max_batch, std::size_t max_in_flight) {
+  return std::shared_ptr<EventProducer>(new EventProducer(*this, max_batch, max_in_flight));
+}
+
+void Client::EventProducer::publish(Message m, Done done) {
+  std::unique_lock lk(mu_);
+  q_.emplace_back(std::move(m), std::move(done));
+  pump(lk);
+}
+
+std::future<Result<std::uint32_t>> Client::EventProducer::publish(Message m) {
+  auto p = std::make_shared<std::promise<Result<std::uint32_t>>>();
+  auto f = p->get_future();
+  publish(std::move(m), [p](Result<std::uint32_t> r) { p->set_value(std::move(r)); });
+  return f;
+}
+
+// Same back-pressure batching as QueueProducer::pump.
+void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
+  while (in_flight_ < max_in_flight_ && !q_.empty()) {
+    std::string body;
+    Writer w(body);
+    std::vector<Done> dones;
+    auto n = std::min(max_batch_, q_.size());
+    dones.reserve(n);
+    w.varint(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      encode_message(w, q_.front().first);
+      dones.push_back(std::move(q_.front().second));
+      q_.pop_front();
+    }
+    ++in_flight_;
+    lk.unlock();
+    auto self = shared_from_this();
+    c_.call_async(Op::PUB_MULTI, body, [self, dones = std::move(dones)](Result<std::string> r) mutable {
+      std::vector<Result<std::uint32_t>> res;
+      if (r) {
+        try {
+          Reader rd(*r);
+          auto k = rd.varint();
+          for (std::uint64_t i = 0; i < k; ++i) {
+            auto code = rd.u8();
+            auto subs = static_cast<std::uint32_t>(rd.varint());
+            if (code) res.push_back(err(static_cast<Errc>(code), "publish refused"));
+            else res.push_back(subs);
+          }
+        } catch (const std::exception& e) {
+          r = err(Errc::internal, std::string("bad batch reply: ") + e.what());
+        }
+      }
+      for (std::size_t i = 0; i < dones.size(); ++i) {
+        if (!r) dones[i](std::unexpected(r.error()));
+        else if (i < res.size()) dones[i](std::move(res[i]));
+        else dones[i](err(Errc::internal, "short batch reply"));
+      }
+      std::unique_lock lk2(self->mu_);
+      --self->in_flight_;
+      self->pump(lk2);
+    });
+    lk.lock();
+  }
+}
+
 void Client::AckBatcher::ack(std::uint64_t tag) {
   bool schedule = false;
   {
