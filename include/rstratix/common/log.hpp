@@ -37,7 +37,10 @@ struct Options {
   std::string dir;                  // empty = no file sink
   std::size_t file_max_bytes = 64ull << 20;
   std::size_t max_files = 20;
-  std::int64_t retention_ms = 7ll * 24 * 3600 * 1000;
+  // Log files and records older than this are deleted (0 = keep forever). The active file
+  // also rotates after retention/12 (1 min to 1 h), so expired records always sit in
+  // closed files that can be removed whole.
+  std::int64_t retention_ms = 3ll * 3600 * 1000;
   std::size_t ring_capacity = 50'000;
   bool stderr_enabled = true;
   bool stderr_json = false;

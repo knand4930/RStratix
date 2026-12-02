@@ -1,5 +1,10 @@
 #include "rstratix/common/log.hpp"
 #include "test.hpp"
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 
 using namespace rstratix;
 
@@ -92,4 +97,66 @@ TEST("logging/async file sink, rotation, historical query beyond the ring") {
   log::unsubscribe(id);
   log::emit(log::Level::warn, "live", "not delivered");
   CHECK_EQ(got.load(), 1);
+}
+
+TEST("logging/default retention is 3 hours") {
+  CHECK_EQ(log::Options{}.retention_ms, 3ll * 3600 * 1000);
+}
+
+namespace {
+std::size_t jsonl_files(const std::string& dir) {
+  std::size_t n = 0;
+  for (auto& e : std::filesystem::directory_iterator(dir))
+    if (e.path().extension() == ".jsonl") ++n;
+  return n;
+}
+void age_file(const std::filesystem::path& p, std::chrono::seconds by) {
+  std::filesystem::last_write_time(p, std::filesystem::file_time_type::clock::now() - by);
+}
+}  // namespace
+
+TEST("logging/time-based retention: expired records hidden, expired files removed, active file kept") {
+  LogDir ld;
+  auto o = log::options();
+  o.retention_ms = 1000;
+  log::configure(o);
+  log::start_writer();
+  log::set_thread_service("retention");
+  for (int i = 0; i < 5; ++i) log::emit(log::Level::info, "old", "expired " + std::to_string(i));
+  log::flush();
+  // a file left over from long ago (e.g. before a restart)
+  auto stale = std::filesystem::path(ld.d.str()) / "rstratix-20200101T000000-0000000000000001.jsonl";
+  { std::ofstream(stale) << log::Record{}.to_json() << "\n"; }
+  age_file(stale, std::chrono::hours(24 * 365));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+  log::emit(log::Level::info, "new", "fresh");
+  log::flush();
+  log::Query q;
+  q.service = "retention";
+  q.limit = 100;
+  auto r = log::query(q);  // past the retention period: never returned, even before cleanup
+  CHECK_EQ(r.size(), 1u);
+  CHECK_EQ(r[0].message, "fresh");
+  log::enforce_retention();
+  CHECK(!std::filesystem::exists(stale));
+  CHECK_EQ(jsonl_files(ld.d.str()), 1u);  // the active file stays: it was just written
+  q.include_files = false;                // the in-memory records were pruned too
+  CHECK_EQ(log::query(q).size(), 1u);
+}
+
+TEST("logging/an idle active file whose records all expired is closed and removed") {
+  LogDir ld;
+  auto o = log::options();
+  o.retention_ms = 60'000;
+  log::configure(o);
+  log::start_writer();
+  log::emit(log::Level::info, "idle", "written once");
+  log::flush();
+  CHECK_EQ(jsonl_files(ld.d.str()), 1u);
+  for (auto& e : std::filesystem::directory_iterator(ld.d.str())) age_file(e.path(), std::chrono::minutes(5));
+  log::enforce_retention();
+  CHECK_EQ(jsonl_files(ld.d.str()), 0u);
+  log::emit(log::Level::info, "idle", "after cleanup");  // logging continues in a new file
+  log::flush();
+  CHECK_EQ(jsonl_files(ld.d.str()), 1u);
 }

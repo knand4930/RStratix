@@ -135,7 +135,7 @@ struct Config {
   std::string log_dir;
   std::size_t log_file_max_bytes = 64ull << 20;
   std::size_t log_max_files = 20;
-  std::int64_t log_retention_ms = 7ll * 24 * 3600 * 1000;
+  std::int64_t log_retention_ms = 3ll * 3600 * 1000;  // 3 hours
   std::size_t log_ring_capacity = 50'000;
   bool log_stderr = true;
   bool log_json = false;

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <limits>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,8 @@ namespace rstratix::log {
 
 namespace json = boost::json;
 namespace fs = std::filesystem;
+
+void enforce_retention_locked();  // caller holds the file lock (defined below)
 
 namespace {
 
@@ -53,6 +56,7 @@ struct State {
   std::mutex file_mu;  // guards file/file_size; order: q_mu -> file_mu -> opt_mu
   std::FILE* file = nullptr;
   std::size_t file_size = 0;
+  std::int64_t file_start_us = 0;  // when the open file was started (from its name)
   std::mutex stderr_mu;
 };
 
@@ -85,6 +89,21 @@ fs::path new_file_path(const std::string& dir) {
                                      std::chrono::floor<std::chrono::seconds>(now), S().seq.load());
 }
 
+// Start time encoded in a log file name (rstratix-YYYYmmddTHHMMSS-…), 0 if unparsable.
+std::int64_t file_start_us(const fs::path& p) {
+  int Y, M, D, h, m, s;
+  if (std::sscanf(p.filename().c_str(), "rstratix-%4d%2d%2dT%2d%2d%2d", &Y, &M, &D, &h, &m, &s) != 6) return 0;
+  std::chrono::sys_seconds t = std::chrono::sys_days(std::chrono::year(Y) / M / D) + std::chrono::hours(h) + std::chrono::minutes(m) +
+                               std::chrono::seconds(s);
+  return std::chrono::duration_cast<std::chrono::microseconds>(t.time_since_epoch()).count();
+}
+
+// Age-based rotation interval: retention/12, between 1 minute and 1 hour (0 = size only).
+std::int64_t rotate_after_us(const Options& o) {
+  if (o.retention_ms <= 0) return 0;
+  return std::clamp<std::int64_t>(o.retention_ms / 12, 60'000, 3'600'000) * 1000;
+}
+
 std::vector<fs::path> log_files(const std::string& dir) {
   std::vector<fs::path> v;
   std::error_code ec;
@@ -100,10 +119,14 @@ void open_file_locked(const Options& o) {
   fs::create_directories(o.dir, ec);
   auto files = log_files(o.dir);
   fs::path p;
-  if (!files.empty() && fs::file_size(files.back(), ec) < o.file_max_bytes) p = files.back();
+  auto rot = rotate_after_us(o);
+  if (!files.empty() && fs::file_size(files.back(), ec) < o.file_max_bytes && (!rot || now_us() - file_start_us(files.back()) < rot))
+    p = files.back();
   else p = new_file_path(o.dir);
   S().file = std::fopen(p.c_str(), "ae");
   S().file_size = S().file ? static_cast<std::size_t>(fs::file_size(p, ec)) : 0;
+  S().file_start_us = file_start_us(p);
+  if (!S().file_start_us) S().file_start_us = now_us();
 }
 
 void drain(std::vector<std::string>& batch) {
@@ -115,14 +138,18 @@ void drain(std::vector<std::string>& batch) {
   }
   if (o.dir.empty()) return;
   open_file_locked(o);
+  auto rot = rotate_after_us(o);
   for (auto& line : batch) {
     if (!S().file) return;
-    if (S().file_size + line.size() > o.file_max_bytes && S().file_size > 0) {
+    bool full = S().file_size + line.size() > o.file_max_bytes && S().file_size > 0;
+    bool aged = rot && S().file_size > 0 && now_us() - S().file_start_us >= rot;
+    if (full || aged) {
       std::fclose(S().file);
       S().file = nullptr;
       S().file = std::fopen(new_file_path(o.dir).c_str(), "ae");
       S().file_size = 0;
-      enforce_retention();
+      S().file_start_us = now_us();
+      enforce_retention_locked();
       if (!S().file) return;
     }
     std::fwrite(line.data(), 1, line.size(), S().file);
@@ -379,7 +406,10 @@ bool matches(const Record& r, const Query& q) {
   return true;
 }
 
-std::vector<Record> query(const Query& q) {
+std::vector<Record> query(const Query& q0) {
+  // Records past the retention period are never returned, even before cleanup removes them.
+  Query q = q0;
+  if (auto o = options(); o.retention_ms > 0) q.since_us = std::max(q.since_us, now_us() - o.retention_ms * 1000);
   std::vector<Record> out;
   std::uint64_t oldest_ring_seq = 0;
   {
@@ -484,21 +514,46 @@ void flush() {
   }
 }
 
-void enforce_retention() {
+// Caller holds file_mu. Removes in-memory records and whole files older than the
+// retention period, and the oldest files beyond max_files. A file is expired when its
+// last write (its newest record) is older than the cutoff. The open file is never
+// removed while it is being written: only when nothing was written to it for the whole
+// retention period (then every record in it has expired), after closing it.
+void enforce_retention_locked() {
   auto o = options();
+  auto cutoff_us = o.retention_ms > 0 ? now_us() - o.retention_ms * 1000 : 0;
+  if (cutoff_us) {
+    std::lock_guard lk(S().ring_mu);
+    while (!S().ring.empty() && S().ring.front().ts_us < cutoff_us) S().ring.pop_front();
+  }
   if (o.dir.empty()) return;
   auto files = log_files(o.dir);
-  auto now = std::chrono::system_clock::now();
   std::error_code ec;
-  while (files.size() > 1) {
-    auto& oldest = files.front();
-    auto age = now - std::chrono::clock_cast<std::chrono::system_clock>(fs::last_write_time(oldest, ec));
-    bool too_many = o.max_files && files.size() > o.max_files;
-    bool too_old = o.retention_ms && age > std::chrono::milliseconds(o.retention_ms);
+  auto mtime_us = [&](const fs::path& f) -> std::int64_t {
+    std::error_code e;
+    auto mt = fs::last_write_time(f, e);
+    if (e) return std::numeric_limits<std::int64_t>::max();
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::clock_cast<std::chrono::system_clock>(mt).time_since_epoch()).count();
+  };
+  for (std::size_t i = 0; i < files.size(); ++i) {  // oldest first
+    bool newest = i + 1 == files.size();
+    bool too_many = !newest && o.max_files && files.size() - i > o.max_files;
+    bool too_old = cutoff_us && mtime_us(files[i]) < cutoff_us;
     if (!too_many && !too_old) break;
-    fs::remove(oldest, ec);
-    files.erase(files.begin());
+    if (newest && S().file) {
+      std::fflush(S().file);
+      if (mtime_us(files[i]) >= cutoff_us) break;  // written meanwhile: still active
+      std::fclose(S().file);
+      S().file = nullptr;
+      S().file_size = 0;
+    }
+    fs::remove(files[i], ec);
   }
+}
+
+void enforce_retention() {
+  std::lock_guard fl(S().file_mu);
+  enforce_retention_locked();
 }
 
 }  // namespace rstratix::log

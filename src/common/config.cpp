@@ -194,7 +194,7 @@ const std::vector<Field>& fields() {
       str("log_dir", &Config::log_dir, false, "structured log directory (default <data_dir>/logs)"),
       num("log_file_max_bytes", &Config::log_file_max_bytes, true, "rotate log files at this size"),
       num("log_max_files", &Config::log_max_files, true, "rotated log files kept (0 = unlimited)"),
-      num("log_retention_ms", &Config::log_retention_ms, true, "delete log files older than this (0 = never)"),
+      num("log_retention_ms", &Config::log_retention_ms, true, "delete log files and records older than this, checked continuously (default 3 h = 10800000; 0 = never)"),
       num("log_ring_capacity", &Config::log_ring_capacity, true, "records kept in memory for fast queries / live tail"),
       boolean("log_stderr", &Config::log_stderr, true, "also write logs to stderr"),
       boolean("log_json", &Config::log_json, true, "stderr format: JSON lines instead of text"),

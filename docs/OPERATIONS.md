@@ -108,6 +108,28 @@ Suggested alerts:
 - p99 of `rstratix_publish_latency_seconds` above your SLO;
 - the volume more than 80% full.
 
+## Log retention
+
+By default a node keeps only the last **3 hours** of logs (`log_retention_ms =
+10800000`). That applies to both the log files and the records the log store keeps in
+memory:
+
+- **Queries never return records older than the retention period**, including the
+  dashboard's Logs page, `rstratix logs` and the logs API.
+- **Expired log files are deleted continuously**, by the housekeeping loop
+  (`retention_check_ms`). Cleanup also runs at every file rotation and resumes after a
+  restart, because each file's start time is in its name.
+- **The active file rotates by age**, after one twelfth of the retention period (between
+  1 minute and 1 hour; 15 minutes for 3 hours). Expired records therefore always sit in
+  closed files, which are removed whole.
+- **The file being written is never deleted while in use.** It is closed and removed
+  only if nothing was written to it for the whole retention period, so every record in
+  it has expired.
+- **`log_max_files` still limits the file count.**
+
+To keep logs longer, set `log_retention_ms` in a `conf.d` drop-in and restart. For
+example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
+
 ## Backup and recovery
 
 - **Consistent cold backup.** Stop the broker (SIGTERM flushes everything), then copy
