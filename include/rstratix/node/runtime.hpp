@@ -329,6 +329,7 @@ class Runtime {
   std::unique_ptr<MetricsSampler> sampler_;
   std::unique_ptr<ResourceManager> resources_;
   unsigned io_thread_count_ = 0;
+  std::uint64_t trim_floor_rss_ = 0;  // housekeeping: RSS after the last heap trim
   std::unique_ptr<ClusterAgent> cluster_;
   std::unique_ptr<AlertEngine> alerts_;
   std::atomic<bool> draining_{false}, stopped_{false}, started_{false};

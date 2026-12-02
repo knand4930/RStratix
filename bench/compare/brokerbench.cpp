@@ -59,13 +59,18 @@ struct Sink {
   std::atomic<std::uint64_t> got{0};
   std::mutex mu;
   std::vector<std::uint32_t> lat;
+  // Samples slower than SLOW_US with their offset into the run (tail analysis).
+  std::uint64_t slow_us = 0, t0_us = 0;
+  std::vector<std::pair<std::uint64_t, std::uint32_t>> slow;
   void record(const void* data, std::size_t len) {
     if (len >= 8) {
       std::uint64_t sent;
       std::memcpy(&sent, data, 8);
-      auto d = now_us() - std::min(now_us(), sent);
+      auto now = now_us();
+      auto d = now - std::min(now, sent);
       std::lock_guard lk(mu);
       lat.push_back(static_cast<std::uint32_t>(std::min<std::uint64_t>(d, 0xffffffffu)));
+      if (slow_us && d >= slow_us && slow.size() < 1000) slow.emplace_back((now - t0_us) / 1000, static_cast<std::uint32_t>(d));
     }
     got.fetch_add(1, std::memory_order_relaxed);
   }
@@ -351,6 +356,8 @@ int main(int argc, char** argv) {
   std::uint64_t producers = jobs ? 4 : 1;
   std::uint64_t expect = jobs ? plan.total : plan.total * 2;
   Sink sink;
+  sink.lat.reserve(expect + 1024);  // no reallocation (and no copy under the lock) while measuring
+  sink.slow_us = env_n("SLOW_US", 0);
   bool kafka_like = broker == "kafka" || broker == "redpanda";
 
   // ---- consumers first
@@ -418,6 +425,7 @@ int main(int argc, char** argv) {
 
   // ---- produce
   auto t0 = std::chrono::steady_clock::now();
+  sink.t0_us = now_us();
   if (kafka_like) {
     kafka::produce(topic, plan, producers);
   } else if (broker == "nats-core") {
@@ -493,6 +501,12 @@ int main(int argc, char** argv) {
                                             {"produce_rate_per_s", static_cast<double>(plan.total) / produce_s},
                                             {"end_to_end_rate_per_s", static_cast<double>(plan.total) / total_s},
                                             {"latency", pct(lat)},
+                                            {"slow_samples", [&] {
+                                              json::array a;
+                                              std::lock_guard lk(sink.mu);
+                                              for (auto [t, d] : sink.slow) a.push_back(json::array{t, d});
+                                              return a;
+                                            }()},
                                             {"harness", "c++"}})
             << std::endl;
 

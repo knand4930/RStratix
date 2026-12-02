@@ -348,6 +348,22 @@ TEST("integration/client batching: queue batch, adaptive producer, ack batcher, 
   for (auto& t : ts) t.join();
   CHECK_EQ(ok.load(), 800);
   CHECK_EQ(bad.load(), 0);
+  // adaptive stream producer: offsets are unique and the stream holds every message
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "bs"}, {"partitions", 1}}}}));
+  auto sp = c->stream_producer("bs", 100, 2);
+  std::vector<std::future<Result<client::Client::StreamProducer::Ack>>> sfs;
+  for (int i = 0; i < 500; ++i) {
+    Message m;
+    m.payload = "s" + std::to_string(i);
+    sfs.push_back(sp->publish(std::move(m)));
+  }
+  std::set<std::uint64_t> offsets;
+  for (auto& f : sfs)
+    if (auto a = f.get()) offsets.insert(a->offset);
+  CHECK_EQ(offsets.size(), 500u);
+  auto fetched = REQUIRE_OK(c->fetch("bs", 0, 0, 1000, 1 << 20, 0));
+  CHECK_EQ(fetched.size(), 500u);
+  if (fetched.size() == 500u) CHECK_EQ(fetched[499].payload, "s499");  // order kept across batches
   // the queue is now full (805 + 195 more allowed); a batch beyond the limit is refused per message
   std::vector<Message> over(200);
   for (auto& m : over) m.payload = "x";

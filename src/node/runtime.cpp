@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "rstratix/node/resources.hpp"
 #include "rstratix/compute/engine.hpp"
 #include "rstratix/common/crc32c.hpp"
@@ -27,6 +28,18 @@
 #include "rstratix/plugin.hpp"
 
 namespace rstratix::node {
+namespace {
+// Resident set size from /proc/self/statm (one small read; no allocator walk).
+std::uint64_t current_rss_bytes() {
+  std::FILE* f = std::fopen("/proc/self/statm", "r");
+  if (!f) return 0;
+  unsigned long size = 0, resident = 0;
+  int n = std::fscanf(f, "%lu %lu", &size, &resident);
+  std::fclose(f);
+  return n == 2 ? static_cast<std::uint64_t>(resident) * static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE)) : 0;
+}
+}  // namespace
+
 
 namespace fs = std::filesystem;
 
@@ -702,8 +715,18 @@ void Runtime::build_services() {
         tokens_->persist_usage();
         log::enforce_retention();
 #if defined(__GLIBC__)
-        // Return freed heap (e.g. after a connection spike) to the OS: matters on small servers.
-        ::malloc_trim(0);
+        // Return freed heap (e.g. after a connection or backlog spike) to the OS, but only
+        // when there is a lot to return: malloc_trim walks every arena under allocator
+        // locks and can stall message threads for milliseconds, which showed up as
+        // occasional p99.9 latency spikes when it ran unconditionally every 30 s.
+        auto rss = current_rss_bytes();
+        if (!trim_floor_rss_) trim_floor_rss_ = rss;
+        if (rss > trim_floor_rss_ + (64ull << 20)) {
+          ::malloc_trim(0);
+          trim_floor_rss_ = current_rss_bytes();
+        } else if (rss < trim_floor_rss_) {
+          trim_floor_rss_ = rss;
+        }
 #endif
       }));
   services_.add(std::make_shared<LoopService>(

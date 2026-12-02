@@ -385,6 +385,84 @@ void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
   }
 }
 
+namespace {
+std::string encode_stream_batch(const std::string& stream, const std::vector<Message>& msgs) {
+  std::string b;
+  Writer w(b);
+  w.str(stream);
+  w.varint(msgs.size());
+  for (auto& m : msgs) encode_message(w, m);
+  return b;
+}
+Result<std::vector<proto::PubAckBody::StreamAck>> parse_stream_batch_reply(const std::string& stream, std::string_view body) {
+  try {
+    Reader rd(body);
+    std::vector<proto::PubAckBody::StreamAck> out;
+    auto n = rd.varint();
+    out.reserve(n);
+    for (std::uint64_t i = 0; i < n; ++i) {
+      proto::PubAckBody::StreamAck a;
+      a.stream = stream;
+      a.partition = static_cast<std::uint32_t>(rd.varint());
+      a.offset = rd.varint();
+      a.duplicate = rd.u8() != 0;
+      out.push_back(std::move(a));
+    }
+    return out;
+  } catch (const std::exception& e) {
+    return err(Errc::internal, std::string("bad batch reply: ") + e.what());
+  }
+}
+}  // namespace
+
+std::shared_ptr<Client::StreamProducer> Client::stream_producer(const std::string& stream, std::size_t max_batch, std::size_t max_in_flight) {
+  return std::shared_ptr<StreamProducer>(new StreamProducer(*this, stream, max_batch, max_in_flight));
+}
+
+void Client::StreamProducer::publish(Message m, Done done) {
+  std::unique_lock lk(mu_);
+  q_.emplace_back(std::move(m), std::move(done));
+  pump(lk);
+}
+
+std::future<Result<Client::StreamProducer::Ack>> Client::StreamProducer::publish(Message m) {
+  auto p = std::make_shared<std::promise<Result<Ack>>>();
+  auto f = p->get_future();
+  publish(std::move(m), [p](Result<Ack> r) { p->set_value(std::move(r)); });
+  return f;
+}
+
+// Same back-pressure batching as QueueProducer::pump.
+void Client::StreamProducer::pump(std::unique_lock<std::mutex>& lk) {
+  while (in_flight_ < max_in_flight_ && !q_.empty()) {
+    std::vector<Message> msgs;
+    std::vector<Done> dones;
+    auto n = std::min(max_batch_, q_.size());
+    msgs.reserve(n);
+    dones.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      msgs.push_back(std::move(q_.front().first));
+      dones.push_back(std::move(q_.front().second));
+      q_.pop_front();
+    }
+    ++in_flight_;
+    lk.unlock();
+    auto self = shared_from_this();
+    c_.call_async(Op::PUB_BATCH, encode_stream_batch(stream_, msgs), [self, dones = std::move(dones)](Result<std::string> r) mutable {
+      auto parsed = r ? parse_stream_batch_reply(self->stream_, *r) : std::unexpected(r.error());
+      for (std::size_t i = 0; i < dones.size(); ++i) {
+        if (!parsed) dones[i](std::unexpected(parsed.error()));
+        else if (i < parsed->size()) dones[i](std::move((*parsed)[i]));
+        else dones[i](err(Errc::internal, "short batch reply"));
+      }
+      std::unique_lock lk2(self->mu_);
+      --self->in_flight_;
+      self->pump(lk2);
+    });
+    lk.lock();
+  }
+}
+
 void Client::AckBatcher::ack(std::uint64_t tag) {
   bool schedule = false;
   {
@@ -565,25 +643,9 @@ Result<proto::PubAckBody> Client::publish_stream(const std::string& stream, Mess
 }
 
 Result<std::vector<proto::PubAckBody::StreamAck>> Client::publish_batch(const std::string& stream, std::vector<Message> msgs) {
-  std::string b;
-  Writer w(b);
-  w.str(stream);
-  w.varint(msgs.size());
-  for (auto& m : msgs) encode_message(w, m);
-  auto r = call(Op::PUB_BATCH, b, opts_.request_timeout);
+  auto r = call(Op::PUB_BATCH, encode_stream_batch(stream, msgs), opts_.request_timeout);
   if (!r) return std::unexpected(r.error());
-  Reader rd(*r);
-  std::vector<proto::PubAckBody::StreamAck> out;
-  auto n = rd.varint();
-  for (std::uint64_t i = 0; i < n; ++i) {
-    proto::PubAckBody::StreamAck a;
-    a.stream = stream;
-    a.partition = static_cast<std::uint32_t>(rd.varint());
-    a.offset = rd.varint();
-    a.duplicate = rd.u8() != 0;
-    out.push_back(std::move(a));
-  }
-  return out;
+  return parse_stream_batch_reply(stream, *r);
 }
 
 Result<std::vector<Message>> Client::fetch(const std::string& stream, std::uint32_t partition, std::uint64_t offset,
