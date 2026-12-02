@@ -344,7 +344,11 @@ void Node::tick() {
 
 // ------------------------------------------------------------------ message handling
 void Node::step(const Message& m) {
-  if (m.term > 0) heard_cluster_ = true;
+  // Evidence of an existing cluster: a leader's traffic, or a candidate that has log
+  // entries. Candidates with empty logs are a fresh bootstrap.
+  if (m.type == MsgType::append || m.type == MsgType::heartbeat || m.type == MsgType::snapshot ||
+      ((m.type == MsgType::vote || m.type == MsgType::pre_vote) && m.index > 0))
+    heard_cluster_ = true;
   if (m.term > term_) {
     bool pre_req = m.type == MsgType::pre_vote;
     bool pre_ok = m.type == MsgType::pre_vote_resp && !m.reject;
@@ -443,7 +447,10 @@ void Node::step(const Message& m) {
 void Node::handle_vote(const Message& m) {
   bool pre = m.type == MsgType::pre_vote;
   bool can_vote = pre ? m.term > term_ : (vote_ == m.from || (vote_ == 0 && leader_ == 0));
-  bool grant = can_vote && !recovering_ && up_to_date(m.index, m.log_term);
+  // A recovering node (empty Raft state in an existing cluster) votes only for an empty
+  // candidate (fresh bootstrap): it cannot tell whether a candidate with data lacks
+  // entries it acknowledged before losing its disk.
+  bool grant = can_vote && (!recovering_ || m.index == 0) && up_to_date(m.index, m.log_term);
   Message r;
   r.type = pre ? MsgType::pre_vote_resp : MsgType::vote_resp;
   r.to = m.from;
