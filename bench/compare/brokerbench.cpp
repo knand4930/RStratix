@@ -338,7 +338,14 @@ struct PullWorkers {
         while (!stop) {
           natsMsgList list{};
           jsErrCode e = static_cast<jsErrCode>(0);
-          if (natsSubscription_Fetch(&list, sub, 500, 200, &e) == NATS_OK) {
+          // at most 500 messages and 16 MiB per pull: a 500 MiB pull of 1 MiB messages
+          // overruns the connection and, without acks (events), the excess is never resent
+          jsFetchRequest fr;
+          jsFetchRequest_Init(&fr);
+          fr.Batch = 500;
+          fr.MaxBytes = 16ll << 20;
+          fr.Expires = 200ll * 1000 * 1000;
+          if (natsSubscription_FetchRequest(&list, sub, &fr) == NATS_OK) {
             for (int i = 0; i < list.Count; ++i) {
               auto* m = list.Msgs[i];
               sink.record(natsMsg_GetData(m), static_cast<std::size_t>(natsMsg_GetDataLength(m)));
