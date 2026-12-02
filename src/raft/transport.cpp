@@ -16,6 +16,8 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/asio/ssl.hpp>
+#include <openssl/x509.h>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -40,6 +42,29 @@ constexpr std::size_t kMacLen = 32;
 constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
 
 using Strand = asio::strand<asio::io_context::executor_type>;
+namespace ssl = asio::ssl;
+using TlsStream = ssl::stream<tcp::socket&>;
+
+std::string peer_common_name(TlsStream& t) {
+  X509* cert = SSL_get1_peer_certificate(t.native_handle());
+  if (!cert) return {};
+  char buf[256] = {};
+  X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, buf, sizeof buf - 1);
+  X509_free(cert);
+  return buf;
+}
+
+// Socket I/O through TLS when the connection has it.
+template <class Buf>
+asio::awaitable<std::tuple<boost::system::error_code, std::size_t>> io_write(tcp::socket& sock, TlsStream* tls, const Buf& b) {
+  if (tls) co_return co_await asio::async_write(*tls, b, kTuple);
+  co_return co_await asio::async_write(sock, b, kTuple);
+}
+template <class Buf>
+asio::awaitable<std::tuple<boost::system::error_code, std::size_t>> io_read_some(tcp::socket& sock, TlsStream* tls, const Buf& b) {
+  if (tls) co_return co_await tls->async_read_some(b, kTuple);
+  co_return co_await sock.async_read_some(b, kTuple);
+}
 
 std::string hello_mac(const std::string& secret, NodeId from, NodeId to, std::int64_t ms) {
   std::string msg = "rstratix-raft-hello";
@@ -90,6 +115,7 @@ struct PeerConn {
   // strand only
   Strand strand;
   tcp::socket sock;
+  std::unique_ptr<TlsStream> tls;
   asio::steady_timer wake;
   // stats
   std::atomic<bool> connected{false};
@@ -99,6 +125,7 @@ struct PeerConn {
 struct InConn {
   explicit InConn(tcp::socket s) : sock(std::move(s)), timer(sock.get_executor()) {}
   tcp::socket sock;
+  std::unique_ptr<TlsStream> tls;
   asio::steady_timer timer;
   NodeId peer = 0;
 };
@@ -117,6 +144,11 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
   std::atomic<std::uint16_t> port;
   std::string secret;
   tcp::acceptor acceptor;
+  // TLS (optional): mutual certificate verification against the cluster CA; with a
+  // name prefix, a node's certificate CN must be <prefix><id> (per-node identity).
+  std::shared_ptr<ssl::context> tls_client, tls_server;
+  std::string tls_cn_prefix;
+  std::atomic<std::uint64_t> tls_failures{0};
 
   mutable std::mutex mu;
   std::map<NodeId, std::shared_ptr<PeerConn>> peers;
@@ -190,6 +222,30 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
     (void)ep;
     if (cec) co_return false;
     p->sock.set_option(tcp::no_delay(true), ec);
+    p->tls.reset();
+    co_return true;
+  }
+
+  // TLS client handshake on a connected peer socket (verifies the peer's certificate).
+  static asio::awaitable<bool> tls_connect(std::shared_ptr<Impl> self, std::shared_ptr<PeerConn> p) {
+    using namespace asio::experimental::awaitable_operators;
+    if (!self->tls_client) co_return true;
+    p->tls = std::make_unique<TlsStream>(p->sock, *self->tls_client);
+    asio::steady_timer timeout(p->strand);
+    timeout.expires_after(5s);
+    auto r = co_await (p->tls->async_handshake(ssl::stream_base::client, kTuple) || timeout.async_wait(kTuple));
+    if (r.index() != 0 || std::get<0>(std::get<0>(r))) {
+      ++self->tls_failures;
+      co_return false;
+    }
+    if (!self->tls_cn_prefix.empty()) {
+      auto want = self->tls_cn_prefix + std::to_string(p->id);
+      if (peer_common_name(*p->tls) != want) {
+        ++self->tls_failures;
+        log::warn("raft transport {}: peer {} presented a certificate for '{}', expected '{}'", self->self, p->id, peer_common_name(*p->tls), want);
+        co_return false;
+      }
+    }
     co_return true;
   }
 
@@ -203,7 +259,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
         std::lock_guard lk(p->mu);
         addr = p->addr;
       }
-      if (!co_await connect(p, addr)) {
+      if (!co_await connect(p, addr) || !co_await tls_connect(self, p)) {
         ++p->connect_failures;
         drop_queue(*p);
         co_await sleep(p, backoff);
@@ -220,7 +276,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
       w.fixed<std::int64_t>(ms);
       w.raw(hello_mac(self->secret, self->self, p->id, ms));
       put_len(hello, 0);
-      auto [hec, hn] = co_await asio::async_write(p->sock, asio::buffer(hello), kTuple);
+      auto [hec, hn] = co_await io_write(p->sock, p->tls.get(), asio::buffer(hello));
       (void)hn;
       if (!hec) {
         p->connected = true;
@@ -233,7 +289,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
             frames = p->out_frames;
             p->out_frames = 0;
           }
-          auto [ec, n] = co_await asio::async_write(p->sock, asio::buffer(buf), kTuple);
+          auto [ec, n] = co_await io_write(p->sock, p->tls.get(), asio::buffer(buf));
           buf.clear();
           if (buf.capacity() > (4u << 20)) std::string().swap(buf);
           if (ec) {
@@ -317,12 +373,20 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
         c->sock.close(e);
       }
     });
-    std::string rbuf(256 * 1024, '\0');
-    std::size_t have = 0;
     bool ok = true;
+    if (self->tls_server) {
+      c->tls = std::make_unique<TlsStream>(c->sock, *self->tls_server);
+      auto [hec] = co_await c->tls->async_handshake(ssl::stream_base::server, kTuple);
+      if (hec) {
+        ++self->tls_failures;
+        ok = false;
+      }
+    }
+    std::string rbuf(ok ? 256 * 1024 : 0, '\0');
+    std::size_t have = 0;
     while (ok && !self->stopped) {
       if (have == rbuf.size()) rbuf.resize(rbuf.size() * 2);
-      auto [ec, n] = co_await c->sock.async_read_some(asio::buffer(rbuf.data() + have, rbuf.size() - have), kTuple);
+      auto [ec, n] = co_await io_read_some(c->sock, c->tls.get(), asio::buffer(rbuf.data() + have, rbuf.size() - have));
       if (ec) break;
       have += n;
       std::size_t pos = 0;
@@ -345,6 +409,12 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
           if (!self->verify_hello(payload, from)) {
             ++self->auth_failures;
             log::warn("raft transport {}: rejected connection (bad hello)", self->self);
+            ok = false;
+            break;
+          }
+          if (c->tls && !self->tls_cn_prefix.empty() && peer_common_name(*c->tls) != self->tls_cn_prefix + std::to_string(from)) {
+            ++self->tls_failures;
+            log::warn("raft transport {}: node {} connected with a certificate for '{}'", self->self, from, peer_common_name(*c->tls));
             ok = false;
             break;
           }
@@ -411,6 +481,22 @@ Transport::Transport(asio::io_context& io, NodeId self, std::string host, std::u
 }
 
 Transport::~Transport() { stop(); }
+
+void Transport::set_tls(const TlsOptions& o) {
+  auto make = [&](ssl::context::method m, bool server) {
+    auto ctx = std::make_shared<ssl::context>(m);
+    ctx->set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 | ssl::context::no_sslv3 | ssl::context::no_tlsv1 |
+                     ssl::context::no_tlsv1_1);
+    ctx->use_certificate_chain_file(o.cert);
+    ctx->use_private_key_file(o.key, ssl::context::pem);
+    ctx->load_verify_file(o.ca);
+    ctx->set_verify_mode(server ? ssl::verify_peer | ssl::verify_fail_if_no_peer_cert : ssl::verify_peer);
+    return ctx;
+  };
+  impl_->tls_client = make(ssl::context::tls_client, false);
+  impl_->tls_server = make(ssl::context::tls_server, true);
+  impl_->tls_cn_prefix = o.node_cn_prefix;
+}
 
 void Transport::start() {
   auto& im = *impl_;
@@ -630,7 +716,7 @@ boost::json::object Transport::stats() const {
                              {"inbound_open", im.inbound.size()},
                              {"bytes_received", in_bytes},
                              {"frames_received", in_frames},
-                             {"auth_failures", im.auth_failures.load()},
+                             {"auth_failures", im.auth_failures.load()}, {"tls", im.tls_server != nullptr}, {"tls_failures", im.tls_failures.load()},
                              {"spoofed_dropped", im.spoofed.load()},
                              {"unknown_peer_dropped", im.unknown_peer.load()},
                              {"decode_errors", im.decode_errors.load()}};

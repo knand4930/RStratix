@@ -451,6 +451,13 @@ void Replication::start() {
   for (auto& [id, a] : I.o.peers)
     if (id != I.o.id) peers[id] = a;
   I.transport = std::make_unique<raft::Transport>(I.net->io, I.o.id, I.o.host, I.o.port, I.o.secret, peers);
+  if (!I.o.tls_cert.empty()) {
+    I.transport->set_tls({I.o.tls_cert, I.o.tls_key, I.o.tls_ca, I.o.tls_cn_prefix});
+  } else if (I.o.host != "127.0.0.1" && I.o.host != "::1" && I.o.host != "localhost") {
+    log::emit(log::Level::warn, "replication",
+              "replication traffic is not encrypted: set replication_tls_cert/key/ca (authentication alone does not protect the data)",
+              {{"listen", I.o.host}});
+  }
   I.transport->start();
   I.meta = std::make_unique<raft::Group>(I.raftp->io.get_executor(), *I.transport, I.group_opts(kMetaGroup, "meta"), I.meta_sm);
   std::weak_ptr<Impl> weak = impl_;

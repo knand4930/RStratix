@@ -10,7 +10,7 @@
 //   5. verify       drain everything: no acknowledged publish lost, no job whose ack was
 //                   confirmed comes back; redeliveries after failover are counted
 //
-//   rstratix-repltest --daemon build/rstratixd --data /var/tmp/rsx-repl [--seconds 10] [--port 18620]
+//   rstratix-repltest --daemon build/rstratixd --data /var/tmp/rsx-repl [--seconds 10] [--port 18620] [--pki DIR]
 //
 // One RESULT JSON line on stdout; exit code 0 only if every check passed.
 #include <signal.h>
@@ -45,6 +45,7 @@ namespace {
 
 struct Args {
   std::string daemon = "rstratixd", data = "rstratix-repltest-data";
+  std::string pki;  // optional: ca.pem + node<N>.pem/.key (CN rstratix-node-N) -> Raft over mutual TLS
   int port = 18620, seconds = 10;
 };
 
@@ -98,6 +99,13 @@ class Cluster {
                                        "--replication_clients=" + clients(),
                                        "--replication_tick_ms=50",
                                        "--replication_election_ticks=10"};
+      if (!a_.pki.empty()) {
+        auto f = [&](const std::string& n) { return (fs::path(a_.pki) / n).string(); };
+        args.push_back("--replication_tls_cert=" + f(std::format("node{}.pem", i)));
+        args.push_back("--replication_tls_key=" + f(std::format("node{}.key", i)));
+        args.push_back("--replication_tls_ca=" + f("ca.pem"));
+        args.push_back("--replication_tls_cn_prefix=rstratix-node-");
+      }
       std::vector<char*> argv;
       for (auto& s : args) argv.push_back(s.data());
       argv.push_back(nullptr);
@@ -187,13 +195,14 @@ int main(int argc, char** argv) {
     else if (k == "--data") a.data = v;
     else if (k == "--port") a.port = std::stoi(v);
     else if (k == "--seconds") a.seconds = std::stoi(v);
+    else if (k == "--pki") a.pki = fs::absolute(v).string();
     else return std::cerr << "unknown option " << k << "\n", 2;
   }
   a.daemon = fs::absolute(a.daemon).string();
   std::error_code ec;
   fs::remove_all(a.data, ec);
   const std::string q = "jobs";
-  json::object result{{"scenario", "replication"}, {"replicas", 3}};
+  json::object result{{"scenario", "replication"}, {"replicas", 3}, {"tls", !a.pki.empty()}};
 
   Cluster c(a);
   for (int i = 1; i <= 3; ++i) c.start(i);

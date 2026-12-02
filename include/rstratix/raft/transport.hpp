@@ -49,6 +49,15 @@ class Transport {
   Transport(const Transport&) = delete;
   Transport& operator=(const Transport&) = delete;
 
+  // TLS for every node-to-node connection (call before start()): TLS 1.2+, both sides
+  // present certificates signed by `ca`. With node_cn_prefix (e.g. "rstratix-node-"),
+  // node N's certificate must have CN "<prefix>N", so one node cannot pose as another.
+  // The HMAC hello is still checked inside TLS. Throws on unreadable files.
+  struct TlsOptions {
+    std::string cert, key, ca, node_cn_prefix;
+  };
+  void set_tls(const TlsOptions& o);
+
   // Binds and starts accepting / sending. Throws boost::system::system_error on bind failure.
   void start();
   // Closes the listener and every connection; waits (when called from outside the

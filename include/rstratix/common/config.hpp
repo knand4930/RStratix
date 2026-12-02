@@ -179,6 +179,10 @@ struct Config {
   std::uint32_t replication_tick_ms = 100;
   std::uint32_t replication_election_ticks = 10;
   bool replication_fsync = true;           // fdatasync the Raft log before acknowledging
+  // TLS between replicas (recommended off loopback): certificates signed by the cluster
+  // CA; with a CN prefix, node N's certificate must have CN "<prefix>N".
+  std::string replication_tls_cert, replication_tls_key, replication_tls_ca;
+  std::string replication_tls_cn_prefix;
 
   // Parse argv; returns error string on failure. `--config=path` loads a file first.
   static std::optional<std::string> load(Config& out, int argc, const char* const* argv);

@@ -416,6 +416,12 @@ void Runtime::build_listeners() {
     ro.tick_ms = static_cast<int>(cfg_.replication_tick_ms);
     ro.election_ticks = static_cast<int>(cfg_.replication_election_ticks);
     ro.fsync = cfg_.replication_fsync;
+    ro.tls_cert = cfg_.replication_tls_cert;
+    ro.tls_key = cfg_.replication_tls_key;
+    ro.tls_ca = cfg_.replication_tls_ca;
+    ro.tls_cn_prefix = cfg_.replication_tls_cn_prefix;
+    if (!ro.tls_cert.empty() && (ro.tls_key.empty() || ro.tls_ca.empty()))
+      throw std::runtime_error("replication TLS needs replication_tls_cert, replication_tls_key and replication_tls_ca");
     repl_ = std::make_unique<Replication>(*broker_, std::move(ro));
     tcp_->set_replication(repl_.get());
   }

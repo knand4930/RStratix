@@ -38,6 +38,7 @@ struct ReplicationOptions {
   std::string host = "127.0.0.1";
   std::uint16_t port = 7490;
   std::string secret;
+  std::string tls_cert, tls_key, tls_ca, tls_cn_prefix;  // empty cert = no TLS
   std::map<std::uint64_t, std::string> peers;    // every replica's Raft address (may include self)
   std::map<std::uint64_t, std::string> clients;  // every replica's client address
   std::string dir;

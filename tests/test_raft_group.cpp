@@ -4,6 +4,7 @@
 // log tails, transport authentication, snapshot catch-up and membership changes.
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -82,9 +83,18 @@ struct Cluster {
   rtest::TempDir tmp;
   Pool net{2}, raft{2};
   std::uint64_t compact_every = 0, compact_tail = 0;
+  std::optional<std::filesystem::path> pki;            // TLS: certs node<N>.pem/.key, ca.pem
+  std::map<NodeId, NodeId> cert_of;                    // node -> whose certificate it presents
+  std::set<NodeId> plain;                              // nodes without TLS
   std::map<NodeId, TNode> nodes;  // destroyed before the pools
 
   explicit Cluster(int n, std::uint64_t every = 0, std::uint64_t tail = 0) : compact_every(every), compact_tail(tail) {
+    std::vector<NodeId> ids;
+    for (int i = 1; i <= n; ++i) ids.push_back(static_cast<NodeId>(i));
+    start_all(ids);
+  }
+  Cluster(int n, std::filesystem::path p, std::map<NodeId, NodeId> certs = {}, std::set<NodeId> no_tls = {})
+      : pki(std::move(p)), cert_of(std::move(certs)), plain(std::move(no_tls)) {
     std::vector<NodeId> ids;
     for (int i = 1; i <= n; ++i) ids.push_back(static_cast<NodeId>(i));
     start_all(ids);
@@ -95,6 +105,11 @@ struct Cluster {
   void start_transport(NodeId id) {
     auto& nd = nodes[id];
     nd.t = std::make_unique<Transport>(net.io, id, "127.0.0.1", 0, kSecret);
+    if (pki && !plain.contains(id)) {
+      auto c = cert_of.contains(id) ? cert_of[id] : id;
+      nd.t->set_tls({(*pki / std::format("node{}.pem", c)).string(), (*pki / std::format("node{}.key", c)).string(),
+                     (*pki / "ca.pem").string(), "rstratix-node-"});
+    }
     nd.t->start();
   }
   void wire(NodeId id) {  // id <-> every other running node
@@ -469,4 +484,57 @@ TEST("raft/group: add a fourth voter at runtime") {
   CHECK_EQ(c.propose_many(l, "n", 10), 10);
   CHECK(c.wait_converged(30));
   CHECK_EQ(c.nodes[l].g->status().voters.size(), 4u);
+}
+
+// ------------------------------------------------------------------ TLS
+namespace {
+bool make_node_pki(const std::filesystem::path& d, int nodes) {
+  auto run = [&](const std::string& cmd) { return std::system(("cd " + d.string() + " && " + cmd + " >/dev/null 2>&1").c_str()) == 0; };
+  if (std::system("command -v openssl >/dev/null 2>&1") != 0) return false;
+  if (!run("openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 1 -subj /CN=raft-test-ca")) return false;
+  for (int i = 1; i <= nodes; ++i)
+    if (!run(std::format("openssl req -newkey rsa:2048 -nodes -keyout node{0}.key -out node{0}.csr -subj /CN=rstratix-node-{0}", i)) ||
+        !run(std::format("openssl x509 -req -in node{0}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out node{0}.pem -days 1", i)))
+      return false;
+  return true;
+}
+}  // namespace
+
+TEST("raft/group transport TLS: mutual TLS cluster replicates; impersonation and plain peers are refused") {
+  rtest::TempDir pki;
+  if (!make_node_pki(pki.path, 3)) {
+    std::cout << "        (skipped: openssl CLI not available)\n";
+    return;
+  }
+  {
+    Cluster c(3, pki.path);
+    auto l = c.wait_leader();
+    CHECK(l != 0);
+    CHECK_EQ(c.propose_many(l, "t", 200), 200);
+    CHECK(c.wait_converged(200));
+    auto st = c.nodes[l].t->stats();
+    CHECK(st.at("tls").as_bool());
+    CHECK_EQ(jnum(st, "tls_failures"), 0u);
+  }
+  {
+    // node 3 presents node 1's certificate: it can never join; 1 and 2 still form a majority
+    Cluster c(3, pki.path, {{3, 1}});
+    auto l = c.wait_leader();
+    CHECK(l == 1 || l == 2);
+    CHECK_EQ(c.propose_many(l, "x", 50), 50);
+    std::this_thread::sleep_for(500ms);
+    CHECK(c.nodes[3].sm->get().size() < 50u);
+    std::uint64_t failures = 0;
+    for (auto id : {1, 2, 3}) failures += jnum(c.nodes[id].t->stats(), "tls_failures");
+    CHECK(failures > 0);
+  }
+  {
+    // node 3 without TLS: refused by the others
+    Cluster c(3, pki.path, {}, {3});
+    auto l = c.wait_leader();
+    CHECK(l == 1 || l == 2);
+    CHECK_EQ(c.propose_many(l, "y", 20), 20);
+    std::this_thread::sleep_for(500ms);
+    CHECK(c.nodes[3].sm->get().size() < 20u);
+  }
 }
