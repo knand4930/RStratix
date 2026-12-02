@@ -79,15 +79,25 @@ start_broker() {
   UNIT="rsxbench-$b-$n-$gb-$$"
   rm -rf "$dir" && mkdir -p "$dir"
   local run=(systemd-run --user --scope -q --unit="$UNIT" -p MemoryMax="${gb}G" -p MemorySwapMax=0 taskset -c "$cs")
+  # A process already on the broker's port (e.g. an installed system service) would be
+  # measured instead of the confined instance: refuse and record the reason.
+  local port
+  # RStratix uses 17420, not 7420: an installed RStratix service may hold the default port
+  case $b in rstratix|rstratix-sync) port=17420 ;; kafka) port=19092 ;; nats-*) port=4222 ;; redpanda) port=29092 ;; rabbitmq) port=5772 ;; pulsar) port=26650 ;; esac
+  if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+    CFG="port $port already in use by another process"
+    echo "port $port already in use by another process (not started)" > "$dir/out.log"
+    return 1
+  fi
   case $b in
     rstratix|rstratix-sync)
       local fs=interval
       [ "$b" = rstratix-sync ] && fs=always
       DUR=$([ $fs = always ] && echo fsync-before-ack || echo 'ack-then-fsync<=50ms')
       CFG="standard profile, fsync=$fs$([ $fs = interval ] && echo ' (50 ms)'), auth off, shards=$RSX_SHARDS"
-      "${run[@]}" "$RSXD" --profile=standard --fsync=$fs --data_dir="$dir" --tcp_port=7420 --http_port=7480 --auth_required=false --log_stderr=false \
+      "${run[@]}" "$RSXD" --profile=standard --fsync=$fs --data_dir="$dir" --tcp_port=17420 --http_port=17480 --auth_required=false --log_stderr=false \
         > "$dir/out.log" 2>&1 &
-      wait_port 7420 ;;
+      wait_port 17420 ;;
     kafka)
       local heap=$((mb / 2 < 1024 ? mb / 2 : 1024))
       DUR='ack-then-fsync<=50ms'
@@ -170,7 +180,7 @@ wait_http() {  # Pulsar opens its port before it can serve topics
 bench_env() {  # broker addresses for brokerbench
   local k=127.0.0.1:19092
   [ "$1" = redpanda ] && k=127.0.0.1:29092
-  echo KAFKA=$k NATS=nats://127.0.0.1:4222 RSTRATIX_URL=127.0.0.1:7420 RABBITMQ=127.0.0.1:5772 PULSAR=pulsar://127.0.0.1:26650
+  echo KAFKA=$k NATS=nats://127.0.0.1:4222 RSTRATIX_URL=127.0.0.1:17420 RABBITMQ=127.0.0.1:5772 PULSAR=pulsar://127.0.0.1:26650
 }
 bb_name() { [ "$1" = rstratix-sync ] && echo rstratix || echo "$1"; }
 
