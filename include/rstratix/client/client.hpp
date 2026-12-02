@@ -114,6 +114,29 @@ class Client {
                                   const std::function<bool(const Message&, std::uint32_t partition)>& handler,
                                   std::stop_token st = {});
 
+  // ---- batching (one frame, one broker lock, one disk write per batch)
+  // Many jobs in one request; a result per message (sequence number, or the error the
+  // broker refused it with, e.g. limit_exceeded). See also queue_producer().
+  Result<std::vector<Result<std::uint64_t>>> publish_queue_batch(const std::string& queue, std::vector<Message> msgs);
+  // Acknowledge many deliveries with one frame (one ack-journal write on the broker).
+  // Unknown or already-settled tags are skipped. Returns the number acked when wait=true.
+  Result<std::uint64_t> ack_batch(const std::string& queue, const std::vector<std::uint64_t>& tags, bool wait = false);
+  // Asynchronous request: `done` runs on the client's I/O thread with the reply body or
+  // the error. It must not block.
+  using ReplyFn = std::function<void(Result<std::string>)>;
+  void call_async(proto::Op op, std::string_view body, ReplyFn done);
+  class QueueProducer;
+  class AckBatcher;
+  // Adaptive batching producer for one queue: a message is sent at once while fewer than
+  // `max_in_flight` batches await the broker (no added latency at low load); under load,
+  // messages accumulate while batches are in flight and travel as one PUB_QUEUE_BATCH.
+  // The client must outlive the producer.
+  std::shared_ptr<QueueProducer> queue_producer(const std::string& queue, std::size_t max_batch = 1000,
+                                                std::size_t max_in_flight = 4);
+  // Batching acknowledger: acks queued while the I/O thread is busy go out as one
+  // Q_ACK_BATCH (fire-and-forget; a lost ack only means a redelivery).
+  std::shared_ptr<AckBatcher> ack_batcher(const std::string& queue, std::size_t max_batch = 1000);
+
   // ---- management
   Result<boost::json::value> admin(const boost::json::object& req);
 
@@ -123,6 +146,10 @@ class Client {
   Result<std::string> call(proto::Op op, std::string_view body, std::chrono::milliseconds timeout);
   void send_nowait(proto::Op op, std::string_view body);
   void on_frame(proto::Op op, std::uint32_t corr, std::string_view body);
+  void flush_deliveries();             // I/O thread: hand deliveries parsed from one read to callbacks
+  void post_io(std::function<void()> fn);
+  std::map<std::uint32_t, ReplyFn> pending_cb_;  // call_async waiters (pend_mu_)
+  std::vector<Delivery> rx_deliveries_;           // I/O thread only
   void dispatch(std::function<void()> fn);
   void dispatch_loop(std::stop_token st);
 
@@ -149,6 +176,42 @@ class Client {
   std::condition_variable_any cb_cv_;
   std::deque<std::function<void()>> cb_q_;
   std::jthread cb_thread_;
+};
+
+class Client::QueueProducer : public std::enable_shared_from_this<Client::QueueProducer> {
+ public:
+  using Done = std::function<void(Result<std::uint64_t>)>;
+  // `done` runs on the client's I/O thread once the batch is stored (must not block).
+  void publish(Message m, Done done);
+  std::future<Result<std::uint64_t>> publish(Message m);
+
+ private:
+  friend class Client;
+  QueueProducer(Client& c, std::string queue, std::size_t max_batch, std::size_t max_in_flight)
+      : c_(c), queue_(std::move(queue)), max_batch_(std::max<std::size_t>(1, max_batch)), max_in_flight_(std::max<std::size_t>(1, max_in_flight)) {}
+  void pump(std::unique_lock<std::mutex>& lk);
+  Client& c_;
+  std::string queue_;
+  std::size_t max_batch_, max_in_flight_;
+  std::mutex mu_;
+  std::deque<std::pair<Message, Done>> q_;
+  std::size_t in_flight_ = 0;
+};
+
+class Client::AckBatcher : public std::enable_shared_from_this<Client::AckBatcher> {
+ public:
+  void ack(std::uint64_t tag);
+
+ private:
+  friend class Client;
+  AckBatcher(Client& c, std::string queue, std::size_t max_batch) : c_(c), queue_(std::move(queue)), max_batch_(std::max<std::size_t>(1, max_batch)) {}
+  void flush();
+  Client& c_;
+  std::string queue_;
+  std::size_t max_batch_;
+  std::mutex mu_;
+  std::vector<std::uint64_t> tags_;
+  bool scheduled_ = false;
 };
 
 }  // namespace rstratix::client

@@ -110,6 +110,7 @@ Result<std::unique_ptr<Client>> Client::connect(Options opts) {
           off += used;
         }
         in.erase(0, off);
+        self->flush_deliveries();  // one hand-off for everything parsed from this read
       }
     } catch (const std::exception&) {
     }
@@ -204,22 +205,209 @@ void Client::on_frame(Op op, std::uint32_t corr, std::string_view body) {
   if (op == Op::DELIVER) {
     Reader r(body);
     auto d = proto::decode_deliver(r);
-    Delivery dl{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)};
-    std::lock_guard lk(sub_mu_);
-    if (auto it = consumers_.find(dl.consumer); it != consumers_.end()) {
-      auto h = it->second;
-      dispatch([h, dl = std::move(dl)]() mutable { h(std::move(dl)); });
-    } else {
-      orphans_[dl.consumer].push_back(std::move(dl));
-    }
+    // Collected and handed to the callback thread once per socket read (flush_deliveries).
+    rx_deliveries_.push_back(Delivery{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
     return;
   }
   if (corr == 0) return;
-  std::lock_guard lk(pend_mu_);
-  auto it = pending_.find(corr);
-  if (it == pending_.end()) return;
-  it->second.set_value({op, std::string(body)});
-  pending_.erase(it);
+  ReplyFn cb;
+  {
+    std::lock_guard lk(pend_mu_);
+    if (auto it = pending_cb_.find(corr); it != pending_cb_.end()) {
+      cb = std::move(it->second);
+      pending_cb_.erase(it);
+    } else if (auto p = pending_.find(corr); p != pending_.end()) {
+      p->second.set_value({op, std::string(body)});
+      pending_.erase(p);
+      return;
+    } else {
+      return;
+    }
+  }
+  if (op == Op::ERR) {
+    Reader r(body);
+    cb(std::unexpected(proto::decode_error(r)));
+  } else {
+    cb(std::string(body));
+  }
+}
+
+void Client::flush_deliveries() {
+  if (rx_deliveries_.empty()) return;
+  std::vector<std::pair<std::function<void(Delivery)>, Delivery>> batch;
+  batch.reserve(rx_deliveries_.size());
+  {
+    std::lock_guard lk(sub_mu_);
+    std::uint64_t last_id = 0;
+    std::function<void(Delivery)> last_h;
+    for (auto& d : rx_deliveries_) {
+      if (!last_h || d.consumer != last_id) {
+        auto it = consumers_.find(d.consumer);
+        if (it == consumers_.end()) {
+          orphans_[d.consumer].push_back(std::move(d));  // beat the consume() reply
+          last_h = nullptr;
+          continue;
+        }
+        last_id = d.consumer;
+        last_h = it->second;
+      }
+      batch.emplace_back(last_h, std::move(d));
+    }
+  }
+  rx_deliveries_.clear();
+  if (!batch.empty())
+    dispatch([batch = std::move(batch)]() mutable {
+      for (auto& [h, d] : batch) h(std::move(d));
+    });
+}
+
+void Client::post_io(std::function<void()> fn) { asio::post(impl_->strand, std::move(fn)); }
+
+void Client::call_async(Op op, std::string_view body, ReplyFn done) {
+  if (closed_) return done(err(Errc::unavailable, "connection closed"));
+  auto corr = next_corr_.fetch_add(1);
+  if (corr == 0) corr = next_corr_.fetch_add(1);
+  {
+    std::lock_guard lk(pend_mu_);
+    pending_cb_[corr] = std::move(done);
+  }
+  auto& I = *impl_;
+  bool schedule = false;
+  {
+    std::lock_guard lk(I.out_mu);
+    proto::append_frame(I.out, op, corr, body);
+    if (!I.scheduled) schedule = I.scheduled = true;
+  }
+  if (schedule) asio::post(I.strand, [&I] { I.signal.cancel(); });
+}
+
+// ---------------------------------------------------------------- batching
+namespace {
+Result<std::vector<Result<std::uint64_t>>> parse_queue_batch_reply(std::string_view body) {
+  try {
+    Reader r(body);
+    auto n = r.varint();
+    std::vector<Result<std::uint64_t>> out;
+    out.reserve(n);
+    for (std::uint64_t i = 0; i < n; ++i) {
+      auto code = r.u8();
+      auto seq = r.varint();
+      if (code == 0) out.emplace_back(seq);
+      else out.emplace_back(err(static_cast<Errc>(code), "refused by the broker"));
+    }
+    return out;
+  } catch (const std::exception& e) {
+    return err(Errc::internal, std::string("bad batch reply: ") + e.what());
+  }
+}
+std::string encode_queue_batch(const std::string& queue, const std::vector<Message>& msgs) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(msgs.size());
+  for (auto& m : msgs) encode_message(w, m);
+  return b;
+}
+}  // namespace
+
+Result<std::vector<Result<std::uint64_t>>> Client::publish_queue_batch(const std::string& queue, std::vector<Message> msgs) {
+  auto r = call(Op::PUB_QUEUE_BATCH, encode_queue_batch(queue, msgs), opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  return parse_queue_batch_reply(*r);
+}
+
+Result<std::uint64_t> Client::ack_batch(const std::string& queue, const std::vector<std::uint64_t>& tags, bool wait) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(tags.size());
+  for (auto t : tags) w.varint(t);
+  if (!wait) {
+    send_nowait(Op::Q_ACK_BATCH, b);
+    return tags.size();
+  }
+  auto r = call(Op::Q_ACK_BATCH, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  return rd.varint();
+}
+
+std::shared_ptr<Client::QueueProducer> Client::queue_producer(const std::string& queue, std::size_t max_batch, std::size_t max_in_flight) {
+  return std::shared_ptr<QueueProducer>(new QueueProducer(*this, queue, max_batch, max_in_flight));
+}
+
+std::shared_ptr<Client::AckBatcher> Client::ack_batcher(const std::string& queue, std::size_t max_batch) {
+  return std::shared_ptr<AckBatcher>(new AckBatcher(*this, queue, max_batch));
+}
+
+void Client::QueueProducer::publish(Message m, Done done) {
+  std::unique_lock lk(mu_);
+  q_.emplace_back(std::move(m), std::move(done));
+  pump(lk);
+}
+
+std::future<Result<std::uint64_t>> Client::QueueProducer::publish(Message m) {
+  auto p = std::make_shared<std::promise<Result<std::uint64_t>>>();
+  auto f = p->get_future();
+  publish(std::move(m), [p](Result<std::uint64_t> r) { p->set_value(std::move(r)); });
+  return f;
+}
+
+// Sends while the in-flight window has room; otherwise messages wait in q_ and join the
+// next batch when a reply frees a slot (batching driven by back-pressure, no timers).
+void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
+  while (in_flight_ < max_in_flight_ && !q_.empty()) {
+    std::vector<Message> msgs;
+    std::vector<Done> dones;
+    auto n = std::min(max_batch_, q_.size());
+    msgs.reserve(n);
+    dones.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      msgs.push_back(std::move(q_.front().first));
+      dones.push_back(std::move(q_.front().second));
+      q_.pop_front();
+    }
+    ++in_flight_;
+    lk.unlock();
+    auto self = shared_from_this();
+    c_.call_async(Op::PUB_QUEUE_BATCH, encode_queue_batch(queue_, msgs), [self, dones = std::move(dones)](Result<std::string> r) mutable {
+      auto parsed = r ? parse_queue_batch_reply(*r) : std::unexpected(r.error());
+      for (std::size_t i = 0; i < dones.size(); ++i) {
+        if (!parsed) dones[i](std::unexpected(parsed.error()));
+        else if (i < parsed->size()) dones[i](std::move((*parsed)[i]));
+        else dones[i](err(Errc::internal, "short batch reply"));
+      }
+      std::unique_lock lk2(self->mu_);
+      --self->in_flight_;
+      self->pump(lk2);
+    });
+    lk.lock();
+  }
+}
+
+void Client::AckBatcher::ack(std::uint64_t tag) {
+  bool schedule = false;
+  {
+    std::lock_guard lk(mu_);
+    tags_.push_back(tag);
+    if (!scheduled_) schedule = scheduled_ = true;
+  }
+  // Flushed on the I/O thread: acks that arrive before it runs travel together.
+  if (schedule) c_.post_io([self = shared_from_this()] { self->flush(); });
+}
+
+void Client::AckBatcher::flush() {
+  std::vector<std::uint64_t> tags;
+  {
+    std::lock_guard lk(mu_);
+    tags.swap(tags_);
+    scheduled_ = false;
+  }
+  for (std::size_t i = 0; i < tags.size(); i += max_batch_) {
+    std::vector<std::uint64_t> chunk(tags.begin() + static_cast<std::ptrdiff_t>(i),
+                                     tags.begin() + static_cast<std::ptrdiff_t>(std::min(tags.size(), i + max_batch_)));
+    (void)c_.ack_batch(queue_, chunk, false);
+  }
 }
 
 void Client::send_nowait(Op op, std::string_view body) {

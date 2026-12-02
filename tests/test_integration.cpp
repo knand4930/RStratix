@@ -316,3 +316,63 @@ TEST("integration/rate limiting applies backpressure") {
   auto took = std::chrono::steady_clock::now() - t0;
   CHECK(took >= 200ms);  // (60-10)/200 s = 250 ms
 }
+
+TEST("integration/client batching: queue batch, adaptive producer, ack batcher, batched delivery") {
+  TestServer s;
+  auto c = s.client();
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "bq"}, {"max_length", 1000}, {"overflow", "reject_publish"}}}}));
+  // explicit batch: a result per message, overflow refused per message
+  std::vector<Message> ms;
+  for (int i = 0; i < 5; ++i) {
+    Message m;
+    m.payload = "b" + std::to_string(i);
+    ms.push_back(m);
+  }
+  auto r = REQUIRE_OK(c->publish_queue_batch("bq", ms));
+  CHECK_EQ(r.size(), 5u);
+  for (auto& x : r) CHECK(x.has_value());
+  // adaptive producer from several threads: every publish completes with a sequence
+  auto prod = c->queue_producer("bq", 200, 2);
+  std::atomic<int> ok{0}, bad{0};
+  std::vector<std::thread> ts;
+  for (int t = 0; t < 4; ++t)
+    ts.emplace_back([&, t] {
+      std::vector<std::future<Result<std::uint64_t>>> fs;
+      for (int i = 0; i < 200; ++i) {
+        Message m;
+        m.payload = std::format("p{}-{}", t, i);
+        fs.push_back(prod->publish(std::move(m)));
+      }
+      for (auto& f : fs) (f.get() ? ok : bad)++;
+    });
+  for (auto& t : ts) t.join();
+  CHECK_EQ(ok.load(), 800);
+  CHECK_EQ(bad.load(), 0);
+  // the queue is now full (805 + 195 more allowed); a batch beyond the limit is refused per message
+  std::vector<Message> over(200);
+  for (auto& m : over) m.payload = "x";
+  auto r2 = REQUIRE_OK(c->publish_queue_batch("bq", over));
+  int refused = 0;
+  for (auto& x : r2) refused += !x.has_value();
+  CHECK_EQ(refused, 5);
+  // consume everything with batched delivery hand-off and batched acks
+  auto w = s.client();
+  auto acker = w->ack_batcher("bq", 64);
+  std::mutex mu;
+  std::set<std::uint64_t> tags;
+  std::atomic<int> got{0};
+  REQUIRE_OK(w->consume("bq", 300, [&](client::Delivery d) {
+    {
+      std::lock_guard lk(mu);
+      CHECK(tags.insert(d.tag).second);  // no duplicates
+    }
+    acker->ack(d.tag);
+    ++got;
+  }));
+  CHECK(rtest::eventually([&] { return got.load() == 1000; }));
+  CHECK(rtest::eventually([&] {
+    auto info = c->admin({{"op", "queue.info"}, {"name", "bq"}});
+    return info && info->as_object().at("ready").to_number<std::uint64_t>() == 0 &&
+           info->as_object().at("unacked").to_number<std::uint64_t>() == 0;
+  }));  // every batched ack landed
+}
