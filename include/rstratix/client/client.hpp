@@ -149,6 +149,10 @@ class Client {
   // the error. It must not block.
   using ReplyFn = std::function<void(Result<std::string>)>;
   void call_async(proto::Op op, std::string_view body, ReplyFn done);
+  // Same, for a frame built with kFrameHeader reserved bytes in front of the body: the
+  // header is written in place and an idle output buffer takes the frame without a copy.
+  static constexpr std::size_t kFrameHeader = 9;
+  void call_async_framed(proto::Op op, std::string&& frame, ReplyFn done);
   class QueueProducer;
   class StreamProducer;
   class EventProducer;

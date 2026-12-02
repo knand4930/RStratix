@@ -85,11 +85,38 @@ RStratix with 8 shards). The first set sampled Kafka's shell wrapper instead of 
 Its Kafka throughput and latency were consistent with the second set (events 372k/s, jobs
 906k/s; p50 1.25 / 2.15 ms).
 
+### Jobs throughput, follow-up (same evening)
+
+After this run, three further changes landed:
+
+- The C++ client encodes producer batches straight into the frame, with no intermediate
+  copies, and hands deliveries to the callback without copying the handler per message.
+  The client does 23% less work per job (instruction count, 100k jobs).
+- Broker deliveries no longer carry an empty message object.
+- Batches pass through to the queue shard without per-message moves. The broker does 12%
+  less work per job.
+
+Kafka and RStratix were then run alternately, 300,000 jobs each, with Kafka warm:
+
+| Jobs throughput | Runs | Median |
+|---|---|---|
+| Kafka (8 partitions) | 844k, 1,112k, 1,150k, 1,167k | 1,131k/s |
+| RStratix, 16 shards | 1,200k, 1,235k, 1,295k, 1,343k | **1,265k/s** |
+| RStratix, 8 shards (previous alternating set) | 1,049k–1,252k | 1,098k/s |
+
+Every RStratix 16-shard run was above Kafka's best run, about 12% ahead at the median.
+With 8 shards it is level with Kafka. Broker CPU per 300k jobs in this set: Kafka 0.82
+core-s (including JVM GC), RStratix 0.97. All runs delivered 100%.
+
+The machine was busy throughout: an IDE indexer and a browser at about one core each,
+plus the soak test. Absolute numbers are lower than on a quiet machine. Only the
+alternating comparison is meaningful.
+
 ## What this means
 
 | Row | Leader |
 |---|---|
-| Jobs throughput | **RStratix with 8 shards** and Kafka are on par (medians 1,204k and 1,134k/s; ranges overlap); Redpanda close behind |
+| Jobs throughput | **RStratix with 16 shards** (1,265k/s median, every run above Kafka's best; see the follow-up below); with 8 shards on par with Kafka |
 | Jobs latency (p50, p99, p99.9) | **RStratix**: p50 0.06 ms against 0.12 (JetStream) and 2.1 ms (Kafka, Redpanda) |
 | Jobs and events CPU per message | **Kafka**: 0.36 and 0.56 core-s per 300k, against 0.69–0.91 and 0.67 for RStratix |
 | Jobs memory | **RStratix** (32–41 MiB idle) |

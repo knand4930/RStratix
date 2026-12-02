@@ -655,6 +655,7 @@ void Queue::run_effects(Effects& fx) {
 void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
   if (backlog_n_) refill_locked(now);
   if (consumers_.empty() || ready_n_ == 0) return;
+  fx.deliveries.reserve(fx.deliveries.size() + std::min<std::size_t>(ready_n_, 4096));
   std::vector<ConsumerView> views;
   views.reserve(consumers_.size());
   for (auto& c : consumers_) views.push_back(c.paused ? ConsumerView{c.id, 1, 1} : ConsumerView{c.id, c.in_flight, c.prefetch});
@@ -710,7 +711,7 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       c.last_delivery_at = now;
       m_consumed.inc();
       if (msgp->timestamp_ms && now >= msgp->timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
-      fx.deliveries.emplace_back(c.fn, Delivery{cfg_.name, seq, c.id, e.deliveries, e.deliveries > 1, Message{}, std::move(msgp)});
+      fx.deliveries.emplace_back(c.fn, Delivery{cfg_.name, seq, c.id, e.deliveries, e.deliveries > 1, std::move(msgp)});
     }
   }
 }
@@ -826,8 +827,12 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
     }
     if (!accepted.empty()) {
       std::vector<Message> batch;
-      batch.reserve(accepted.size());
-      for (auto i : accepted) batch.push_back(std::move(ms[i]));
+      if (accepted.size() == ms.size()) {
+        batch.swap(ms);  // everything accepted (the common case): no per-message move
+      } else {
+        batch.reserve(accepted.size());
+        for (auto i : accepted) batch.push_back(std::move(ms[i]));
+      }
       bool stored = true;
       // Plain durable queues write to the store without holding the queue lock (the log
       // has its own); dedup, lazy windows and replication keep the single-lock path.
@@ -1006,7 +1011,7 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
         m_consumed.inc();
         if (msgp->timestamp_ms && now >= msgp->timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
         if (cfg_.ack_wait_ms > 0) arm_lease_locked(e, now + cfg_.ack_wait_ms);
-        out.push_back(Delivery{cfg_.name, seq, 0, e.deliveries, e.deliveries > 1, Message{}, std::move(msgp)});
+        out.push_back(Delivery{cfg_.name, seq, 0, e.deliveries, e.deliveries > 1, std::move(msgp)});
       }
       if (out.size() >= max) break;
     }

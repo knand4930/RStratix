@@ -82,9 +82,11 @@ struct Delivery {
   std::uint64_t consumer = 0;
   std::uint32_t delivery_count = 0;
   bool redelivered = false;
-  Message msg;                            // set when `shared` is null (e.g. lazy queues)
-  std::shared_ptr<const Message> shared;  // the queue's in-memory message: no copy per delivery
-  const Message& message() const { return shared ? *shared : msg; }
+  std::shared_ptr<const Message> shared;  // the message (shared with the queue: no copy per delivery)
+  const Message& message() const {
+    static const Message empty;
+    return shared ? *shared : empty;
+  }
 };
 using DeliverFn = std::function<void(Delivery)>;  // must not block
 

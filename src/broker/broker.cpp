@@ -838,8 +838,17 @@ std::vector<Result<std::uint64_t>> Broker::queue_publish_batch(const std::shared
   auto all = shards(q->config().name);
   std::vector<Result<std::uint64_t>> out(ms.size(), err(Errc::internal, "queue shard missing"));
   auto rr = shard_rr_.fetch_add(1, std::memory_order_relaxed);  // keyless messages of a batch stay together
+  std::vector<std::uint32_t> to(ms.size());
+  bool one = true;
+  for (std::size_t i = 0; i < ms.size(); ++i) one = (to[i] = pick_shard(ms[i], n, rr)) == to[0] && one;
+  if (one && !ms.empty() && to[0] < all.size()) {  // keyless batches land on one shard: hand it over whole
+    auto k = to[0];
+    auto rs = all[k]->publish_batch(std::move(ms));
+    for (std::size_t j = 0; j < rs.size() && j < out.size(); ++j) out[j] = rs[j] ? Result<std::uint64_t>(shard_tag(k, *rs[j])) : std::move(rs[j]);
+    return out;
+  }
   std::vector<std::vector<std::size_t>> idx(n);
-  for (std::size_t i = 0; i < ms.size(); ++i) idx[pick_shard(ms[i], n, rr)].push_back(i);
+  for (std::size_t i = 0; i < ms.size(); ++i) idx[to[i]].push_back(i);
   for (std::uint32_t k = 0; k < n && k < all.size(); ++k) {
     if (idx[k].empty()) continue;
     std::vector<Message> part;
@@ -887,10 +896,22 @@ std::vector<Result<std::uint64_t>> Broker::publish_queue_batch(const std::string
   }
   // Oversized messages are refused individually; the rest go in as one batch.
   std::vector<Result<std::uint64_t>> out(ms.size(), err(Errc::internal, "not processed"));
+  std::uint64_t bytes = 0;
+  bool all_ok = true;
+  for (auto& m : ms) {
+    if (max_payload && m.payload.size() > max_payload) all_ok = false;
+    if (m.subject.empty()) m.subject = name;
+    bytes += m.payload.size();
+  }
+  if (all_ok) {  // the common case: the batch goes through as is
+    m_published.inc(ms.size());
+    m_published_bytes.inc(bytes);
+    return queue_publish_batch(q, std::move(ms));
+  }
+  bytes = 0;
   std::vector<Message> ok;
   std::vector<std::size_t> idx;
   ok.reserve(ms.size());
-  std::uint64_t bytes = 0;
   for (std::size_t i = 0; i < ms.size(); ++i) {
     if (max_payload && ms[i].payload.size() > max_payload) {
       out[i] = err(Errc::limit_exceeded, "payload exceeds max_payload");

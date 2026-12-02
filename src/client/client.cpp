@@ -2,6 +2,7 @@
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
+#include <cstring>
 #include <format>
 #include <random>
 
@@ -206,7 +207,7 @@ void Client::on_frame(Op op, std::uint32_t corr, std::string_view body) {
     Reader r(body);
     auto d = proto::decode_deliver(r);
     // Collected and handed to the callback thread once per socket read (flush_deliveries).
-    rx_deliveries_.push_back(Delivery{d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
+    rx_deliveries_.push_back(Delivery{std::move(d.queue), d.consumer, d.tag, d.delivery_count, d.redelivered, std::move(d.msg)});
     return;
   }
   if (corr == 0) return;
@@ -234,30 +235,41 @@ void Client::on_frame(Op op, std::uint32_t corr, std::string_view body) {
 
 void Client::flush_deliveries() {
   if (rx_deliveries_.empty()) return;
-  std::vector<std::pair<std::function<void(Delivery)>, Delivery>> batch;
+  // Deliveries keep their order; consecutive ones for the same consumer share one copy of
+  // its handler (a std::function copy per delivery would allocate per message).
+  struct Run {
+    std::function<void(Delivery)> h;
+    std::size_t n = 0;
+  };
+  std::vector<Run> runs;
+  std::vector<Delivery> batch;
   batch.reserve(rx_deliveries_.size());
   {
     std::lock_guard lk(sub_mu_);
     std::uint64_t last_id = 0;
-    std::function<void(Delivery)> last_h;
+    bool have = false;
     for (auto& d : rx_deliveries_) {
-      if (!last_h || d.consumer != last_id) {
+      if (!have || d.consumer != last_id) {
         auto it = consumers_.find(d.consumer);
         if (it == consumers_.end()) {
           orphans_[d.consumer].push_back(std::move(d));  // beat the consume() reply
-          last_h = nullptr;
+          have = false;
           continue;
         }
         last_id = d.consumer;
-        last_h = it->second;
+        have = true;
+        runs.push_back({it->second, 0});
       }
-      batch.emplace_back(last_h, std::move(d));
+      ++runs.back().n;
+      batch.push_back(std::move(d));
     }
   }
   rx_deliveries_.clear();
   if (!batch.empty())
-    dispatch([batch = std::move(batch)]() mutable {
-      for (auto& [h, d] : batch) h(std::move(d));
+    dispatch([runs = std::move(runs), batch = std::move(batch)]() mutable {
+      std::size_t i = 0;
+      for (auto& r : runs)
+        for (std::size_t k = 0; k < r.n; ++k) r.h(std::move(batch[i++]));
     });
 }
 
@@ -276,6 +288,31 @@ void Client::call_async(Op op, std::string_view body, ReplyFn done) {
   {
     std::lock_guard lk(I.out_mu);
     proto::append_frame(I.out, op, corr, body);
+    if (!I.scheduled) schedule = I.scheduled = true;
+  }
+  if (schedule) asio::post(I.strand, [&I] { I.signal.cancel(); });
+}
+
+void Client::call_async_framed(Op op, std::string&& frame, ReplyFn done) {
+  if (closed_) return done(err(Errc::unavailable, "connection closed"));
+  auto corr = next_corr_.fetch_add(1);
+  if (corr == 0) corr = next_corr_.fetch_add(1);
+  {
+    std::lock_guard lk(pend_mu_);
+    pending_cb_[corr] = std::move(done);
+  }
+  std::string hdr;
+  proto::append_frame(hdr, op, corr, {});  // header for an empty body ...
+  auto len = static_cast<std::uint32_t>(frame.size() - 4);  // ... then the real length
+  Writer(hdr).fixed(len);
+  std::memcpy(frame.data(), hdr.data() + kFrameHeader, 4);  // length (written after the empty-body header)
+  std::memcpy(frame.data() + 4, hdr.data() + 4, kFrameHeader - 4);  // op + corr
+  auto& I = *impl_;
+  bool schedule = false;
+  {
+    std::lock_guard lk(I.out_mu);
+    if (I.out.empty()) I.out.swap(frame);  // no copy
+    else I.out.append(frame);
     if (!I.scheduled) schedule = I.scheduled = true;
   }
   if (schedule) asio::post(I.strand, [&I] { I.signal.cancel(); });
@@ -357,20 +394,24 @@ std::future<Result<std::uint64_t>> Client::QueueProducer::publish(Message m) {
 // next batch when a reply frees a slot (batching driven by back-pressure, no timers).
 void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
   while (in_flight_ < max_in_flight_ && !q_.empty()) {
-    std::vector<Message> msgs;
+    // Encoded straight from the pending queue: no intermediate vector, no extra moves.
     std::vector<Done> dones;
     auto n = std::min(max_batch_, q_.size());
-    msgs.reserve(n);
     dones.reserve(n);
+    std::string body(kFrameHeader, '\0');  // header written in place when sent
+    body.reserve(kFrameHeader + queue_.size() + 16 + n * (q_.front().first.payload.size() + 32));
+    Writer w(body);
+    w.str(queue_);
+    w.varint(n);
     for (std::size_t i = 0; i < n; ++i) {
-      msgs.push_back(std::move(q_.front().first));
+      encode_message(w, q_.front().first);
       dones.push_back(std::move(q_.front().second));
       q_.pop_front();
     }
     ++in_flight_;
     lk.unlock();
     auto self = shared_from_this();
-    c_.call_async(Op::PUB_QUEUE_BATCH, encode_queue_batch(queue_, msgs), [self, dones = std::move(dones)](Result<std::string> r) mutable {
+    c_.call_async_framed(Op::PUB_QUEUE_BATCH, std::move(body), [self, dones = std::move(dones)](Result<std::string> r) mutable {
       auto parsed = r ? parse_queue_batch_reply(*r) : std::unexpected(r.error());
       for (std::size_t i = 0; i < dones.size(); ++i) {
         if (!parsed) dones[i](std::unexpected(parsed.error()));
@@ -483,11 +524,12 @@ std::future<Result<std::uint32_t>> Client::EventProducer::publish(Message m) {
 // Same back-pressure batching as QueueProducer::pump.
 void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
   while (in_flight_ < max_in_flight_ && !q_.empty()) {
-    std::string body;
-    Writer w(body);
     std::vector<Done> dones;
     auto n = std::min(max_batch_, q_.size());
     dones.reserve(n);
+    std::string body(kFrameHeader, '\0');
+    body.reserve(kFrameHeader + 16 + n * (q_.front().first.payload.size() + q_.front().first.subject.size() + 32));
+    Writer w(body);
     w.varint(n);
     for (std::size_t i = 0; i < n; ++i) {
       encode_message(w, q_.front().first);
@@ -497,7 +539,7 @@ void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
     ++in_flight_;
     lk.unlock();
     auto self = shared_from_this();
-    c_.call_async(Op::PUB_MULTI, body, [self, dones = std::move(dones)](Result<std::string> r) mutable {
+    c_.call_async_framed(Op::PUB_MULTI, std::move(body), [self, dones = std::move(dones)](Result<std::string> r) mutable {
       std::vector<Result<std::uint32_t>> res;
       if (r) {
         try {
