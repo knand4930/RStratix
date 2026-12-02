@@ -61,6 +61,7 @@ json::object QueueConfig::to_json() const {
   o["replicas"] = replicas;
   o["max_lease_ms"] = max_lease_ms;
   o["consumer_timeout_ms"] = consumer_timeout_ms;
+  o["schema_subject"] = schema_subject;
   o["dispatch_scan_limit"] = dispatch_scan_limit;
   o["segment_bytes"] = segment_bytes;
   o["fsync"] = fsync;
@@ -108,6 +109,7 @@ Result<QueueConfig> QueueConfig::from_json(const json::object& o) {
   c.replicas = jsonu::num<std::uint32_t>(o, "replicas", 1);
   c.max_lease_ms = jsonu::num<std::int64_t>(o, "max_lease_ms", 0);
   c.consumer_timeout_ms = jsonu::num<std::int64_t>(o, "consumer_timeout_ms", 0);
+  c.schema_subject = jsonu::str(o, "schema_subject");
   if (c.replicas == 0) c.replicas = 1;
   if (c.replicas > 1 && !c.durable) return err(Errc::invalid_argument, "replicated queues must be durable");
   if (c.replicas > 1 && !c.subjects.empty())
@@ -706,6 +708,19 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
   std::vector<Result<std::uint64_t>> results;
   results.reserve(ms.size());
   for (std::size_t i = 0; i < ms.size(); ++i) results.push_back(err(Errc::internal, "not processed"));
+  // Schema validation before taking the queue lock: parsing and checking payloads must
+  // not serialise the queue.
+  std::vector<bool> invalid;
+  std::string subject;
+  {
+    std::lock_guard lk(mu_);
+    subject = cfg_.schema_subject;
+  }
+  if (!subject.empty()) {
+    invalid.assign(ms.size(), false);
+    for (std::size_t i = 0; i < ms.size(); ++i)
+      if (auto v = validate_message(schemas_.get(), subject, ms[i]); !v) results[i] = std::unexpected(v.error()), invalid[i] = true;
+  }
   {
     std::lock_guard lk(mu_);
     if (replicated_) {
@@ -722,6 +737,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
     std::uint64_t pending_n = 0, pending_bytes = 0;
     for (std::size_t i = 0; i < ms.size(); ++i) {
       auto& m = ms[i];
+      if (!invalid.empty() && invalid[i]) continue;  // results[i] holds the validation error
       if (!m.msg_id.empty() && dedup_.enabled()) {
         if (auto hit = dedup_.check(m.msg_id, now)) {
           ++duplicates_;
@@ -734,6 +750,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
           continue;
         }
       }
+      if (!invalid.empty() && invalid[i]) continue;  // results[i] holds the validation error
       auto sz = m.approx_bytes();
       auto over = [&] {
         return (cfg_.max_length && ready_n_ + delayed_n_ + backlog_n_ + pending_n >= cfg_.max_length) ||
@@ -1455,6 +1472,10 @@ std::vector<std::optional<Result<std::uint64_t>>> Queue::prepare_replicated(std:
         out[i] = err(Errc::already_exists, "duplicate message id within the batch");
         continue;
       }
+    }
+    if (auto v = validate_message(schemas_.get(), cfg_.schema_subject, m); !v) {
+      out[i] = std::unexpected(v.error());
+      continue;
     }
     auto sz = m.approx_bytes();
     // Replicated queues refuse when full (overflow=reject_publish): dropping or

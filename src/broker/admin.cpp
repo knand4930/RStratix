@@ -54,6 +54,72 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
         {"auth_providers", jsonu::to_array(auth::AuthProviders::instance().names())}});
   }
 
+  // ----- schema registry (administration needs manage permission on the subject name)
+  if (op.starts_with("schema.")) {
+    auto& reg = b.schemas();
+    auto subject = jsonu::str(req, "subject");
+    auto text_of = [&]() -> std::string {
+      auto it = req.find("schema");
+      if (it == req.end()) return {};
+      return it->value().is_string() ? std::string(it->value().as_string()) : json::serialize(it->value());
+    };
+    auto version_of = [&]() -> std::optional<std::uint32_t> {
+      auto it = req.find("version");
+      if (it == req.end() || (it->value().is_string() && it->value().as_string() == "latest")) return std::nullopt;
+      return it->value().to_number<std::uint32_t>();
+    };
+    if (op == "schema.register") {
+      if (auto r = require(who.can_manage(subject), who, op, subject); !r) return std::unexpected(r.error());
+      auto sv = reg.register_schema(subject, text_of(), jsonu::str(req, "type", "JSON"));
+      if (!sv) return std::unexpected(sv.error());
+      return json::value(sv->to_json(false));
+    }
+    if (op == "schema.check") {
+      auto bad = reg.check(subject, text_of());
+      if (!bad) return std::unexpected(bad.error());
+      return json::value(json::object{{"compatible", bad->empty()}, {"compatibility", to_string(reg.compatibility(subject))},
+                                      {"messages", jsonu::to_array(*bad)}});
+    }
+    if (op == "schema.get") {
+      Result<SchemaVersion> sv = req.contains("id") ? reg.by_id(jsonu::num<std::uint64_t>(req, "id", 0)) : reg.get(subject, version_of());
+      if (!sv) return std::unexpected(sv.error());
+      return json::value(sv->to_json(true));
+    }
+    if (op == "schema.versions") {
+      json::array a;
+      for (auto& v : reg.versions(subject, jsonu::boolean(req, "include_deleted", false))) a.push_back(v.to_json(false));
+      return json::value(std::move(a));
+    }
+    if (op == "schema.subjects") return json::value(jsonu::to_array(reg.subjects()));
+    if (op == "schema.delete") {
+      if (auto r = require(who.can_manage(subject), who, op, subject); !r) return std::unexpected(r.error());
+      auto n = reg.remove(subject, version_of(), jsonu::boolean(req, "permanent", false));
+      if (!n) return std::unexpected(n.error());
+      return json::value(json::object{{"ok", true}, {"deleted", *n}});
+    }
+    if (op == "schema.config") {  // get, or set compatibility / max_versions
+      if (req.contains("compatibility") || req.contains("max_versions")) {
+        if (auto r = require(who.can_manage(subject.empty() ? "*" : subject), who, op, subject); !r) return std::unexpected(r.error());
+        if (req.contains("compatibility")) {
+          auto c = compatibility_from(jsonu::str(req, "compatibility"));
+          if (!c) return err(Errc::invalid_argument, "compatibility must be NONE, BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL or FULL_TRANSITIVE");
+          (void)reg.set_compatibility(subject, *c);
+        }
+        if (req.contains("max_versions")) (void)reg.set_max_versions(subject, jsonu::num<std::uint32_t>(req, "max_versions", 0));
+      }
+      return json::value(json::object{{"subject", subject}, {"compatibility", to_string(reg.compatibility(subject))}});
+    }
+    if (op == "schema.validate") {  // producer-side check without publishing
+      std::optional<std::uint64_t> id;
+      if (req.contains("id")) id = jsonu::num<std::uint64_t>(req, "id", 0);
+      auto payload = req.contains("payload") ? (req.at("payload").is_string() ? std::string(req.at("payload").as_string()) : json::serialize(req.at("payload"))) : std::string();
+      auto r = reg.validate(subject, payload, id);
+      if (!r) return json::value(json::object{{"valid", false}, {"error", r.error().message}});
+      return json::value(json::object{{"valid", true}, {"id", *r}});
+    }
+    return err(Errc::invalid_argument, "unknown schema op " + op);
+  }
+
   // ----- streams
   if (op == "stream.create" || op == "stream.update") {
     if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());

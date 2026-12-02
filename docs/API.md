@@ -128,6 +128,8 @@ is checked against the caller's permissions and audit-logged.
 | `replication.transfer` | `name`, `to` (replica id) | manage(name); sent to the queue's leader |
 | `federation.create` / `federation.delete` | `config` / `name` | manage(destination). See [FEDERATION.md](FEDERATION.md) |
 | `federation.status` / `federation.list` | | messaging read |
+| `schema.register` / `schema.delete` / `schema.config` (set) | `subject`, `schema`, `version`, `permanent`, `compatibility`, `max_versions` | manage(subject). See [SCHEMAS.md](SCHEMAS.md) |
+| `schema.get` / `schema.versions` / `schema.subjects` / `schema.check` / `schema.validate` / `schema.config` (get) | `subject`, `id`, `version`, `schema`, `payload` | any authenticated |
 | `exchange.declare` / `exchange.delete` / `exchange.list` | | manage(name) |
 | `bind` / `unbind` | `exchange`, `binding` | manage(exchange) and manage(destination) |
 | `pipeline.create` / `delete` / `list` | | manage(name) and consume(source) |

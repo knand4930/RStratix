@@ -89,6 +89,7 @@ add_library(rstratix_core
   src/storage/partition_store.cpp
   src/broker/strategies.cpp
   src/broker/dedup.cpp
+  src/broker/schema.cpp
   src/broker/subject.cpp
   src/broker/subscription_index.cpp
   src/broker/stream.cpp
@@ -183,6 +184,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_raft.cpp
     tests/test_raft_group.cpp
     tests/test_federation.cpp
+    tests/test_schema.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)

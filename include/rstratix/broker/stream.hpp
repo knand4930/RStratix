@@ -11,6 +11,7 @@
 
 #include "rstratix/broker/dedup.hpp"
 #include "rstratix/broker/errors.hpp"
+#include "rstratix/broker/schema.hpp"
 #include "rstratix/broker/strategies.hpp"
 #include "rstratix/storage/partition_store.hpp"
 
@@ -40,6 +41,7 @@ struct StreamConfig {
   std::string fsync;                  // "" = broker default, else always|interval|never
   bool deny_purge = false;
   bool sealed = false;                // read-only (JetStream sealed streams)
+  std::string schema_subject;         // validate every message against this registry subject
 
   boost::json::object to_json() const;
   static Result<StreamConfig> from_json(const boost::json::object& o);
@@ -88,6 +90,9 @@ class Stream {
 
   // Invoked after every successful append (partition, new end offset). Must not block.
   void set_append_hook(std::function<void(std::uint32_t, std::uint64_t)> h);
+  // Schema validation (schema_subject); the registry outlives the stream.
+  void set_schema_registry(std::shared_ptr<const SchemaRegistry> r) { schemas_ = std::move(r); }
+  Result<void> validate(Message& m) const;
 
  private:
   Stream() = default;
@@ -100,6 +105,7 @@ class Stream {
   storage::LogConfig defaults_;
   std::vector<std::unique_ptr<storage::PartitionStore>> parts_;
   std::unique_ptr<Partitioner> partitioner_;
+  std::shared_ptr<const SchemaRegistry> schemas_;
   DedupWindow dedup_;
   mutable std::shared_mutex mu_;   // protects cfg_, parts_ vector, partitioner_
   mutable std::mutex publish_mu_;          // serialises dedup check + append

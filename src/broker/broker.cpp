@@ -48,6 +48,7 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
   register_builtin_processors();
   fs::create_directories(cfg_.data_dir);
   meta_ = std::make_unique<storage::MetaStore>(fs::path(cfg_.data_dir) / "meta" / "journal");
+  schemas_ = std::make_shared<SchemaRegistry>((fs::path(cfg_.data_dir) / "meta" / "schemas.json").string());
   groups_ = std::make_unique<GroupCoordinator>(
       [this](const std::string& s) -> std::optional<std::uint32_t> {
         if (auto st = stream(s)) return st->partition_count();
@@ -374,6 +375,7 @@ Result<void> Broker::open_stream_locked(const StreamConfig& cfg) {
   auto s = Stream::open(cfg, stream_dir(cfg.name), log_defaults());
   if (!s) return std::unexpected(s.error());
   std::shared_ptr<Stream> sp = std::move(*s);
+  sp->set_schema_registry(schemas_);
   auto name = cfg.name;
   sp->set_append_hook([this, name](std::uint32_t p, std::uint64_t end) { on_stream_append(name, p, end); });
   add_capture_locked("s:" + name, sp->config().subjects);
@@ -560,6 +562,7 @@ Result<void> Broker::open_queue_locked(const QueueConfig& cfg) {
   auto q = Queue::open(cfg, queue_dir(cfg.name), log_defaults());
   if (!q) return std::unexpected(q.error());
   std::shared_ptr<Queue> sp = std::move(*q);
+  sp->set_schema_registry(schemas_);
   wire_queue(sp);
   // Replicated: refuse local publishes from the start; replication attaches the real
   // removal hook once its Raft group runs.
@@ -1207,6 +1210,7 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
         return err(Errc::limit_exceeded, std::format("item {}: message exceeds stream {} max_msg_size", i, it.name));
       if (it.partition && *it.partition >= s->partition_count())
         return err(Errc::invalid_argument, std::format("item {}: partition out of range for stream {}", i, it.name));
+      if (auto v = s->validate(it.msg); !v) return err(v.error().code, std::format("item {}: {}", i, v.error().message));
       if (!it.partition) it.partition = s->select_partition(it.msg);
       if (it.msg.subject.empty()) it.msg.subject = it.name;
       ss[it.name] = s;

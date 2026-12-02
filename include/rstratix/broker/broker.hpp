@@ -20,6 +20,7 @@
 #include "rstratix/broker/exchange.hpp"
 #include "rstratix/broker/pipeline.hpp"
 #include "rstratix/broker/queue.hpp"
+#include "rstratix/broker/schema.hpp"
 #include "rstratix/broker/stream.hpp"
 #include "rstratix/broker/subscription_index.hpp"
 #include "rstratix/common/config.hpp"
@@ -119,6 +120,9 @@ class Broker {
   Result<std::vector<TxnAck>> publish_txn(std::vector<TxnItem> items);
   std::uint64_t txn_recovered() const { return txn_recovered_; }
 
+  // -------- schema registry (JSON Schema; streams/queues opt in with schema_subject)
+  SchemaRegistry& schemas() { return *schemas_; }
+
   // -------- queues
   Result<void> create_queue(const QueueConfig& cfg);
   Result<void> update_queue(const QueueConfig& cfg);
@@ -186,6 +190,7 @@ class Broker {
 
   std::string node_id_;
   std::shared_ptr<Admission> admission_ = std::make_shared<Admission>();  // outlives queues (declared first)
+  std::shared_ptr<SchemaRegistry> schemas_;  // outlives streams and queues
   mutable std::mutex cfg_mu_;
   Config cfg_;
   std::unique_ptr<storage::MetaStore> meta_;

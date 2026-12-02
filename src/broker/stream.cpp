@@ -33,6 +33,7 @@ json::object StreamConfig::to_json() const {
   o["fsync"] = fsync;
   o["deny_purge"] = deny_purge;
   o["sealed"] = sealed;
+  o["schema_subject"] = schema_subject;
   return o;
 }
 
@@ -68,6 +69,7 @@ Result<StreamConfig> StreamConfig::from_json(const json::object& o) {
     return err(Errc::invalid_argument, "fsync must be always|interval|never");
   c.deny_purge = jsonu::boolean(o, "deny_purge", false);
   c.sealed = jsonu::boolean(o, "sealed", false);
+  c.schema_subject = jsonu::str(o, "schema_subject");
   return c;
 }
 
@@ -124,6 +126,16 @@ void Stream::rebuild_dedup() {
   }
 }
 
+// Called without the stream lock held (it takes it briefly to read the subject).
+Result<void> Stream::validate(Message& m) const {
+  std::string subject;
+  {
+    std::shared_lock lk(mu_);
+    subject = cfg_.schema_subject;
+  }
+  return validate_message(schemas_.get(), subject, m);
+}
+
 Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_t> partition) {
   if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
   if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
@@ -156,6 +168,7 @@ Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_
 }
 
 Result<PublishAck> Stream::publish(Message m, std::optional<std::uint32_t> partition) {
+  if (auto v = validate(m); !v) return std::unexpected(v.error());  // outside the publish lock
   Result<PublishAck> r;
   std::function<void(std::uint32_t, std::uint64_t)> hook;
   {
@@ -170,6 +183,8 @@ Result<PublishAck> Stream::publish(Message m, std::optional<std::uint32_t> parti
 
 Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs) {
   std::vector<PublishAck> acks(msgs.size());
+  for (std::size_t i = 0; i < msgs.size(); ++i)  // outside the publish lock; all or nothing
+    if (auto v = validate(msgs[i]); !v) return err(v.error().code, std::format("message {}: {}", i, v.error().message));
   std::map<std::uint32_t, std::uint64_t> touched;
   std::function<void(std::uint32_t, std::uint64_t)> hook;
   {

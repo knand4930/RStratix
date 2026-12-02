@@ -18,6 +18,7 @@
 #include "rstratix/storage/sync.hpp"
 #include "rstratix/broker/dedup.hpp"
 #include "rstratix/broker/errors.hpp"
+#include "rstratix/broker/schema.hpp"
 #include "rstratix/broker/strategies.hpp"
 #include "rstratix/storage/partition_store.hpp"
 
@@ -40,6 +41,7 @@ struct QueueConfig {
   // Copies kept by Raft (1 = this node only). >1 needs replication enabled on the node;
   // all replicas of the cluster hold the queue, and the Raft leader serves it.
   std::uint32_t replicas = 1;
+  std::string schema_subject;  // validate every job against this registry subject
   bool auto_delete = false;      // delete when the last consumer goes away
   std::vector<std::string> subjects;  // also capture core publishes on these filters
   std::int64_t message_ttl_ms = 0;    // per-queue TTL (messages may carry their own)
@@ -159,6 +161,7 @@ class Queue {
   // on_retry: requeues decided here (nack, ack timeout), so retry counts and delays
   // survive a failover.
   void set_replicated(RemovedFn on_removed, RetryFn on_retry = {});
+  void set_schema_registry(std::shared_ptr<const SchemaRegistry> r) { schemas_ = std::move(r); }
   void apply_retry(const Retry& r);
   bool replicated() const;
   // Leader-side checks before proposing: dedup, max_length/max_length_bytes, TTL and
@@ -278,6 +281,7 @@ class Queue {
   DedupWindow dedup_{0};
   DeadLetterFn dead_letter_;
   RemovedFn on_removed_;
+  std::shared_ptr<const SchemaRegistry> schemas_;
   RetryFn on_retry_;
   std::vector<Retry> retries_out_;
   std::atomic<bool> replicated_{false};

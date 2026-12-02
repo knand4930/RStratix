@@ -648,6 +648,61 @@ Result<std::vector<proto::PubAckBody::StreamAck>> Client::publish_batch(const st
   return parse_stream_batch_reply(stream, *r);
 }
 
+Result<std::shared_ptr<const JsonSchema>> SchemaCache::by_id(std::uint64_t id) {
+  {
+    std::lock_guard lk(mu_);
+    if (auto it = by_id_.find(id); it != by_id_.end()) return it->second;
+  }
+  auto r = c_.admin({{"op", "schema.get"}, {"id", id}});
+  if (!r) return std::unexpected(r.error());
+  auto text = jsonu::str(r->as_object(), "schema");
+  boost::system::error_code ec;
+  auto parsed = json::parse(text, ec);
+  if (ec) return err(Errc::internal, "schema " + std::to_string(id) + " is not valid JSON");
+  auto compiled = JsonSchema::compile(parsed);
+  if (!compiled) return std::unexpected(compiled.error());
+  std::lock_guard lk(mu_);
+  by_id_[id] = *compiled;
+  return *compiled;
+}
+
+void SchemaCache::refresh(const std::string& subject) {
+  std::lock_guard lk(mu_);
+  latest_.erase(subject);
+}
+
+Result<std::uint64_t> SchemaCache::validate(const std::string& subject, Message& m) {
+  std::uint64_t id = 0;
+  if (auto* h = m.header("x-schema-id")) {
+    try {
+      id = std::stoull(*h);
+    } catch (...) {
+      return err(Errc::invalid_argument, "x-schema-id is not a number");
+    }
+  } else {
+    {
+      std::lock_guard lk(mu_);
+      if (auto it = latest_.find(subject); it != latest_.end()) id = it->second;
+    }
+    if (!id) {
+      auto r = c_.admin({{"op", "schema.get"}, {"subject", subject}, {"version", "latest"}});
+      if (!r) return std::unexpected(r.error());
+      id = jsonu::num<std::uint64_t>(r->as_object(), "id", 0);
+      std::lock_guard lk(mu_);
+      latest_[subject] = id;
+    }
+    m.headers.emplace_back("x-schema-id", std::to_string(id));
+  }
+  auto schema = by_id(id);
+  if (!schema) return std::unexpected(schema.error());
+  boost::system::error_code ec;
+  auto v = json::parse(m.payload, ec);
+  if (ec) return err(Errc::invalid_argument, "payload is not valid JSON");
+  std::string why;
+  if (!(*schema)->validate(v, &why)) return err(Errc::invalid_argument, "schema validation failed (id " + std::to_string(id) + "): " + why);
+  return id;
+}
+
 Result<std::uint8_t> Client::cancel_job(const std::string& queue, std::uint64_t seq) {
   std::string b;
   Writer w(b);

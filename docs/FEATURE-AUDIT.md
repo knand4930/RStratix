@@ -60,7 +60,9 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Feature | Status | Evidence / gap |
 |---|---|---|
 | Binary protocol | **Exists** | length-prefixed binary frames with varints (`net/codec.cpp`); batch ops. **Gap:** no compression |
-| Schema registry, versions, compatibility | **Missing** | — |
+| Schema registry, versions, compatibility | **Partial** | JSON Schema: registry with versions, ids, compatibility policies (backward, forward, full, transitive, none), deletion, retention, broker-side and client-side validation ([SCHEMAS.md](SCHEMAS.md)). **Gap:** Protocol Buffers, Avro, cluster replication of the registry |
+| Client SDKs in other languages | **Missing** | C++ client only; the plan is a C ABI library for FFI bindings ([ECOSYSTEM.md](ECOSYSTEM.md)) |
+| Kafka wire compatibility | **Missing** | assessment and plan in [ECOSYSTEM.md](ECOSYSTEM.md) |
 | Multi-tenant namespaces and quotas | **Partial** | principals carry a `tenant` label (`auth/auth.hpp`), shown in connection statistics; node-wide limits in `node/resources.cpp`. **Gap:** no namespace isolation, no per-tenant or per-queue quotas |
 | Adaptive overload control | **Partial** | resource manager sets limits and refuses new work under critical memory or disk pressure; per-connection publish token bucket. **Gap:** throttling based on replica lag and I/O latency; adaptive prefetch; gradual recovery |
 
@@ -82,7 +84,7 @@ performance matters, and documentation.
 | M7 | Atomic transaction visibility | M3 | commit markers and `read_committed` consumers for streams; queue jobs released at commit; transactions on replicated queues |
 | M8 | Quarantine and domain rate limits | M5 | quarantine view, inspect and replay API; per-key delivery rate limits in queue dispatch |
 | M9 | Namespaces and quotas | M6 | namespaces as a prefix scope with per-namespace permissions, quotas (messages, bytes, rate, connections) |
-| M10 | Schema registry | M9 | subjects, versions, compatibility checks (backward, forward, full), validation on publish |
+| M10 | Schema registry | – | JSON Schema done; next: Protocol Buffers, registry replication |
 | M11 | Workflow DAG | M4, M5 | workflow definitions, dependency tracking, fan-out and fan-in, failure policies |
 | M12 | KV and object store | M3 | KV on replicated compacted streams (get, put, watch, compare-and-set); objects as chunked streams |
 | M13 | Tiered storage | M3 | sealed segments offloaded to S3-compatible storage, read-through cache, retention by tier |

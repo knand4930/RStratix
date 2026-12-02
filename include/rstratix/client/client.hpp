@@ -17,6 +17,7 @@
 
 #include "rstratix/broker/errors.hpp"
 #include "rstratix/common/message.hpp"
+#include "rstratix/broker/schema.hpp"
 #include "rstratix/net/protocol.hpp"
 
 namespace rstratix::client {
@@ -223,6 +224,25 @@ class Client::QueueProducer : public std::enable_shared_from_this<Client::QueueP
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;
   std::size_t in_flight_ = 0;
+};
+
+// Client-side schema handling: schemas are fetched once and cached compiled.
+// Producers validate (and stamp x-schema-id) before sending; consumers look up the schema
+// a message was written with by its x-schema-id.
+class SchemaCache {
+ public:
+  explicit SchemaCache(Client& c) : c_(c) {}
+  // Validates against the subject's latest version (or the message's x-schema-id) and
+  // stamps x-schema-id. Errors name the failing path.
+  Result<std::uint64_t> validate(const std::string& subject, Message& m);
+  Result<std::shared_ptr<const JsonSchema>> by_id(std::uint64_t id);
+  void refresh(const std::string& subject);  // forget the cached latest version
+
+ private:
+  Client& c_;
+  std::mutex mu_;
+  std::map<std::uint64_t, std::shared_ptr<const JsonSchema>> by_id_;
+  std::map<std::string, std::uint64_t> latest_;
 };
 
 class Client::StreamProducer : public std::enable_shared_from_this<Client::StreamProducer> {

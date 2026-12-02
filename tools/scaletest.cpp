@@ -37,6 +37,7 @@
 
 #include <boost/json.hpp>
 
+#include "rstratix/broker/schema.hpp"
 #include "rstratix/client/client.hpp"
 
 namespace fs = std::filesystem;
@@ -600,6 +601,105 @@ int soak_scenario(const Args& a) {
   return ok ? 0 : 1;
 }
 
+// Cost of broker-side schema validation: the same JSON jobs into a plain queue and into
+// a queue validated against a registered JSON Schema (release build, real daemon).
+int schema_scenario(const Args& a) {
+  std::error_code ec;
+  fs::remove_all(a.data, ec);
+  fs::create_directories(a.data);
+  Server srv(a);
+  srv.start();
+  auto admin = srv.connect(30s);
+  if (!admin) return std::cerr << "broker did not start\n", 2;
+  Sampler smp(srv.pid());
+  const char* schema = R"({"type":"object","properties":{"id":{"type":"integer","minimum":0},"customer":{"type":"string","minLength":1},
+    "amount":{"type":"number","exclusiveMinimum":0},"currency":{"enum":["EUR","USD","INR"]},
+    "items":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string","pattern":"^[A-Z]{3}-[0-9]+$"},"qty":{"type":"integer","minimum":1}},"required":["sku","qty"]}}},
+    "required":["id","customer","amount","currency","items"],"additionalProperties":false})";
+  if (!admin->admin({{"op", "schema.register"}, {"subject", "orders-value"}, {"schema", json::parse(schema)}})) return 2;
+  (void)admin->admin({{"op", "queue.create"}, {"config", {{"name", "plain"}, {"lazy", true}}}});
+  (void)admin->admin({{"op", "queue.create"}, {"config", {{"name", "checked"}, {"lazy", true}, {"schema_subject", "orders-value"}}}});
+  auto job = [](std::uint64_t i) {
+    return std::format(R"({{"id":{},"customer":"customer-{}","amount":{}.5,"currency":"EUR","items":[{{"sku":"ABC-{}","qty":2}},{{"sku":"XYZ-7","qty":1}}]}})",
+                       i, i % 1000, i % 500 + 1, i % 97);
+  };
+  json::object result{{"scenario", "schema"}, {"messages", a.messages}, {"payload_bytes", job(12345).size()}};
+  for (auto q : {"plain", "checked"}) {
+    auto c = srv.connect(10s);
+    auto prod = c->queue_producer(q, 1000, 4);
+    std::mutex mu;
+    std::condition_variable cv;
+    std::uint64_t out = 0;
+    std::atomic<std::uint64_t> bad{0};
+    auto cpu0 = smp.cpu_seconds();
+    auto t0 = Clock::now();
+    for (std::uint64_t i = 0; i < a.messages; ++i) {
+      {
+        std::unique_lock lk(mu);
+        cv.wait(lk, [&] { return out < 20'000; });
+        ++out;
+      }
+      Message m;
+      m.payload = job(i);
+      prod->publish(std::move(m), [&](Result<std::uint64_t> r) {
+        if (!r) ++bad;
+        std::lock_guard lk(mu);
+        --out;
+        cv.notify_one();
+      });
+    }
+    std::unique_lock lk(mu);
+    cv.wait(lk, [&] { return out == 0; });
+    auto s = secs(Clock::now() - t0);
+    auto cpu = smp.cpu_seconds() - cpu0;
+    result[std::string(q) + "_per_s"] = static_cast<double>(a.messages) / s;
+    result[std::string(q) + "_broker_cpu_us_per_msg"] = cpu * 1e6 / static_cast<double>(a.messages);
+    result[std::string(q) + "_errors"] = bad.load();
+    std::cerr << std::format("{}: {:.0f} jobs/s, broker CPU {:.2f} us/job, errors {}\n", q, static_cast<double>(a.messages) / s,
+                             cpu * 1e6 / static_cast<double>(a.messages), bad.load());
+  }
+  std::cout << "RESULT " << json::serialize(result) << std::endl;
+  admin.reset();
+  srv.stop(SIGTERM);
+  fs::remove_all(a.data, ec);
+  return 0;
+}
+
+// Where the validation time goes (in process, no broker): JSON parse, validation with
+// and without a regex pattern.
+int schema_micro(const Args& a) {
+  auto with = R"({"type":"object","properties":{"id":{"type":"integer","minimum":0},"customer":{"type":"string","minLength":1},
+    "amount":{"type":"number","exclusiveMinimum":0},"currency":{"enum":["EUR","USD","INR"]},
+    "items":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string","pattern":"^[A-Z]{3}-[0-9]+$"},"qty":{"type":"integer","minimum":1}},"required":["sku","qty"]}}},
+    "required":["id","customer","amount","currency","items"],"additionalProperties":false})";
+  std::string without = with;
+  without.replace(without.find(R"(,"pattern":"^[A-Z]{3}-[0-9]+$")"), std::strlen(R"(,"pattern":"^[A-Z]{3}-[0-9]+$")"), "");
+  auto s1 = *JsonSchema::compile(json::parse(with));
+  auto s2 = *JsonSchema::compile(json::parse(without));
+  std::vector<std::string> jobs;
+  for (std::uint64_t i = 0; i < 1000; ++i)
+    jobs.push_back(std::format(R"({{"id":{},"customer":"customer-{}","amount":{}.5,"currency":"EUR","items":[{{"sku":"ABC-{}","qty":2}},{{"sku":"XYZ-7","qty":1}}]}})", i, i % 1000, i % 500 + 1, i % 97));
+  auto n = std::max<std::uint64_t>(a.messages, 100'000);
+  auto run = [&](const char* what, auto&& fn) {
+    auto t0 = Clock::now();
+    std::uint64_t ok = 0;
+    for (std::uint64_t i = 0; i < n; ++i) ok += fn(jobs[i % jobs.size()]);
+    auto us = secs(Clock::now() - t0) * 1e6 / static_cast<double>(n);
+    std::cerr << std::format("{:<28} {:.3f} us/msg (ok {})\n", what, us, ok);
+    return us;
+  };
+  json::object r{{"scenario", "schema-micro"}};
+  r["parse_us"] = run("parse only", [](const std::string& j) {
+    boost::system::error_code ec;
+    auto v = json::parse(j, ec);
+    return !ec && v.is_object();
+  });
+  r["validate_with_regex_us"] = run("parse + validate (pattern)", [&](const std::string& j) { return s1->validate(json::parse(j)); });
+  r["validate_no_regex_us"] = run("parse + validate (no pattern)", [&](const std::string& j) { return s2->validate(json::parse(j)); });
+  std::cout << "RESULT " << json::serialize(r) << std::endl;
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -633,6 +733,8 @@ int main(int argc, char** argv) {
   if (a.scenario == "depth") return depth_scenario(a);
   if (a.scenario == "concurrency") return concurrency_scenario(a);
   if (a.scenario == "soak") return soak_scenario(a);
-  std::cerr << "scenario must be depth, concurrency or soak\n";
+  if (a.scenario == "schema") return schema_scenario(a);
+  if (a.scenario == "schema-micro") return schema_micro(a);
+  std::cerr << "scenario must be depth, concurrency, soak or schema\n";
   return 2;
 }
