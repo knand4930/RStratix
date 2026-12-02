@@ -69,7 +69,7 @@ Done (v0.5):
   - `replication.status` and `queue.info` show the role, leader, commit and lag;
   - snapshot install for lagging replicas;
   - the leader sends to followers before its own fsync.
-- **After v0.5.0 (on `main`):** mutual TLS between replicas with per-node certificate
+- **v0.6:** mutual TLS between replicas with per-node certificate
   identity; manifest snapshots with chunked resynchronization (bounded memory, from any
   up-to-date replica); replicated retry state; safe rejoin after disk loss; leadership
   transfer. Tested with 1M, 10M and 100M-job backlogs and wiped followers.

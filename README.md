@@ -17,14 +17,15 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.5 (latest release).** Queues can be replicated across three nodes with
-> Raft; streams are still single-copy. Full control plane: tokens, users and RBAC;
+> **Status: v0.6 (latest release).** Queues can be replicated across three nodes with
+> Raft over mutual TLS; streams are still single-copy. Full control plane: tokens, users
+> and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
-> alerting; diagnostics. Native packages with systemd integration. Stream replication,
-> schema registry and compression are on the roadmap.
+> alerting; diagnostics. Native packages with systemd integration. Stream replication
+> and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
-> **On `main` since v0.5.0 (not yet in a release):**
+> **New in v0.6:**
 > - **Replication over mutual TLS.** Each node has its own certificate identity
 >   (`replication_tls_*`); a node presenting another node's certificate is refused.
 > - **Chunked replica resynchronization.** A lagging or wiped replica copies the queue in
@@ -50,6 +51,17 @@ persisted for replay and queued for workers.
 >   apply backpressure ([docs/FEDERATION.md](docs/FEDERATION.md)).
 > - **Leadership transfer** (`replication.transfer`), plus a code-checked feature audit
 >   and roadmap: [docs/FEATURE-AUDIT.md](docs/FEATURE-AUDIT.md).
+> - **Sharded queues** (`"shards": 1–64`). One logical queue is spread over independent
+>   shards, so publishing and consuming are not serialized on one lock. Ordering holds
+>   per message key.
+> - **Faster publishing.** Batched subject publishing (`event_producer`), queue appends
+>   outside the queue lock, jemalloc in `rstratixd`, and fewer copies in the client and
+>   broker.
+> - **Broker comparison across CPU and RAM limits.** RStratix, Kafka, Redpanda, RabbitMQ,
+>   NATS (core and JetStream) and Pulsar, from 1 to 9 cores and 1 to 20 GB, grouped by
+>   durability class, with the limits of each broker and of the method:
+>   [docs/benchmarks/comparison.md](docs/benchmarks/comparison.md).
+> - **Self-contained binary tarball.** It ships the jemalloc library it needs.
 >
 > **New in v0.5:**
 > - **Replicated queues (Raft, 3 nodes).** A queue created with `"replicas": 3` is copied
@@ -120,31 +132,31 @@ messages.
 
 ## 1. Download
 
-Release files are in [`dist/v0.5.0/`](dist/v0.5.0/). Most users need **one file**:
+Release files are in [`dist/v0.6.0/`](dist/v0.6.0/). Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.5.0_amd64.deb`](dist/v0.5.0/rstratix_0.5.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.5.0-linux-x86_64.tar.gz`](dist/v0.5.0/rstratix-0.5.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.5.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.6.0_amd64.deb`](dist/v0.6.0/rstratix_0.6.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.6.0-linux-x86_64.tar.gz`](dist/v0.6.0/rstratix-0.6.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.6.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.5.0_all.deb`](dist/v0.5.0/rstratix-monitoring_0.5.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.5.0_all.deb`](dist/v0.5.0/rstratix-logging_0.5.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.5.0_amd64.deb`](dist/v0.5.0/rstratix-cluster-tools_0.5.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
-| [`rstratix-docker_0.5.0_all.deb`](dist/v0.5.0/rstratix-docker_0.5.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.5.0_all.deb`](dist/v0.5.0/rstratix-kubernetes_0.5.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.6.0_all.deb`](dist/v0.6.0/rstratix-monitoring_0.6.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.6.0_all.deb`](dist/v0.6.0/rstratix-logging_0.6.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.6.0_amd64.deb`](dist/v0.6.0/rstratix-cluster-tools_0.6.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
+| [`rstratix-docker_0.6.0_all.deb`](dist/v0.6.0/rstratix-docker_0.6.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.6.0_all.deb`](dist/v0.6.0/rstratix-kubernetes_0.6.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.5.0
-curl -LO $BASE/rstratix_0.5.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.6.0
+curl -LO $BASE/rstratix_0.6.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.5.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.6.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -156,7 +168,7 @@ macOS are not supported (use Docker there).
 ### Debian / Ubuntu (recommended)
 
 ```bash
-sudo apt install ./rstratix_0.5.0_amd64.deb
+sudo apt install ./rstratix_0.6.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -165,8 +177,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.5.0-linux-x86_64.tar.gz
-cd rstratix-0.5.0
+tar xzf rstratix-0.6.0-linux-x86_64.tar.gz
+cd rstratix-0.6.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start
