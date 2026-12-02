@@ -58,10 +58,10 @@ meta() {  # machine and build metadata, once per run file
   disk=$(lsblk -dno MODEL "$(findmnt -no SOURCE --target "$DATA" | sed 's/p[0-9]*$//')" 2>/dev/null | head -1)
   fs=$(findmnt -no FSTYPE --target "$DATA")
   compiler=$(grep -m1 CMAKE_CXX_COMPILER: "$ROOT/build-pkg/CMakeCache.txt" | cut -d= -f2)
-  printf '{"git_commit":"%s","kernel":"%s","cpu_model":"%s","ram_total_gib":%s,"disk":"%s","filesystem":"%s","governor":"%s","compiler":"%s","rstratix_build":"Release, jemalloc=%s","kafka":"4.4.0","nats":"2.15.3","redpanda":"%s","rabbitmq":"%s","pulsar":"5.0.1","pulsar_client_cpp":"4.2.0","rabbitmq_c":"0.15.0","network":"loopback","os":"%s"}' \
+  printf '{"git_commit":"%s","kernel":"%s","cpu_model":"%s","ram_total_gib":%s,"disk":"%s","filesystem":"%s","governor":"%s","compiler":"%s","rstratix_build":"Release, jemalloc=%s","rstratixd_sha256":"%s","kafka":"4.4.0","nats":"2.15.3","redpanda":"%s","rabbitmq":"%s","pulsar":"5.0.1","pulsar_client_cpp":"4.2.0","rabbitmq_c":"0.15.0","network":"loopback","os":"%s"}' \
     "$commit" "$kernel" "$cpu" "$(free -g | awk '/Mem:/{print $2}')" "$disk" "$fs" \
     "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" "$compiler" \
-    "$(ldd "$RSXD" | grep -q jemalloc && echo yes || echo no)" "$(redpanda --version 2>/dev/null | cut -d' ' -f1)" \
+    "$(ldd "$RSXD" | grep -q jemalloc && echo yes || echo no)" "$(sha256sum "$RSXD" | cut -c1-16)" "$(redpanda --version 2>/dev/null | cut -d' ' -f1)" \
     "$(dpkg-query -W -f '${Version}' rabbitmq-server 2>/dev/null)" "$(. /etc/os-release && echo "$PRETTY_NAME")"
 }
 META=$(meta)
