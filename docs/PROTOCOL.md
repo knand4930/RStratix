@@ -119,3 +119,18 @@ ack, nack, term, renew (`Q_PROGRESS`) or batch-ack it; another connection gets
 connection closes, the job is requeued. A late ack from the old holder then fails and does
 not settle the redelivered job. `Q_CANCEL`, `Q_PREFETCH` and `Q_PAUSE` act only on
 consumers of the calling connection.
+
+
+## Sharded queues
+
+A queue created with `"shards": N` (2–64) is N independent queues behind one name, each
+with its own lock and store.
+
+- **Routing:** a job goes to a shard chosen by its message id (so deduplication works),
+  else by its key (so order holds per key), else round-robin per batch.
+- **Delivery tags:** a tag carries the shard in its low 6 bits (`tag = seq << 6 | shard`),
+  so acks, nacks, renewals and `Q_CANCEL_JOB` find their shard. Clients pass tags back
+  unchanged.
+- **Consumers:** a consumer attaches to every shard under one consumer id; prefetch
+  applies per shard.
+- **Unsharded queues:** tags are plain sequences, as before.

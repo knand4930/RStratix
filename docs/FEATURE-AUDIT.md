@@ -39,6 +39,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Feature | Status | Evidence / gap |
 |---|---|---|
 | Storage engine abstraction | **Exists** | `storage/partition_store.hpp`: `StorageBackends` registry (`file`, `memory`, plugins via `plugin.hpp`) |
+| Parallel queues (sharding) | **Exists** | `shards` on a queue: independent locks and stores, routing by message id or key, shard-aware tags ([PROTOCOL.md](PROTOCOL.md#sharded-queues)). **Gap:** sharded and replicated together |
 | Efficient large backlogs | **Exists** | lazy queues with a memory window: 100M jobs in 143 MiB of heap (`docs/benchmarks/scale.md`) |
 | Tiered storage (NVMe + object storage) | **Missing** | no offload of sealed segments |
 | Built-in key-value store | **Missing** | compacted streams give last-value-per-key, but there is no KV API |

@@ -63,7 +63,7 @@ message header `<Name>: v`.
 **Queue**: `name`, `durable`, `lazy`, `auto_delete`, `subjects[]`, `message_ttl_ms`,
 `expires_ms`, `max_length`, `max_length_bytes`, `overflow`
 (`drop_head`|`reject_publish`|`reject_publish_dlx`), `dead_letter_queue`,
-`dead_letter_exchange`, `dead_letter_routing_key`, `max_deliveries`, `ack_wait_ms`, `max_lease_ms` (cap on lease renewals), `consumer_timeout_ms` (a consumer holding jobs without acting is released, its jobs requeued, and it stays paused until it resumes), `memory_window` (lazy queues), `replicas`,
+`dead_letter_exchange`, `dead_letter_routing_key`, `max_deliveries`, `ack_wait_ms`, `max_lease_ms` (cap on lease renewals), `consumer_timeout_ms` (a consumer holding jobs without acting is released, its jobs requeued, and it stays paused until it resumes), `memory_window` (lazy queues), `replicas`, `shards` (2–64: the queue is split into independent shards for parallel throughput; order holds per shard, and jobs with the same message id or key always go to the same shard),
 `backoff`, `backoff_params`, `max_priority`, `dispatch`, `dispatch_params`,
 `dedup_window_ms`, `dispatch_scan_limit`, `segment_bytes`, `fsync`.
 
