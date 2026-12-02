@@ -166,6 +166,8 @@ add_executable(rstratix-benchreport tools/benchreport.cpp)  # scaling matrix -> 
 target_link_libraries(rstratix-benchreport PRIVATE rstratix_core rstratix_options)
 add_executable(rstratix-repltest tools/repltest.cpp)  # 3-node replication: failover, rejoin, quorum loss
 target_link_libraries(rstratix-repltest PRIVATE rstratix_client rstratix_options)
+add_executable(rstratix-chaostest tools/chaostest.cpp)  # 3/5-node partitions, ack-time leader kill, cluster soak
+target_link_libraries(rstratix-chaostest PRIVATE rstratix_client rstratix_options)
 include(cmake/RStratixCompare.cmake)
 add_executable(rstratix-bench bench/bench.cpp bench/bench_crc.cpp bench/bench_compute.cpp)
 target_link_libraries(rstratix-bench PRIVATE rstratix_server_lib rstratix_client rstratix_options)
@@ -255,7 +257,7 @@ install(FILES packaging/config/conf.d/50-dashboard.conf DESTINATION ${RSTRATIX_S
 install(FILES packaging/config/conf.d/50-monitoring.conf DESTINATION ${RSTRATIX_SYSCONFDIR}/conf.d COMPONENT monitoring)
 install(FILES deploy/grafana/rstratix-dashboard.json deploy/prometheus/prometheus.yml DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/monitoring COMPONENT monitoring)
 install(FILES packaging/config/conf.d/50-logging.conf DESTINATION ${RSTRATIX_SYSCONFDIR}/conf.d COMPONENT logging)
-install(TARGETS rstratix-bench rstratix-crashtest rstratix-scaletest rstratix-repltest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT cluster-tools)
+install(TARGETS rstratix-bench rstratix-crashtest rstratix-scaletest rstratix-repltest rstratix-chaostest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT cluster-tools)
 install(FILES packaging/config/cluster.conf.example DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/cluster COMPONENT cluster-tools)
 install(DIRECTORY deploy/docker/ DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/docker COMPONENT docker)
 install(DIRECTORY deploy/k8s/ DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/kubernetes/manifests COMPONENT kubernetes)
