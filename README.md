@@ -61,7 +61,26 @@ persisted for replay and queued for workers.
 >   NATS (core and JetStream) and Pulsar, from 1 to 9 cores and 1 to 20 GB, grouped by
 >   durability class, with the limits of each broker and of the method:
 >   [docs/benchmarks/comparison.md](docs/benchmarks/comparison.md).
-> - **Self-contained binary tarball.** It ships the jemalloc library it needs.
+> - **Large jobs no longer stall workers.** Each consumer has a byte budget for
+>   unacknowledged jobs (`prefetch_bytes`, default 16 MiB) as well as a count. Before,
+>   256 KiB–1 MiB jobs could overrun a connection's outbound buffer, so workers were
+>   disconnected as slow consumers and their jobs stayed leased.
+> - **Event fan-out batching.** A subscriber receives each publish batch in one
+>   delivery call, encoded straight into its connection buffer.
+> - **Logs are kept for 3 hours by default** (`log_retention_ms`, configurable). Old
+>   files and records are removed continuously, including after restarts; the file
+>   being written is never removed while in use
+>   ([docs/OPERATIONS.md](docs/OPERATIONS.md#log-retention)).
+> - **Clearer first run.**
+>   - `rstratix generate --token` says to use `sudo` when only the service can read the
+>     bootstrap token.
+>   - The dashboard explains how to enable monitoring or logging instead of showing a
+>     404, and the 404 body itself carries the same hint.
+>   - Package installs print the next steps.
+>   - `rstratix install --prefix` copies its binaries even when the package is installed.
+> - **Packaging.**
+>   - The binary tarball ships the jemalloc library it needs.
+>   - `rstratix-cluster-tools` declares its dependencies.
 >
 > **New in v0.5:**
 > - **Replicated queues (Raft, 3 nodes).** A queue created with `"replicas": 3` is copied
