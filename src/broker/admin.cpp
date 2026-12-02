@@ -26,6 +26,20 @@ Result<void> require(bool allowed, const auth::Principal& who, std::string_view 
   return {};
 }
 
+// A queue's info with its shards' counters added up (unsharded: the queue's own info).
+json::object queue_info_all(const std::vector<std::shared_ptr<Queue>>& all) {
+  auto info = all.front()->info();
+  if (all.size() == 1) return info;
+  for (std::size_t k = 1; k < all.size(); ++k) {
+    auto o = all[k]->info();
+    for (auto key : {"ready", "delayed", "unacked", "bytes", "published", "delivered", "acked", "redelivered", "dead_lettered", "expired",
+                     "dropped", "duplicates", "in_memory", "on_disk_backlog", "cancelled"})
+      if (o.contains(key) && info.contains(key)) info[key] = info.at(key).to_number<std::uint64_t>() + o.at(key).to_number<std::uint64_t>();
+  }
+  info["shards"] = all.size();
+  return info;
+}
+
 }  // namespace
 
 Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json::object& req) {
@@ -196,7 +210,7 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
     if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
     if (op == "queue.create" && !b.queue(name))
       if (auto t = b.tenants().owner_of(name); !t.empty())
-        if (auto q = b.tenants().check(t, "queues", static_cast<std::uint64_t>(std::ranges::count_if(b.queues(), [&](auto& x) { return x->config().name.starts_with(t + "."); }))); !q)
+        if (auto q = b.tenants().check(t, "queues", static_cast<std::uint64_t>(std::ranges::count_if(b.queues(), [&](auto& x) { return x->config().name.starts_with(t + ".") && x->config().shard_of.empty(); }))); !q)
           return std::unexpected(q.error());
     auto c = QueueConfig::from_json(cfg);
     if (!c) return std::unexpected(c.error());
@@ -214,15 +228,18 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
   }
   if (op == "queue.info") {
     if (!who.can_consume(name) && !who.can_manage(name) && !who.has(auth::cap::messaging_read)) return err(Errc::forbidden, "not permitted");
-    auto q = b.queue(name);
-    if (!q) return err(Errc::not_found, "unknown queue " + name);
-    return json::value(q->info());
+    auto all = b.shards(name);
+    if (all.empty()) return err(Errc::not_found, "unknown queue " + name);
+    return json::value(queue_info_all(all));
   }
   if (op == "queue.list") {
     json::array a;
     for (auto& q : b.queues()) {
-      auto n = q->config().name;
-      if (who.can_consume(n) || who.can_manage(n) || who.has(auth::cap::messaging_read)) a.push_back(q->info());
+      auto c = q->config();
+      if (!c.shard_of.empty()) continue;  // shards appear through their queue
+      auto n = c.name;
+      if (who.can_consume(n) || who.can_manage(n) || who.has(auth::cap::messaging_read))
+        a.push_back(c.shards > 1 ? queue_info_all(b.shards(n)) : q->info());
     }
     return json::value(std::move(a));
   }

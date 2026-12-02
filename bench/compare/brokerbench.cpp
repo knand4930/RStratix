@@ -395,7 +395,8 @@ int main(int argc, char** argv) {
   } else if (broker == "rstratix") {
     radmin = rsx::connect("bench-admin");
     if (jobs) {
-      (void)radmin->admin({{"op", "queue.create"}, {"config", {{"name", queue}}}});
+      // RSX_SHARDS: shards of the queue (Kafka/Redpanda use an 8-partition topic here)
+      (void)radmin->admin({{"op", "queue.create"}, {"config", {{"name", queue}, {"shards", env_n("RSX_SHARDS", 1)}}}});
       for (int i = 0; i < static_cast<int>(env_n("RSX_CONSUMERS", 4)); ++i) {
         auto c = rsx::connect("bench-worker");
         auto acker = c->ack_batcher(queue);

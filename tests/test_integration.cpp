@@ -461,3 +461,79 @@ TEST("integration/job leases over the wire: foreign acks refused, cancel_job, gr
   CHECK_EQ(info.as_object().at("ready").to_number<std::uint64_t>(), 2u);  // the rest wait for others
   CHECK_EQ(info.as_object().at("unacked").to_number<std::uint64_t>(), 0u);
 }
+
+TEST("integration/sharded queue: routing by key, per-key order, exactly once, aggregate info, restart") {
+  auto dir = std::make_shared<rtest::TempDir>();
+  auto run = [&](bool first) {
+    TestServer s([&](Config& c) { c.data_dir = dir->str(); });
+    auto c = s.client();
+    if (first) {
+      REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "sq"}, {"shards", 4}, {"ack_wait_ms", 30000}}}}));
+      CHECK(!c->admin({{"op", "queue.create"}, {"config", {{"name", "bad#1"}}}}).has_value());  // '#' is reserved
+      auto prod = c->queue_producer("sq", 200, 2);
+      std::vector<std::future<Result<std::uint64_t>>> fs;
+      for (int i = 0; i < 1000; ++i) {
+        Message m;
+        m.payload = std::format("j{}", i);
+        if (i % 2 == 0) m.key = "k" + std::to_string(i % 10);  // half keyed
+        fs.push_back(prod->publish(std::move(m)));
+      }
+      std::set<std::uint32_t> shards_used;
+      for (auto& f : fs) shards_used.insert(tag_shard(REQUIRE_OK(f.get())));
+      CHECK_EQ(shards_used.size(), 4u);
+    }
+    auto info = REQUIRE_OK(c->admin({{"op", "queue.info"}, {"name", "sq"}})).as_object();
+    CHECK_EQ(info.at("shards").to_number<std::uint64_t>(), 4u);
+    // second run: 1000 - 500 consumed - 1 acked - 1 cancelled in the first run
+    const std::size_t target = first ? 500 : 498;
+    CHECK_EQ(info.at("ready").to_number<std::uint64_t>(), first ? 1000u : 498u);
+    auto list = REQUIRE_OK(c->admin({{"op", "queue.list"}})).as_array();
+    CHECK_EQ(list.size(), 1u);  // shards are not listed separately
+    // one consumer drains half: keyed messages arrive in order per key (a key always maps to
+    // the same shard; with competing consumers, processing order is not the queue order)
+    std::mutex mu;
+    std::map<std::string, std::vector<int>> per_key;
+    std::set<std::string> seen;
+    std::size_t dups = 0, got = 0;
+    std::vector<std::unique_ptr<client::Client>> ws;
+    std::vector<std::shared_ptr<client::Client::AckBatcher>> ackers;
+    for (int w = 0; w < 1; ++w) {
+      auto cl = s.client();
+      auto acker = cl->ack_batcher("sq", 64);
+      REQUIRE_OK(cl->consume("sq", 50, [&, acker, target](client::Delivery d) {
+        std::lock_guard lk(mu);
+        if (got >= target) return;  // leave the rest for after the restart (unacked: redelivered)
+        ++got;
+        if (!seen.insert(d.msg.payload).second) ++dups;
+        if (!d.msg.key.empty()) per_key[d.msg.key].push_back(std::stoi(d.msg.payload.substr(1)));
+        acker->ack(d.tag);
+      }));
+      ackers.push_back(acker);
+      ws.push_back(std::move(cl));
+    }
+    bool drained = rtest::eventually([&] {
+      std::lock_guard lk(mu);
+      return got >= target;
+    }, 10s);
+    CHECK(drained);
+    std::this_thread::sleep_for(300ms);
+    CHECK_EQ(dups, 0u);
+    for (auto& [k, v] : per_key) CHECK(std::is_sorted(v.begin(), v.end()));
+    ws.clear();  // consumers gone: their unacked jobs are requeued
+    if (!first) {
+      auto left = REQUIRE_OK(c->admin({{"op", "queue.info"}, {"name", "sq"}})).as_object();
+      CHECK_EQ(left.at("ready").to_number<std::uint64_t>() + left.at("unacked").to_number<std::uint64_t>(), 0u);
+    }
+    // get, cancel by tag, and a foreign ack across shards
+    if (first) {
+      auto g = REQUIRE_OK(c->get("sq", 3));
+      CHECK_EQ(g.size(), 3u);
+      auto other = s.client();
+      CHECK(!other->ack("sq", g[0].tag, false, true).has_value());
+      REQUIRE_OK(c->ack("sq", g[0].tag, false, true));
+      CHECK_EQ(REQUIRE_OK(c->cancel_job("sq", g[1].tag)), 1);
+    }
+  };
+  run(true);
+  run(false);  // after a restart: the shards come back with their data
+}

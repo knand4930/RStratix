@@ -62,6 +62,8 @@ json::object QueueConfig::to_json() const {
   o["max_lease_ms"] = max_lease_ms;
   o["consumer_timeout_ms"] = consumer_timeout_ms;
   o["schema_subject"] = schema_subject;
+  o["shards"] = shards;
+  if (!shard_of.empty()) o["shard_of"] = shard_of;
   o["dispatch_scan_limit"] = dispatch_scan_limit;
   o["segment_bytes"] = segment_bytes;
   o["fsync"] = fsync;
@@ -110,6 +112,11 @@ Result<QueueConfig> QueueConfig::from_json(const json::object& o) {
   c.max_lease_ms = jsonu::num<std::int64_t>(o, "max_lease_ms", 0);
   c.consumer_timeout_ms = jsonu::num<std::int64_t>(o, "consumer_timeout_ms", 0);
   c.schema_subject = jsonu::str(o, "schema_subject");
+  c.shards = std::max<std::uint32_t>(1, jsonu::num<std::uint32_t>(o, "shards", 1));
+  c.shard_of = jsonu::str(o, "shard_of");
+  if (c.shards > (1u << kShardBits)) return err(Errc::invalid_argument, "shards must be 1..64");
+  if (c.shards > 1 && c.replicas > 1) return err(Errc::invalid_argument, "a queue is either sharded or replicated (not both yet)");
+  if (c.name.find('#') != std::string::npos && c.shard_of.empty()) return err(Errc::invalid_argument, "'#' is reserved in queue names");
   if (c.replicas == 0) c.replicas = 1;
   if (c.replicas > 1 && !c.durable) return err(Errc::invalid_argument, "replicated queues must be durable");
   if (c.replicas > 1 && !c.subjects.empty())
@@ -1391,6 +1398,7 @@ Result<void> Queue::update(const QueueConfig& next) {
   if (next.name != cfg_.name || next.durable != cfg_.durable || next.lazy != cfg_.lazy || next.replicas != cfg_.replicas)
     return err(Errc::invalid_argument, "name, durable, lazy and replicas cannot change");
   if (next.max_priority != cfg_.max_priority) return err(Errc::invalid_argument, "max_priority cannot change");
+  if (next.shards != cfg_.shards || next.shard_of != cfg_.shard_of) return err(Errc::invalid_argument, "shards cannot change");
   auto b = Backoffs::instance().create(next.backoff, next.backoff_params);
   if (!b) return err(Errc::invalid_argument, "unknown backoff policy: " + next.backoff);
   auto d = Dispatchers::instance().create(next.dispatch, next.dispatch_params);

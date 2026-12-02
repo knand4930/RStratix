@@ -140,6 +140,13 @@ class Broker {
   Result<void> delete_queue(const std::string& name);
   Result<std::size_t> purge_queue(const std::string& name);
   std::shared_ptr<Queue> queue(const std::string& name) const;
+  // Every shard of a queue (just the queue when unsharded); empty when unknown.
+  std::vector<std::shared_ptr<Queue>> shards(const std::string& name) const;
+  // The shard a delivery tag belongs to, and the tag inside that shard.
+  std::pair<std::shared_ptr<Queue>, std::uint64_t> shard_of_tag(const std::string& name, std::uint64_t tag) const;
+  // Publishing into a queue object (sharding-aware): results are delivery-tag numbers.
+  Result<std::uint64_t> queue_publish(const std::shared_ptr<Queue>& q, Message m);
+  std::vector<Result<std::uint64_t>> queue_publish_batch(const std::shared_ptr<Queue>& q, std::vector<Message> ms);
   std::vector<std::shared_ptr<Queue>> queues() const;
   Result<std::uint64_t> publish_queue(const std::string& queue, Message m);
   // One request, many jobs: one lock, one store write, one dispatch; a result per message.
@@ -204,6 +211,7 @@ class Broker {
   std::shared_ptr<SchemaRegistry> schemas_;  // outlives streams and queues
   std::unique_ptr<TenantStore> tenants_;
   std::int64_t last_tenant_refresh_ = 0;
+  std::atomic<std::uint64_t> shard_rr_{0};
   mutable std::mutex cfg_mu_;
   Config cfg_;
   std::unique_ptr<storage::MetaStore> meta_;

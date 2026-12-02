@@ -43,6 +43,11 @@ struct QueueConfig {
   // all replicas of the cluster hold the queue, and the Raft leader serves it.
   std::uint32_t replicas = 1;
   std::string schema_subject;  // validate every job against this registry subject
+  // Sharding: the queue is N independent queues ("<name>#1".."#N-1" besides "<name>"),
+  // each with its own lock and store, for parallel throughput. Order holds per shard (per
+  // key / message id); delivery tags carry the shard (low kShardBits bits). 1 = unsharded.
+  std::uint32_t shards = 1;
+  std::string shard_of;  // internal: the queue this shard belongs to
   bool auto_delete = false;      // delete when the last consumer goes away
   std::vector<std::string> subjects;  // also capture core publishes on these filters
   std::int64_t message_ttl_ms = 0;    // per-queue TTL (messages may carry their own)
@@ -82,6 +87,11 @@ struct Delivery {
   const Message& message() const { return shared ? *shared : msg; }
 };
 using DeliverFn = std::function<void(Delivery)>;  // must not block
+
+inline constexpr unsigned kShardBits = 6;  // up to 64 shards
+inline std::uint64_t shard_tag(std::uint32_t shard, std::uint64_t seq) { return seq << kShardBits | shard; }
+inline std::uint32_t tag_shard(std::uint64_t tag) { return static_cast<std::uint32_t>(tag & ((1u << kShardBits) - 1)); }
+inline std::uint64_t tag_seq(std::uint64_t tag) { return tag >> kShardBits; }
 
 class Queue {
  public:

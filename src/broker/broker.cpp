@@ -368,7 +368,7 @@ Result<PublishResult> Broker::publish(Message m) {
       }
     } else if (kind == "q:") {
       if (auto q = queue(name)) {
-        auto a = q->publish(m);
+        auto a = queue_publish(q, m);
         if (a) r.queued.emplace_back(name, *a);
         else r.errors.push_back(a.error());
       }
@@ -400,13 +400,32 @@ std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms
     max_payload = cfg_.max_payload;
   }
   auto now = now_ms();
-  // capture targets per distinct subject (a batch usually repeats a few subjects)
-  std::map<std::string, std::vector<std::string>, std::less<>> captures_of;
-  std::map<std::string, std::vector<std::size_t>> to_stream, to_queue;  // target -> message indexes
+  // Per distinct subject (a batch usually repeats a few): validity, capture targets and
+  // subscribers are worked out once.
+  struct Route {
+    bool valid = false;
+    std::vector<std::string> captures;
+    std::vector<SubscriptionPtr> subs;
+  };
+  std::map<std::string, Route, std::less<>> routes;
+  std::vector<const Route*> route_of(ms.size(), nullptr);
   std::vector<SubscriptionPtr> targets;
   for (std::size_t i = 0; i < ms.size(); ++i) {
     auto& m = ms[i];
-    if (!valid_subject(m.subject)) {
+    auto it = routes.find(m.subject);
+    if (it == routes.end()) {
+      Route r;
+      r.valid = valid_subject(m.subject);
+      if (r.valid) {
+        targets.clear();
+        captures_.match(m.subject, targets);
+        for (auto& t : targets)
+          if (std::find(r.captures.begin(), r.captures.end(), t->target) == r.captures.end()) r.captures.push_back(t->target);
+        subs_.match(m.subject, r.subs);
+      }
+      it = routes.emplace(m.subject, std::move(r)).first;
+    }
+    if (!it->second.valid) {
       out[i] = err(Errc::invalid_argument, "invalid subject: " + m.subject);
       continue;
     }
@@ -415,61 +434,51 @@ std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms
       continue;
     }
     if (!m.timestamp_ms) m.timestamp_ms = now;
-    auto it = captures_of.find(m.subject);
-    if (it == captures_of.end()) {
-      targets.clear();
-      captures_.match(m.subject, targets);
-      std::vector<std::string> names;
-      for (auto& t : targets)
-        if (std::find(names.begin(), names.end(), t->target) == names.end()) names.push_back(t->target);
-      it = captures_of.emplace(m.subject, std::move(names)).first;
-    }
-    for (auto& t : it->second) (t[0] == 's' ? to_stream : to_queue)[t.substr(2)].push_back(i);
+    route_of[i] = &it->second;
   }
-  // one batched append per captured stream / queue
-  for (auto& [name, idx] : to_stream) {
-    auto s = stream(name);
-    if (!s) continue;
-    std::vector<Message> copy;
-    copy.reserve(idx.size());
-    for (auto i : idx) copy.push_back(ms[i]);
-    if (auto r = s->publish_batch(std::move(copy)); !r)
-      for (auto i : idx)
-        if (out[i]) out[i] = std::unexpected(r.error());
-  }
-  for (auto& [name, idx] : to_queue) {
-    auto q = queue(name);
-    if (!q) continue;
-    std::vector<Message> copy;
-    copy.reserve(idx.size());
-    for (auto i : idx) copy.push_back(ms[i]);
-    auto rs = q->publish_batch(std::move(copy));
-    for (std::size_t k = 0; k < idx.size() && k < rs.size(); ++k)
-      if (!rs[k] && out[idx[k]]) out[idx[k]] = std::unexpected(rs[k].error());
-  }
-  // live subscribers, in publish order (match cached per subject)
-  std::map<std::string, std::vector<SubscriptionPtr>, std::less<>> subs_of;
+  // 1. live subscribers, in publish order (they encode their own copy)
   std::uint64_t delivered = 0, bytes = 0;
   for (std::size_t i = 0; i < ms.size(); ++i) {
-    if (!out[i]) continue;
-    auto& m = ms[i];
-    auto it = subs_of.find(m.subject);
-    if (it == subs_of.end()) {
-      std::vector<SubscriptionPtr> subs;
-      subs_.match(m.subject, subs);
-      it = subs_of.emplace(m.subject, std::move(subs)).first;
-    }
+    if (!route_of[i]) continue;
     std::uint32_t n = 0;
-    for (auto& sp : it->second) {
+    for (auto& sp : route_of[i]->subs) {
       auto k = sp->delivered.fetch_add(1) + 1;
       if (sp->max_msgs && k > sp->max_msgs) continue;
-      sp->deliver(m);
+      sp->deliver(ms[i]);
       ++n;
       if (sp->max_msgs && k == sp->max_msgs) subs_.remove(sp->id);
     }
     out[i] = n;
     delivered += n;
-    bytes += m.payload.size();
+    bytes += ms[i].payload.size();
+  }
+  // 2. captures: one batched append per stream / queue; a message captured once is
+  // moved, not copied
+  std::map<std::string, std::vector<std::size_t>> to_stream, to_queue;
+  for (std::size_t i = 0; i < ms.size(); ++i)
+    if (route_of[i])
+      for (auto& t : route_of[i]->captures) (t[0] == 's' ? to_stream : to_queue)[t.substr(2)].push_back(i);
+  auto take = [&](std::size_t i) {
+    return route_of[i]->captures.size() == 1 ? std::move(ms[i]) : Message(ms[i]);
+  };
+  for (auto& [name, idx] : to_stream) {
+    auto s = stream(name);
+    if (!s) continue;
+    std::vector<Message> part;
+    part.reserve(idx.size());
+    for (auto i : idx) part.push_back(take(i));
+    if (auto r = s->publish_batch(std::move(part)); !r)
+      for (auto i : idx) out[i] = std::unexpected(r.error());
+  }
+  for (auto& [name, idx] : to_queue) {
+    auto q = queue(name);
+    if (!q) continue;
+    std::vector<Message> part;
+    part.reserve(idx.size());
+    for (auto i : idx) part.push_back(take(i));
+    auto rs = queue_publish_batch(q, std::move(part));
+    for (std::size_t k = 0; k < idx.size() && k < rs.size(); ++k)
+      if (!rs[k]) out[idx[k]] = std::unexpected(rs[k].error());
   }
   m_published.inc(ms.size());
   m_published_bytes.inc(bytes);
@@ -672,7 +681,7 @@ void Broker::dead_letter(const QueueConfig& from, Message m, const std::string& 
              {"target", !from.dead_letter_queue.empty() ? from.dead_letter_queue : from.dead_letter_exchange}});
   if (!from.dead_letter_queue.empty() && from.dead_letter_queue != from.name) {
     if (auto q = queue(from.dead_letter_queue)) {
-      if (auto r = q->publish(std::move(m)); !r)
+      if (auto r = queue_publish(q, std::move(m)); !r)
         log::warn("dead-letter to queue {} failed: {}", from.dead_letter_queue, r.error().message);
       return;
     }
@@ -714,6 +723,16 @@ Result<void> Broker::create_queue(const QueueConfig& cfg) {
     }
     if (limit && queues_.size() >= limit) return err(Errc::limit_exceeded, "max_queues reached");
     if (auto r = open_queue_locked(cfg); !r) return r;
+    for (std::uint32_t k = 1; k < cfg.shards; ++k) {  // the other shards: same settings, no capture
+      auto sc = cfg;
+      sc.name = std::format("{}#{}", cfg.name, k);
+      sc.shard_of = cfg.name;
+      sc.shards = 1;
+      sc.subjects.clear();
+      if (queues_.contains(sc.name)) continue;
+      if (auto r = open_queue_locked(sc); !r) return r;
+      if (sc.durable) persist("queue.put", sc.to_json());
+    }
   }
   if (cfg.durable) persist("queue.put", cfg.to_json());
   log::info("queue {} declared (durable={})", cfg.name, cfg.durable);
@@ -724,6 +743,15 @@ Result<void> Broker::update_queue(const QueueConfig& cfg) {
   auto q = queue(cfg.name);
   if (!q) return err(Errc::not_found, "unknown queue " + cfg.name);
   if (auto r = q->update(cfg); !r) return r;
+  for (std::uint32_t k = 1; k < cfg.shards; ++k)
+    if (auto sq = queue(std::format("{}#{}", cfg.name, k))) {
+      auto sc = cfg;
+      sc.name = sq->config().name;
+      sc.shard_of = cfg.name;
+      sc.shards = 1;
+      sc.subjects.clear();
+      if (sq->update(sc)) persist("queue.put", sc.to_json());
+    }
   {
     std::unique_lock lk(mu_);
     remove_capture_locked("q:" + cfg.name);
@@ -734,6 +762,8 @@ Result<void> Broker::update_queue(const QueueConfig& cfg) {
 }
 
 Result<void> Broker::delete_queue(const std::string& name) {
+  if (auto q0 = queue(name); q0 && q0->config().shards > 1)
+    for (std::uint32_t k = 1; k < q0->config().shards; ++k) (void)delete_queue(std::format("{}#{}", name, k));
   std::shared_ptr<Queue> q;
   {
     std::unique_lock lk(mu_);
@@ -750,15 +780,76 @@ Result<void> Broker::delete_queue(const std::string& name) {
 }
 
 Result<std::size_t> Broker::purge_queue(const std::string& name) {
-  auto q = queue(name);
-  if (!q) return err(Errc::not_found, "unknown queue " + name);
-  return q->purge();
+  auto all = shards(name);
+  if (all.empty()) return err(Errc::not_found, "unknown queue " + name);
+  std::size_t n = 0;
+  for (auto& q : all) n += q->purge();
+  return n;
 }
 
 std::shared_ptr<Queue> Broker::queue(const std::string& name) const {
   std::shared_lock lk(mu_);
   auto it = queues_.find(name);
   return it == queues_.end() ? nullptr : it->second;
+}
+
+std::vector<std::shared_ptr<Queue>> Broker::shards(const std::string& name) const {
+  std::shared_lock lk(mu_);
+  auto it = queues_.find(name);
+  if (it == queues_.end()) return {};
+  std::vector<std::shared_ptr<Queue>> v{it->second};
+  auto n = it->second->config().shards;
+  for (std::uint32_t k = 1; k < n; ++k)
+    if (auto s = queues_.find(std::format("{}#{}", name, k)); s != queues_.end()) v.push_back(s->second);
+  return v;
+}
+
+std::pair<std::shared_ptr<Queue>, std::uint64_t> Broker::shard_of_tag(const std::string& name, std::uint64_t tag) const {
+  auto q = queue(name);
+  if (!q || q->config().shards <= 1) return {q, tag};
+  auto k = tag_shard(tag);
+  if (k == 0) return {q, tag_seq(tag)};
+  return {queue(std::format("{}#{}", name, k)), tag_seq(tag)};
+}
+
+namespace {
+std::uint32_t pick_shard(const Message& m, std::uint32_t n, std::uint64_t rr) {
+  // same message id -> same shard (deduplication), same key -> same shard (order per key)
+  if (!m.msg_id.empty()) return static_cast<std::uint32_t>(std::hash<std::string>{}(m.msg_id) % n);
+  if (!m.key.empty()) return static_cast<std::uint32_t>(std::hash<std::string>{}(m.key) % n);
+  return static_cast<std::uint32_t>(rr % n);
+}
+}  // namespace
+
+Result<std::uint64_t> Broker::queue_publish(const std::shared_ptr<Queue>& q, Message m) {
+  auto n = q->config().shards;
+  if (n <= 1) return q->publish(std::move(m));
+  auto k = pick_shard(m, n, shard_rr_.fetch_add(1, std::memory_order_relaxed));
+  auto sh = k == 0 ? q : queue(std::format("{}#{}", q->config().name, k));
+  if (!sh) return err(Errc::internal, "queue shard missing");
+  auto r = sh->publish(std::move(m));
+  if (!r) return r;
+  return shard_tag(k, *r);
+}
+
+std::vector<Result<std::uint64_t>> Broker::queue_publish_batch(const std::shared_ptr<Queue>& q, std::vector<Message> ms) {
+  auto n = q->config().shards;
+  if (n <= 1) return q->publish_batch(std::move(ms));
+  auto all = shards(q->config().name);
+  std::vector<Result<std::uint64_t>> out(ms.size(), err(Errc::internal, "queue shard missing"));
+  auto rr = shard_rr_.fetch_add(1, std::memory_order_relaxed);  // keyless messages of a batch stay together
+  std::vector<std::vector<std::size_t>> idx(n);
+  for (std::size_t i = 0; i < ms.size(); ++i) idx[pick_shard(ms[i], n, rr)].push_back(i);
+  for (std::uint32_t k = 0; k < n && k < all.size(); ++k) {
+    if (idx[k].empty()) continue;
+    std::vector<Message> part;
+    part.reserve(idx[k].size());
+    for (auto i : idx[k]) part.push_back(std::move(ms[i]));
+    auto rs = all[k]->publish_batch(std::move(part));
+    for (std::size_t j = 0; j < idx[k].size() && j < rs.size(); ++j)
+      out[idx[k][j]] = rs[j] ? Result<std::uint64_t>(shard_tag(k, *rs[j])) : std::move(rs[j]);
+  }
+  return out;
 }
 
 std::vector<std::shared_ptr<Queue>> Broker::queues() const {
@@ -779,7 +870,7 @@ Result<std::uint64_t> Broker::publish_queue(const std::string& name, Message m) 
   if (m.subject.empty()) m.subject = name;
   m_published.inc();
   m_published_bytes.inc(m.payload.size());
-  return q->publish(std::move(m));
+  return queue_publish(q, std::move(m));
 }
 
 std::vector<Result<std::uint64_t>> Broker::publish_queue_batch(const std::string& name, std::vector<Message> ms) {
@@ -812,7 +903,7 @@ std::vector<Result<std::uint64_t>> Broker::publish_queue_batch(const std::string
   }
   m_published.inc(ok.size());
   m_published_bytes.inc(bytes);
-  auto rs = q->publish_batch(std::move(ok));
+  auto rs = queue_publish_batch(q, std::move(ok));
   for (std::size_t k = 0; k < rs.size(); ++k) out[idx[k]] = std::move(rs[k]);
   return out;
 }
@@ -902,7 +993,7 @@ Result<PublishResult> Broker::publish_exchange(const std::string& name, Message 
       m_unroutable.inc();
       return r;
     }
-    auto seq = q->publish(std::move(m));
+    auto seq = queue_publish(q, std::move(m));
     if (!seq) return std::unexpected(seq.error());
     r.queued.emplace_back(q->config().name, *seq);
     return r;
@@ -929,7 +1020,7 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
     switch (b.kind) {
       case DestKind::queue:
         if (auto q = queue(b.destination)) {
-          auto s = q->publish(m);
+          auto s = queue_publish(q, m);
           if (s) r.queued.emplace_back(b.destination, *s);
           else r.errors.push_back(s.error());
         }

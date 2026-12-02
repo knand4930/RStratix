@@ -27,11 +27,18 @@ class Writer {
   }
   void u8(std::uint8_t v) { b_.push_back(static_cast<char>(v)); }
   void varint(std::uint64_t v) {
+    if (v < 0x80) {  // most lengths and flags: one byte
+      b_.push_back(static_cast<char>(v));
+      return;
+    }
+    char tmp[10];  // encode on the stack, append once
+    std::size_t n = 0;
     while (v >= 0x80) {
-      b_.push_back(static_cast<char>((v & 0x7F) | 0x80));
+      tmp[n++] = static_cast<char>((v & 0x7F) | 0x80);
       v >>= 7;
     }
-    b_.push_back(static_cast<char>(v));
+    tmp[n++] = static_cast<char>(v);
+    b_.append(tmp, n);
   }
   void svarint(std::int64_t v) { varint((static_cast<std::uint64_t>(v) << 1) ^ static_cast<std::uint64_t>(v >> 63)); }
   void str(std::string_view s) {

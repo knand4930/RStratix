@@ -664,6 +664,20 @@ class Session final : public SessionBase {
         std::vector<std::uint64_t> tags;
         tags.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) tags.push_back(r.varint());
+        if (q->config().shards > 1) {  // group by shard, one batch each
+          auto all = b_.shards(qn);
+          std::vector<std::vector<std::uint64_t>> by(all.size());
+          for (auto t : tags)
+            if (tag_shard(t) < all.size()) by[tag_shard(t)].push_back(tag_seq(t));
+          storage::DeferScope ds;
+          std::size_t acked = 0;
+          for (std::size_t k = 0; k < all.size(); ++k)
+            if (!by[k].empty()) acked += all[k]->ack_batch(by[k], owner_);
+          after_durable(ds.take(), f.corr, [this, corr = f.corr, acked] {
+            if (corr) send_encoded(Op::OK, corr, [&](Writer& w) { w.varint(acked); });
+          });
+          break;
+        }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
           // Settled on every replica once committed (the leader's copy included); only
           // this connection's leases count.
@@ -942,13 +956,42 @@ class Session final : public SessionBase {
           }
         std::weak_ptr<SessionBase> weak = weak_from_this();
         if (conn_) conn_->consumers.fetch_add(1);
-        auto cid = q->add_consumer(owner_, prefetch, [weak](Delivery d) {
-          auto s = std::static_pointer_cast<Session>(weak.lock());
-          if (!s) return;
-          s->send_encoded(Op::DELIVER, 0, [&](Writer& w) {
-            proto::encode_deliver(w, d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, d.message());
+        std::uint64_t cid = 0;
+        if (q->config().shards > 1) {
+          // One consumer per shard; the client sees one consumer id and tags naming shards.
+          auto all = b_.shards(qn);
+          std::vector<std::uint64_t> ids;
+          auto primary = std::make_shared<std::atomic<std::uint64_t>>(0);
+          for (std::uint32_t k = 0; k < all.size(); ++k) {
+            auto id = all[k]->add_consumer(owner_, prefetch, [weak, k, qn, primary](Delivery d) {
+              auto s = std::static_pointer_cast<Session>(weak.lock());
+              if (!s) return;
+              s->send_encoded(Op::DELIVER, 0, [&](Writer& w) {
+                // shard 0's consumer id is the primary; it may deliver before `primary` is set
+                proto::encode_deliver(w, qn, k == 0 ? d.consumer : primary->load(), shard_tag(k, d.tag), d.delivery_count, d.redelivered, d.message());
+              });
+            });
+            if (!id) {
+              for (std::size_t j = 0; j < ids.size(); ++j) all[j]->remove_consumer(ids[j]);
+              ids.clear();
+              break;
+            }
+            if (k == 0) primary->store(id);
+            ids.push_back(id);
+          }
+          if (!ids.empty()) {
+            cid = ids.front();
+            shard_consumers_[{qn, cid}] = std::move(ids);
+          }
+        } else {
+          cid = q->add_consumer(owner_, prefetch, [weak](Delivery d) {
+            auto s = std::static_pointer_cast<Session>(weak.lock());
+            if (!s) return;
+            s->send_encoded(Op::DELIVER, 0, [&](Writer& w) {
+              proto::encode_deliver(w, d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, d.message());
+            });
           });
-        });
+        }
         if (!cid) {
           reply_err(f.corr, {Errc::limit_exceeded, std::format("worker limit reached on node {} ({} consumers, max_workers); retry later or use another node",
                                                                b_.node_id(), b_.admission().workers.load())});
@@ -968,7 +1011,13 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::forbidden, std::format("consumer {} belongs to another connection", cid)});
           break;
         }
-        if (q) q->remove_consumer(cid);
+        if (auto it = shard_consumers_.find({qn, cid}); it != shard_consumers_.end()) {
+          auto all = b_.shards(qn);
+          for (std::size_t k = 0; k < all.size() && k < it->second.size(); ++k) all[k]->remove_consumer(it->second[k]);
+          shard_consumers_.erase(it);
+        } else if (q) {
+          q->remove_consumer(cid);
+        }
         reply_ok(f.corr);
         break;
       }
@@ -983,6 +1032,15 @@ class Session final : public SessionBase {
         if (!q) {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
+        }
+        if (q->config().shards > 1) {  // the tag names its shard
+          auto [sq, st] = b_.shard_of_tag(qn, tag);
+          if (!sq) {
+            reply_err(f.corr, {Errc::not_found, std::format("unknown delivery tag {}", tag)});
+            break;
+          }
+          q = sq;
+          tag = st;
         }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
           if (!R->leader(qn).local) {
@@ -1036,6 +1094,22 @@ class Session final : public SessionBase {
           reply_err(f.corr, R->not_leader(qn));  // consumers attach to the leader
           break;
         }
+        if (q->config().shards > 1) {  // pull across the shards, starting where the last pull stopped
+          auto all = b_.shards(qn);
+          std::uint64_t want = max ? max : 1;
+          std::string body;
+          Writer w(body);
+          std::vector<std::pair<std::uint32_t, Delivery>> got;
+          for (std::size_t i = 0; i < all.size() && got.size() < want; ++i) {
+            auto k = static_cast<std::uint32_t>((get_rr_ + i) % all.size());
+            for (auto& d : all[k]->pull(owner_, want - got.size())) got.emplace_back(k, std::move(d));
+          }
+          ++get_rr_;
+          w.varint(got.size());
+          for (auto& [k, d] : got) proto::encode_deliver(w, qn, 0, shard_tag(k, d.tag), d.delivery_count, d.redelivered, d.message());
+          reply_ok(f.corr, body);
+          break;
+        }
         auto ds = q->pull(owner_, max ? max : 1);
         std::string body;
         Writer w(body);
@@ -1057,6 +1131,12 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::forbidden, std::format("consumer {} belongs to another connection", cid)});
           break;
         }
+        if (auto it = shard_consumers_.find({qn, cid}); it != shard_consumers_.end()) {
+          auto all = b_.shards(qn);
+          for (std::size_t k = 0; k < all.size() && k < it->second.size(); ++k) (void)all[k]->set_prefetch(it->second[k], pf);
+          reply_ok(f.corr);
+          break;
+        }
         if (auto res = q->set_prefetch(cid, pf); !res) reply_err(f.corr, res.error());
         else reply_ok(f.corr);
         break;
@@ -1069,6 +1149,19 @@ class Session final : public SessionBase {
         auto q = b_.queue(qn);
         if (!q) {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        if (auto it = shard_consumers_.find({qn, cid}); it != shard_consumers_.end()) {
+          auto all = b_.shards(qn);
+          std::uint64_t in_flight = 0;
+          bool ok = true;
+          for (std::size_t k = 0; k < all.size() && k < it->second.size(); ++k) {
+            auto r2 = all[k]->set_paused(it->second[k], paused, owner_);
+            if (r2) in_flight += *r2;
+            else ok = false, reply_err(f.corr, r2.error());
+            if (!ok) break;
+          }
+          if (ok && f.corr) send_encoded(Op::OK, f.corr, [&](Writer& w) { w.varint(in_flight); });
           break;
         }
         auto res = q->set_paused(cid, paused, owner_);
@@ -1087,6 +1180,19 @@ class Session final : public SessionBase {
         auto q = b_.queue(qn);
         if (!q) {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        if (q->config().shards > 1) {
+          auto [sq, st] = b_.shard_of_tag(qn, seq);
+          if (!sq) {
+            if (f.corr) send_encoded(Op::OK, f.corr, [&](Writer& w) { w.u8(static_cast<std::uint8_t>(Queue::CancelOutcome::not_found)); });
+            break;
+          }
+          storage::DeferScope ds;
+          auto outcome = sq->cancel(st);
+          after_durable(ds.take(), f.corr, [this, corr = f.corr, outcome] {
+            if (corr) send_encoded(Op::OK, corr, [&](Writer& w) { w.u8(static_cast<std::uint8_t>(outcome)); });
+          });
           break;
         }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
@@ -1314,6 +1420,8 @@ class Session final : public SessionBase {
   Stream stream_;
   asio::steady_timer signal_;
   std::string tenant_counted_;  // tenant whose connection count includes this session
+  std::map<std::pair<std::string, std::uint64_t>, std::vector<std::uint64_t>> shard_consumers_;  // (queue, id) -> id per shard
+  std::uint64_t get_rr_ = 0;
   std::uint64_t owner_;
   bool closed_ = false;
 
