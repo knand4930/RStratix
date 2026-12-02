@@ -110,11 +110,11 @@ messages.
 
 | | Best here |
 |---|---|
-| Job queue latency with persistence (median 0.05 ms, p99 0.31 ms at 10k jobs/s) | **RStratix** |
+| Job queue latency with persistence (median 0.06 ms, p99 0.33 ms at 10k jobs/s) | **RStratix** |
 | Smallest memory (about 30 MB idle) | **RStratix** (and NATS) |
 | Built-in job queue: acks, retries, delays, priorities, dead letters | **RStratix** |
-| Raw throughput | **Kafka** (1.2M jobs/s); RStratix 0.5M jobs/s at similar CPU per job (0.92 against 0.71 core-s per 300k) |
-| Fan-out (events) throughput per CPU | Kafka / Redpanda; RStratix fan-out batching is next |
+| Jobs throughput | **RStratix with sharded queues** and Kafka on par (1.20M and 1.13M jobs/s); Kafka uses less CPU per message |
+| Events (fan-out) throughput with persistence | **RStratix** (768k/s, against 361k for Kafka and 308k for Redpanda); Kafka uses less CPU per message |
 | Replication across nodes | Kafka / Redpanda / NATS JetStream for streams; RStratix replicates queues (3 nodes, Raft), streams not yet |
 | Maturity, ecosystem | Kafka / Redpanda / NATS; RStratix is new and not yet proven in production |
 
