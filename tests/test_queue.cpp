@@ -1,6 +1,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 
 #include "rstratix/broker/queue.hpp"
 #include "rstratix/common/clock.hpp"
@@ -591,4 +592,102 @@ TEST("queue/chunked resync: empty and lagging replicas converge chunk by chunk, 
   for (auto& [tag, p, dc] : b)
     if (tag == 250) retry_kept = dc == 3;  // 2 earlier attempts + this delivery
   CHECK(retry_kept);
+}
+
+TEST("queue/leases: only the lease owner settles or renews; max_lease_ms caps renewals") {
+  rtest::TempDir d;
+  auto cfg = qc("lease");
+  cfg.ack_wait_ms = 60;
+  cfg.max_lease_ms = 150;
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  REQUIRE_OK(q->publish(m("job")));
+  auto got = q->pull(/*owner*/ 7, 1);
+  CHECK_EQ(got.size(), 1u);
+  auto tag = got[0].tag;
+  auto foreign = q->ack(tag, false, /*owner*/ 8);
+  CHECK(!foreign && foreign.error().code == Errc::forbidden);
+  CHECK(!q->in_progress(tag, 8));
+  CHECK(!q->nack(tag, true, 0, 8));
+  CHECK(!q->term(tag, 8));
+  // the owner renews until the cap, then renewal is refused and the lease runs out
+  auto start = now_ms();
+  bool capped = false;
+  while (now_ms() - start < 400) {
+    if (!q->in_progress(tag, 7)) {
+      capped = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  CHECK(capped);
+  CHECK(now_ms() - start >= 140);
+  q->tick(now_ms() + 100);
+  auto again = q->pull(9, 1);
+  CHECK_EQ(again.size(), 1u);  // redelivered to someone else after the lease expired
+  CHECK(!q->ack(tag, false, 7));  // the old owner's late ack does not settle it
+  REQUIRE_OK(q->ack(again[0].tag, false, 9));
+}
+
+TEST("queue/cancellation: pending, in flight, backlog, ack race, durable") {
+  rtest::TempDir d;
+  auto cfg = qc("cancel", true);
+  cfg.lazy = true;
+  cfg.memory_window = 10;
+  std::uint64_t in_flight_tag;
+  {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    for (int i = 0; i < 40; ++i) REQUIRE_OK(q->publish(m("c" + std::to_string(i))));
+    CHECK(q->cancel(3) == Queue::CancelOutcome::pending);
+    CHECK(q->cancel(30) == Queue::CancelOutcome::pending);  // in the disk backlog
+    CHECK(q->cancel(3) == Queue::CancelOutcome::not_found);
+    auto got = q->pull(1, 1);
+    in_flight_tag = got[0].tag;
+    CHECK(q->cancel(in_flight_tag) == Queue::CancelOutcome::in_flight);
+    auto renew = q->in_progress(in_flight_tag, 1);
+    CHECK(!renew && renew.error().code == Errc::rejected);  // the worker learns of the cancel
+    CHECK(!q->ack(in_flight_tag, false, 1));
+    // ack wins the race: cancelling afterwards finds nothing
+    auto g2 = q->pull(1, 1);
+    REQUIRE_OK(q->ack(g2[0].tag, false, 1));
+    CHECK(q->cancel(g2[0].tag) == Queue::CancelOutcome::not_found);
+    CHECK_EQ(q->depth(), 36u);
+    CHECK_EQ(q->info().at("cancelled").to_number<std::uint64_t>(), 3u);
+    q->flush();
+  }
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  CHECK_EQ(q->depth(), 36u);  // cancellations survive a restart
+  std::set<std::string> left;
+  for (int r = 0; r < 10; ++r)
+    for (auto& g : q->pull(1, 100)) {
+      left.insert(g.message().payload);
+      REQUIRE_OK(q->ack(g.tag));
+    }
+  CHECK(!left.contains("c3") && !left.contains("c30"));
+  CHECK_EQ(left.size(), 36u);
+}
+
+TEST("queue/consumer lifecycle: pause, resume, consumer timeout releases held jobs") {
+  rtest::TempDir d;
+  auto cfg = qc("life");
+  cfg.consumer_timeout_ms = 50;
+  cfg.ack_wait_ms = 0;
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  Sink a, b;
+  auto ca = q->add_consumer(1, 5, a.fn());
+  CHECK(!q->set_paused(ca, true, /*owner*/ 2));  // another connection cannot pause it
+  CHECK_EQ(REQUIRE_OK(q->set_paused(ca, true, 1)), 0u);
+  REQUIRE_OK(q->publish(m("one")));
+  CHECK_EQ(a.size(), 0u);  // paused: nothing delivered
+  REQUIRE_OK(q->set_paused(ca, false, 1));
+  CHECK_EQ(a.size(), 1u);
+  // a's job is held without any activity: after the timeout it goes to b
+  auto cb = q->add_consumer(2, 5, b.fn());
+  (void)cb;
+  q->tick(now_ms() + 200);
+  CHECK_EQ(b.size(), 1u);
+  CHECK_EQ(b.at(0).message().payload, "one");
+  bool paused = false;
+  for (auto& c : q->consumers_info())
+    if (c.as_object().at("consumer_id").to_number<std::uint64_t>() == ca) paused = c.as_object().at("state").as_string() == "paused";
+  CHECK(paused);  // the stuck consumer gets nothing new until it resumes
 }

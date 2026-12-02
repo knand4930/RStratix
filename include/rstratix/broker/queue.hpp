@@ -51,7 +51,9 @@ struct QueueConfig {
   std::string dead_letter_exchange;   // DLX + routing key (RabbitMQ style)
   std::string dead_letter_routing_key;
   std::uint32_t max_deliveries = 0;   // then dead-letter (JetStream max_deliver / delivery-limit)
-  std::int64_t ack_wait_ms = 30'000;  // redeliver if not acked in time; 0 = never
+  std::int64_t ack_wait_ms = 30'000;  // visibility timeout: redeliver if not acked in time; 0 = never
+  std::int64_t max_lease_ms = 0;      // renewals (in_progress) never extend a lease past this; 0 = no cap
+  std::int64_t consumer_timeout_ms = 0;  // a consumer holding jobs without acting this long is released; 0 = off
   std::string backoff = "fixed";      // retry delay policy (registered BackoffPolicy)
   boost::json::object backoff_params;
   std::uint8_t max_priority = 0;      // 0 = FIFO, else priorities 0..max_priority
@@ -106,13 +108,27 @@ class Queue {
   // Pull consumption (basic.get / JetStream pull fetch); deliveries must be acked.
   std::vector<Delivery> pull(std::uint64_t owner, std::size_t max);
 
-  Result<void> ack(std::uint64_t tag, bool multiple = false);
-  // Acks many tags with one ack-journal write; unknown/settled tags are skipped.
-  std::size_t ack_batch(std::span<const std::uint64_t> tags);
+  // Lease operations. `owner` is the connection holding the lease (0 = no check, for
+  // internal and administrative callers): only the lease owner can settle or extend.
+  Result<void> ack(std::uint64_t tag, bool multiple = false, std::uint64_t owner = 0);
+  // Acks many tags with one ack-journal write; unknown/settled/foreign tags are skipped.
+  std::size_t ack_batch(std::span<const std::uint64_t> tags, std::uint64_t owner = 0);
   // requeue=false dead-letters. delay_ms < 0 uses the backoff policy.
-  Result<void> nack(std::uint64_t tag, bool requeue = true, std::int64_t delay_ms = -1);
-  Result<void> term(std::uint64_t tag);          // drop without redelivery
-  Result<void> in_progress(std::uint64_t tag);   // reset ack deadline
+  Result<void> nack(std::uint64_t tag, bool requeue = true, std::int64_t delay_ms = -1, std::uint64_t owner = 0);
+  Result<void> term(std::uint64_t tag, std::uint64_t owner = 0);         // drop without redelivery
+  Result<void> in_progress(std::uint64_t tag, std::uint64_t owner = 0);  // renew the lease (heartbeat)
+  // Lease check without settling (replicated queues settle through Raft).
+  Result<void> check_lease(std::uint64_t tag, std::uint64_t owner) const;
+
+  // Cancellation. A pending job is removed; a job in flight is settled at once and its
+  // worker learns it on its next renewal, ack or nack ("job cancelled"). Exactly one of
+  // cancel and ack wins (both under the queue lock).
+  enum class CancelOutcome : std::uint8_t { pending = 0, in_flight = 1, not_found = 2 };
+  CancelOutcome cancel(std::uint64_t seq);
+  // Pause / resume one consumer (no new deliveries while paused; leases continue).
+  // Returns the consumer's jobs in flight (graceful drain: pause, wait for 0, cancel).
+  Result<std::uint32_t> set_paused(std::uint64_t consumer_id, bool paused, std::uint64_t owner = 0);
+  bool owns_consumer(std::uint64_t consumer_id, std::uint64_t owner) const;
 
   void tick(std::int64_t now);
   std::size_t purge();
@@ -192,6 +208,7 @@ class Queue {
     std::size_t bytes = 0;
     std::uint64_t consumer = 0, owner = 0;
     std::int64_t delivered_at_us = 0;  // monotonic, for processing-time metrics
+    std::int64_t lease_start = 0;      // wall ms of the current delivery (max_lease_ms)
     std::int64_t enqueued_at = 0;      // wall ms, for backlog age
     std::multimap<std::int64_t, std::uint64_t>::iterator timer;
     std::shared_ptr<Message> msg;  // null when lazily stored
@@ -202,6 +219,7 @@ class Queue {
     DeliverFn fn;
     std::int64_t created_at = 0, last_delivery_at = 0, last_ack_at = 0, removed_at = 0;
     std::uint64_t delivered = 0, acked = 0, nacked = 0, timeouts = 0;
+    bool paused = false;
   };
   Consumer* consumer_locked(std::uint64_t id);
   void credit_ack_locked(const Entry& e, bool ok, bool timeout);
@@ -264,6 +282,10 @@ class Queue {
   std::vector<Retry> retries_out_;
   std::atomic<bool> replicated_{false};
   std::vector<std::uint64_t> removed_out_;  // reported to on_removed_ after the lock
+  std::set<std::uint64_t> cancelled_;       // in-flight jobs cancelled (worker feedback), bounded
+  std::deque<std::uint64_t> cancelled_order_;
+  std::uint64_t cancelled_n_ = 0;
+  Result<Entry*> lease_locked(std::uint64_t tag, std::uint64_t owner);
 
   mutable std::mutex mu_;
   std::unordered_map<std::uint64_t, Entry> entries_;

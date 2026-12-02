@@ -648,6 +648,40 @@ Result<std::vector<proto::PubAckBody::StreamAck>> Client::publish_batch(const st
   return parse_stream_batch_reply(stream, *r);
 }
 
+Result<std::uint8_t> Client::cancel_job(const std::string& queue, std::uint64_t seq) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(seq);
+  auto r = call(Op::Q_CANCEL_JOB, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  return rd.u8();
+}
+
+Result<std::uint32_t> Client::pause_consumer(const std::string& queue, std::uint64_t consumer, bool paused) {
+  std::string b;
+  Writer w(b);
+  w.str(queue);
+  w.varint(consumer);
+  w.u8(paused);
+  auto r = call(Op::Q_PAUSE, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  return static_cast<std::uint32_t>(rd.varint());
+}
+
+Result<void> Client::drain_consumer(const std::string& queue, std::uint64_t consumer, std::chrono::milliseconds timeout) {
+  auto end = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    auto n = pause_consumer(queue, consumer, true);
+    if (!n) return std::unexpected(n.error());
+    if (*n == 0 || std::chrono::steady_clock::now() >= end) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return cancel(queue, consumer);
+}
+
 Result<std::vector<Client::TxnAck>> Client::publish_txn(std::vector<TxnItem> items) {
   std::string b;
   Writer w(b);

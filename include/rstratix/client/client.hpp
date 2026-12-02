@@ -106,6 +106,15 @@ class Client {
   Result<proto::PubAckBody> publish_exchange(const std::string& exchange, Message m);
   Result<std::uint64_t> consume(const std::string& queue, std::uint32_t prefetch, std::function<void(Delivery)> handler);
   Result<void> cancel(const std::string& queue, std::uint64_t consumer);
+  // Cancels a job by its sequence (the publish result). 0 = it was pending and is gone,
+  // 1 = it was in flight (settled; the worker's next renewal/ack reports the cancel),
+  // 2 = not found (already completed or cancelled).
+  Result<std::uint8_t> cancel_job(const std::string& queue, std::uint64_t seq);
+  // Pauses or resumes one of this connection's consumers; returns its jobs in flight.
+  Result<std::uint32_t> pause_consumer(const std::string& queue, std::uint64_t consumer, bool paused);
+  // Graceful shutdown of a consumer: pause, wait until its jobs in flight are settled
+  // (or `timeout`), then cancel it (anything still unsettled is requeued for others).
+  Result<void> drain_consumer(const std::string& queue, std::uint64_t consumer, std::chrono::milliseconds timeout);
   Result<std::vector<Delivery>> get(const std::string& queue, std::uint32_t max = 1);
   // wait=false sends without a round trip (fastest); wait=true confirms.
   Result<void> ack(const std::string& queue, std::uint64_t tag, bool multiple = false, bool wait = false);

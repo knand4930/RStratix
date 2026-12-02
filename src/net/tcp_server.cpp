@@ -79,7 +79,7 @@ std::string op_class(Op op) {
   switch (op) {
     case Op::PUB: case Op::PUB_EXCHANGE: case Op::PUB_STREAM: case Op::PUB_BATCH: case Op::PUB_TXN: return "producer";
     case Op::PUB_QUEUE: case Op::PUB_QUEUE_BATCH: case Op::Q_ACK_BATCH: case Op::Q_CONSUME: case Op::Q_CANCEL: case Op::Q_ACK: case Op::Q_NACK: case Op::Q_TERM:
-    case Op::Q_PROGRESS: case Op::Q_GET: case Op::Q_PREFETCH: return "task";
+    case Op::Q_PROGRESS: case Op::Q_GET: case Op::Q_PREFETCH: case Op::Q_CANCEL_JOB: case Op::Q_PAUSE: return "task";
     case Op::SUB: case Op::UNSUB: case Op::FETCH: case Op::OFFSETS: case Op::G_JOIN: case Op::G_HEARTBEAT: case Op::G_LEAVE:
     case Op::G_COMMIT: case Op::G_OFFSET: return "consumer";
     case Op::ADMIN: return "management";
@@ -637,7 +637,9 @@ class Session final : public SessionBase {
         tags.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) tags.push_back(r.varint());
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
-          // Settled on every replica once committed (the leader's copy included).
+          // Settled on every replica once committed (the leader's copy included); only
+          // this connection's leases count.
+          std::erase_if(tags, [&](std::uint64_t t) { return !q->check_lease(t, owner_); });
           auto self = std::static_pointer_cast<Session>(shared_from_this());
           auto count = tags.size();
           R->settle(qn, std::move(tags), [self, corr = f.corr, count](Result<void> res) {
@@ -648,7 +650,7 @@ class Session final : public SessionBase {
           break;
         }
         storage::DeferScope ds;
-        auto acked = q->ack_batch(tags);
+        auto acked = q->ack_batch(tags, owner_);
         after_durable(ds.take(), f.corr, [this, corr = f.corr, acked] {
           if (corr) send_encoded(Op::OK, corr, [&](Writer& w) { w.varint(acked); });
         });
@@ -862,7 +864,12 @@ class Session final : public SessionBase {
       case Op::Q_CANCEL: {
         auto qn = r.str();
         auto cid = r.varint();
-        if (auto q = b_.queue(qn)) q->remove_consumer(cid);
+        auto q = b_.queue(qn);
+        if (q && !q->owns_consumer(cid, owner_)) {
+          reply_err(f.corr, {Errc::forbidden, std::format("consumer {} belongs to another connection", cid)});
+          break;
+        }
+        if (q) q->remove_consumer(cid);
         reply_ok(f.corr);
         break;
       }
@@ -883,6 +890,10 @@ class Session final : public SessionBase {
             reply_err(f.corr, R->not_leader(qn));
             break;
           }
+          if (auto lease = q->check_lease(tag, owner_); !lease) {
+            reply_err(f.corr, lease.error());
+            break;
+          }
           if (f.op == Op::Q_ACK) {
             auto self = std::static_pointer_cast<Session>(shared_from_this());
             R->settle(qn, {tag}, [self, corr = f.corr](Result<void> res) {
@@ -897,12 +908,12 @@ class Session final : public SessionBase {
         }
         storage::DeferScope ds;
         Result<void> res;
-        if (f.op == Op::Q_ACK) res = q->ack(tag, r.u8() != 0);
+        if (f.op == Op::Q_ACK) res = q->ack(tag, r.u8() != 0, owner_);
         else if (f.op == Op::Q_NACK) {
           bool requeue = r.u8() != 0;
-          res = q->nack(tag, requeue, r.svarint());
-        } else if (f.op == Op::Q_TERM) res = q->term(tag);
-        else res = q->in_progress(tag);
+          res = q->nack(tag, requeue, r.svarint(), owner_);
+        } else if (f.op == Op::Q_TERM) res = q->term(tag, owner_);
+        else res = q->in_progress(tag, owner_);
         if (!res) {
           if (f.corr) reply_err(f.corr, res.error());
         } else {
@@ -943,8 +954,66 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
+        if (!q->owns_consumer(cid, owner_)) {
+          reply_err(f.corr, {Errc::forbidden, std::format("consumer {} belongs to another connection", cid)});
+          break;
+        }
         if (auto res = q->set_prefetch(cid, pf); !res) reply_err(f.corr, res.error());
         else reply_ok(f.corr);
+        break;
+      }
+      case Op::Q_PAUSE: {
+        // str queue, varint consumer, u8 paused  ->  varint jobs in flight (drain: wait for 0)
+        auto qn = r.str();
+        auto cid = r.varint();
+        bool paused = r.u8() != 0;
+        auto q = b_.queue(qn);
+        if (!q) {
+          reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        auto res = q->set_paused(cid, paused, owner_);
+        if (!res) reply_err(f.corr, res.error());
+        else if (f.corr) send_encoded(Op::OK, f.corr, [&](Writer& w) { w.varint(*res); });
+        break;
+      }
+      case Op::Q_CANCEL_JOB: {
+        // str queue, varint seq  ->  u8 outcome (0 pending removed, 1 in flight (worker told), 2 not found)
+        auto qn = r.str();
+        auto seq = r.varint();
+        if (!P->can_publish(qn) && !P->can_manage(qn)) {
+          deny(f.corr, "cancel", qn);
+          break;
+        }
+        auto q = b_.queue(qn);
+        if (!q) {
+          reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
+          if (!R->leader(qn).local) {
+            reply_err(f.corr, R->not_leader(qn));
+            break;
+          }
+          // settled on every replica once committed; the leader's copy reports the outcome
+          auto outcome = q->cancel(seq);
+          auto self = std::static_pointer_cast<Session>(shared_from_this());
+          if (outcome == Queue::CancelOutcome::not_found) {
+            if (f.corr) send_encoded(Op::OK, f.corr, [&](Writer& w) { w.u8(static_cast<std::uint8_t>(outcome)); });
+            break;
+          }
+          R->settle(qn, {seq}, [self, corr = f.corr, outcome](Result<void> res) {
+            if (!corr) return;
+            if (!res) return self->reply_err(corr, res.error());
+            self->send_encoded(Op::OK, corr, [&](Writer& w) { w.u8(static_cast<std::uint8_t>(outcome)); });
+          });
+          break;
+        }
+        storage::DeferScope ds;
+        auto outcome = q->cancel(seq);
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, outcome] {
+          if (corr) send_encoded(Op::OK, corr, [&](Writer& w) { w.u8(static_cast<std::uint8_t>(outcome)); });
+        });
         break;
       }
 

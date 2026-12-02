@@ -413,3 +413,51 @@ TEST("integration/transactions: client publishes to a stream and a queue atomica
   auto jobs = REQUIRE_OK(c->get("tx-q", 10));
   CHECK_EQ(jobs.size(), 1u);
 }
+
+TEST("integration/job leases over the wire: foreign acks refused, cancel_job, graceful drain") {
+  TestServer s;
+  auto a = s.client(), b = s.client();
+  REQUIRE_OK(a->admin({{"op", "queue.create"}, {"config", {{"name", "jl"}, {"ack_wait_ms", 30000}}}}));
+  Message m1;
+  m1.payload = "job-1";
+  REQUIRE_OK(a->publish_queue("jl", m1));
+  auto got = REQUIRE_OK(a->get("jl", 1));
+  CHECK_EQ(got.size(), 1u);
+  auto stolen = b->ack("jl", got[0].tag, false, /*wait=*/true);
+  CHECK(!stolen.has_value());  // another connection's lease
+  REQUIRE_OK(a->ack("jl", got[0].tag, false, true));
+  // cancel a pending job and an unknown one
+  Message m2;
+  m2.payload = "job-2";
+  auto seq = REQUIRE_OK(a->publish_queue("jl", m2));
+  CHECK_EQ(REQUIRE_OK(a->cancel_job("jl", seq)), 0);
+  CHECK_EQ(REQUIRE_OK(a->cancel_job("jl", seq)), 2);
+  // graceful drain: the consumer finishes what it holds, then leaves
+  std::atomic<int> handled{0};
+  std::mutex mu;
+  std::vector<std::uint64_t> held;
+  auto cid = REQUIRE_OK(a->consume("jl", 2, [&](client::Delivery d) {
+    std::lock_guard lk(mu);
+    held.push_back(d.tag);
+  }));
+  for (int i = 0; i < 4; ++i) {
+    Message m;
+    m.payload = "w" + std::to_string(i);
+    REQUIRE_OK(a->publish_queue("jl", m));
+  }
+  rtest::eventually([&] {
+    std::lock_guard lk(mu);
+    return held.size() == 2;
+  });
+  std::thread worker([&] {
+    std::this_thread::sleep_for(100ms);
+    std::lock_guard lk(mu);
+    for (auto t : held) (void)a->ack("jl", t, false, true), ++handled;
+  });
+  REQUIRE_OK(a->drain_consumer("jl", cid, 5s));
+  worker.join();
+  CHECK_EQ(handled.load(), 2);
+  auto info = REQUIRE_OK(a->admin({{"op", "queue.info"}, {"name", "jl"}}));
+  CHECK_EQ(info.as_object().at("ready").to_number<std::uint64_t>(), 2u);  // the rest wait for others
+  CHECK_EQ(info.as_object().at("unacked").to_number<std::uint64_t>(), 0u);
+}

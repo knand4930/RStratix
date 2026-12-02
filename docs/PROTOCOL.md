@@ -67,10 +67,12 @@ The same encoding is used on disk, inside CRC-framed records.
 | Q_ACK | 43 | `str queue, varint tag, u8 multiple` | – |
 | Q_NACK | 44 | `str queue, varint tag, u8 requeue, svarint delay_ms (-1 = backoff policy)` | – |
 | Q_TERM | 45 | `str queue, varint tag` | – |
-| Q_PROGRESS | 46 | `str queue, varint tag` (resets the ack deadline) | – |
+| Q_PROGRESS | 46 | `str queue, varint tag` (renews the lease: resets the ack deadline, never past `max_lease_ms`) | – |
 | Q_GET | 47 | `str queue, varint max` | `varint n, n × deliver-body` |
 | Q_PREFETCH | 48 | `str queue, varint consumer_id, varint prefetch` | – |
 | Q_ACK_BATCH | 49 | `str queue, varint n, n × varint tag` | `varint acked` (unknown or already-settled tags are skipped) |
+| Q_CANCEL_JOB | 55 | `str queue, varint seq` | `u8 outcome`: 0 = pending job removed, 1 = job was in flight (settled; the worker's next renewal, ack or nack fails with "job cancelled"), 2 = not found (already completed or cancelled). Needs publish or manage permission |
+| Q_PAUSE | 56 | `str queue, varint consumer, u8 paused` | `varint in_flight`: no new deliveries while paused; leases continue. Graceful drain = pause, wait for 0, `Q_CANCEL` |
 | G_JOIN | 50 | JSON `{group, member_id?, client_id, streams[], session_timeout_ms, assignor, exclusive}` | JSON group state |
 | G_HEARTBEAT | 51 | JSON `{group, member_id}` | JSON group state |
 | G_LEAVE | 52 | JSON `{group, member_id}` | – |
@@ -106,3 +108,13 @@ one durability wait. Each message still gets its own result: dedup, overflow pol
 the node's `max_tasks` limit apply per message. Clients should accumulate briefly (for
 example 1 ms or 500 messages) and send one batch. This is the same trade-off as Kafka's
 `linger.ms`.
+
+
+## Leases
+
+A delivery is a lease held by the connection that received it. Only that connection can
+ack, nack, term, renew (`Q_PROGRESS`) or batch-ack it; another connection gets
+`forbidden`, including on replicated queues. When the lease expires (`ack_wait_ms`), or the
+connection closes, the job is requeued. A late ack from the old holder then fails and does
+not settle the redelivered job. `Q_CANCEL`, `Q_PREFETCH` and `Q_PAUSE` act only on
+consumers of the calling connection.

@@ -59,6 +59,8 @@ json::object QueueConfig::to_json() const {
   o["dedup_window_ms"] = dedup_window_ms;
   o["memory_window"] = memory_window;
   o["replicas"] = replicas;
+  o["max_lease_ms"] = max_lease_ms;
+  o["consumer_timeout_ms"] = consumer_timeout_ms;
   o["dispatch_scan_limit"] = dispatch_scan_limit;
   o["segment_bytes"] = segment_bytes;
   o["fsync"] = fsync;
@@ -104,6 +106,8 @@ Result<QueueConfig> QueueConfig::from_json(const json::object& o) {
   c.dedup_window_ms = jsonu::num<std::int64_t>(o, "dedup_window_ms", 0);
   c.memory_window = jsonu::num<std::uint64_t>(o, "memory_window", 100'000);
   c.replicas = jsonu::num<std::uint32_t>(o, "replicas", 1);
+  c.max_lease_ms = jsonu::num<std::int64_t>(o, "max_lease_ms", 0);
+  c.consumer_timeout_ms = jsonu::num<std::int64_t>(o, "consumer_timeout_ms", 0);
   if (c.replicas == 0) c.replicas = 1;
   if (c.replicas > 1 && !c.durable) return err(Errc::invalid_argument, "replicated queues must be durable");
   if (c.replicas > 1 && !c.subjects.empty())
@@ -628,7 +632,7 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
   if (consumers_.empty() || ready_n_ == 0) return;
   std::vector<ConsumerView> views;
   views.reserve(consumers_.size());
-  for (auto& c : consumers_) views.push_back({c.id, c.in_flight, c.prefetch});
+  for (auto& c : consumers_) views.push_back(c.paused ? ConsumerView{c.id, 1, 1} : ConsumerView{c.id, c.in_flight, c.prefetch});
   auto any_credit = [&] {
     for (auto& v : views)
       if (v.has_credit()) return true;
@@ -675,6 +679,7 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       ++inflight_n_;
       e.timer = cfg_.ack_wait_ms > 0 ? timers_.emplace(now + cfg_.ack_wait_ms, seq) : timers_.end();
       e.delivered_at_us = mono_us();
+      e.lease_start = now;
       ++delivered_;
       ++c.delivered;
       c.last_delivery_at = now;
@@ -935,6 +940,7 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
         ++inflight_n_;
         ++delivered_;
         e.delivered_at_us = mono_us();
+        e.lease_start = now;
         m_consumed.inc();
         if (msgp->timestamp_ms && now >= msgp->timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
         e.timer = cfg_.ack_wait_ms > 0 ? timers_.emplace(now + cfg_.ack_wait_ms, seq) : timers_.end();
@@ -947,13 +953,36 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
   return out;
 }
 
-Result<void> Queue::ack(std::uint64_t tag, bool multiple) {
+// The entry for an in-flight delivery held by `owner` (0 = any).
+Result<Queue::Entry*> Queue::lease_locked(std::uint64_t tag, std::uint64_t owner) {
+  auto it = entries_.find(tag);
+  if (it == entries_.end() || it->second.state != State::inflight) {
+    if (cancelled_.contains(tag)) return err(Errc::rejected, std::format("job {} was cancelled", tag));
+    return err(Errc::not_found, std::format("unknown delivery tag {} (lease expired or already settled)", tag));
+  }
+  if (owner && it->second.owner != owner)
+    return err(Errc::forbidden, std::format("delivery {} is leased by another connection", tag));
+  return &it->second;
+}
+
+Result<void> Queue::check_lease(std::uint64_t tag, std::uint64_t owner) const {
+  std::lock_guard lk(mu_);
+  auto it = entries_.find(tag);
+  if (it == entries_.end() || it->second.state != State::inflight) {
+    if (cancelled_.contains(tag)) return err(Errc::rejected, std::format("job {} was cancelled", tag));
+    return err(Errc::not_found, std::format("unknown delivery tag {} (lease expired or already settled)", tag));
+  }
+  if (owner && it->second.owner != owner) return err(Errc::forbidden, std::format("delivery {} is leased by another connection", tag));
+  return {};
+}
+
+Result<void> Queue::ack(std::uint64_t tag, bool multiple, std::uint64_t owner) {
   Effects fx;
   {
     std::lock_guard lk(mu_);
+    auto lease = lease_locked(tag, owner);
+    if (!lease) return std::unexpected(lease.error());
     auto it = entries_.find(tag);
-    if (it == entries_.end() || it->second.state != State::inflight)
-      return err(Errc::not_found, std::format("unknown delivery tag {}", tag));
     std::vector<std::uint64_t> tags{tag};
     if (multiple) {
       auto owner_c = it->second.consumer, owner_o = it->second.owner;
@@ -974,7 +1003,7 @@ Result<void> Queue::ack(std::uint64_t tag, bool multiple) {
 
 // Acknowledges many deliveries under one lock with one ack-journal write. Unknown or
 // already-settled tags are skipped (acks are idempotent); returns how many were acked.
-std::size_t Queue::ack_batch(std::span<const std::uint64_t> tags) {
+std::size_t Queue::ack_batch(std::span<const std::uint64_t> tags, std::uint64_t owner) {
   Effects fx;
   std::size_t n = 0;
   {
@@ -983,6 +1012,7 @@ std::size_t Queue::ack_batch(std::span<const std::uint64_t> tags) {
     for (auto tag : tags) {
       auto it = entries_.find(tag);
       if (it == entries_.end() || it->second.state != State::inflight) continue;
+      if (owner && it->second.owner != owner) continue;  // not this connection's lease
       credit_ack_locked(it->second, true, false);
       remove_locked(tag, nullptr, nullptr);
       ++acked_;
@@ -997,13 +1027,12 @@ std::size_t Queue::ack_batch(std::span<const std::uint64_t> tags) {
   return n;
 }
 
-Result<void> Queue::nack(std::uint64_t tag, bool requeue, std::int64_t delay_ms) {
+Result<void> Queue::nack(std::uint64_t tag, bool requeue, std::int64_t delay_ms, std::uint64_t owner) {
   Effects fx;
   {
     std::lock_guard lk(mu_);
+    if (auto lease = lease_locked(tag, owner); !lease) return std::unexpected(lease.error());
     auto it = entries_.find(tag);
-    if (it == entries_.end() || it->second.state != State::inflight)
-      return err(Errc::not_found, std::format("unknown delivery tag {}", tag));
     auto now = now_ms();
     credit_ack_locked(it->second, false, false);
     if (!requeue) {
@@ -1019,13 +1048,11 @@ Result<void> Queue::nack(std::uint64_t tag, bool requeue, std::int64_t delay_ms)
   return {};
 }
 
-Result<void> Queue::term(std::uint64_t tag) {
+Result<void> Queue::term(std::uint64_t tag, std::uint64_t owner) {
   Effects fx;
   {
     std::lock_guard lk(mu_);
-    auto it = entries_.find(tag);
-    if (it == entries_.end() || it->second.state != State::inflight)
-      return err(Errc::not_found, std::format("unknown delivery tag {}", tag));
+    if (auto lease = lease_locked(tag, owner); !lease) return std::unexpected(lease.error());
     ++dropped_;
     remove_locked(tag, nullptr, nullptr);
     dispatch_locked(fx, now_ms());
@@ -1034,15 +1061,78 @@ Result<void> Queue::term(std::uint64_t tag) {
   return {};
 }
 
-Result<void> Queue::in_progress(std::uint64_t tag) {
+Result<void> Queue::in_progress(std::uint64_t tag, std::uint64_t owner) {
   std::lock_guard lk(mu_);
-  auto it = entries_.find(tag);
-  if (it == entries_.end() || it->second.state != State::inflight)
-    return err(Errc::not_found, std::format("unknown delivery tag {}", tag));
-  auto& e = it->second;
+  auto lease = lease_locked(tag, owner);
+  if (!lease) return std::unexpected(lease.error());
+  auto& e = **lease;
+  if (cfg_.ack_wait_ms <= 0) return {};
+  auto now = now_ms();
+  auto deadline = now + cfg_.ack_wait_ms;
+  if (cfg_.max_lease_ms > 0) {
+    auto cap = e.lease_start + cfg_.max_lease_ms;
+    if (now >= cap) return err(Errc::rejected, std::format("lease of delivery {} reached max_lease_ms ({} ms)", tag, cfg_.max_lease_ms));
+    deadline = std::min(deadline, cap);
+  }
   if (e.timer != timers_.end()) timers_.erase(e.timer);
-  e.timer = cfg_.ack_wait_ms > 0 ? timers_.emplace(now_ms() + cfg_.ack_wait_ms, tag) : timers_.end();
+  e.timer = timers_.emplace(deadline, tag);
   return {};
+}
+
+Queue::CancelOutcome Queue::cancel(std::uint64_t seq) {
+  Effects fx;
+  CancelOutcome out = CancelOutcome::not_found;
+  {
+    std::lock_guard lk(mu_);
+    if (auto it = entries_.find(seq); it != entries_.end()) {
+      out = it->second.state == State::inflight ? CancelOutcome::in_flight : CancelOutcome::pending;
+      if (out == CancelOutcome::in_flight) {
+        cancelled_.insert(seq);
+        cancelled_order_.push_back(seq);
+        while (cancelled_order_.size() > 65'536) cancelled_.erase(cancelled_order_.front()), cancelled_order_.pop_front();
+      }
+      remove_locked(seq, nullptr, "cancelled");  // settled now (journal, replication)
+      ++cancelled_n_;
+    } else if (backlog_n_ && seq >= read_pos_ && seq < next_seq_ && !skip_.contains(seq)) {
+      auto r = skip_ranges_.upper_bound(seq);
+      if (r == skip_ranges_.begin() || std::prev(r)->second <= seq) {
+        skip_.insert(seq);
+        --backlog_n_;
+        journal_remove_locked(seq);
+        if (adm_) Admission::release(adm_->tasks);
+        if (replicated_) removed_out_.push_back(seq);
+        ++dead_reasons_["cancelled"];
+        ++cancelled_n_;
+        out = CancelOutcome::pending;
+      }
+    }
+    if (out != CancelOutcome::not_found) dispatch_locked(fx, now_ms());
+  }
+  run_effects(fx);
+  return out;
+}
+
+Result<std::uint32_t> Queue::set_paused(std::uint64_t cid, bool paused, std::uint64_t owner) {
+  Effects fx;
+  std::uint32_t in_flight = 0;
+  {
+    std::lock_guard lk(mu_);
+    auto* c = consumer_locked(cid);
+    if (!c) return err(Errc::not_found, std::format("unknown consumer {}", cid));
+    if (owner && c->owner != owner) return err(Errc::forbidden, std::format("consumer {} belongs to another connection", cid));
+    c->paused = paused;
+    in_flight = c->in_flight;
+    if (!paused) dispatch_locked(fx, now_ms());
+  }
+  run_effects(fx);
+  return in_flight;
+}
+
+bool Queue::owns_consumer(std::uint64_t cid, std::uint64_t owner) const {
+  std::lock_guard lk(mu_);
+  for (auto& c : consumers_)
+    if (c.id == cid) return c.owner == owner;
+  return false;
 }
 
 void Queue::tick(std::int64_t now) {
@@ -1080,6 +1170,29 @@ void Queue::tick(std::int64_t now) {
     }
     if (store_) store_->tick(now);
     dedup_.expire(now);
+    if (cfg_.consumer_timeout_ms > 0) {
+      // A consumer that holds jobs but has neither acked nor received anything for this
+      // long is released: its jobs go back to the queue for other workers.
+      std::vector<std::uint64_t> stale;
+      for (auto& c : consumers_) {
+        auto last = std::max({c.last_ack_at, c.last_delivery_at, c.created_at});
+        if (c.in_flight && now - last > cfg_.consumer_timeout_ms) stale.push_back(c.id);
+      }
+      for (auto cid : stale) {
+        log::emit(log::Level::warn, "delivery", "consumer timed out; its jobs are requeued",
+                  {{"queue", cfg_.name}, {"consumer", std::to_string(cid)}});
+        auto it = std::find_if(consumers_.begin(), consumers_.end(), [&](auto& c) { return c.id == cid; });
+        if (it == consumers_.end()) continue;
+        ++it->timeouts;
+        std::vector<std::uint64_t> held;
+        for (auto& [seq, e] : entries_)
+          if (e.state == State::inflight && e.consumer == cid) held.push_back(seq);
+        std::sort(held.begin(), held.end());
+        for (auto seq : held)
+          if (auto e = entries_.find(seq); e != entries_.end()) requeue_locked(e->second, fx, 0, now);
+        it->paused = true;  // no new deliveries until the worker shows activity (resume / ack)
+      }
+    }
     dispatch_locked(fx, now);
   }
   run_effects(fx);
@@ -1254,6 +1367,7 @@ json::object Queue::info() const {
   json::object reasons;
   for (auto& [k, v] : dead_reasons_) reasons[k] = v;
   o["removal_reasons"] = std::move(reasons);
+  o["cancelled"] = cancelled_n_;
   o["oldest_ready_age_ms"] = [&] {
     std::int64_t oldest = 0;
     for (auto& [_, set] : ready_)
@@ -1281,6 +1395,7 @@ json::array Queue::consumers_info() const {
   auto describe = [&](const Consumer& c, bool removed) {
     std::string state;
     if (removed) state = "disconnected";
+    else if (c.paused) state = "paused";
     else if (c.timeouts + c.nacked >= 5 && (c.timeouts + c.nacked) * 2 > c.delivered) state = "failing";
     else if (c.prefetch && c.in_flight >= c.prefetch) state = "busy";
     else if (c.in_flight > 0) state = "active";

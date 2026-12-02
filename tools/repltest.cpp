@@ -322,9 +322,20 @@ int resync_scenario(const Args& a) {
   {
     auto w = c.connect(f_leads ? F : c.leader(q));
     std::vector<std::uint64_t> tags;
-    for (;;) {
+    for (int empty_rounds = 0;;) {
       auto ds = w->get(q, 20'000);
-      if (!ds || ds->empty()) break;
+      if (!ds) {
+        std::cerr << "  drain: get failed: " << ds.error().message << std::endl;
+        if (got >= a.backlog / 2 + 1 || ++empty_rounds > 20) break;
+        w = c.connect(f_leads ? F : c.leader(q));
+        continue;
+      }
+      if (ds->empty()) {
+        if (++empty_rounds > 20) break;  // the window may be refilling
+        std::this_thread::sleep_for(100ms);
+        continue;
+      }
+      empty_rounds = 0;
       tags.clear();
       for (auto& d : *ds) {
         auto id = id_of(d.msg.payload);
