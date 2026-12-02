@@ -166,6 +166,11 @@ add_executable(rstratix-benchreport tools/benchreport.cpp)  # scaling matrix -> 
 target_link_libraries(rstratix-benchreport PRIVATE rstratix_core rstratix_options)
 add_executable(rstratix-repltest tools/repltest.cpp)  # 3-node replication: failover, rejoin, quorum loss
 target_link_libraries(rstratix-repltest PRIVATE rstratix_client rstratix_options)
+add_executable(rstratix-loadtest tools/loadtest.cpp)  # many queues, mixed/churn/worker-crash workloads, disk full, I/O faults, cold restart
+target_link_libraries(rstratix-loadtest PRIVATE rstratix_client rstratix_options)
+enable_language(C)
+add_library(rstratix_faultfs SHARED tools/faultfs.c)  # LD_PRELOAD storage fault injection for rstratix-loadtest io-faults
+target_link_libraries(rstratix_faultfs PRIVATE dl)
 add_executable(rstratix-chaostest tools/chaostest.cpp)  # 3/5-node partitions, ack-time leader kill, cluster soak
 target_link_libraries(rstratix-chaostest PRIVATE rstratix_client rstratix_options)
 include(cmake/RStratixCompare.cmake)
