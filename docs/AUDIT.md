@@ -37,9 +37,9 @@ Audience: engineers and reviewers following the platform's maturity.
 
 ## Not implemented (unchanged from the roadmap)
 
-- Data replication, partition leader election and failover. Membership and coordinator
-  election exist, but partitions are single-copy.
-- Transactions.
+- *(Since done: queue replication with Raft, leader election and failover in v0.5;
+  atomic multi-destination transactions in v0.5. Stream replication is still missing; see
+  [FEATURE-AUDIT.md](FEATURE-AUDIT.md) for the current status.)*
 - Schema registry.
 - Compression.
 - OpenTelemetry span export. Trace ids are propagated and logged, but no spans are

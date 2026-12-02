@@ -105,7 +105,7 @@ page, not with older figures.
 | Job queues: lowest latency with persistence, small memory, acks/retries/delays/priorities/DLQ built in | **RStratix** |
 | Lowest latency without persistence | **NATS core** |
 | Balanced latency and memory with persistence, mature ecosystem | **NATS JetStream** |
-| Replication across nodes, surviving a node loss | Kafka, Redpanda, NATS JetStream clusters. RStratix data is still single-copy |
+| Replication across nodes, surviving a node loss | Kafka, Redpanda, NATS JetStream clusters. RStratix replicates queues (3 nodes, Raft; [replication.md](replication.md)); its streams are still single-copy |
 | Maturity, ecosystem, managed offerings | Kafka, then NATS and Redpanda. RStratix is new and not yet proven in production |
 
 **Not covered:**

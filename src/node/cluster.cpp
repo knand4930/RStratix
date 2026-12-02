@@ -555,7 +555,7 @@ json::object ClusterAgent::status() const {
                       {"view_hash", mine},
                       {"membership_consistent", consistent},
                       {"health", !healthy ? "degraded" : consistent ? "healthy" : "converging"},
-                      {"replication", "not implemented (single-copy partitions)"}};
+                      {"replication", "queues with replicas > 1 replicate through Raft (see replication.status); streams are single-copy"}};
 }
 
 }  // namespace rstratix::node

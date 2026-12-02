@@ -151,7 +151,9 @@ sudo rstratix restart
 
 Components: `task-engine` (dedicated task listener with its own auth policy),
 `management`, `dashboard`, `monitoring`, `logging`, `stream-engine`, `cluster`.
-`replication` is listed as unavailable because data replication is not implemented.
+Replication is not a component. It is configured with `replication_id`,
+`replication_peers` and `replication_clients` (see [REPLICATION.md](REPLICATION.md)).
+`rstratix auth status` shows its mode: disabled, HMAC only, or mutual TLS.
 Components that came from a package must be removed with the package manager.
 
 ## 7. Configuration

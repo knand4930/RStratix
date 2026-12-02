@@ -287,8 +287,13 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
     surfaces.push_back(json::object{{"surface", "internal"}, {"mode", cluster_->enabled() ? "hmac" : "disabled (standalone)"},
                                     {"methods", json::array{"hmac-sha256"}}, {"configured", "always on"},
                                     {"note", "node-to-node calls are always HMAC-signed with cluster_secret; this cannot be turned off"}});
-    surfaces.push_back(json::object{{"surface", "replication"}, {"mode", "not available"},
-                                    {"note", "data replication is not implemented in this version"}});
+    {
+      auto rc = config();
+      std::string mode = !rc.replication_id ? "disabled" : rc.replication_tls_cert.empty() ? "hmac (not encrypted)" : "mutual tls + hmac";
+      surfaces.push_back(json::object{{"surface", "replication"}, {"mode", mode},
+                                      {"methods", json::array{"hmac-sha256", "mtls"}},
+                                      {"note", "Raft between replicas (replication_id, replication_peers); queues with replicas > 1 are replicated, streams are single-copy"}});
+    }
     std::size_t active = 0, users_active = 0, users_disabled = 0, users_locked = 0;
     for (auto& t : tokens_->list()) active += t.active(now_ms());
     for (auto& u : tokens_->users()) {
