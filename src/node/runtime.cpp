@@ -398,6 +398,7 @@ void Runtime::build_listeners() {
   auto blc = cfg_.listener("broker");
   tcp_ = std::make_unique<net::TcpServer>(io_, *broker_, *auth_, blc.tls ? tls_ : nullptr);
   setup_tcp(*tcp_, blc);
+  federation_ = std::make_unique<Federation>(*broker_, fs::path(cfg_.data_dir) / "meta" / "federation.json", node_id_);
   if (cfg_.replication_id) {
     if (cfg_.cluster_secret.empty()) throw std::runtime_error("replication needs cluster_secret (authenticates the Raft transport)");
     auto peers = parse_replica_map(cfg_.replication_peers);
@@ -861,6 +862,7 @@ void Runtime::start() {
   if (started_.exchange(true)) return;
   services_.start_all();
   if (repl_) repl_->start();  // after the broker opened its queues
+  federation_->start();
   services_.start_supervisor(1000);
   log::emit(log::Level::info, "node", "node started",
             {{"node_id", node_id_}, {"tcp_port", std::to_string(tcp_port())}, {"http_port", std::to_string(http_port())},
@@ -874,6 +876,7 @@ void Runtime::stop() {
     set_draining(true);
     if (tcp_) tcp_->set_replication(nullptr);
     if (repl_) repl_->stop();
+    federation_->stop();
     services_.stop_all();
   } else {
     broker_->stop();

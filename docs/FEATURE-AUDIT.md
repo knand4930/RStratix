@@ -32,7 +32,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Automatic client reconnection and leader discovery | **Missing** | `client/client.cpp` has no reconnect logic and no multi-endpoint list; `not_leader` errors carry the leader address, but nothing acts on it |
 | Automatic failover | **Partial** | broker side: yes (about 0.8 s). Clients must reconnect themselves (see above) |
 | Chunked snapshot transfer and resync | **Exists** | manifest snapshots plus chunked pull (`Queue::export_range` / `import_range`); safe rejoin after disk loss in the Raft core |
-| Geo-replication / broker federation | **Partial** | pipelines can `mirror` streams inside one node (`broker/pipeline.cpp`). **Gap:** no link between clusters |
+| Geo-replication / broker federation | **Exists** | `node/federation.cpp`: links pull a remote stream or queue into a local one (TLS, tokens, reconnect with backoff and jitter, exact resume for stream mirrors, loop prevention, backpressure, metrics); see [FEDERATION.md](FEDERATION.md). **Gap:** push mode |
 
 ## Storage
 
@@ -86,7 +86,7 @@ performance matters, and documentation.
 | M11 | Workflow DAG | M4, M5 | workflow definitions, dependency tracking, fan-out and fan-in, failure policies |
 | M12 | KV and object store | M3 | KV on replicated compacted streams (get, put, watch, compare-and-set); objects as chunked streams |
 | M13 | Tiered storage | M3 | sealed segments offloaded to S3-compatible storage, read-through cache, retention by tier |
-| M14 | Federation and geo-replication | M3 | asynchronous stream and queue links between clusters, with an offset checkpoint and loop prevention |
+| M14 | ~~Federation and geo-replication~~ | – | done: pull links with exact stream resume and loop prevention |
 | M15 | Protocol compression | — | LZ4 or Zstandard per batch, negotiated at connect; benchmarked against uncompressed |
 
 Already done in this cycle (no milestone needed):

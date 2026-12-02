@@ -79,7 +79,7 @@ documented feature sets in general terms, not a version-by-version audit.
 |---|---|---|---|---|---|---|---|---|
 | 27 | Stream processing | ○ | ● Streams | ● transforms | ● Functions | – | 🟡 stateless pipelines (filter / map / route / mirror), plugins | `pipeline` |
 | 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 queues: ✅ replicated on three nodes with Raft (`"replicas": 3`, [REPLICATION.md](REPLICATION.md)); streams: local mirrors via pipelines, replication ⏳ | `raft`, `node/replication` |
-| 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ⏳ | design §6.4 |
+| 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ✅ federation links: stream mirror/source, queue shovel, TLS, loop prevention, exact resume ([FEDERATION.md](FEDERATION.md)) | `node/federation` |
 | 30 | Geo-replication | ● | ○ | ● | ● | ○ | ⏳ | |
 | 31 | High availability | ● | ● | ● | ● | ● | 🟡 node failure detection + systemd restart; data HA ⏳ | `node/cluster` |
 | 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and the cluster metadata | `raft`, `node/replication` |

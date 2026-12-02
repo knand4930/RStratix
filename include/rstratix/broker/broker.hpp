@@ -61,8 +61,10 @@ class Broker {
   // returns a result to use instead, or nullopt to let the broker handle the request.
   // `who` is an auth::Principal.
   using AdminExtension = std::function<std::optional<Result<boost::json::value>>(const void* who, const boost::json::object& req)>;
-  void set_admin_extension(AdminExtension fn);
-  AdminExtension admin_extension() const;
+  void set_admin_extension(AdminExtension fn);  // the "default" slot (replication)
+  // Named extensions (several subsystems), tried in name order; null removes.
+  void set_admin_extension(const std::string& name, AdminExtension fn);
+  std::vector<AdminExtension> admin_extensions() const;
 
   // -------- core subject messaging (pub/sub, request/reply, queue groups)
   Result<PublishResult> publish(Message m);
@@ -202,7 +204,7 @@ class Broker {
   void recover_txns(const std::string& data);
   void truncate_txn_log_locked();
   mutable std::mutex ext_mu_;
-  AdminExtension admin_ext_;
+  std::map<std::string, AdminExtension> admin_ext_;
   std::map<std::string, std::shared_ptr<Exchange>> exchanges_;
   std::map<std::string, std::uint64_t> capture_ids_;  // target -> capture subscription ids (one per filter)
   std::multimap<std::string, std::uint64_t> capture_subs_;

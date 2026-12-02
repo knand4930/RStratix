@@ -124,6 +124,7 @@ add_library(rstratix_server_lib
   src/raft/transport.cpp
   src/raft/group.cpp
   src/node/replication.cpp
+  src/node/federation.cpp
 )
 target_link_libraries(rstratix_server_lib PUBLIC rstratix_core rstratix_client OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
 
@@ -181,6 +182,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_resources.cpp
     tests/test_raft.cpp
     tests/test_raft_group.cpp
+    tests/test_federation.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)

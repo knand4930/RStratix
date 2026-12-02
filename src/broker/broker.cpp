@@ -1031,14 +1031,19 @@ json::object Broker::verify() {
 }
 
 
-void Broker::set_admin_extension(AdminExtension fn) {
+void Broker::set_admin_extension(AdminExtension fn) { set_admin_extension("default", std::move(fn)); }
+
+void Broker::set_admin_extension(const std::string& name, AdminExtension fn) {
   std::lock_guard lk(ext_mu_);
-  admin_ext_ = std::move(fn);
+  if (fn) admin_ext_[name] = std::move(fn);
+  else admin_ext_.erase(name);
 }
 
-Broker::AdminExtension Broker::admin_extension() const {
+std::vector<Broker::AdminExtension> Broker::admin_extensions() const {
   std::lock_guard lk(ext_mu_);
-  return admin_ext_;
+  std::vector<AdminExtension> v;
+  for (auto& [_, f] : admin_ext_) v.push_back(f);
+  return v;
 }
 
 // ------------------------------------------------------------------ transactions

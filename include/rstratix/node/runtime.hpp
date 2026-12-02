@@ -19,6 +19,7 @@
 #include "rstratix/auth/token_store.hpp"
 #include "rstratix/broker/admin.hpp"
 #include "rstratix/broker/broker.hpp"
+#include "rstratix/node/federation.hpp"
 #include "rstratix/node/replication.hpp"
 #include "rstratix/common/config.hpp"
 #include "rstratix/common/metrics.hpp"
@@ -311,6 +312,7 @@ class Runtime {
   std::string bootstrap_path_;
   std::unique_ptr<Broker> broker_;
   std::unique_ptr<Replication> repl_;  // Raft-replicated queues (replication_id != 0)
+  std::unique_ptr<Federation> federation_;  // links pulling remote streams/queues
   std::shared_ptr<auth::TokenStore> tokens_;
   std::unique_ptr<auth::CompositeAuth> auth_;
   std::shared_ptr<asio::ssl::context> tls_;

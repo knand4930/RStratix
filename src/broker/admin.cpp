@@ -33,7 +33,7 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
   auto cfg = jsonu::obj(req, "config");
   if (cfg.empty() == false && name.empty()) name = jsonu::str(cfg, "name");
 
-  if (auto ext = b.admin_extension())
+  for (auto& ext : b.admin_extensions())
     if (auto r = ext(&who, req)) return std::move(*r);
   if (op == "queue.create" && jsonu::num<std::uint32_t>(cfg, "replicas", 1) > 1)
     return err(Errc::invalid_argument, "replicated queues need replication enabled on this node (replication_id, replication_peers)");
