@@ -55,3 +55,7 @@ rstratix-diagnostics*.json
 *.swp
 *~
 .DS_Store
+
+# --- Rust crates (clients/rust, bench/brokerbench)
+target/
+Cargo.lock

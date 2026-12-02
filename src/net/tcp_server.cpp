@@ -239,7 +239,9 @@ class Session final : public SessionBase {
                 {{"connection", std::to_string(owner_)}, {"principal", principal_.name}, {"remote", peer_}});
       close_with("slow consumer (max_pending_bytes exceeded)");
     } else if (schedule) {
-      asio::post(stream_.get_executor(), [self] { self->signal_.cancel(); });
+      // Inline when already on this session's strand (replies to its own requests);
+      // otherwise queued to it (deliveries produced on another thread).
+      asio::dispatch(stream_.get_executor(), [self] { self->signal_.cancel(); });
     }
   }
 
