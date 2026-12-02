@@ -42,8 +42,11 @@ Result<StreamConfig> StreamConfig::from_json(const json::object& o) {
   c.name = jsonu::str(o, "name");
   if (c.name.empty()) return err(Errc::invalid_argument, "stream name is required");
   for (char ch : c.name)
-    if (ch == ' ' || ch == '.' || ch == '*' || ch == '>' || ch == '\0' || ch == '\\')
-      return err(Errc::invalid_argument, "stream name must not contain spaces, '.', '*', '>' or '\\'");
+    if (ch == ' ' || ch == '*' || ch == '>' || ch == '\0' || ch == '\\' || ch == '/')
+      return err(Errc::invalid_argument, "stream name must not contain spaces, '*', '>', '/' or '\\'");
+  // dots separate a tenant namespace ("acme.orders"); never leading, trailing or doubled
+  if (c.name.front() == '.' || c.name.back() == '.' || c.name.find("..") != std::string::npos)
+    return err(Errc::invalid_argument, "stream name must not start or end with '.' or contain '..'");
   c.description = jsonu::str(o, "description");
   c.subjects = jsonu::strs(o, "subjects");
   for (auto& s : c.subjects)

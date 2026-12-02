@@ -20,7 +20,8 @@ Result<json::value> wrap(Result<T> r) {
 }
 
 Result<void> require(bool allowed, const auth::Principal& who, std::string_view action, std::string_view target) {
-  log::audit(who.name, action, target, allowed);
+  if (who.tenant.empty()) log::audit(who.name, action, target, allowed);
+  else log::audit(who.name, action, target, allowed, {{"tenant", who.tenant}});
   if (!allowed) return err(Errc::forbidden, std::format("{} is not permitted to {} {}", who.name, action, target));
   return {};
 }
@@ -39,7 +40,7 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
     return err(Errc::invalid_argument, "replicated queues need replication enabled on this node (replication_id, replication_peers)");
 
   // ----- read-only, any authenticated principal
-  if (op == "ping") return json::value(json::object{{"ok", true}, {"node_id", b.node_id()}});
+  if (op == "ping") return json::value(json::object{{"ok", true}, {"node_id", b.node_id()}, {"region", b.config().region}});
   if (op == "whoami")
     return json::value(json::object{{"name", who.name}, {"roles", jsonu::to_array(who.roles)},
                                     {"tenant", who.tenant}, {"permissions", who.perms.to_json()}});
@@ -52,6 +53,42 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
         {"processors", jsonu::to_array(Processors::instance().names())},
         {"storage", jsonu::to_array(storage::StorageBackends::instance().names())},
         {"auth_providers", jsonu::to_array(auth::AuthProviders::instance().names())}});
+  }
+
+  // ----- tenants (administrators only; tenant principals are never administrators)
+  if (op.starts_with("tenant.")) {
+    auto& ts = b.tenants();
+    auto tname = jsonu::str(req, "name");
+    if (op == "tenant.list") {
+      if (!who.is_admin() && !who.has(auth::cap::messaging_read)) return err(Errc::forbidden, "not permitted");
+      json::array a;
+      for (auto& n : ts.names()) a.push_back(ts.info(n));
+      return json::value(std::move(a));
+    }
+    if (op == "tenant.info") {
+      // a tenant principal may read its own tenant
+      if (!who.is_admin() && !who.has(auth::cap::messaging_read) && who.tenant != tname) return err(Errc::forbidden, "not permitted");
+      if (!ts.exists(tname)) return err(Errc::not_found, "unknown tenant " + tname);
+      return json::value(ts.info(tname));
+    }
+    if (auto r = require(who.is_admin(), who, op, tname); !r) return std::unexpected(r.error());
+    if (op == "tenant.create" || op == "tenant.update") {
+      auto q = TenantQuotas::from_json(jsonu::obj(req, "quotas"));
+      if (!q) return std::unexpected(q.error());
+      auto r = op == "tenant.create" ? ts.create(tname, *q, jsonu::str(req, "description")) : ts.update(tname, *q);
+      if (!r) return std::unexpected(r.error());
+      log::audit(who.name, op, tname, true, {{"tenant", tname}});
+      return json::value(ts.info(tname));
+    }
+    if (op == "tenant.delete") {
+      if (!ts.exists(tname)) return err(Errc::not_found, "unknown tenant " + tname);
+      std::size_t purged = 0;
+      if (jsonu::boolean(req, "purge", false)) purged = b.purge_tenant(tname);
+      if (auto r = ts.remove(tname); !r) return std::unexpected(r.error());
+      log::audit(who.name, op, tname, true, {{"tenant", tname}, {"purged", std::to_string(purged)}});
+      return json::value(json::object{{"ok", true}, {"purged_resources", purged}});
+    }
+    return err(Errc::invalid_argument, "unknown tenant op " + op);
   }
 
   // ----- schema registry (administration needs manage permission on the subject name)
@@ -123,6 +160,10 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
   // ----- streams
   if (op == "stream.create" || op == "stream.update") {
     if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    if (op == "stream.create" && !b.stream(name))
+      if (auto t = b.tenants().owner_of(name); !t.empty())
+        if (auto q = b.tenants().check(t, "streams", static_cast<std::uint64_t>(std::ranges::count_if(b.streams(), [&](auto& x) { return x->config().name.starts_with(t + "."); }))); !q)
+          return std::unexpected(q.error());
     auto c = StreamConfig::from_json(cfg);
     if (!c) return std::unexpected(c.error());
     return wrap(op == "stream.create" ? b.create_stream(*c) : b.update_stream(*c));
@@ -153,6 +194,10 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
   // ----- queues
   if (op == "queue.create" || op == "queue.update") {
     if (auto r = require(who.can_manage(name), who, op, name); !r) return std::unexpected(r.error());
+    if (op == "queue.create" && !b.queue(name))
+      if (auto t = b.tenants().owner_of(name); !t.empty())
+        if (auto q = b.tenants().check(t, "queues", static_cast<std::uint64_t>(std::ranges::count_if(b.queues(), [&](auto& x) { return x->config().name.starts_with(t + "."); }))); !q)
+          return std::unexpected(q.error());
     auto c = QueueConfig::from_json(cfg);
     if (!c) return std::unexpected(c.error());
     return wrap(op == "queue.create" ? b.create_queue(*c) : b.update_queue(*c));

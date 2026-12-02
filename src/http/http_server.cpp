@@ -292,6 +292,7 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
       log::audit(c.user, "ws.connect", "websocket", r.has_value());
       if (!r) return error(o, r.error());
       principal_ = *r;
+      principal_.confined = !principal_.tenant.empty() && srv_.broker().tenants().exists(principal_.tenant);
       authed_ = true;
       return ok(o, json::object{{"principal", principal_.name}});
     }
@@ -564,7 +565,10 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     if (c.token.empty() && c.user.empty() && c.tls_subject.empty()) {
       if (pol.mode == "optional") return {auth::surface_principal(surface), true};
       auto anon = srv_.auth().authenticate(c);  // e.g. an auth file granting anonymous access
-      if (anon) return {*anon, true};
+      if (anon) {
+        anon->confined = !anon->tenant.empty() && srv_.broker().tenants().exists(anon->tenant);
+        return {*anon, true};
+      }
       return {auth::Principal{}, false};
     }
     std::string method = !c.token.empty() ? "token" : !c.user.empty() ? "password" : "mtls";
@@ -580,7 +584,9 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       log::audit(c.user.empty() ? "token" : c.user, "http.auth", surface, false);
       return {auth::Principal{}, false};
     }
-    return {*r, true};
+    auto p = *r;
+    p.confined = !p.tenant.empty() && srv_.broker().tenants().exists(p.tenant);
+    return {p, true};
   }
 
   Response reply(unsigned status, std::string body, std::string_view type = "application/json") {

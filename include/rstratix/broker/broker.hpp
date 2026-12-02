@@ -21,6 +21,7 @@
 #include "rstratix/broker/pipeline.hpp"
 #include "rstratix/broker/queue.hpp"
 #include "rstratix/broker/schema.hpp"
+#include "rstratix/broker/tenants.hpp"
 #include "rstratix/broker/stream.hpp"
 #include "rstratix/broker/subscription_index.hpp"
 #include "rstratix/common/config.hpp"
@@ -123,6 +124,12 @@ class Broker {
   // -------- schema registry (JSON Schema; streams/queues opt in with schema_subject)
   SchemaRegistry& schemas() { return *schemas_; }
 
+  // -------- tenants (namespaces "<tenant>.", quotas, fairness)
+  TenantStore& tenants() { return *tenants_; }
+  void refresh_tenant_usage();  // every second from run_timers
+  // Deletes every queue, stream and exchange in the tenant's namespace.
+  std::size_t purge_tenant(const std::string& tenant);
+
   // -------- queues
   Result<void> create_queue(const QueueConfig& cfg);
   Result<void> update_queue(const QueueConfig& cfg);
@@ -191,6 +198,8 @@ class Broker {
   std::string node_id_;
   std::shared_ptr<Admission> admission_ = std::make_shared<Admission>();  // outlives queues (declared first)
   std::shared_ptr<SchemaRegistry> schemas_;  // outlives streams and queues
+  std::unique_ptr<TenantStore> tenants_;
+  std::int64_t last_tenant_refresh_ = 0;
   mutable std::mutex cfg_mu_;
   Config cfg_;
   std::unique_ptr<storage::MetaStore> meta_;

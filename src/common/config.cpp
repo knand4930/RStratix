@@ -110,6 +110,7 @@ const std::vector<Field>& fields() {
   static const std::vector<Field> f = [] {
   std::vector<Field> f = {
       str("node_id", &Config::node_id, false, "unique node name"),
+      str("region", &Config::region, false, "region / site name of this node (geo replication, federation)"),
       str("data_dir", &Config::data_dir, false, "root directory for logs and metadata"),
       str("tcp_host", &Config::tcp_host, false, "binary protocol listen address"),
       num("tcp_port", &Config::tcp_port, false, "binary protocol port"),

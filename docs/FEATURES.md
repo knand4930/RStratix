@@ -109,6 +109,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | # | Capability | RStratix | Module |
 |---|---|---|---|
 | 40 | Multi-tenancy | 🟡 RBAC namespaces, tenant on tokens/users, per-tenant connection counts; quotas ⏳ | `auth` |
+| – | Multi-tenancy | ● vhosts | ○ quotas | ● accounts | ● tenants | ● vhosts | ✅ registered tenants confine credentials to `<tenant>.`; soft/hard quotas; per-tenant publish rate ([TENANTS.md](TENANTS.md)) | `broker/tenants`, `auth` |
 | 41 | Authentication | ✅ tokens (hashed, scoped, expiring, revocable, rotatable), Argon2id users with lockout, mTLS, per-service policies | `auth`, `token_store` |
 | 42 | RBAC | ✅ roles, allow / deny on subjects and resources | `auth`, `admin` |
 | 43 | TLS / mutual TLS | ✅ binary protocol, HTTP, and replication between nodes (mutual TLS with per-node certificate identity) | `tcp_server`, `http_server`, `raft/transport` |

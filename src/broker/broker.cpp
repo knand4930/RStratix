@@ -49,6 +49,7 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
   fs::create_directories(cfg_.data_dir);
   meta_ = std::make_unique<storage::MetaStore>(fs::path(cfg_.data_dir) / "meta" / "journal");
   schemas_ = std::make_shared<SchemaRegistry>((fs::path(cfg_.data_dir) / "meta" / "schemas.json").string());
+  tenants_ = std::make_unique<TenantStore>((fs::path(cfg_.data_dir) / "meta" / "tenants.json").string());
   groups_ = std::make_unique<GroupCoordinator>(
       [this](const std::string& s) -> std::optional<std::uint32_t> {
         if (auto st = stream(s)) return st->partition_count();
@@ -251,6 +252,48 @@ void Broker::stop() {
 void Broker::run_timers(std::int64_t now) {
   for (auto& q : queues()) q->tick(now);
   for (auto& s : streams()) s->tick(now);
+  if (now - last_tenant_refresh_ >= 1000) {
+    last_tenant_refresh_ = now;
+    refresh_tenant_usage();
+  }
+}
+
+void Broker::refresh_tenant_usage() {
+  auto names = tenants_->names();
+  if (names.empty()) return;
+  struct Acc {
+    std::uint64_t queues = 0, streams = 0, storage = 0, inflight = 0, consumers = 0;
+  };
+  std::map<std::string, Acc> acc;
+  for (auto& n : names) acc[n];
+  for (auto& q : queues()) {
+    auto i = q->info();
+    auto t = tenants_->owner_of(jsonu::str(i["config"].as_object(), "name"));
+    if (t.empty()) continue;
+    auto& a = acc[t];
+    ++a.queues;
+    a.storage += jsonu::num<std::uint64_t>(i, "bytes", 0);
+    a.inflight += jsonu::num<std::uint64_t>(i, "unacked", 0);
+    a.consumers += jsonu::num<std::uint64_t>(i, "consumers", 0);
+  }
+  for (auto& s : streams()) {
+    auto i = s->info();
+    auto t = tenants_->owner_of(jsonu::str(i["config"].as_object(), "name"));
+    if (t.empty()) continue;
+    ++acc[t].streams;
+    acc[t].storage += jsonu::num<std::uint64_t>(i, "bytes", 0);
+  }
+  for (auto& [t, a] : acc) tenants_->set_usage(t, a.queues, a.streams, a.storage, a.inflight, a.consumers);
+}
+
+std::size_t Broker::purge_tenant(const std::string& tenant) {
+  auto prefix = tenant + ".";
+  std::size_t n = 0;
+  for (auto& q : queues())
+    if (auto name = q->config().name; name.starts_with(prefix) && delete_queue(name)) ++n;
+  for (auto& s : streams())
+    if (auto name = s->config().name; name.starts_with(prefix) && delete_stream(name)) ++n;
+  return n;
 }
 
 void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {

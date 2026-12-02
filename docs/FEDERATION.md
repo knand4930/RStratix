@@ -99,3 +99,24 @@ each labelled `link`.
 - Exactly-once across a crash holds for stream mirrors with equal partition counts. Other
   layouts need a destination dedup window.
 - Queue links forward every job: subject filters are for stream sources.
+
+## Geo-replication across regions
+
+Federation links are the cross-region mechanism. Give each site a `region` (configuration,
+for example `region = eu-west`). `ping` and every link's status show `local_region` and
+`remote_region`.
+
+| Aspect | What RStratix provides |
+|---|---|
+| Replication mode | **Asynchronous.** A publish is acknowledged by its own region only; links copy it afterwards |
+| RPO (data at risk when a region is lost) | the link's `lag` at the moment of failure: messages acknowledged in the lost region but not yet copied |
+| RTO | operational: point producers and consumers at the surviving region (DNS or client endpoint lists). There is no automatic cross-region failover |
+| Direction | one-way (one link) or two-way (a link in each region); loops are prevented |
+| Checkpoints | per-link positions, plus the local data itself for stream mirrors (exact resume) |
+| History | `start: earliest` copies the existing history first |
+| Security | TLS and tokens per link; the remote token needs only consume rights |
+| Conflicts | streams are append-only: both regions' messages are kept, each with its origin (`x-fed-path`, `x-fed-src`). There is no last-writer-wins and no global ordering across regions |
+
+**There are no globally consistent writes.** Within one region, replicated queues are
+consistent (Raft majority, [REPLICATION.md](REPLICATION.md)). Across regions, ordering
+holds per source partition only.

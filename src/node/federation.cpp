@@ -90,7 +90,7 @@ struct LinkState {
   FederationLink cfg;
   std::mutex mu;  // positions, state, last_error, remote_node
   std::map<std::uint32_t, std::uint64_t> positions;
-  std::string state = "starting", last_error, remote_node;
+  std::string state = "starting", last_error, remote_node, remote_region;
   std::atomic<std::uint64_t> forwarded{0}, filtered{0}, loops{0}, reconnects{0}, failures{0}, lag{0};
   std::atomic<std::int64_t> last_forward_ms{0};
   std::jthread thread;
@@ -241,6 +241,7 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
     {
       std::lock_guard lk(st.mu);
       st.remote_node = remote;
+      st.remote_region = jsonu::str(ping->as_object(), "region");
     }
     st.set_state("running");
     return st.cfg.source_queue ? run_queue(c, st, stop, remote) : run_stream(c, st, stop, remote);
@@ -549,7 +550,7 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
         std::lock_guard ll(l->mu);
         for (auto& [p, v] : l->positions) pos[std::to_string(p)] = v;
         o = json::object{{"name", l->cfg.name}, {"config", l->cfg.to_json(false)}, {"state", l->state}, {"last_error", l->last_error},
-                         {"remote_node", l->remote_node}};
+                         {"remote_node", l->remote_node}, {"remote_region", l->remote_region}, {"local_region", broker.config().region}};
       }
       o["positions"] = std::move(pos);
       o["forwarded"] = l->forwarded.load();

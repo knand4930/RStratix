@@ -37,6 +37,11 @@ persisted for replay and queued for workers.
 >   (this fixed a bug). `max_lease_ms` caps renewals and `consumer_timeout_ms` frees jobs
 >   held by stuck workers.
 > - **Job cancellation** (`cancel_job`) and **consumer pause, resume and graceful drain**.
+> - **Multi-tenancy.** Registered tenants confine their credentials to their namespace on
+>   every surface. Soft and hard quotas cover connections, queues, streams, storage, message
+>   size and consumers, and each tenant has its own publish-rate bucket so a noisy tenant
+>   cannot slow the others ([docs/TENANTS.md](docs/TENANTS.md)). Sites carry a `region`;
+>   cross-region replication is asynchronous through federation.
 > - **Schema registry (JSON Schema).** Versions, compatibility policies (backward, forward,
 >   full, transitive), and validation on streams, queues and transactions, with the schema id
 >   stamped on every message ([docs/SCHEMAS.md](docs/SCHEMAS.md)).
@@ -394,6 +399,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/benchmarks/brokers.md](docs/benchmarks/brokers.md) | RStratix vs Kafka vs Redpanda vs NATS: throughput, latency, CPU, memory |
 | [docs/benchmarks/scale.md](docs/benchmarks/scale.md) | 10M and 100M queued jobs, 100–1,000 producers and consumers, long-running soak |
 | [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
+| [docs/TENANTS.md](docs/TENANTS.md) | tenants: namespace confinement, quotas (soft/hard), fairness, administration |
 | [docs/SCHEMAS.md](docs/SCHEMAS.md) | schema registry: JSON Schema, versions, compatibility, broker and client validation, cost |
 | [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | client SDK plan (C ABI for other languages) and Kafka wire-compatibility assessment |
 | [docs/FEDERATION.md](docs/FEDERATION.md) | links between brokers: stream mirroring and sourcing, queue shoveling, loop prevention, monitoring |

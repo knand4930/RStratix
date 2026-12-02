@@ -43,6 +43,7 @@ struct ConfigReport {
 struct Config {
   // identity / networking
   std::string node_id = "node-1";
+  std::string region;  // geo identity (e.g. "eu-west"); shown to peers and federation links
   std::string data_dir = "./data";
   std::string tcp_host = "127.0.0.1";  // secure default: expose explicitly
   std::uint16_t tcp_port = 7420;

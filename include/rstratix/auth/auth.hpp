@@ -51,7 +51,11 @@ struct Principal {
   std::string name = "anonymous";
   std::vector<std::string> roles;
   Permissions perms;
-  std::string tenant;  // optional; used for quotas and isolation
+  std::string tenant;  // optional tenant label
+  // Set at login when `tenant` is a registered tenant (broker/tenants.hpp): every check is
+  // then confined to the namespace "<tenant>." and no control-plane capability applies.
+  // A tenant label that is not registered keeps its old meaning (a label only).
+  bool confined = false;
   std::string method = "none";  // none | password | token | mtls | cluster
   std::string token_id;         // set when authenticated by an access token
   std::int64_t expires_at_ms = 0;  // token expiry (0 = none); sessions are re-checked when it passes
@@ -65,7 +69,7 @@ struct Principal {
   bool can_subscribe(std::string_view subject) const;
   bool can_consume(std::string_view resource) const;  // queues, streams, groups
   bool can_manage(std::string_view resource) const;   // create/update/delete resources
-  bool is_admin() const { return perms.admin; }
+  bool is_admin() const { return perms.admin && !confined; }  // confined tenants are never administrators
   static Principal allow_all(std::string name = "anonymous");
 };
 

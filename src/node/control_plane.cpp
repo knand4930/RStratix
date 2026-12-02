@@ -128,10 +128,10 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
   auto cfg = config();
 
   // ------------------------------------------------------------- identity
-  if (op == "ping") return json::value(json::object{{"ok", true}, {"node_id", node_id_}, {"time_ms", now_ms()}});
+  if (op == "ping") return json::value(json::object{{"ok", true}, {"node_id", node_id_}, {"region", cfg.region}, {"time_ms", now_ms()}});
   if (op == "whoami") {
     json::array caps;
-    if (who.perms.admin) caps.push_back("*");
+    if (who.is_admin()) caps.push_back("*");
     else
       for (auto& c : cap::all())
         if (who.has(c)) caps.push_back(json::string(c));
@@ -172,7 +172,7 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
     for (auto& role : spec.roles) {
       auto perms = tokens_->resolve_role(role);
       if (!perms) return err(Errc::invalid_argument, "unknown role: " + role);
-      if (!who.perms.admin) {
+      if (!who.is_admin()) {
         if (perms->admin) return err(Errc::forbidden, "only a super_admin may issue super_admin tokens");
         for (auto& c : perms->capabilities)
           if (c == "*" || !who.has(c)) return err(Errc::forbidden, std::format("cannot grant role {}: you lack '{}'", role, c));
@@ -232,8 +232,8 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
     for (auto& role : jsonu::strs(req, "roles")) {
       auto perms = tokens_->resolve_role(role);
       if (!perms) return err(Errc::invalid_argument, "unknown role: " + role);
-      if (!who.perms.admin && perms->admin) return err(Errc::forbidden, "only a super_admin may grant super_admin");
-      if (!who.perms.admin)
+      if (!who.is_admin() && perms->admin) return err(Errc::forbidden, "only a super_admin may grant super_admin");
+      if (!who.is_admin())
         for (auto& c : perms->capabilities)
           if (c == "*" || !who.has(c)) return err(Errc::forbidden, std::format("cannot grant role {}: you lack '{}'", role, c));
     }

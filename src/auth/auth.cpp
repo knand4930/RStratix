@@ -102,7 +102,23 @@ bool any_glob(const std::vector<std::string>& globs, std::string_view s) {
 }
 }  // namespace
 
+namespace {
+// Tenant namespace: "<tenant>." prefix.
+bool in_namespace(const std::string& tenant, std::string_view name) {
+  return name.size() > tenant.size() + 1 && name.starts_with(tenant) && name[tenant.size()] == '.';
+}
+// A specific reply inbox ("_INBOX.<id>...", second token literal): never "_INBOX.>" or
+// "_INBOX.*", which would expose other tenants' replies.
+bool own_inbox(std::string_view s) {
+  if (!s.starts_with("_INBOX.") || s.size() < 8) return false;
+  auto rest = s.substr(7);
+  auto tok = rest.substr(0, rest.find('.'));
+  return !tok.empty() && tok != "*" && tok != ">" && tok != "#";
+}
+}  // namespace
+
 bool Principal::has(std::string_view c) const {
+  if (confined) return false;  // tenant principals hold no control-plane capability
   if (perms.admin) return true;
   auto dot = c.find('.');
   for (auto& x : perms.capabilities) {
@@ -120,18 +136,22 @@ bool Principal::can_access_cluster(std::string_view cluster) const {
 }
 
 bool Principal::can_publish(std::string_view s) const {
+  if (confined && !in_namespace(tenant, s) && !own_inbox(s)) return false;
   if (any_subject(perms.deny_publish, s)) return false;
   return perms.admin || any_subject(perms.publish, s);
 }
 bool Principal::can_subscribe(std::string_view s) const {
+  if (confined && !in_namespace(tenant, s) && !own_inbox(s)) return false;
   if (any_subject(perms.deny_subscribe, s)) return false;
   return perms.admin || any_subject(perms.subscribe, s);
 }
 bool Principal::can_consume(std::string_view r) const {
+  if (confined && !in_namespace(tenant, r)) return false;
   if (any_glob(perms.deny_consume, r)) return false;
   return perms.admin || any_glob(perms.consume, r);  // reading message data; inspection uses messaging.read
 }
 bool Principal::can_manage(std::string_view r) const {
+  if (confined && !in_namespace(tenant, r)) return false;
   if (any_glob(perms.deny_manage, r)) return false;
   return perms.admin || any_glob(perms.manage, r) || has(cap::messaging_manage);
 }

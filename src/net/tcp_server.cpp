@@ -175,6 +175,7 @@ class Session final : public SessionBase {
     lowest().close(ec);
     signal_.cancel();
     b_.on_disconnect(owner_);
+    if (!tenant_counted_.empty()) b_.tenants().on_disconnect(tenant_counted_), tenant_counted_.clear();
     srv_.unregister_session(owner_);
     b_.connections().close(owner_, close_reason_.empty() ? "closed" : close_reason_);
   }
@@ -398,6 +399,13 @@ class Session final : public SessionBase {
   }
 
   awaitable<void> throttle(std::uint64_t n) {
+    // Per-tenant rate (shared by every connection of the tenant): only that tenant waits.
+    if (principal_.confined)
+      if (auto d = b_.tenants().publish_delay_us(principal_.tenant, n)) {
+        asio::steady_timer t(stream_.get_executor());
+        t.expires_after(std::chrono::microseconds(std::min<std::uint64_t>(d, 2'000'000)));
+        co_await t.async_wait(use_awaitable);
+      }
     auto rate = srv_.limits().publish_rate.load(std::memory_order_relaxed);
     if (!rate) co_return;
     auto burst = static_cast<double>(std::max<std::uint64_t>(1, srv_.limits().publish_burst.load()));
@@ -411,6 +419,17 @@ class Session final : public SessionBase {
       t.expires_after(std::chrono::microseconds(static_cast<std::int64_t>(-tokens_ * 1e6 / static_cast<double>(rate))));
       co_await t.async_wait(use_awaitable);
     }
+  }
+
+  // Tenant hard limits on message size and stored bytes (false = refused and answered).
+  bool tenant_ok(std::uint32_t corr, std::uint64_t bytes, std::uint64_t largest) {
+    if (!principal_.confined) return true;
+    auto& ts = b_.tenants();
+    auto r = ts.check(principal_.tenant, "message_bytes", largest, 0);
+    if (r) r = ts.check(principal_.tenant, "storage_bytes", ts.usage(principal_.tenant).storage_bytes, bytes);
+    if (r) return true;
+    reply_err(corr, r.error());
+    return false;
   }
 
   static json::object parse_json(std::string_view body) {
@@ -489,6 +508,7 @@ class Session final : public SessionBase {
         co_await throttle(1);
         if (!co_await admit_publish(f.corr)) break;
         auto m = decode_message(r);
+        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
         if (!P->can_publish(m.subject)) {
           deny(f.corr, "publish", m.subject);
           break;
@@ -515,6 +535,7 @@ class Session final : public SessionBase {
         if (!co_await admit_publish(f.corr)) break;
         auto ex = r.str();
         auto m = decode_message(r);
+        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
         if (!P->can_publish(ex.empty() ? m.subject : ex)) {
           deny(f.corr, "publish", ex);
           break;
@@ -531,6 +552,7 @@ class Session final : public SessionBase {
         auto st = r.str();
         auto part = r.svarint();
         auto m = decode_message(r);
+        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
         if (!P->can_publish(st)) {
           deny(f.corr, "publish", st);
           break;
@@ -552,6 +574,7 @@ class Session final : public SessionBase {
         if (!co_await admit_publish(f.corr)) break;
         auto qn = r.str();
         auto m = decode_message(r);
+        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
         if (!P->can_publish(qn)) {
           deny(f.corr, "publish", qn);
           break;
@@ -592,6 +615,11 @@ class Session final : public SessionBase {
         std::vector<Message> msgs;
         msgs.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) msgs.push_back(decode_message(r));
+        {
+          std::uint64_t total = 0, largest = 0;
+          for (auto& m : msgs) total += m.approx_bytes(), largest = std::max<std::uint64_t>(largest, m.payload.size());
+          if (!tenant_ok(f.corr, total, largest)) break;
+        }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
           auto self = std::static_pointer_cast<Session>(shared_from_this());
           R->publish(qn, std::move(msgs), [self, corr = f.corr](std::vector<Result<std::uint64_t>> res) {
@@ -679,6 +707,11 @@ class Session final : public SessionBase {
           items.push_back(std::move(it));
         }
         if (denied) break;
+        {
+          std::uint64_t total = 0, largest = 0;
+          for (auto& it : items) total += it.msg.approx_bytes(), largest = std::max<std::uint64_t>(largest, it.msg.payload.size());
+          if (!tenant_ok(f.corr, total, largest)) break;
+        }
         auto res = b_.publish_txn(std::move(items));
         if (!res) {
           reply_err(f.corr, res.error());
@@ -714,6 +747,11 @@ class Session final : public SessionBase {
         for (std::uint64_t i = 0; i < n; ++i) {
           msgs.push_back(decode_message(r));
           if (msgs.back().subject.empty()) msgs.back().subject = st;
+        }
+        {
+          std::uint64_t total = 0, largest = 0;
+          for (auto& m : msgs) total += m.approx_bytes(), largest = std::max<std::uint64_t>(largest, m.payload.size());
+          if (!tenant_ok(f.corr, total, largest)) break;
         }
         storage::DeferScope ds;
         auto res = s->publish_batch(std::move(msgs));
@@ -841,6 +879,11 @@ class Session final : public SessionBase {
           reply_err(f.corr, R->not_leader(qn));  // consumers attach to the leader
           break;
         }
+        if (P->confined)
+          if (auto qq = b_.tenants().check(P->tenant, "consumers", b_.tenants().usage(P->tenant).consumers); !qq) {
+            reply_err(f.corr, qq.error());
+            break;
+          }
         std::weak_ptr<SessionBase> weak = weak_from_this();
         if (conn_) conn_->consumers.fetch_add(1);
         auto cid = q->add_consumer(owner_, prefetch, [weak](Delivery d) {
@@ -1160,6 +1203,17 @@ class Session final : public SessionBase {
       reply_err(corr, res.error());
       return false;
     }
+    if (!res->tenant.empty() && b_.tenants().exists(res->tenant)) {
+      res->confined = true;
+      if (auto q = b_.tenants().on_connect(res->tenant); !q) {
+        b_.connections().reject("tenant quota");
+        close_reason_ = q.error().message;
+        log::audit(res->name, "connect", peer_, false, {{"tenant", res->tenant}, {"reason", q.error().message}});
+        reply_err(corr, q.error());
+        return false;
+      }
+      tenant_counted_ = res->tenant;
+    }
     principal_ = *res;
     if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
     authed_ = true;
@@ -1203,6 +1257,7 @@ class Session final : public SessionBase {
   Broker& b_;
   Stream stream_;
   asio::steady_timer signal_;
+  std::string tenant_counted_;  // tenant whose connection count includes this session
   std::uint64_t owner_;
   bool closed_ = false;
 
