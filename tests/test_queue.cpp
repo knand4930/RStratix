@@ -64,6 +64,30 @@ TEST("queue/competing consumers with prefetch and ack") {
   CHECK(!q->ack(a.at(0).tag));  // double ack rejected
 }
 
+TEST("queue/byte budget per consumer bounds unacknowledged payload bytes") {
+  rtest::TempDir d;
+  auto c = qc("big");
+  c.prefetch_bytes = 10'000;
+  auto q = REQUIRE_OK(Queue::open(c, d.path, lc()));
+  Sink a;
+  q->add_consumer(1, 100, a.fn());  // count prefetch is not the limit here
+  for (int i = 0; i < 10; ++i) REQUIRE_OK(q->publish(m(std::string(4'000, 'x'))));
+  CHECK_EQ(a.size(), 3u);  // the third job reaches the 10,000-byte budget
+  REQUIRE_OK(q->ack(a.at(0).tag));
+  CHECK_EQ(a.size(), 4u);  // an ack frees budget for one more
+  for (std::size_t i = 1; i < a.size(); ++i) REQUIRE_OK(q->ack(a.at(i).tag));
+  CHECK(a.size() >= 7u);
+  // a single job larger than the whole budget is still delivered, alone
+  rtest::TempDir d2;
+  auto q2 = REQUIRE_OK(Queue::open(c, d2.path, lc()));
+  Sink b;
+  q2->add_consumer(1, 100, b.fn());
+  for (int i = 0; i < 3; ++i) REQUIRE_OK(q2->publish(m(std::string(50'000, 'y'))));
+  CHECK_EQ(b.size(), 1u);
+  REQUIRE_OK(q2->ack(b.at(0).tag));
+  CHECK_EQ(b.size(), 2u);
+}
+
 TEST("queue/nack requeue, max deliveries, dead letter") {
   rtest::TempDir d;
   auto cfg = qc("jobs");

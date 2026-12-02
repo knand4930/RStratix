@@ -62,6 +62,10 @@ struct QueueConfig {
   std::int64_t ack_wait_ms = 30'000;  // visibility timeout: redeliver if not acked in time; 0 = never
   std::int64_t max_lease_ms = 0;      // renewals (in_progress) never extend a lease past this; 0 = no cap
   std::int64_t consumer_timeout_ms = 0;  // a consumer holding jobs without acting this long is released; 0 = off
+  // Byte budget per consumer: no further jobs while its unacknowledged jobs hold this many
+  // payload bytes (one job always fits). Keeps large jobs from overrunning the connection's
+  // outbound buffer (max_pending_bytes, 64 MiB). 0 = count-based prefetch only.
+  std::uint64_t prefetch_bytes = 16ull << 20;
   std::string backoff = "fixed";      // retry delay policy (registered BackoffPolicy)
   boost::json::object backoff_params;
   std::uint8_t max_priority = 0;      // 0 = FIFO, else priorities 0..max_priority
@@ -237,6 +241,7 @@ class Queue {
     std::int64_t created_at = 0, last_delivery_at = 0, last_ack_at = 0, removed_at = 0;
     std::uint64_t delivered = 0, acked = 0, nacked = 0, timeouts = 0;
     bool paused = false;
+    std::uint64_t in_flight_bytes = 0;  // payload bytes of unacknowledged jobs (prefetch_bytes)
   };
   Consumer* consumer_locked(std::uint64_t id);
   void credit_ack_locked(const Entry& e, bool ok, bool timeout);

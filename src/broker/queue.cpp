@@ -61,6 +61,7 @@ json::object QueueConfig::to_json() const {
   o["replicas"] = replicas;
   o["max_lease_ms"] = max_lease_ms;
   o["consumer_timeout_ms"] = consumer_timeout_ms;
+  o["prefetch_bytes"] = prefetch_bytes;
   o["schema_subject"] = schema_subject;
   o["shards"] = shards;
   if (!shard_of.empty()) o["shard_of"] = shard_of;
@@ -111,6 +112,7 @@ Result<QueueConfig> QueueConfig::from_json(const json::object& o) {
   c.replicas = jsonu::num<std::uint32_t>(o, "replicas", 1);
   c.max_lease_ms = jsonu::num<std::int64_t>(o, "max_lease_ms", 0);
   c.consumer_timeout_ms = jsonu::num<std::int64_t>(o, "consumer_timeout_ms", 0);
+  c.prefetch_bytes = jsonu::num<std::uint64_t>(o, "prefetch_bytes", c.prefetch_bytes);
   c.schema_subject = jsonu::str(o, "schema_subject");
   c.shards = std::max<std::uint32_t>(1, jsonu::num<std::uint32_t>(o, "shards", 1));
   c.shard_of = jsonu::str(o, "shard_of");
@@ -428,6 +430,7 @@ void Queue::release_consumer_slot_locked(Entry& e) {
   for (auto& c : consumers_)
     if (c.id == e.consumer && c.in_flight) {
       --c.in_flight;
+      c.in_flight_bytes -= std::min<std::uint64_t>(c.in_flight_bytes, e.bytes);
       break;
     }
   e.consumer = 0;
@@ -658,7 +661,9 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
   fx.deliveries.reserve(fx.deliveries.size() + std::min<std::size_t>(ready_n_, 4096));
   std::vector<ConsumerView> views;
   views.reserve(consumers_.size());
-  for (auto& c : consumers_) views.push_back(c.paused ? ConsumerView{c.id, 1, 1} : ConsumerView{c.id, c.in_flight, c.prefetch});
+  auto over_bytes = [&](const Consumer& c) { return cfg_.prefetch_bytes && c.in_flight && c.in_flight_bytes >= cfg_.prefetch_bytes; };
+  for (auto& c : consumers_)
+    views.push_back(c.paused || over_bytes(c) ? ConsumerView{c.id, 1, 1} : ConsumerView{c.id, c.in_flight, c.prefetch});
   auto any_credit = [&] {
     for (auto& v : views)
       if (v.has_credit()) return true;
@@ -701,7 +706,9 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       ++e.deliveries;
       if (e.deliveries > 1) ++redelivered_;
       ++c.in_flight;
+      c.in_flight_bytes += e.bytes;
       ++views[static_cast<std::size_t>(idx)].in_flight;
+      if (over_bytes(c)) views[static_cast<std::size_t>(idx)] = ConsumerView{c.id, 1, 1};  // byte budget used up
       ++inflight_n_;
       if (cfg_.ack_wait_ms > 0) arm_lease_locked(e, now + cfg_.ack_wait_ms);
       e.delivered_at_us = mono_us();
