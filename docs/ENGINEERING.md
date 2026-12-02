@@ -232,3 +232,48 @@ rstratix config set compute_engine fortran     # auto | cpp | fortran
 rstratix config set crc32c_impl asm3           # auto | sw | hw1 | hw3 | asm3
 rstratix config set exec_routes log_query=inline
 ```
+
+## 8. Crash testing
+
+`rstratix-crashtest` ([tools/crashtest.cpp](../tools/crashtest.cpp)) starts `rstratixd`,
+loads it, kills it with `SIGKILL` at a random moment between 0.2 and 1.5 s, restarts it on
+the same data directory and checks what survived. It repeats this for each scenario:
+
+| Scenario | Load | Pass condition |
+|---|---|---|
+| `stream` | 3 producers publishing to a stream | every acknowledged publish is present after restart, with a valid CRC; no duplicates |
+| `queue` | 3 producers plus a worker that acknowledges and waits for confirmation | no acknowledged-as-published job is lost; no job whose ack was confirmed comes back |
+| `diskfull` | publishing under a 4 MiB file-size limit (`RLIMIT_FSIZE`) | writes past the limit are refused, the broker stays up, and accepted data survives |
+
+An ack that was sent but whose reply never arrived (the broker died in between) is
+counted as unknown: that job may legitimately be either settled or still queued.
+
+```bash
+rstratix-crashtest --daemon build/rstratixd --data /var/tmp/rsx-crash --scenario all --iterations 20 --fsync interval
+```
+
+Results on 2026-12-02, 20 kills per scenario:
+
+| `fsync` | Stream: acknowledged publishes, lost | Queue: lost / resurrected | Disk full |
+|---|---|---|---|
+| `interval` (50 ms) | 1,646,492, lost 0 | 0 / 0 | refused at the limit, broker up |
+| `always` | 1,063,565, lost 0 | 0 / 0 | refused at the limit, broker up |
+
+`SIGKILL` keeps the page cache, so these runs prove crash consistency of the process, not
+survival of a power loss. With `fsync=interval` a power loss can lose up to one interval.
+
+**Bug found and fixed.** The first run found acknowledged jobs coming back after a
+restart:
+
+1. Queue compaction moved the log's start offset only logically; whole segments are
+   deleted later.
+2. It then rewrote the ack journal without the removals below that start.
+3. After a restart the start fell back to the first segment still on disk, and acked jobs
+   in it returned.
+
+The journal now records the compaction floor, and recovery restores it (regression test
+`queue/acks below the compaction floor stay settled after restart`).
+
+The same work made retry state durable: a queue's delivery count and next attempt time
+are journaled on every requeue. A job that keeps failing across broker restarts is still
+dead-lettered at `max_deliveries`.

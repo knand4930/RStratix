@@ -36,7 +36,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 11 | Acknowledgements | ● | ● offsets | ● | ● | ● | ✅ ack / multiple / term / in-progress; offset commits | `queue`, `consumer_group` |
 | 12 | Negative acks | ● | – | – | ● | ● | ✅ requeue, delay, or dead-letter | `queue` |
 | 13 | Redelivery (ack timeout) | ● | – | – | ● | ● | ✅ `ack_wait_ms` | `queue` |
-| 14 | Retry with backoff | ● | ○ | ○ | ● | ○ | ✅ fixed / linear / exponential + jitter / schedule; pluggable | `strategies` |
+| 14 | Retry with backoff | ● | ○ | ○ | ● | ○ | ✅ fixed / linear / exponential + jitter / schedule; pluggable. Delivery count and next attempt survive broker restarts, so `max_deliveries` still stops a poison job | `strategies`, `queue` |
 | 15 | Dead-letter queues | ○ | ○ | ○ | ● | ● | ✅ DLQ or DLX + routing key, `x-death-*` headers | `queue`, `broker` |
 | 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
 | 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
@@ -75,13 +75,13 @@ documented feature sets in general terms, not a version-by-version audit.
 | # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Notes |
 |---|---|---|---|---|---|---|---|---|
 | 27 | Stream processing | ○ | ● Streams | ● transforms | ● Functions | – | 🟡 stateless pipelines (filter / map / route / mirror), plugins | `pipeline` |
-| 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 local mirrors via pipelines; replica sets ⏳ | |
+| 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 local mirrors via pipelines. Raft replication groups are built and tested (`raft/`); streams and queues are not on them yet ⏳ | `raft` |
 | 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ⏳ | design §6.4 |
 | 30 | Geo-replication | ● | ○ | ● | ● | ○ | ⏳ | |
 | 31 | High availability | ● | ● | ● | ● | ● | 🟡 node failure detection + systemd restart; data HA ⏳ | `node/cluster` |
-| 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | 🟡 coordinator election (lowest alive node); partition leaders ⏳ | `node/cluster` |
+| 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | 🟡 Raft election with pre-vote, check-quorum and leader lease, tested on real 3- and 5-node clusters; partitions do not use it yet ⏳ | `raft`, `node/cluster` |
 | 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer rebalancing ✅; replica placement ⏳ | |
-| 34 | Automatic failover | ● | ● | ● | ● | ● | ⏳ | |
+| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 inside a Raft group (a new leader in about 0.5 s at test settings); the data plane needs streams and queues on Raft first ⏳ | `raft` |
 | 35 | Horizontal scaling | ● | ● | ● | ● | ● | ⏳ (vertical: multi-core I/O pool) | |
 | 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ⏳ | |
 | 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs | `node/cluster`, `control_plane` |
@@ -96,7 +96,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 39 | Consumer load balancing | ✅ 4 dispatch policies + 4 assignors, pluggable | `strategies` |
 | 44 | Compression | ⏳ (zstd / lz4 per batch; codec negotiated in CONNECT) | |
 | 62 | Zero-copy transfer | 🟡 mmap sealed segments, coalesced writes; sendfile ⏳ | `segment`, `tcp_server` |
-| 63 | Batch processing | ✅ batch append (one write), batch fetch, pipeline batches | `log`, `PUB_BATCH` |
+| 63 | Batch processing | ✅ batch append (one write), batch fetch, pipeline batches; queue batch publish and batch ack; the C++ client batches automatically (`queue_producer`, `stream_producer`, `ack_batcher`) | `log`, `PUB_BATCH`, `PUB_QUEUE_BATCH`, `Q_ACK_BATCH` |
 | 64 | Asynchronous I/O | ✅ Asio + C++20 coroutines | `net`, `http` |
 | 65 | Connection pooling / multiplexing | 🟡 one connection multiplexes all ops with correlation ids; client pool ⏳ | `client` |
 | – | NUMA / CPU pinning | 🟡 `cpu_affinity`; NUMA-local memory ⏳ | `server/main` |

@@ -35,9 +35,17 @@ persisted for replay and queued for workers.
 >   It is tested with deterministic crash/partition/loss simulations and real networked
 >   clusters (failover about 0.5 s at test settings). Next: streams and queues on Raft.
 >   See [docs/ROADMAP.md](docs/ROADMAP.md).
-> - **Less CPU per message.** Up to 68% less broker CPU per job and +41% job throughput,
->   plus new batch publish and batch ack operations for queues
+> - **Less CPU per message.** A job costs about as much broker CPU as in Kafka (0.92 against
+>   0.71 core-seconds per 300k jobs), with batch publish and batch ack for queues
 >   ([docs/PROTOCOL.md](docs/PROTOCOL.md)).
+> - **Automatic batching in the C++ client.** It is used for queues, streams and acks
+>   (`queue_producer`, `stream_producer`, `ack_batcher`).
+> - **Crash-tested durability.** `rstratix-crashtest` kills the broker 20 times while it is
+>   publishing and acknowledging. Nothing acknowledged was lost and no acked job came back
+>   ([docs/ENGINEERING.md](docs/ENGINEERING.md#8-crash-testing)). The test found one bug,
+>   now fixed: acked jobs could return after a restart that followed queue compaction.
+> - **Durable retry state.** A failing job's delivery count survives broker restarts, so
+>   `max_deliveries` still dead-letters it.
 >
 > **New in v0.4:**
 > - Automatic resource management: detects capacity, sets safe limits, protects against
@@ -59,19 +67,18 @@ persisted for replay and queued for workers.
 ## How RStratix compares
 
 Measured on one machine against Kafka 4.4, Redpanda 26.3 and NATS 2.15, each through its
-standard client ([docs/benchmarks/brokers.md](docs/benchmarks/brokers.md)). Every broker
-delivered 100% of messages.
+standard client, from one C++ harness
+([docs/benchmarks/brokers.md](docs/benchmarks/brokers.md)). Every broker delivered 100% of
+messages.
 
 | | Best here |
 |---|---|
-| Lowest latency with persistence (median 0.13–0.16 ms) | **RStratix** |
-| Smallest memory (about 30 MB) | **RStratix** (and NATS core) |
+| Job queue latency with persistence (median 0.05 ms, p99 0.31 ms at 10k jobs/s) | **RStratix** |
+| Smallest memory (about 30 MB idle) | **RStratix** (and NATS) |
 | Built-in job queue: acks, retries, delays, priorities, dead letters | **RStratix** |
-| Throughput per CPU at very high volume | Kafka / Redpanda (batch-oriented); about 10× ahead of RStratix in that run |
+| Raw throughput | **Kafka** (1.2M jobs/s); RStratix 0.5M jobs/s at similar CPU per job (0.92 against 0.71 core-s per 300k) |
+| Fan-out (events) throughput per CPU | Kafka / Redpanda; RStratix fan-out batching is next |
 | Replication across nodes, maturity, ecosystem | Kafka / Redpanda / NATS today; RStratix replication is in progress |
-
-That comparison was measured before the CPU work on `main`; it will be re-run once
-client-side batching lands.
 
 ## 1. Download
 
