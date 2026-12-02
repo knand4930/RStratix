@@ -309,7 +309,11 @@ int mixed_scenario(const Args& a, json::object& R) {
     ts.emplace_back([&, w] {
       auto cl = s.connect();
       std::mt19937 r(static_cast<unsigned>(100 + w));
-      std::vector<std::pair<Clock::time_point, std::uint64_t>> holding;
+      struct Held {
+        Clock::time_point until;
+        std::uint64_t tag, id;
+      };
+      std::vector<Held> holding;
       while (!stop) {
         auto ds = cl->get("mixed", 100);
         if (!ds) break;
@@ -327,18 +331,22 @@ int mixed_scenario(const Args& a, json::object& R) {
             (void)cl->nack("mixed", d.tag, true, 100);
             ++nacks;
           } else {
-            holding.emplace_back(Clock::now() + 5s, d.tag);  // large unacknowledged backlog
+            holding.push_back({Clock::now() + 5s, d.tag, id});  // large unacknowledged backlog
             ++held;
-            if (id < N) acked[id].fetch_add(0);
           }
         }
         // ack held jobs once their hold time is over (unless the lease already expired)
+        // (held past ack_wait_ms, the lease may have expired: the ack is then refused and the
+        // job is redelivered to another consumer)
         for (auto it = holding.begin(); it != holding.end();) {
-          if (Clock::now() < it->first) {
+          if (Clock::now() < it->until) {
             ++it;
             continue;
           }
-          (void)cl->ack("mixed", it->second, false, false);
+          if (cl->ack("mixed", it->tag, false, true)) {
+            if (it->id < N && acked[it->id].fetch_add(1) > 0) ++double_ack;
+            ++acks;
+          }
           it = holding.erase(it);
         }
         if (ds->empty()) std::this_thread::sleep_for(10ms);
@@ -358,7 +366,7 @@ int mixed_scenario(const Args& a, json::object& R) {
   auto dlq = admin(*c, {{"op", "queue.info"}, {"name", "mixed-dlq"}});
   std::uint64_t acked_ids = 0;
   for (auto& x : acked) acked_ids += x.load() > 0;
-  auto expired = num(info, "expired"), dead = num(dlq, "depth");
+  auto expired = num(info, "expired"), dead = std::max(num(info, "dead_lettered"), num(dlq, "depth"));
   R["acked_jobs"] = acked_ids;
   R["expired"] = expired;
   R["dead_lettered"] = dead;
@@ -494,8 +502,10 @@ int worker_crash_scenario(const Args& a, json::object& R) {
     while (out.load()) std::this_thread::sleep_for(1ms);
   }
   auto dir = fs::path(a.data).parent_path() / "workers";
+  fs::remove_all(dir);  // id files of an earlier run would be counted again
   fs::create_directories(dir);
-  // a worker: confirms each ack, then records the job id with one write()
+  // a worker records the job id (one write()) before acking it: a job no worker ever
+  // recorded was never delivered; one recorded twice was processed twice (at-least-once)
   auto spawn = [&](int slot, int gen) -> pid_t {
     auto pid = ::fork();
     if (pid == 0) {
@@ -509,11 +519,10 @@ int worker_crash_scenario(const Args& a, json::object& R) {
         if (!ds) std::_Exit(4);
         if (ds->empty()) std::this_thread::sleep_for(5ms);
         for (auto& d : *ds) {
+          auto id = id_of(d.msg.payload);
+          (void)::write(f, &id, 8);
           std::this_thread::sleep_for(100us);  // "processing"
-          if ((*cl)->ack("work", d.tag, false, true)) {
-            auto id = id_of(d.msg.payload);
-            (void)::write(f, &id, 8);
-          }
+          (void)(*cl)->ack("work", d.tag, false, true);
         }
       }
     }
@@ -550,10 +559,12 @@ int worker_crash_scenario(const Args& a, json::object& R) {
   R["worker_kills"] = kills;
   R["seconds"] = secs_since(t);
   R["missing"] = missing;
-  R["acked_more_than_once"] = twice;
-  std::cerr << std::format("worker-crash: {} jobs, {} worker SIGKILLs; missing {}, acked twice {}\n", N, kills, missing, twice);
-  if (missing) fail(std::format("{} jobs never acknowledged", missing));
-  if (twice) fail(std::format("{} jobs had a second confirmed ack", twice));
+  R["processed_more_than_once"] = twice;  // at-least-once: a worker killed before its ack
+  auto info = admin(*c, {{"op", "queue.info"}, {"name", "work"}});
+  R["queue_left"] = num(info, "depth") + num(info, "unacked");
+  std::cerr << std::format("worker-crash: {} jobs, {} worker SIGKILLs; never delivered {}, processed twice {}\n", N, kills, missing, twice);
+  if (missing) fail(std::format("{} jobs never delivered to any worker", missing));
+  if (num(R, "queue_left")) fail("jobs left in the queue");
   return 0;
 }
 
