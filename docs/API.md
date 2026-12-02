@@ -124,6 +124,8 @@ is checked against the caller's permissions and audit-logged.
 | `stream.info` / `stream.list` | `name` | consume or manage |
 | `queue.create` / `update` / `delete` / `purge` | `config` or `name` | manage(name) |
 | `queue.info` / `queue.list` | | consume or manage |
+| `replication.status` | | messaging read or manage. Returns the metadata group and every queue group: role, leader, term, commit, applied, peers and lag, resyncs, transport (TLS, failures) and chunk transfer counters |
+| `replication.transfer` | `name`, `to` (replica id) | manage(name); sent to the queue's leader |
 | `exchange.declare` / `exchange.delete` / `exchange.list` | | manage(name) |
 | `bind` / `unbind` | `exchange`, `binding` | manage(exchange) and manage(destination) |
 | `pipeline.create` / `delete` / `list` | | manage(name) and consume(source) |

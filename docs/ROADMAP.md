@@ -69,6 +69,10 @@ Done (v0.5):
   - `replication.status` and `queue.info` show the role, leader, commit and lag;
   - snapshot install for lagging replicas;
   - the leader sends to followers before its own fsync.
+- **After v0.5.0 (on `main`):** mutual TLS between replicas with per-node certificate
+  identity; manifest snapshots with chunked resynchronization (bounded memory, from any
+  up-to-date replica); replicated retry state; safe rejoin after disk loss; leadership
+  transfer. Tested with 1M, 10M and 100M-job backlogs and wiped followers.
 - **Multi-process tests** (`rstratix-repltest`): leader SIGKILL under load, rejoin and
   convergence, loss of quorum (writes refused), majority restored.
   See [REPLICATION.md](REPLICATION.md).
@@ -77,11 +81,11 @@ Next:
 
 - Streams on Raft: one group per partition, so partitions can have different leaders;
   replicated segments and committed offsets; consumer-group offsets replicated.
-- Replicated queues: replicate retry counts and delays; `queue.update` / `queue.purge`;
-  transactions on replicated queues.
+- Replicated queues: `queue.update` / `queue.purge`; transactions on replicated queues.
 - Replication factors 1/3/5 and runtime membership changes in the configuration;
   ack levels `leader` and `quorum`.
-- Automatic leader following in the client SDK.
+- Automatic leader following in the client SDK (milestone M1 in
+  [FEATURE-AUDIT.md](FEATURE-AUDIT.md), which holds the full ordered roadmap).
 - Dashboard view of groups and lag.
 - More fault injection: network partitions between processes, disk failure.
 

@@ -35,6 +35,9 @@ documented feature sets in general terms, not a version-by-version audit.
 |---|---|---|---|---|---|---|---|---|
 | 11 | Acknowledgements | ● | ● offsets | ● | ● | ● | ✅ ack / multiple / term / in-progress; offset commits | `queue`, `consumer_group` |
 | 12 | Negative acks | ● | – | – | ● | ● | ✅ requeue, delay, or dead-letter | `queue` |
+| – | Leases / visibility timeout | ● | – | ● ack wait | ● | ● | ✅ `ack_wait_ms`, renewal (`Q_PROGRESS`), `max_lease_ms`; only the lease owner can settle or renew | `queue`, `tcp_server` |
+| – | Job cancellation | ○ | – | ○ | ○ | ○ | ✅ `Q_CANCEL_JOB`: pending removed, in-flight settled with the worker told; durable and replicated | `queue` |
+| – | Consumer pause / resume / drain | ○ | ● | ● | ● | ○ | ✅ `Q_PAUSE`, `drain_consumer`, `consumer_timeout_ms` | `queue`, `client` |
 | 13 | Redelivery (ack timeout) | ● | – | – | ● | ● | ✅ `ack_wait_ms` | `queue` |
 | 14 | Retry with backoff | ● | ○ | ○ | ● | ○ | ✅ fixed / linear / exponential + jitter / schedule; pluggable. Delivery count and next attempt survive broker restarts, so `max_deliveries` still stops a poison job | `strategies`, `queue` |
 | 15 | Dead-letter queues | ○ | ○ | ○ | ● | ● | ✅ DLQ or DLX + routing key, `x-death-*` headers | `queue`, `broker` |
@@ -81,7 +84,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 31 | High availability | ● | ● | ● | ● | ● | 🟡 node failure detection + systemd restart; data HA ⏳ | `node/cluster` |
 | 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and the cluster metadata | `raft`, `node/replication` |
 | 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer rebalancing ✅; replica placement ⏳ | |
-| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (about 0.8 s after SIGKILL of the leader, nothing acknowledged lost); streams ⏳ | `raft`, `node/replication` |
+| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (about 0.8 s after SIGKILL of the leader, nothing acknowledged lost; wiped replicas resynchronize in chunks); streams ⏳; clients reconnect manually ⏳ | `raft`, `node/replication` |
 | 35 | Horizontal scaling | ● | ● | ● | ● | ● | ⏳ (vertical: multi-core I/O pool) | |
 | 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ⏳ | |
 | 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs | `node/cluster`, `control_plane` |
@@ -108,7 +111,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 40 | Multi-tenancy | 🟡 RBAC namespaces, tenant on tokens/users, per-tenant connection counts; quotas ⏳ | `auth` |
 | 41 | Authentication | ✅ tokens (hashed, scoped, expiring, revocable, rotatable), Argon2id users with lockout, mTLS, per-service policies | `auth`, `token_store` |
 | 42 | RBAC | ✅ roles, allow / deny on subjects and resources | `auth`, `admin` |
-| 43 | TLS / mutual TLS | ✅ binary protocol + HTTP | `tcp_server`, `http_server` |
+| 43 | TLS / mutual TLS | ✅ binary protocol, HTTP, and replication between nodes (mutual TLS with per-node certificate identity) | `tcp_server`, `http_server`, `raft/transport` |
 | 45 | Schema registry | ⏳ | |
 | 46 | Schema evolution | ⏳ | |
 | 66 | WebSocket | ✅ JSON gateway | `http_server` |

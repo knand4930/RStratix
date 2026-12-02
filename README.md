@@ -24,6 +24,22 @@ persisted for replay and queued for workers.
 > schema registry and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
+> **On `main` since v0.5.0 (not yet in a release):**
+> - **Replication over mutual TLS.** Each node has its own certificate identity
+>   (`replication_tls_*`); a node presenting another node's certificate is refused.
+> - **Chunked replica resynchronization.** A lagging or wiped replica copies the queue in
+>   chunks of at most 4 MiB, without either side holding the backlog in memory. 100M
+>   jobs resynchronized in 90 s while the leader kept serving
+>   ([docs/benchmarks/replication.md](docs/benchmarks/replication.md)).
+> - **Safe rejoin after disk loss.** A replica that lost its disk cannot vote until it
+>   has caught up. Retry counts are replicated.
+> - **Job leases enforced.** Only the worker holding a job can ack, reject or renew it
+>   (this fixed a bug). `max_lease_ms` caps renewals and `consumer_timeout_ms` frees jobs
+>   held by stuck workers.
+> - **Job cancellation** (`cancel_job`) and **consumer pause, resume and graceful drain**.
+> - **Leadership transfer** (`replication.transfer`), plus a code-checked feature audit
+>   and roadmap: [docs/FEATURE-AUDIT.md](docs/FEATURE-AUDIT.md).
+>
 > **New in v0.5:**
 > - **Replicated queues (Raft, 3 nodes).** A queue created with `"replicas": 3` is copied
 >   to every node. A publish is acknowledged once a majority has it. When the leader dies,
@@ -57,7 +73,7 @@ persisted for replay and queued for workers.
 > - **New tools** in `rstratix-cluster-tools`: `rstratix-crashtest`, `rstratix-scaletest`
 >   (depth, concurrency, soak) and `rstratix-repltest`.
 >
-> **New in v0.4:**
+> **New in v0.4 (previous release):**
 > - Automatic resource management: detects capacity, sets safe limits, protects against
 >   overload, and respects every limit you set ([docs/SCALING.md](docs/SCALING.md)).
 > - About 5 KB per idle connection; 1,000,000 concurrent connections measured
@@ -370,6 +386,10 @@ cmake --build build-pkg --target binary-tarball
 | [docs/SCALING.md](docs/SCALING.md) | automatic resource limits, overload protection, autoscaling, consumer-scaling advice, sizing |
 | [docs/benchmarks/connections.md](docs/benchmarks/connections.md) | measured 10k → 1,000,000 concurrent connections: memory, CPU, latency |
 | [docs/benchmarks/brokers.md](docs/benchmarks/brokers.md) | RStratix vs Kafka vs Redpanda vs NATS: throughput, latency, CPU, memory |
+| [docs/benchmarks/scale.md](docs/benchmarks/scale.md) | 10M and 100M queued jobs, 100–1,000 producers and consumers, long-running soak |
+| [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
+| [docs/REPLICATION.md](docs/REPLICATION.md) | setting up replicated queues on three nodes, TLS between replicas, what is replicated, limits |
+| [docs/FEATURE-AUDIT.md](docs/FEATURE-AUDIT.md) | code-checked status of every planned feature and the milestone roadmap |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | language strategy, blocking-I/O audit, group commit, execution pools, CRC32C and Fortran kernels, measured results |
 | [docs/AUDIT.md](docs/AUDIT.md) | defects found and fixed, what v0.2 added, what is still missing |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | implementation phases |

@@ -2,7 +2,7 @@
 
 ## Test suites
 
-`./build/rstratix_tests [filter]` runs everything (89 tests). The optional argument is a
+`./build/rstratix_tests [filter]` runs everything (159 tests). The optional argument is a
 substring filter, for example `./build/rstratix_tests queue`. Set `RSTRATIX_TEST_LOG=1`
 for debug and audit output.
 
@@ -28,14 +28,29 @@ for debug and audit output.
 | auth-policies | `tests/test_auth_policies.cpp` | Argon2id, users + lockout, config validation, per-surface policies, separate listeners, persisted config + restore, `generate --token` menu |
 | install | `tests/test_install.cpp` | data-dir lock, storage format guard, conf.d + reload, minimal profile, `--check-config`, CLI install/component/uninstall |
 
+| raft | `tests/test_raft.cpp`, `tests/test_raft_group.cpp` | deterministic simulation (loss, reordering, partitions, crash/restart) with election and state-machine safety checks; real TCP and disk groups: failover, restart, torn tails, snapshots, membership, mutual TLS (impersonation and plain peers refused), a replica that lost its disk |
+
+**Process-level tools** (installed with `rstratix-cluster-tools`; each prints one
+`RESULT` JSON line and exits non-zero on a failed check):
+
+| Tool | Scenarios |
+|---|---|
+| `rstratix-crashtest` | SIGKILL during stream publishing, queue publishing and acking, and disk full (`RLIMIT_FSIZE`): nothing acknowledged lost, no acked job returned |
+| `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours) |
+| `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower |
+
+Results: [benchmarks/scale.md](benchmarks/scale.md),
+[benchmarks/replication.md](benchmarks/replication.md),
+[ENGINEERING.md](ENGINEERING.md#8-crash-testing).
+
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
 detection). Before the TLS test existed, the other 62 tests passed clean under both.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
-the full network path. Planned for phase 2: libFuzzer harnesses for `parse_frame` and
-`decode_message`, plus 24-hour soak runs with periodic SIGKILL and recovery.
+the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.
+Still planned: libFuzzer harnesses for `parse_frame` and `decode_message`.
 
 ## Benchmarks
 

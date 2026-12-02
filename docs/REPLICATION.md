@@ -37,16 +37,42 @@ tcp_host             = 0.0.0.0
 | `cluster_secret` | authenticates the Raft connections (HMAC). Required |
 | `replication_tick_ms`, `replication_election_ticks` | heartbeat period (default 100 ms) and election timeout in ticks (default 10) |
 | `replication_fsync` | `true` (default): the Raft log is fdatasync'ed before a write is acknowledged |
+| `replication_snapshot_every` | Raft entries between snapshots (default 20,000). A replica further behind resynchronizes in chunks |
+| `replication_tls_cert`, `replication_tls_key`, `replication_tls_ca` | mutual TLS between replicas (TLS 1.2+); every node's certificate must be signed by the cluster CA |
+| `replication_tls_cn_prefix` | e.g. `rstratix-node-`: node N must present a certificate with CN `rstratix-node-N`, so one node cannot impersonate another |
 
-Port 7490 must be reachable between the nodes only. The transport authenticates each
-connection but does not encrypt it, so run it on a private network or inside WireGuard.
+Port 7490 must be reachable between the nodes only. Without the TLS settings, each
+connection is authenticated (HMAC with `cluster_secret`) but not encrypted. In that case
+the node logs a warning when it listens beyond loopback. Use TLS on any network you do not
+fully control.
+
+### TLS between replicas
+
+```bash
+# cluster CA (keep ca.key offline), then one certificate per node
+openssl req -x509 -newkey rsa:3072 -nodes -keyout ca.key -out ca.pem -days 3650 -subj /CN=rstratix-cluster-ca
+openssl req -newkey rsa:3072 -nodes -keyout node1.key -out node1.csr -subj /CN=rstratix-node-1
+openssl x509 -req -in node1.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out node1.pem -days 825
+```
+
+```ini
+replication_tls_cert      = /etc/rstratix/tls/node1.pem
+replication_tls_key       = /etc/rstratix/tls/node1.key
+replication_tls_ca        = /etc/rstratix/tls/ca.pem
+replication_tls_cn_prefix = rstratix-node-
+```
+
+The HMAC hello is still checked inside TLS. `replication.status` reports
+`transport.tls` and `transport.tls_failures`. A node presenting another node's
+certificate, or connecting without TLS, is refused (both tested).
 
 ## Create and use a replicated queue
 
 ```bash
 rsxctl admin '{"op":"queue.create","config":{"name":"jobs","replicas":3}}'
 rsxctl admin '{"op":"queue.info","name":"jobs"}'      # "replication": role, leader, leader_client
-rsxctl admin '{"op":"replication.status"}'            # every group: term, commit, peers, lag
+rsxctl admin '{"op":"replication.status"}'            # every group: term, commit, peers, lag, resyncs
+rsxctl admin '{"op":"replication.transfer","name":"jobs","to":3}'   # move leadership (on the leader)
 ```
 
 Send `queue.create` to any node; it is replicated through the cluster's metadata group.
@@ -65,8 +91,16 @@ Clients retry against the address in that error.
   `max_deliveries`).
 - Every node applies them in the same order, so sequence numbers (delivery tags) are the
   same on every replica.
-- A replica that falls too far behind receives a snapshot: the unsettled jobs and the next
-  sequence.
+- Retry counts and retry delays decided on the leader (nack, lease expiry) are replicated
+  too, so `max_deliveries` and backoff continue correctly after a failover.
+- A replica that falls behind the leader's compacted log installs a snapshot.
+  - The snapshot is a small manifest: the source replica and the next sequence.
+  - The replica then pulls the queue state in chunks of at most 4 MiB from any up-to-date
+    replica. Sequences it already stores travel as numbers only.
+  - The backlog is never built in memory on either side; 100M jobs resynchronized in 90 s.
+- A replica whose disk was lost or replaced starts with empty Raft state. It does not vote
+  or campaign until a leader has brought it up to the commit index, so it can never help
+  elect a leader that lacks committed data.
 
 Limits in this release:
 
@@ -75,33 +109,30 @@ Limits in this release:
 - **Subject capture:** replicated queues take direct publishes only.
 - **Not yet supported:** `queue.update`, `queue.purge`, and transactions on replicated
   queues.
-- **Retry counts:** a job's delivery count is not replicated. After a failover it starts
-  again from the new leader's copy.
 - **Consumers after failover:** a consumer still attached to an old leader that lost
   leadership gets errors on ack. It should reconnect to the leader named in the error.
 - **Membership:** the replica set is fixed by configuration (three nodes in the tests).
 
+## Leases and cancellation
+
+Only the connection holding a delivery can ack, nack, renew or cancel-acknowledge it, on
+replicated queues as on local ones. Cancelling a job (`Q_CANCEL_JOB`) on a replicated
+queue settles it on every replica once committed.
+
 ## Measured
 
-`rstratix-repltest` runs three real `rstratixd` processes on one machine (i7-12700F, one
-shared NVMe), with a 50 ms heartbeat and a 10-tick election timeout:
+Full results, including resynchronization with 1M, 10M and 100M-job backlogs, are in
+[benchmarks/replication.md](benchmarks/replication.md). In short, three processes on one
+machine with one shared NVMe disk:
 
-```bash
-rstratix-repltest --daemon /usr/bin/rstratixd --data /var/tmp/rsx-repl --seconds 10
-```
-
-| Check | Result (two runs) |
+| Check | Result |
 |---|---|
-| Batched publishing through the leader, majority-acknowledged | 308k–329k jobs/s |
+| Batched publishing through the leader, majority-acknowledged | 308k–329k jobs/s (265k/s with mutual TLS) |
 | One publish at a time, commit latency p50 / p99 | 6.5 ms / 11.4 ms |
-| Leader killed with SIGKILL during traffic: publishing resumes after | 0.79–1.35 s |
-| Killed node restarts: all three copies converge after | 1.8–2.1 s |
+| Leader killed with SIGKILL during traffic: publishing resumes after | 0.77–1.37 s |
 | Two of three nodes down | writes refused (no majority), no split brain |
-| Majority back: writes resume after | 0.7–0.8 s |
+| Wiped follower resynchronized: 1M / 10M / 100M-job backlog | 2.8 s / 7.6 s / 90 s |
 | Acknowledged publishes lost / acked jobs returned | 0 / 0 |
-| Copies equal at the end | yes |
 
-The fsync on this desktop disk takes about 3.5 ms. The leader sends entries to followers
-before its own fsync, so the leader and followers write in parallel. The commit index is
-written without an extra fsync. On one shared disk the three nodes' syncs queue behind
-each other; on separate machines the commit latency should be close to one fsync.
+This is one machine with one shared disk. It validates the replication logic, not
+host-level high availability, which needs separate machines.

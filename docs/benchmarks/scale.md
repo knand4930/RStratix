@@ -77,4 +77,22 @@ writes one JSON line with:
 - queue depth;
 - publish errors and redeliveries.
 
-A 24-hour run was started on 2026-12-02; its results will be added here when it finishes.
+**Interim result: the first 74 minutes of a 24-hour run** started on 2026-12-02 (release
+build, single node). The run continues; the final figures will replace these.
+
+| | Median of the minutes | Worst minute |
+|---|---|---|
+| Delivered | 10,000 jobs/s | 10,000 jobs/s |
+| Delivery latency p50 | 0.07 ms | – |
+| Delivery latency p99 | 0.45 ms | – |
+| Delivery latency p99.9 | 5.4 ms | 450 ms |
+| Maximum latency | – | 509 ms |
+| Broker CPU | 97% of one core | – |
+| Broker heap | 26–29 MiB after warm-up, no growth | 29 MiB |
+| Queue depth | ≤ 6 | – |
+| Totals | 44,400,204 sent, 44,400,204 delivered, 0 errors, 0 redeliveries | |
+
+Heap memory stays flat and nothing is lost or redelivered. The tail is not representative
+yet: the same machine was compiling, running the test suite and the 100M-job replication
+test at the same time. The worst minutes line up with those jobs. A clean measurement
+needs a quiet host.

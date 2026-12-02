@@ -1,7 +1,7 @@
 # Feature audit and implementation roadmap
 
 Audience: RStratix engineers planning the next milestones. Every status below comes from
-reading the code on `main` (2026-12-02), not from the documentation. File paths are
+reading the code on `main` (2026-12-02, updated after the lease and cancellation work), not from the documentation. File paths are
 relative to `src/` or `include/rstratix/`.
 
 Status: **Exists** (implemented and tested), **Partial** (part of the feature is
@@ -14,8 +14,9 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Exchange routing: direct, topic, fanout, headers | **Exists** | `broker/exchange.cpp`: `ExchangeType { direct, topic, fanout, headers, consistent_hash }`, alternate exchanges, exchange-to-exchange bindings |
 | Dynamic consumer groups | **Exists** | `broker/consumer_group.cpp`: join, heartbeat, leave, expiry, committed offsets |
 | Automatic partition assignment and reassignment | **Exists** | assignors in `broker/strategies.cpp`; cooperative rebalance with ownership fencing (test `groups/cooperative rebalance…`) |
-| Consumer pause/resume | **Partial** | flow control by prefetch only (`Q_PREFETCH`); a consumer can set prefetch 0 only by cancelling. **Gap:** explicit pause and resume ops |
-| Worker leases / visibility timeout | **Exists** | `ack_wait_ms` deadline per delivery, `Q_PROGRESS` extends it, expiry redelivers with backoff |
+| Consumer pause/resume | **Exists** | `Q_PAUSE` (56), client `pause_consumer` / `drain_consumer`; `consumer_timeout_ms` releases stuck consumers |
+| Worker leases / visibility timeout | **Exists** | `ack_wait_ms` deadline per delivery, `Q_PROGRESS` renews it up to `max_lease_ms`, expiry redelivers with backoff; only the lease owner can settle or renew |
+| Job cancellation | **Exists** | `Q_CANCEL_JOB` (55): pending and in-flight jobs, durable, replicated |
 | Poison-job quarantine | **Partial** | `max_deliveries` dead-letters with `x-death-*` headers; retry counts survive restarts and failover. **Gap:** a quarantine view (why, when, how many attempts) and an API to inspect and replay |
 | Per-domain rate limiting | **Partial** | token bucket per connection for publishing (`publish_rate`). **Gap:** delivery rate limits per key or domain inside a queue |
 | Recurring job scheduling (cron) | **Missing** | only one-off delays (`deliver_at_ms`). No cron, calendar, timezone or misfire handling |
@@ -72,7 +73,7 @@ performance matters, and documentation.
 | # | Milestone | Depends on | Contents |
 |---|---|---|---|
 | M0 | Validation in progress | — | 100M-backlog replica resync (running); 24-hour single-node soak (running); 24-hour three-node soak next |
-| M1 | Client failover | — | endpoint list, automatic reconnect with backoff, follow `not_leader` to the leader, restore subscriptions and consumers, drop acks for deliveries of a dead connection; consumer pause/resume ops |
+| M1 | Client failover | — | endpoint list, automatic reconnect with bounded backoff and jitter, follow `not_leader` to the leader, restore subscriptions and consumers, retryable vs permanent errors, no silent duplicates of non-idempotent requests |
 | M2 | Dynamic membership | M1 | `replication.add_replica` / `remove_replica` through the metadata group, joint move of every queue group, catch-up through the chunked resync before voting |
 | M3 | Replicated streams | M2 | one Raft group per partition, replicated consumer-group offsets, chunked resync of log segments |
 | M4 | Scheduler | M3 (ownership through Raft) | cron with seconds, timezones (IANA), calendars, misfire policies (fire once, skip, catch up), durable schedules, ownership by the metadata leader, cancel and pause |
@@ -95,4 +96,6 @@ Already done in this cycle (no milestone needed):
 - replicated retry state;
 - safe rejoin after disk loss;
 - transactions with crash recovery;
-- the disk-backed queue window.
+- the disk-backed queue window;
+- lease ownership enforcement, `max_lease_ms`, job cancellation, consumer pause, resume,
+  drain and timeout.
