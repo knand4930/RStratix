@@ -256,6 +256,26 @@ std::size_t Log::truncate_prefix(std::uint64_t offset) {
     segs_.erase(segs_.begin());
     ++removed;
   }
+  // Everything is settled, including the active segment: start an empty active segment at
+  // the next offset and delete the old one. Otherwise a fully consumed log keeps up to
+  // segment_bytes on disk, and a full disk could never get space back. An empty file needs
+  // no data blocks; if it cannot be created, the old segment simply stays.
+  if (auto& active = *segs_.rbegin()->second; segs_.size() == 1 && active.size_bytes() > 0 && offset >= active.next_offset()) {
+    auto base = active.next_offset();
+    std::unique_ptr<Segment> fresh;
+    try {
+      fresh = Segment::open(dir_, base, true, cfg_.index_interval, cfg_.max_record_bytes);
+    } catch (const std::exception&) {
+      fresh.reset();
+    }
+    if (fresh) {
+      sync_->set_fd(fresh->fd());
+      active.remove();
+      segs_.clear();
+      segs_.emplace(base, std::move(fresh));
+      ++removed;
+    }
+  }
   start_offset_ = std::max(start_offset_, std::min(offset, segs_.rbegin()->second->next_offset()));
   return removed;
 }

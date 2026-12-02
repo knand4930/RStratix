@@ -252,3 +252,33 @@ TEST("storage/metastore journal replay, torn tail, compaction") {
   CHECK_EQ(e[0].first, "only");
   CHECK_EQ(e[1].first, "after");
 }
+
+TEST("storage/a fully settled log gives back the space of its active segment") {
+  rtest::TempDir d;
+  auto c = small();
+  c.segment_bytes = 1 << 20;  // everything stays in the active segment
+  {
+    auto log = Log::open(d.path, c);
+    for (int i = 0; i < 100; ++i) {
+      auto m = msg(std::string(1000, 'x'));
+      log->append(m);
+    }
+    CHECK_EQ(log->segment_count(), 1u);
+    CHECK(fs::file_size(last_segment(d.path)) > 100'000u);
+    log->truncate_prefix(log->end_offset());  // every message settled
+    CHECK_EQ(log->segment_count(), 1u);
+    CHECK_EQ(fs::file_size(last_segment(d.path)), 0u);  // the old data file is gone
+    CHECK_EQ(log->start_offset(), 100u);
+    CHECK_EQ(log->end_offset(), 100u);
+    auto m = msg("after");
+    CHECK_EQ(log->append(m), 100u);  // offsets continue
+    log->truncate_prefix(50);        // below start: nothing to do
+    CHECK_EQ(log->end_offset(), 101u);
+  }
+  auto log = Log::open(d.path, c);  // reopen: same state
+  CHECK_EQ(log->start_offset(), 100u);
+  CHECK_EQ(log->end_offset(), 101u);
+  auto r = log->read(100, 10, 1 << 20);
+  CHECK_EQ(r.size(), 1u);
+  CHECK_EQ(r[0].payload, "after");
+}
