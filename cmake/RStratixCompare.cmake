@@ -1,5 +1,5 @@
 # Broker comparison benchmark (bench/compare/brokerbench.cpp): RStratix vs Kafka vs
-# Redpanda vs NATS, each through its own client library. Opt-in because it downloads
+# Redpanda vs NATS vs RabbitMQ (vs Pulsar), each through its own client library. Opt-in because it downloads
 # and builds the C client libraries librdkafka and nats.c from source:
 #   cmake -S . -B build-compare -DCMAKE_BUILD_TYPE=Release -DRSTRATIX_BUILD_COMPARE=ON
 #   cmake --build build-compare --target brokerbench
@@ -23,11 +23,31 @@ if(RSTRATIX_BUILD_COMPARE)
   set(NATS_BUILD_LIB_SHARED OFF CACHE BOOL "" FORCE)
   set(NATS_BUILD_LIB_STATIC ON CACHE BOOL "" FORCE)
   FetchContent_Declare(cnats URL https://github.com/nats-io/nats.c/archive/refs/tags/v3.15.0.tar.gz)
+  # rabbitmq-c (RabbitMQ, AMQP 0-9-1)
+  set(BUILD_SHARED_LIBS_SAVED ${BUILD_SHARED_LIBS})
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+  set(ENABLE_SSL_SUPPORT OFF CACHE BOOL "" FORCE)
+  set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  set(BUILD_API_DOCS OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(rabbitmqc URL https://github.com/alanxz/rabbitmq-c/archive/refs/tags/v0.15.0.tar.gz)
   set(BUILD_TESTING_SAVED ${BUILD_TESTING})
   set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-  FetchContent_MakeAvailable(librdkafka cnats)
+  FetchContent_MakeAvailable(librdkafka cnats rabbitmqc)
+  set(BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS_SAVED} CACHE BOOL "" FORCE)
   set(BUILD_TESTING ${BUILD_TESTING_SAVED} CACHE BOOL "" FORCE)
   add_executable(brokerbench bench/compare/brokerbench.cpp)
   target_link_libraries(brokerbench PRIVATE rstratix_client rdkafka nats_static rstratix_options)
   target_include_directories(brokerbench PRIVATE ${librdkafka_SOURCE_DIR}/src ${cnats_SOURCE_DIR}/src)
+  target_link_libraries(brokerbench PRIVATE rabbitmq::rabbitmq-static)
+  target_compile_definitions(brokerbench PRIVATE BB_RABBITMQ=1)
+  # Apache Pulsar C++ client: the official prebuilt package (apache-pulsar-client and
+  # apache-pulsar-client-dev .deb, unpacked anywhere), e.g. -DRSTRATIX_PULSAR_CLIENT_DIR=<dir>/usr
+  set(RSTRATIX_PULSAR_CLIENT_DIR "" CACHE PATH "Pulsar C++ client prefix (include/pulsar, lib/libpulsarwithdeps.a)")
+  if(RSTRATIX_PULSAR_CLIENT_DIR)
+    target_include_directories(brokerbench PRIVATE ${RSTRATIX_PULSAR_CLIENT_DIR}/include)
+    target_link_libraries(brokerbench PRIVATE ${RSTRATIX_PULSAR_CLIENT_DIR}/lib/libpulsarwithdeps.a dl)
+    target_compile_definitions(brokerbench PRIVATE BB_PULSAR=1)
+  endif()
 endif()

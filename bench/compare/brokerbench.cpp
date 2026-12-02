@@ -1,19 +1,30 @@
 // brokerbench: neutral single-node broker benchmark, each broker through its own client.
 //
 //   brokerbench <broker> <workload> <mode>
-//     broker:   kafka | redpanda (librdkafka) | nats-core | nats-js (nats.c) | rstratix (C++ client)
+//     broker:   kafka | redpanda (librdkafka) | nats-core | nats-js (nats.c) | rstratix (C++ client) |
+//               rabbitmq (rabbitmq-c, quorum queues, publisher confirms) | pulsar (official C++ client)
 //     workload: events (1 producer -> 2 independent subscribers; each receives every message)
 //               jobs   (4 producers -> durable queue -> 4 competing workers, acknowledged)
 //     mode:     throughput (N messages, pipelined, W unacknowledged per producer) |
 //               latency    (fixed rate R msg/s for T seconds)
 //   env: N (200000), W (1000), R (10000), T (5), SIZE (256), KAFKA (host:port),
 //        NATS (nats://host:port), RSTRATIX_URL (host:port), RSTRATIX_TOKEN,
-//        RSX_BATCH (1: queue jobs use the batching producer/acker), RSX_INFLIGHT (4)
+//        RSX_BATCH (1: queue jobs use the batching producer/acker), RSX_INFLIGHT (4),
+//        RABBITMQ (host:port, guest/guest), PULSAR (pulsar://host:port), PREFETCH (500),
+//        P producers, C subscribers (events) or workers (jobs)
 //
 // Every payload starts with its send time (µs since the epoch); delivery latency is
 // measured at the consumer. Prints one line: RESULT {json}.
 #include <nats.h>
 #include <rdkafka.h>
+#ifdef BB_RABBITMQ
+#include <rabbitmq-c/amqp.h>
+#include <rabbitmq-c/tcp_socket.h>
+#endif
+#ifdef BB_PULSAR
+#include <pulsar/Client.h>
+#include <pulsar/ConsoleLoggerFactory.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <set>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -348,11 +360,213 @@ std::string encode(const Message& m) {
 }
 }  // namespace rsx
 
+// ======================================================================= RabbitMQ
+#ifdef BB_RABBITMQ
+namespace rmq {
+void check(amqp_rpc_reply_t r, const char* what) {
+  if (r.reply_type != AMQP_RESPONSE_NORMAL) {
+    std::cerr << "rabbitmq " << what << " failed (reply " << r.reply_type << ", " << amqp_error_string2(r.library_error) << ")\n";
+    std::exit(2);
+  }
+}
+struct Conn {
+  amqp_connection_state_t c = amqp_new_connection();
+  Conn() {
+    auto url = env_s("RABBITMQ", "127.0.0.1:5672");
+    auto colon = url.rfind(':');
+    auto* sock = amqp_tcp_socket_new(c);
+    if (amqp_socket_open(sock, url.substr(0, colon).c_str(), std::stoi(url.substr(colon + 1))) != AMQP_STATUS_OK) {
+      std::cerr << "rabbitmq connect failed\n";
+      std::exit(2);
+    }
+    check(amqp_login(c, "/", 0, 131072, 0, AMQP_SASL_METHOD_PLAIN, "guest", "guest"), "login");
+    amqp_channel_open(c, 1);
+    check(amqp_get_rpc_reply(c), "channel.open");
+  }
+  ~Conn() {
+    amqp_channel_close(c, 1, AMQP_REPLY_SUCCESS);
+    amqp_connection_close(c, AMQP_REPLY_SUCCESS);
+    amqp_destroy_connection(c);
+  }
+};
+// Durable quorum queue (RabbitMQ's replicated, fsync-before-confirm queue type).
+void declare_queue(Conn& k, const std::string& q) {
+  amqp_table_entry_t e;
+  e.key = amqp_cstring_bytes("x-queue-type");
+  e.value.kind = AMQP_FIELD_KIND_UTF8;
+  e.value.value.bytes = amqp_cstring_bytes("quorum");
+  amqp_table_t args{1, &e};
+  amqp_queue_declare(k.c, 1, amqp_cstring_bytes(q.c_str()), 0, 1, 0, 0, args);
+  check(amqp_get_rpc_reply(k.c), "queue.declare");
+}
+void declare_fanout(Conn& k, const std::string& ex, const std::vector<std::string>& queues) {
+  amqp_exchange_declare(k.c, 1, amqp_cstring_bytes(ex.c_str()), amqp_cstring_bytes("fanout"), 0, 1, 0, 0, amqp_empty_table);
+  check(amqp_get_rpc_reply(k.c), "exchange.declare");
+  for (auto& q : queues) {
+    declare_queue(k, q);
+    amqp_queue_bind(k.c, 1, amqp_cstring_bytes(q.c_str()), amqp_cstring_bytes(ex.c_str()), amqp_empty_bytes, amqp_empty_table);
+    check(amqp_get_rpc_reply(k.c), "queue.bind");
+  }
+}
+// Manual acknowledgement, batched with the multiple flag (every 64 deliveries or when
+// the socket buffer runs dry), prefetch PREFETCH.
+struct Consumer {
+  std::unique_ptr<Conn> k = std::make_unique<Conn>();
+  std::thread th;
+  std::atomic<bool> stop{false};
+  Consumer(const std::string& q, std::uint16_t prefetch, Sink& sink) {
+    amqp_basic_qos(k->c, 1, 0, prefetch, 0);
+    check(amqp_get_rpc_reply(k->c), "basic.qos");
+    amqp_basic_consume(k->c, 1, amqp_cstring_bytes(q.c_str()), amqp_empty_bytes, 0, 0, 0, amqp_empty_table);
+    check(amqp_get_rpc_reply(k->c), "basic.consume");
+    th = std::thread([this, &sink] {
+      std::uint64_t last = 0;
+      int pending = 0;
+      timeval tv{0, 200000};
+      while (!stop) {
+        amqp_maybe_release_buffers(k->c);
+        amqp_envelope_t env;
+        auto r = amqp_consume_message(k->c, &env, &tv, 0);
+        if (r.reply_type != AMQP_RESPONSE_NORMAL) {
+          if (pending) amqp_basic_ack(k->c, 1, last, 1), pending = 0;
+          if (r.reply_type == AMQP_RESPONSE_LIBRARY_EXCEPTION && r.library_error == AMQP_STATUS_UNEXPECTED_STATE) {
+            amqp_frame_t f;
+            amqp_simple_wait_frame(k->c, &f);
+          }
+          continue;
+        }
+        sink.record(env.message.body.bytes, env.message.body.len);
+        last = env.delivery_tag;
+        amqp_destroy_envelope(&env);
+        if (++pending >= 64 || !amqp_data_in_buffer(k->c)) amqp_basic_ack(k->c, 1, last, 1), pending = 0;
+      }
+    });
+  }
+  ~Consumer() {
+    stop = true;
+    th.join();
+  }
+};
+// Persistent messages (delivery mode 2) with publisher confirms; at most W unconfirmed
+// per producer. Returns the number of nacked publishes.
+std::uint64_t produce(const std::string& exchange, const std::string& key, const Plan& plan, std::uint64_t producers) {
+  std::atomic<std::uint64_t> nacks{0};
+  std::vector<std::thread> ts;
+  for (std::uint64_t p = 0; p < producers; ++p)
+    ts.emplace_back([&] {
+      Conn k;
+      amqp_confirm_select(k.c, 1);
+      check(amqp_get_rpc_reply(k.c), "confirm.select");
+      amqp_basic_properties_t props{};
+      props._flags = AMQP_BASIC_DELIVERY_MODE_FLAG;
+      props.delivery_mode = 2;
+      std::uint64_t sent = 0, floor = 0;
+      std::set<std::uint64_t> singles;
+      auto read_confirm = [&] {
+        amqp_frame_t f;
+        if (amqp_simple_wait_frame(k.c, &f) != AMQP_STATUS_OK) {
+          std::cerr << "rabbitmq: connection lost while waiting for confirms\n";
+          std::exit(3);
+        }
+        if (f.frame_type != AMQP_FRAME_METHOD) return;
+        std::uint64_t tag = 0;
+        bool multiple = false;
+        if (f.payload.method.id == AMQP_BASIC_ACK_METHOD) {
+          auto* a = static_cast<amqp_basic_ack_t*>(f.payload.method.decoded);
+          tag = a->delivery_tag, multiple = a->multiple;
+        } else if (f.payload.method.id == AMQP_BASIC_NACK_METHOD) {
+          auto* a = static_cast<amqp_basic_nack_t*>(f.payload.method.decoded);
+          tag = a->delivery_tag, multiple = a->multiple;
+          nacks.fetch_add(multiple ? tag - floor : 1);
+        } else {
+          return;
+        }
+        if (multiple) floor = std::max(floor, tag);
+        else singles.insert(tag);
+        while (!singles.empty() && *singles.begin() <= floor + 1) floor = std::max(floor, *singles.begin()), singles.erase(singles.begin());
+      };
+      paced(plan, producers, [&](std::uint64_t) {
+        while (sent - floor >= plan.window) read_confirm();
+        auto pl = payload(plan.size);
+        amqp_basic_publish(k.c, 1, amqp_cstring_bytes(exchange.c_str()), amqp_cstring_bytes(key.c_str()), 0, 0, &props,
+                           amqp_bytes_t{pl.size(), pl.data()});
+        ++sent;
+      });
+      while (floor < sent) read_confirm();
+    });
+  for (auto& t : ts) t.join();
+  return nacks.load();
+}
+}  // namespace rmq
+#endif
+
+// ======================================================================= Pulsar
+#ifdef BB_PULSAR
+namespace pul {
+pulsar::Client client() {
+  pulsar::ClientConfiguration cc;
+  cc.setIOThreads(4);
+  cc.setMessageListenerThreads(4);
+  cc.setLogger(new pulsar::ConsoleLoggerFactory(pulsar::Logger::LEVEL_WARN));
+  return pulsar::Client(env_s("PULSAR", "pulsar://127.0.0.1:6650"), cc);
+}
+// Events: one Exclusive subscription per subscriber. Jobs: one Shared subscription with
+// competing consumers. Acknowledged per message (the client groups acks, 100 ms default).
+pulsar::Consumer subscribe(pulsar::Client& c, const std::string& topic, const std::string& sub, bool shared, Sink& sink) {
+  pulsar::ConsumerConfiguration conf;
+  conf.setConsumerType(shared ? pulsar::ConsumerShared : pulsar::ConsumerExclusive);
+  conf.setSubscriptionInitialPosition(pulsar::InitialPositionEarliest);
+  conf.setReceiverQueueSize(static_cast<int>(env_n("PREFETCH", 1000)));
+  conf.setMessageListener([&sink](pulsar::Consumer& cons, const pulsar::Message& m) {
+    sink.record(m.getData(), m.getLength());
+    cons.acknowledgeAsync(m.getMessageId(), [](pulsar::Result) {});
+  });
+  pulsar::Consumer cons;
+  if (auto r = c.subscribe(topic, sub, conf, cons); r != pulsar::ResultOk) {
+    std::cerr << "pulsar subscribe: " << pulsar::strResult(r) << "\n";
+    std::exit(2);
+  }
+  return cons;
+}
+std::uint64_t produce(pulsar::Client& c, const std::string& topic, const Plan& plan, std::uint64_t producers) {
+  std::atomic<std::uint64_t> errors{0};
+  std::vector<std::thread> ts;
+  for (std::uint64_t p = 0; p < producers; ++p)
+    ts.emplace_back([&] {
+      pulsar::ProducerConfiguration pc;
+      pc.setBatchingEnabled(true);
+      pc.setBatchingMaxPublishDelayMs(2);  // same 2 ms linger as the Kafka producer
+      pc.setMaxPendingMessages(static_cast<int>(plan.window));
+      pc.setBlockIfQueueFull(true);
+      pulsar::Producer prod;
+      if (auto r = c.createProducer(topic, pc, prod); r != pulsar::ResultOk) {
+        std::cerr << "pulsar producer: " << pulsar::strResult(r) << "\n";
+        std::exit(2);
+      }
+      Sem win(static_cast<std::ptrdiff_t>(plan.window));
+      paced(plan, producers, [&](std::uint64_t) {
+        win.acquire();
+        auto pl = payload(plan.size);
+        prod.sendAsync(pulsar::MessageBuilder().setContent(pl.data(), pl.size()).build(), [&win, &errors](pulsar::Result r, const pulsar::MessageId&) {
+          if (r != pulsar::ResultOk) errors.fetch_add(1);
+          win.release();
+        });
+      });
+      prod.flush();
+      for (std::size_t k = 0; k < plan.window; ++k) win.acquire();  // all acknowledged
+      prod.close();
+    });
+  for (auto& t : ts) t.join();
+  return errors.load();
+}
+}  // namespace pul
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::cerr << "usage: brokerbench <kafka|redpanda|nats-core|nats-js|rstratix> <events|jobs> <throughput|latency>\n";
+    std::cerr << "usage: brokerbench <kafka|redpanda|nats-core|nats-js|rstratix|rabbitmq|pulsar> <events|jobs> <throughput|latency>\n";
     return 2;
   }
   std::string broker = argv[1], workload = argv[2], mode = argv[3];
@@ -388,6 +602,16 @@ int main(int argc, char** argv) {
   std::unique_ptr<rstratix::client::Client> radmin;
   std::string topic = (jobs ? "jobs-" : "ev-") + run, subject = (jobs ? "jobs." : "ev.") + run, queue = "jobs" + run;
   bool rsx_batch = env_n("RSX_BATCH", 1) != 0;
+  std::uint64_t publish_errors = 0;  // nacked / failed publishes reported by the client
+#ifdef BB_RABBITMQ
+  std::unique_ptr<rmq::Conn> rmq_admin;
+  std::vector<std::string> rmq_queues;
+  std::vector<std::unique_ptr<rmq::Consumer>> rmq_cons;
+#endif
+#ifdef BB_PULSAR
+  std::unique_ptr<pulsar::Client> pclient;
+  std::vector<pulsar::Consumer> pcons;
+#endif
 
   if (kafka_like) {
     kafka::admin_topic(topic, jobs ? 8 : 1, true);
@@ -433,8 +657,24 @@ int main(int argc, char** argv) {
         rcons.push_back(std::move(c));
       }
     }
+#ifdef BB_RABBITMQ
+  } else if (broker == "rabbitmq") {
+    rmq_admin = std::make_unique<rmq::Conn>();
+    if (jobs) rmq::declare_queue(*rmq_admin, queue);
+    else {
+      for (std::uint64_t i = 0; i < consumers; ++i) rmq_queues.push_back(std::format("ev{}-{}", run, i));
+      rmq::declare_fanout(*rmq_admin, "ev" + run, rmq_queues);
+    }
+    for (std::uint64_t i = 0; i < consumers; ++i)
+      rmq_cons.push_back(std::make_unique<rmq::Consumer>(jobs ? queue : rmq_queues[i], static_cast<std::uint16_t>(env_n("PREFETCH", 500)), sink));
+#endif
+#ifdef BB_PULSAR
+  } else if (broker == "pulsar") {
+    pclient = std::make_unique<pulsar::Client>(pul::client());
+    for (std::uint64_t i = 0; i < consumers; ++i) pcons.push_back(pul::subscribe(*pclient, topic, jobs ? "workers" : std::format("g{}", i), jobs, sink));
+#endif
   } else {
-    std::cerr << "unknown broker " << broker << "\n";
+    std::cerr << "unknown broker " << broker << " (rabbitmq/pulsar need the client library at build time)\n";
     return 2;
   }
   std::this_thread::sleep_for(kafka_like ? 6000ms : 500ms);  // Kafka consumer-group assignment
@@ -445,13 +685,26 @@ int main(int argc, char** argv) {
   if (kafka_like) {
     kafka::produce(topic, plan, producers);
   } else if (broker == "nats-core") {
-    auto* nc = nats::connect();
-    paced(plan, 1, [&](std::uint64_t) {
-      auto p = payload(plan.size);
-      natsConnection_Publish(nc, subject.c_str(), p.data(), static_cast<int>(p.size()));
-    });
-    natsConnection_Flush(nc);
-    natsConnection_Destroy(nc);
+    std::vector<std::thread> ts;
+    for (std::uint64_t p = 0; p < producers; ++p)
+      ts.emplace_back([&] {
+        auto* nc = nats::connect();
+        paced(plan, producers, [&](std::uint64_t) {
+          auto pl = payload(plan.size);
+          natsConnection_Publish(nc, subject.c_str(), pl.data(), static_cast<int>(pl.size()));
+        });
+        natsConnection_Flush(nc);
+        natsConnection_Destroy(nc);
+      });
+    for (auto& t : ts) t.join();
+#ifdef BB_RABBITMQ
+  } else if (broker == "rabbitmq") {
+    publish_errors = jobs ? rmq::produce("", queue, plan, producers) : rmq::produce("ev" + run, "", plan, producers);
+#endif
+#ifdef BB_PULSAR
+  } else if (broker == "pulsar") {
+    publish_errors = pul::produce(*pclient, topic, plan, producers);
+#endif
   } else if (broker == "nats-js") {
     std::vector<std::thread> ts;
     for (std::uint64_t p = 0; p < producers; ++p)
@@ -538,6 +791,7 @@ int main(int argc, char** argv) {
                                               }
                                               return dup;
                                             }()},
+                                            {"publish_errors", publish_errors},
                                             {"delivered", sink.got.load()},
                                             {"expected", expect},
                                             {"complete", complete},
@@ -569,6 +823,20 @@ int main(int argc, char** argv) {
     if (jobs) (void)radmin->admin({{"op", "queue.delete"}, {"name", queue}});
     else (void)radmin->admin({{"op", "stream.delete"}, {"name", "ev" + run}});
   }
+#ifdef BB_RABBITMQ
+  rmq_cons.clear();
+  if (rmq_admin) {
+    if (jobs) amqp_queue_delete(rmq_admin->c, 1, amqp_cstring_bytes(queue.c_str()), 0, 0);
+    for (auto& q : rmq_queues) amqp_queue_delete(rmq_admin->c, 1, amqp_cstring_bytes(q.c_str()), 0, 0);
+    if (!jobs) amqp_exchange_delete(rmq_admin->c, 1, amqp_cstring_bytes(("ev" + run).c_str()), 0);
+    rmq_admin.reset();
+  }
+#endif
+#ifdef BB_PULSAR
+  for (auto& c : pcons) c.unsubscribe();
+  pcons.clear();
+  if (pclient) pclient->close();
+#endif
   ackers.clear();
   rcons.clear();
   radmin.reset();

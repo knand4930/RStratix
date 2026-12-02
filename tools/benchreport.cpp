@@ -28,10 +28,10 @@ namespace fs = std::filesystem;
 namespace {
 
 struct Run {
-  std::string broker, workload, status, reason, config;
+  std::string broker, workload, status, reason, config, durability;
   int cpus = 0, ram = 0, size = 0, run = 0;
   double rate = 0, cpu_s = 0, wall_s = 0, mem_peak = 0, anon_peak = 0, cache_peak = 0, disk_w = 0, disk_r = 0, ios = 0, lo = 0;
-  std::uint64_t messages = 0, subscribers = 0, lost = 0, dup = 0, oom = 0;
+  std::uint64_t messages = 0, subscribers = 0, lost = 0, dup = 0, oom = 0, errors = 0, throttled = 0, swap = 0;
   bool complete = false;
   double duration() const { return rate > 0 ? static_cast<double>(messages) / rate : wall_s; }
   // cores consumed over the sampled window (the whole client run, including connection setup)
@@ -63,6 +63,17 @@ std::vector<Run> load(const std::vector<std::string>& files) {
       r.status = str(o, "status");
       r.reason = str(o, "reason");
       r.config = str(o, "broker_config");
+      r.durability = str(o, "durability");
+      if (r.durability.empty()) {  // result files written before the field existed: the runner's fixed class per broker
+        if (r.broker == "rstratix" || r.broker == "kafka" || r.broker == "nats-js") r.durability = "ack-then-fsync<=50ms";
+        else if (r.broker == "nats-core") r.durability = "memory";
+        else if (!r.broker.empty()) r.durability = "fsync-before-ack";
+      }
+      r.throttled = static_cast<std::uint64_t>(num(o, "cpu_throttled_periods"));
+      r.swap = static_cast<std::uint64_t>(num(o, "swap_peak_bytes"));
+      // producer/consumer variant: "events" stays "events"; P=4 C=4 becomes "events p4c4"
+      if (auto pv = str(o, "producers"), cv = str(o, "consumers"); !r.workload.empty() && ((!pv.empty() && pv != "default") || (!cv.empty() && cv != "default")))
+        r.workload += std::format(" p{}c{}", pv == "default" ? "-" : pv, cv == "default" ? "-" : cv);
       r.cpus = static_cast<int>(num(o, "cpus"));
       r.ram = static_cast<int>(num(o, "ram_gb"));
       r.size = static_cast<int>(num(o, "payload_bytes"));
@@ -84,6 +95,7 @@ std::vector<Run> load(const std::vector<std::string>& files) {
         r.subscribers = static_cast<std::uint64_t>(num(res, "subscribers"));
         r.lost = static_cast<std::uint64_t>(num(res, "lost"));
         r.dup = static_cast<std::uint64_t>(num(res, "duplicates"));
+        r.errors = static_cast<std::uint64_t>(num(res, "publish_errors"));
         r.complete = res.contains("complete") && res.at("complete").is_bool() && res.at("complete").as_bool();
       }
       out.push_back(std::move(r));
@@ -99,10 +111,10 @@ struct Key {
 };
 struct Agg {
   int ok = 0, total = 0;
-  std::vector<double> rate, cpu_per_m, cores, mem, anon, cache, disk_per_msg, net_per_msg, iops;
-  std::uint64_t lost = 0, dup = 0, oom = 0;
+  std::vector<double> rate, cpu_per_m, cores, mem, anon, cache, disk_per_msg, net_per_msg, iops, disk_bw, net_bw;
+  std::uint64_t lost = 0, dup = 0, oom = 0, errors = 0, throttled = 0, swap = 0;
   std::vector<std::string> failures;
-  std::string config;
+  std::string config, durability;
 };
 double median(std::vector<double> v) {
   if (v.empty()) return NAN;
@@ -122,12 +134,14 @@ std::map<Key, Agg> aggregate(const std::vector<Run>& runs) {
         ++a.total;
         a.failures.push_back("start failed: " + r.reason.substr(0, 160));
         a.config = r.config;
+        a.durability = r.durability;
       }
       continue;
     }
     auto& a = m[{r.broker, r.workload, r.cpus, r.ram, r.size}];
     ++a.total;
     a.config = r.config;
+    if (!r.durability.empty()) a.durability = r.durability;
     if (r.status == "unsupported") {
       a.failures.push_back("unsupported: " + r.reason);
       continue;
@@ -149,9 +163,16 @@ std::map<Key, Agg> aggregate(const std::vector<Run>& runs) {
     a.mem.push_back(r.mem_peak / 1048576.0);
     a.anon.push_back(r.anon_peak / 1048576.0);
     a.cache.push_back(r.cache_peak / 1048576.0);
-    if (r.duration() > 0) a.iops.push_back(r.ios / r.duration());
+    if (r.wall_s > 0) {
+      a.iops.push_back(r.ios / r.wall_s);
+      a.disk_bw.push_back(r.disk_w / r.wall_s / 1048576.0);
+      a.net_bw.push_back(r.lo / r.wall_s / 1048576.0);
+    }
     a.lost += r.lost;
     a.dup += r.dup;
+    a.errors += r.errors;
+    a.throttled += r.throttled;
+    a.swap = std::max(a.swap, r.swap);
   }
   return m;
 }
@@ -293,17 +314,18 @@ void write(const fs::path& p, const std::string& s) {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::cerr << "usage: rstratix-benchreport <out-dir> <results.jsonl>... [--ref-cpus N] [--ref-ram GB] [--ref-size B]\n";
+    std::cerr << "usage: rstratix-benchreport <out-dir> <results.jsonl>... [--ref-cpus N] [--ref-ram GB] [--ref-size B] [--free-gb GB]\n";
     return 2;
   }
   fs::path out = argv[1];
   std::vector<std::string> files;
-  int ref_cpus = 4, ref_ram = 4, ref_size = 256;
+  int ref_cpus = 4, ref_ram = 4, ref_size = 256, free_gb = 0;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--ref-cpus" && i + 1 < argc) ref_cpus = std::stoi(argv[++i]);
     else if (a == "--ref-ram" && i + 1 < argc) ref_ram = std::stoi(argv[++i]);
     else if (a == "--ref-size" && i + 1 < argc) ref_size = std::stoi(argv[++i]);
+    else if (a == "--free-gb" && i + 1 < argc) free_gb = std::stoi(argv[++i]);  // RAM limits above this were not binding
     else files.push_back(a);
   }
   auto runs = load(files);
@@ -318,7 +340,8 @@ int main(int argc, char** argv) {
     std::ostringstream c;
     c << "broker,workload,cpus,ram_gb,payload_bytes,run,status,messages,throughput_per_s,broker_cpu_s,cores_consumed,cpu_util_pct_of_allotted,"
          "cpu_s_per_million,mem_peak_mib,anon_peak_mib,page_cache_peak_mib,oom_kills,disk_write_bytes,disk_read_bytes,disk_bytes_per_msg,device_ios,"
-         "iops,loopback_bytes,net_bytes_per_msg,lost,duplicates,broker_config,reason\n";
+         "iops,loopback_bytes,net_bytes_per_msg,disk_write_mib_per_s,loopback_mib_per_s,lost,duplicates,publish_errors,cpu_throttled_periods,swap_peak_bytes,"
+         "durability,broker_config,reason\n";
     for (auto& r : runs) {
       auto q = [](std::string s) {
         for (auto& ch : s)
@@ -326,11 +349,12 @@ int main(int argc, char** argv) {
         return "\"" + s + "\"";
       };
       double msgs = static_cast<double>(r.messages);
-      c << std::format("{},{},{},{},{},{},{},{},{:.0f},{:.3f},{:.3f},{:.1f},{:.3f},{:.1f},{:.1f},{:.1f},{},{:.0f},{:.0f},{:.1f},{:.0f},{:.0f},{:.0f},{:.1f},{},{},{},{}\n",
+      c << std::format("{},{},{},{},{},{},{},{},{:.0f},{:.3f},{:.3f},{:.1f},{:.3f},{:.1f},{:.1f},{:.1f},{},{:.0f},{:.0f},{:.1f},{:.0f},{:.0f},{:.0f},{:.1f},{:.2f},{:.2f},{},{},{},{},{},{},{},{}\n",
                        r.broker, r.workload, r.cpus, r.ram, r.size, r.run, r.status, r.messages, r.rate, r.cpu_s, r.cores(),
                        r.cpus ? 100 * r.cores() / r.cpus : 0.0, msgs ? r.cpu_s / msgs * 1e6 : 0.0, r.mem_peak / 1048576, r.anon_peak / 1048576,
-                       r.cache_peak / 1048576, r.oom, r.disk_w, r.disk_r, msgs ? r.disk_w / msgs : 0.0, r.ios, r.duration() > 0 ? r.ios / r.duration() : 0.0,
-                       r.lo, msgs ? r.lo / msgs : 0.0, r.lost, r.dup, q(r.config), q(r.reason));
+                       r.cache_peak / 1048576, r.oom, r.disk_w, r.disk_r, msgs ? r.disk_w / msgs : 0.0, r.ios, r.wall_s > 0 ? r.ios / r.wall_s : 0.0,
+                       r.lo, msgs ? r.lo / msgs : 0.0, r.wall_s > 0 ? r.disk_w / r.wall_s / 1048576 : 0.0, r.wall_s > 0 ? r.lo / r.wall_s / 1048576 : 0.0, r.lost,
+                       r.dup, r.errors, r.throttled, r.swap, q(r.durability), q(r.config), q(r.reason));
     }
     write(out / "results.csv", c.str());
   }
@@ -358,6 +382,12 @@ int main(int argc, char** argv) {
                                {"lost", v.lost},
                                {"duplicates", v.dup},
                                {"oom_kills", v.oom},
+                               {"publish_errors", v.errors},
+                               {"cpu_throttled_periods", v.throttled},
+                               {"swap_peak_bytes", v.swap},
+                               {"durability", v.durability},
+                               {"disk_write_mib_per_s", std::isnan(median(v.disk_bw)) ? json::value(nullptr) : json::value(median(v.disk_bw))},
+                               {"loopback_mib_per_s", std::isnan(median(v.net_bw)) ? json::value(nullptr) : json::value(median(v.net_bw))},
                                {"failures", [&] {
                                   json::array f;
                                   for (auto& s : v.failures) f.push_back(json::value(s));
@@ -376,22 +406,49 @@ int main(int argc, char** argv) {
     if (!a->ok) return a->failures.empty() ? "failed" : (a->failures.front().starts_with("unsupported") ? "unsupported" : "failed");
     return std::format("{} [{}–{}]", fmt_rate(median(a->rate)), fmt_rate(vmin(a->rate)), fmt_rate(vmax(a->rate)));
   };
+  std::set<std::string> workloads;
+  for (auto& [k, _] : agg) workloads.insert(k.workload);
+  auto slug = [](std::string w) {
+    for (auto& ch : w)
+      if (ch == ' ') ch = '_';
+    return w;
+  };
+  std::map<std::string, std::string> dur;  // broker -> durability class
+  for (auto& [k, v] : agg)
+    if (!v.durability.empty()) dur[k.broker] = v.durability;
+  auto dur_of = [&](const std::string& b) { return dur.contains(b) ? dur[b] : std::string("unrecorded"); };
+  std::set<std::string> classes;
+  for (auto& b : brokers) classes.insert(dur_of(b));
+  auto ram_note = [&](int gb) { return free_gb > 0 && gb > free_gb ? std::string(" †") : std::string(); };
+
   std::ostringstream md;
   md << "# Broker scaling and resource benchmark\n\n";
-  md << "Generated by `rstratix-benchreport` from " << runs.size() << " recorded runs (" << files.size() << " result file(s)). Medians of the "
-     << "completed runs, with the min–max range in brackets. Throughput is messages per second end to end (events: published messages, "
-     << "each delivered to every subscriber; jobs: jobs processed once). Latency is not part of this report by design.\n\n";
-  md << "Reference configuration for the comparison reports: " << ref_cpus << " CPU, " << ref_ram << " GB RAM, " << ref_size << "-byte payloads.\n\n";
+  md << "Generated by `rstratix-benchreport` from " << runs.size() << " recorded runs (" << files.size() << " result file(s)).\n\n"
+     << "- Each cell shows the **median of the completed runs**, with the min–max range in brackets.\n"
+     << "- Throughput is messages per second, end to end. For events, a message counts once it reaches every subscriber; for jobs, once it is processed.\n"
+     << "- **Latency is not reported** (by design).\n"
+     << "- \"not run\" means there is no recorded run. \"unsupported\" means the broker lacks the workload. \"failed\" runs are listed in report G.\n"
+     << "- Workload names: `events` and `jobs` use the default producer and consumer counts (events: 1 producer, 2 subscribers; jobs: 4 producers, 4 workers). "
+        "`p4c8` means 4 producers and 8 consumers.\n";
+  if (free_gb > 0) md << "- † marks a RAM limit above the memory the host had free (" << free_gb << " GB), so that limit did not actually constrain the broker.\n";
+  md << "\n**Durability classes.** Compare throughput only within one class:\n\n| Broker | Durability class | Configuration |\n|---|---|---|\n";
+  for (auto& b : brokers) {
+    std::string cfg;
+    for (auto& [k, v] : agg)
+      if (k.broker == b && !v.config.empty()) cfg = v.config;
+    md << std::format("| {} | {} | {} |\n", b, dur_of(b), cfg);
+  }
+  md << "\nReference configuration for reports D–F: " << ref_cpus << " CPU, " << ref_ram << " GB RAM, " << ref_size << "-byte payloads.\n\n";
 
   auto scaling_table = [&](const std::string& w, bool by_cpu, int fixed) {
-    md << "| Broker |";
+    md << "| Broker | Class |";
     auto& axis = by_cpu ? cpus : rams;
-    for (auto x : axis) md << " " << x << (by_cpu ? " CPU" : " GB") << " |";
-    md << "\n|---|";
+    for (auto x : axis) md << " " << x << (by_cpu ? " CPU" : " GB" + ram_note(x)) << " |";
+    md << "\n|---|---|";
     for (std::size_t i = 0; i < axis.size(); ++i) md << "---|";
     md << "\n";
     for (auto& b : brokers) {
-      md << "| " << b << " |";
+      md << "| " << b << " | " << dur_of(b) << " |";
       for (auto x : axis) md << " " << cell(by_cpu ? get(b, w, x, fixed, ref_size) : get(b, w, fixed, x, ref_size)) << " |";
       md << "\n";
     }
@@ -412,30 +469,58 @@ int main(int argc, char** argv) {
     }
     return ss;
   };
+  auto has_axis = [&](const std::string& w, bool by_cpu, int fixed) {
+    int n = 0;
+    for (auto x : by_cpu ? cpus : rams)
+      for (auto& b : brokers)
+        if (by_cpu ? get(b, w, x, fixed, ref_size) : get(b, w, fixed, x, ref_size)) {
+          ++n;
+          break;
+        }
+    return n >= 2;
+  };
   // ---------------------------------------------------------------- Report A: CPU
-  md << "## Report A — CPU scalability (" << ref_ram << " GB RAM)\n\n";
-  for (auto w : {"events", "jobs"}) {
-    md << "### " << w << " throughput by CPU count\n\n";
+  md << "## Report A — CPU scalability (" << ref_ram << " GB RAM)\n\n"
+     << "*Cores consumed* is the broker's measured CPU time divided by the run's duration. If a broker uses less than its allotment, "
+        "the clients or the protocol set the limit, not the CPU count.\n\n";
+  for (auto& w : workloads) {
+    if (!has_axis(w, true, ref_ram)) continue;
+    md << "### " << w << ": throughput by CPU count\n\n";
     scaling_table(w, true, ref_ram);
-    write(out / "charts" / std::format("cpu_vs_throughput_{}.svg", w),
+    md << "Cores consumed (median):\n\n| Broker |";
+    for (auto x : cpus) md << " " << x << " CPU |";
+    md << "\n|---|";
+    for (std::size_t i = 0; i < cpus.size(); ++i) md << "---|";
+    md << "\n";
+    for (auto& b : brokers) {
+      md << "| " << b << " |";
+      for (auto x : cpus) {
+        auto* a = get(b, w, x, ref_ram, ref_size);
+        md << " " << (a && a->ok ? fmt(median(a->cores), 2) : "–") << " |";
+      }
+      md << "\n";
+    }
+    md << "\n";
+    auto sw = slug(w);
+    write(out / "charts" / std::format("cpu_vs_throughput_{}.svg", sw),
           line_chart(std::format("{} throughput vs CPU ({} GB RAM)", w, ref_ram), "CPU cores (logical)", "messages/s",
                      series(w, true, ref_ram, [](const Agg& a, int) { return median(a.rate); }), true));
-    write(out / "charts" / std::format("cpu_vs_utilization_{}.svg", w),
-          line_chart(std::format("{}: broker CPU used vs allotted ({} GB RAM)", w, ref_ram), "CPU cores allotted", "cores consumed",
+    write(out / "charts" / std::format("cpu_vs_utilization_{}.svg", sw),
+          line_chart(std::format("{}: broker cores consumed vs allotted ({} GB RAM)", w, ref_ram), "CPU cores allotted", "cores consumed",
                      series(w, true, ref_ram, [](const Agg& a, int) { return median(a.cores); }), false));
-    write(out / "charts" / std::format("cpu_efficiency_{}.svg", w),
-          line_chart(std::format("{}: messages per CPU-second ({} GB RAM)", w, ref_ram), "CPU cores allotted", "messages per core-second",
+    write(out / "charts" / std::format("cpu_efficiency_{}.svg", sw),
+          line_chart(std::format("{}: messages per broker CPU-second ({} GB RAM)", w, ref_ram), "CPU cores allotted", "messages per core-second",
                      series(w, true, ref_ram, [](const Agg& a, int) { return 1e6 / median(a.cpu_per_m); }), true));
-    md << std::format("![]({0}) ![]({1}) ![]({2})\n\n", std::format("charts/cpu_vs_throughput_{}.svg", w), std::format("charts/cpu_vs_utilization_{}.svg", w),
-                      std::format("charts/cpu_efficiency_{}.svg", w));
+    md << std::format("![](charts/cpu_vs_throughput_{0}.svg) ![](charts/cpu_vs_utilization_{0}.svg) ![](charts/cpu_efficiency_{0}.svg)\n\n", sw);
   }
   // ---------------------------------------------------------------- Report B: RAM
   md << "## Report B — Memory scalability (" << ref_cpus << " CPU)\n\n";
-  for (auto w : {"events", "jobs"}) {
-    md << "### " << w << " throughput by RAM limit\n\n";
+  for (auto& w : workloads) {
+    if (!has_axis(w, false, ref_cpus)) continue;
+    md << "### " << w << ": throughput by RAM limit\n\n";
     scaling_table(w, false, ref_cpus);
-    md << "Peak memory (cgroup peak, MiB; broker anonymous memory / page cache):\n\n| Broker |";
-    for (auto x : rams) md << " " << x << " GB |";
+    md << "Peak memory in MiB: cgroup peak (broker anonymous memory / page cache). OOM kills are marked:\n\n| Broker |";
+    for (auto x : rams) md << " " << x << " GB" << ram_note(x) << " |";
     md << "\n|---|";
     for (std::size_t i = 0; i < rams.size(); ++i) md << "---|";
     md << "\n";
@@ -449,142 +534,213 @@ int main(int argc, char** argv) {
       md << "\n";
     }
     md << "\n";
-    write(out / "charts" / std::format("ram_vs_throughput_{}.svg", w),
+    auto sw = slug(w);
+    write(out / "charts" / std::format("ram_vs_throughput_{}.svg", sw),
           line_chart(std::format("{} throughput vs RAM limit ({} CPU)", w, ref_cpus), "RAM limit (GB)", "messages/s",
                      series(w, false, ref_cpus, [](const Agg& a, int) { return median(a.rate); }), true));
-    write(out / "charts" / std::format("ram_vs_memory_{}.svg", w),
+    write(out / "charts" / std::format("ram_vs_memory_{}.svg", sw),
           line_chart(std::format("{}: peak memory vs RAM limit ({} CPU)", w, ref_cpus), "RAM limit (GB)", "peak MiB (incl. page cache)",
                      series(w, false, ref_cpus, [](const Agg& a, int) { return median(a.mem); }), false));
-    md << std::format("![](charts/ram_vs_throughput_{0}.svg) ![](charts/ram_vs_memory_{0}.svg)\n\n", w);
+    md << std::format("![](charts/ram_vs_throughput_{0}.svg) ![](charts/ram_vs_memory_{0}.svg)\n\n", sw);
   }
   // ---------------------------------------------------------------- Report C: matrix
-  md << "## Report C — Combined CPU × RAM\n\nCells show median throughput; \"not run\" marks configurations without a recorded run.\n\n";
-  for (auto w : {"events", "jobs"})
+  md << "## Report C — Combined CPU × RAM\n\nEach cell shows median throughput; \"not run\" marks a configuration without a recorded run.\n\n";
+  for (auto& w : workloads)
     for (auto& b : brokers) {
       std::map<std::pair<int, int>, double> hv;
-      bool any = false;
+      std::set<int> cs, rs;
       for (auto c : cpus)
         for (auto r : rams)
-          if (auto* a = get(b, w, c, r, ref_size); a && a->ok) hv[{c, r}] = median(a->rate), any = true;
-      if (!any) continue;
-      auto f = std::format("charts/heatmap_{}_{}.svg", w, b);
-      write(out / f, heatmap(std::format("{} — {} throughput (CPU × RAM)", b, w), cpus, rams, hv));
+          if (auto* a = get(b, w, c, r, ref_size); a && a->ok) hv[{c, r}] = median(a->rate), cs.insert(c), rs.insert(r);
+      if (cs.size() < 2 || rs.size() < 2) continue;
+      auto f = std::format("charts/heatmap_{}_{}.svg", slug(w), b);
+      write(out / f, heatmap(std::format("{}: {} throughput (CPU × RAM)", b, w), cpus, rams, hv));
       md << std::format("![]({})\n\n", f);
     }
   // ---------------------------------------------------------------- Reports D/E
-  auto compare = [&](const std::string& w, const char* title) {
-    md << "## " << title << "\n\n| Broker | Throughput | Broker CPU s / million | Cores consumed | Peak memory MiB | Disk bytes / msg | Network bytes / msg | Runs ok |\n|---|---|---|---|---|---|---|---|\n";
+  auto compare = [&](const std::string& w) {
+    md << "### " << w << "\n\n| Broker | Class | Throughput | Broker CPU-s / million | Cores consumed | Peak MiB | Disk write MiB/s | Disk B / msg | "
+          "Network MiB/s | Network B / msg | Lost | Duplicates | Publish errors | Runs ok |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
     std::vector<std::pair<std::string, double>> bars, disk_bars, net_bars;
     for (auto& b : brokers) {
       auto* a = get(b, w, ref_cpus, ref_ram, ref_size);
       if (!a) {
-        md << "| " << b << " | not run | | | | | | |\n";
+        md << "| " << b << " | " << dur_of(b) << " | not run | | | | | | | | | | | |\n";
         continue;
       }
-      md << std::format("| {} | {} | {} | {} | {} | {} | {} | {}/{} |\n", b, cell(a), fmt(median(a->cpu_per_m), 2), fmt(median(a->cores), 2), fmt(median(a->mem), 0),
-                        fmt(median(a->disk_per_msg), 0), fmt(median(a->net_per_msg), 0), a->ok, a->total);
+      md << std::format("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{} |\n", b, dur_of(b), cell(a), fmt(median(a->cpu_per_m), 2),
+                        fmt(median(a->cores), 2), fmt(median(a->mem), 0), fmt(median(a->disk_bw), 1), fmt(median(a->disk_per_msg), 0), fmt(median(a->net_bw), 1),
+                        fmt(median(a->net_per_msg), 0), a->lost, a->dup, a->errors, a->ok, a->total);
       if (a->ok) {
         bars.emplace_back(b, median(a->rate));
-        disk_bars.emplace_back(b, median(a->disk_per_msg));
-        net_bars.emplace_back(b, median(a->net_per_msg));
+        disk_bars.emplace_back(b, median(a->disk_bw));
+        net_bars.emplace_back(b, median(a->net_bw));
       }
     }
     md << "\n";
-    write(out / "charts" / std::format("{}_throughput.svg", w),
+    if (bars.empty()) return;
+    auto sw = slug(w);
+    write(out / "charts" / std::format("{}_throughput.svg", sw),
           bar_chart(std::format("{} throughput ({} CPU, {} GB, {} B)", w, ref_cpus, ref_ram, ref_size), "messages/s", bars, true));
-    write(out / "charts" / std::format("{}_disk.svg", w), bar_chart(std::format("{}: disk bytes written per message", w), "bytes/message", disk_bars, false));
-    write(out / "charts" / std::format("{}_network.svg", w),
-          bar_chart(std::format("{}: loopback bytes per message", w), "bytes/message", net_bars, false));
-    md << std::format("![](charts/{0}_throughput.svg) ![](charts/{0}_disk.svg) ![](charts/{0}_network.svg)\n\n", w);
+    write(out / "charts" / std::format("{}_disk_bandwidth.svg", sw),
+          bar_chart(std::format("{}: broker disk write bandwidth", w), "MiB/s", disk_bars, false));
+    write(out / "charts" / std::format("{}_network_bandwidth.svg", sw),
+          bar_chart(std::format("{}: loopback network bandwidth", w), "MiB/s", net_bars, false));
+    md << std::format("![](charts/{0}_throughput.svg) ![](charts/{0}_disk_bandwidth.svg) ![](charts/{0}_network_bandwidth.svg)\n\n", sw);
     if (sizes_set.size() > 1) {
       md << "Throughput by payload size (" << ref_cpus << " CPU, " << ref_ram << " GB):\n\n| Broker |";
-      for (auto s : sizes_set) md << " " << s << " B |";
+      for (auto sz : sizes_set) md << " " << sz << " B |";
       md << "\n|---|";
       for (std::size_t i = 0; i < sizes_set.size(); ++i) md << "---|";
       md << "\n";
       for (auto& b : brokers) {
         md << "| " << b << " |";
-        for (auto s : sizes_set) md << " " << cell(get(b, w, ref_cpus, ref_ram, s)) << " |";
+        for (auto sz : sizes_set) md << " " << cell(get(b, w, ref_cpus, ref_ram, sz)) << " |";
         md << "\n";
       }
       md << "\n";
     }
   };
-  compare("events", "Report D — Events");
-  compare("jobs", "Report E — Jobs");
+  md << "## Report D — Events (" << ref_cpus << " CPU, " << ref_ram << " GB)\n\n";
+  for (auto& w : workloads)
+    if (w.starts_with("events")) compare(w);
+  md << "## Report E — Jobs (" << ref_cpus << " CPU, " << ref_ram << " GB)\n\n";
+  for (auto& w : workloads)
+    if (w.starts_with("jobs")) compare(w);
   // ---------------------------------------------------------------- Report F
-  md << "## Report F — Resource efficiency (" << ref_cpus << " CPU, " << ref_ram << " GB)\n\n| Broker | Workload | Messages per core-second | Messages/s per GB of peak memory | CPU s per million |\n|---|---|---|---|---|\n";
-  for (auto w : {"events", "jobs"})
+  md << "## Report F — Resource efficiency (" << ref_cpus << " CPU, " << ref_ram << " GB)\n\n| Broker | Class | Workload | Messages per broker core-second | "
+        "Messages/s per GB of peak memory | Broker CPU-s per million | Disk B / msg | Network B / msg |\n|---|---|---|---|---|---|---|---|\n";
+  for (auto& w : workloads)
     for (auto& b : brokers)
       if (auto* a = get(b, w, ref_cpus, ref_ram, ref_size); a && a->ok)
-        md << std::format("| {} | {} | {} | {} | {} |\n", b, w, fmt_rate(1e6 / median(a->cpu_per_m)), fmt_rate(median(a->rate) / (median(a->mem) / 1024)),
-                          fmt(median(a->cpu_per_m), 2));
+        md << std::format("| {} | {} | {} | {} | {} | {} | {} | {} |\n", b, dur_of(b), w, fmt_rate(1e6 / median(a->cpu_per_m)),
+                          fmt_rate(median(a->rate) / (median(a->mem) / 1024)), fmt(median(a->cpu_per_m), 2), fmt(median(a->disk_per_msg), 0),
+                          fmt(median(a->net_per_msg), 0));
   md << "\n";
   // ---------------------------------------------------------------- Report G
-  md << "## Report G — Reliability in these runs\n\n| Broker | Workload | Runs ok / total | Messages lost | Duplicates | OOM kills | Failures |\n|---|---|---|---|---|---|---|\n";
+  md << "## Report G — Reliability in these runs\n\nCounts cover every recorded run in every configuration.\n\n| Broker | Class | Workload | Runs ok / total | "
+        "Messages lost | Duplicates | Publish errors | OOM kills | Swap peak | Failures |\n|---|---|---|---|---|---|---|---|---|---|\n";
   std::map<std::pair<std::string, std::string>, Agg> rel;
   for (auto& [k, v] : agg) {
     auto& r = rel[{k.broker, k.workload}];
-    r.ok += v.ok, r.total += v.total, r.lost += v.lost, r.dup += v.dup, r.oom += v.oom;
+    r.ok += v.ok, r.total += v.total, r.lost += v.lost, r.dup += v.dup, r.oom += v.oom, r.errors += v.errors, r.swap = std::max(r.swap, v.swap);
     for (auto& f : v.failures) r.failures.push_back(std::format("{}C/{}G/{}B: {}", k.cpus, k.ram, k.size, f));
   }
+  std::vector<std::pair<std::string, double>> rel_bars;
   for (auto& [k, r] : rel) {
     std::string f;
     std::set<std::string> uniq(r.failures.begin(), r.failures.end());
-    for (auto& s : uniq) f += (f.empty() ? "" : "; ") + s.substr(0, 120);
-    md << std::format("| {} | {} | {}/{} | {} | {} | {} | {} |\n", k.first, k.second, r.ok, r.total, r.lost, r.dup, r.oom, f.empty() ? "–" : f);
+    int shown = 0;
+    for (auto& x : uniq)
+      if (shown++ < 4) f += (f.empty() ? "" : "; ") + x.substr(0, 110);
+    if (uniq.size() > 4) f += std::format("; … {} more", uniq.size() - 4);
+    md << std::format("| {} | {} | {} | {}/{} | {} | {} | {} | {} | {} | {} |\n", k.first, dur_of(k.first), k.second, r.ok, r.total, r.lost, r.dup, r.errors, r.oom,
+                      r.swap, f.empty() ? "–" : f);
+    bool unsupported = !uniq.empty() && uniq.begin()->find("unsupported") != std::string::npos && r.ok == 0;
+    if (!unsupported && r.total) rel_bars.emplace_back(k.first + " " + k.second.substr(0, k.second.find(' ') == std::string::npos ? k.second.size() : k.second.find(' ')),
+                                                       100.0 * r.ok / r.total);
   }
-  md << "\nCrash, restart, replica-failure, failover, backlog and disk-full results come from the dedicated tools "
-        "(`rstratix-crashtest`, `rstratix-repltest`, `rstratix-scaletest`); see docs/ENGINEERING.md and docs/benchmarks/replication.md. "
-        "They are RStratix-only: equivalent tests for the other brokers have not been run.\n\n";
+  if (rel_bars.size() > 16) rel_bars.resize(16);
+  write(out / "charts" / "reliability_runs_completed.svg", bar_chart("Runs completed without loss or failure (%)", "% of runs", rel_bars, false));
+  md << "\n![](charts/reliability_runs_completed.svg)\n\n"
+     << "Crash, restart, replica-failure, failover, backlog-recovery and disk-full results come from separate tools: `rstratix-crashtest`, "
+        "`rstratix-repltest` and `rstratix-scaletest` (see docs/benchmarks/replication.md and scale.md). Those tests have been run for RStratix only, "
+        "not for the other brokers.\n\n";
   // ---------------------------------------------------------------- leaders
-  md << "## Leaders by category (measured configurations only)\n\n| Category | Leader | Value |\n|---|---|---|\n";
-  auto leader = [&](const char* cat, const std::string& w, auto metric, bool higher, auto show) {
-    std::string best;
-    double bv = higher ? -1 : 1e300;
-    for (auto& b : brokers)
-      if (auto* a = get(b, w, ref_cpus, ref_ram, ref_size); a && a->ok) {
-        auto v = metric(*a);
-        if (!std::isnan(v) && (higher ? v > bv : v < bv)) bv = v, best = b;
+  md << "## Leaders by category\n\nOnly measured configurations count, at the reference configuration unless the row says otherwise. "
+        "Each durability class has its own column: a broker that acknowledges before fsync is not compared with one that fsyncs first.\n\n| Category |";
+  for (auto& c : classes) md << " " << c << " |";
+  md << "\n|---|";
+  for (std::size_t i = 0; i < classes.size(); ++i) md << "---|";
+  md << "\n";
+  std::map<std::string, std::map<std::string, int>> wins;  // class -> broker -> efficiency category wins
+  auto leader = [&](const std::string& cat, const std::string& w, auto metric, bool higher, auto show, bool efficiency = false) {
+    md << "| " << cat << " |";
+    for (auto& cls : classes) {
+      std::string best;
+      double bv = higher ? -1 : 1e300;
+      for (auto& b : brokers) {
+        if (dur_of(b) != cls) continue;
+        if (auto* a = get(b, w, ref_cpus, ref_ram, ref_size); a && a->ok) {
+          auto v = metric(*a);
+          if (!std::isnan(v) && (higher ? v > bv : v < bv)) bv = v, best = b;
+        }
       }
-    md << std::format("| {} | {} | {} |\n", cat, best.empty() ? "–" : best, best.empty() ? "–" : show(bv));
+      if (efficiency && !best.empty()) ++wins[cls][best];
+      md << " " << (best.empty() ? "–" : best + " (" + show(bv) + ")") << " |";
+    }
+    md << "\n";
   };
-  leader("Event throughput", "events", [](const Agg& a) { return median(a.rate); }, true, [](double v) { return fmt_rate(v) + "/s"; });
-  leader("Job throughput", "jobs", [](const Agg& a) { return median(a.rate); }, true, [](double v) { return fmt_rate(v) + "/s"; });
-  leader("CPU efficiency, events", "events", [](const Agg& a) { return median(a.cpu_per_m); }, false, [](double v) { return fmt(v, 2) + " CPU-s per million"; });
-  leader("CPU efficiency, jobs", "jobs", [](const Agg& a) { return median(a.cpu_per_m); }, false, [](double v) { return fmt(v, 2) + " CPU-s per million"; });
-  leader("Memory efficiency, events", "events", [](const Agg& a) { return median(a.rate) / median(a.mem); }, true, [](double v) { return fmt_rate(v * 1024) + "/s per GB"; });
-  leader("Memory efficiency, jobs", "jobs", [](const Agg& a) { return median(a.rate) / median(a.mem); }, true, [](double v) { return fmt_rate(v * 1024) + "/s per GB"; });
-  // CPU scaling: throughput gain from the fewest to the most CPUs measured
-  for (auto w : {"events", "jobs"}) {
-    std::string best;
-    double bv = -1;
-    for (auto& b : brokers) {
-      auto* lo = get(b, w, cpus.front(), ref_ram, ref_size);
-      auto* hi = get(b, w, cpus.back(), ref_ram, ref_size);
-      if (lo && hi && lo->ok && hi->ok && cpus.back() > cpus.front()) {
-        double g = median(hi->rate) / median(lo->rate);
-        if (g > bv) bv = g, best = b;
-      }
-    }
-    md << std::format("| Best scaling across CPU cores, {} ({}→{} CPU) | {} | {} |\n", w, cpus.front(), cpus.back(), best.empty() ? "–" : best,
-                      best.empty() ? "–" : std::format("×{:.2f} throughput", bv));
+  for (auto& w : workloads) {
+    auto kind = w.starts_with("events") ? "Event" : "Job";
+    leader(std::format("{} throughput ({})", kind, w), w, [](const Agg& a) { return median(a.rate); }, true, [](double v) { return fmt_rate(v) + "/s"; });
   }
-  for (auto w : {"events", "jobs"}) {
-    std::string best;
-    double bv = -1;
-    for (auto& b : brokers) {
-      auto* lo = get(b, w, ref_cpus, rams.front(), ref_size);
-      auto* hi = get(b, w, ref_cpus, rams.back(), ref_size);
-      if (lo && hi && lo->ok && hi->ok && rams.back() > rams.front()) {
-        double g = median(lo->rate) / median(hi->rate);  // share of full-memory throughput kept at the smallest limit
-        if (g > bv) bv = g, best = b;
+  for (auto& w : workloads)
+    leader(std::format("CPU efficiency ({})", w), w, [](const Agg& a) { return median(a.cpu_per_m); }, false,
+           [](double v) { return fmt(v, 2) + " CPU-s/M"; }, true);
+  for (auto& w : workloads)
+    leader(std::format("Memory efficiency ({})", w), w, [](const Agg& a) { return median(a.rate) / median(a.mem); }, true,
+           [](double v) { return fmt_rate(v * 1024) + "/s per GB"; }, true);
+  for (auto& w : workloads) {
+    if (!has_axis(w, true, ref_ram)) continue;
+    md << "| Scaling across CPU cores (" << w << ", " << cpus.front() << "→" << cpus.back() << " CPU) |";
+    for (auto& cls : classes) {
+      std::string best;
+      double bv = -1;
+      for (auto& b : brokers) {
+        if (dur_of(b) != cls) continue;
+        auto* lo = get(b, w, cpus.front(), ref_ram, ref_size);
+        auto* hi = get(b, w, cpus.back(), ref_ram, ref_size);
+        if (lo && hi && lo->ok && hi->ok) {
+          double g = median(hi->rate) / median(lo->rate);
+          if (g > bv) bv = g, best = b;
+        }
       }
+      md << " " << (best.empty() ? "–" : std::format("{} (×{:.2f})", best, bv)) << " |";
     }
-    md << std::format("| Best under RAM constraint, {} ({} GB vs {} GB) | {} | {} |\n", w, rams.front(), rams.back(), best.empty() ? "–" : best,
-                      best.empty() ? "–" : std::format("keeps {:.0f}% of its throughput", bv * 100));
+    md << "\n";
   }
-  md << "\nNo overall winner is declared: each category above is a separate measurement.\n";
+  for (auto& w : workloads) {
+    if (!has_axis(w, false, ref_cpus)) continue;
+    md << "| Throughput kept under RAM constraint (" << w << ", " << rams.front() << " GB vs " << rams.back() << " GB) |";
+    for (auto& cls : classes) {
+      std::string best;
+      double bv = -1;
+      for (auto& b : brokers) {
+        if (dur_of(b) != cls) continue;
+        auto* lo = get(b, w, ref_cpus, rams.front(), ref_size);
+        auto* hi = get(b, w, ref_cpus, rams.back(), ref_size);
+        if (lo && hi && lo->ok && hi->ok) {
+          double g = median(lo->rate) / median(hi->rate);
+          if (g > bv) bv = g, best = b;
+        }
+      }
+      md << " " << (best.empty() ? "–" : std::format("{} ({:.0f}%)", best, bv * 100)) << " |";
+    }
+    md << "\n";
+  }
+  md << "| Persistence and durability: strictest class, zero loss and zero duplicates in every run |";
+  for (auto& cls : classes) {
+    std::string list;
+    for (auto& b : brokers) {
+      if (dur_of(b) != cls) continue;
+      std::uint64_t lost = 0, dup = 0, ok = 0;
+      for (auto& [k, r] : rel)
+        if (k.first == b) lost += r.lost, dup += r.dup, ok += r.ok;
+      if (ok && !lost && !dup) list += (list.empty() ? "" : ", ") + b;
+    }
+    md << " " << (list.empty() ? "–" : list) << " |";
+  }
+  md << "\n| Overall resource efficiency: most wins across the CPU- and memory-efficiency rows above |";
+  for (auto& cls : classes) {
+    std::string best;
+    int bw = 0;
+    for (auto& [b, n] : wins[cls])
+      if (n > bw) bw = n, best = b;
+    md << " " << (best.empty() ? "–" : std::format("{} ({} of {} rows)", best, bw, 2 * workloads.size())) << " |";
+  }
+  md << "\n\nThe durability row is qualitative, not a throughput measure. The strictest class is fsync-before-ack, then ack-then-fsync≤50ms, then memory. "
+        "No overall winner is declared: each row is a separate measurement.\n";
   write(out / "REPORT.md", md.str());
   std::cout << std::format("{} runs, {} configurations -> {}\n", runs.size(), agg.size(), out.string());
 }
