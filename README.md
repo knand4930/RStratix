@@ -17,35 +17,45 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.4 (latest release).** Single-copy data plane: no replication yet. Full control plane:
-> tokens, users and RBAC; per-service authentication; multi-node membership and
-> management; logging; metrics; alerting; diagnostics. Native packages with systemd
-> integration. Replication, transactions, schema registry and compression are still on
-> the roadmap. [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+> **Status: v0.5 (latest release).** Queues can be replicated across three nodes with
+> Raft; streams are still single-copy. Full control plane: tokens, users and RBAC;
+> per-service authentication; multi-node membership and management; logging; metrics;
+> alerting; diagnostics. Native packages with systemd integration. Stream replication,
+> schema registry and compression are on the roadmap.
+> [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
-> **On `main`, not yet in a release:**
-> - **Replication foundation (Raft).** It is built and tested but not yet connected to
->   streams and queues, so data is still single-copy. It includes:
->   - leader election with pre-vote and check-quorum (a stale leader stops accepting
->     writes);
->   - majority commit, membership changes and snapshots;
->   - a crash-safe Raft log;
->   - an authenticated, write-coalescing replication transport.
->
->   It is tested with deterministic crash/partition/loss simulations and real networked
->   clusters (failover about 0.5 s at test settings). Next: streams and queues on Raft.
->   See [docs/ROADMAP.md](docs/ROADMAP.md).
-> - **Less CPU per message.** A job costs about as much broker CPU as in Kafka (0.92 against
->   0.71 core-seconds per 300k jobs), with batch publish and batch ack for queues
->   ([docs/PROTOCOL.md](docs/PROTOCOL.md)).
-> - **Automatic batching in the C++ client.** It is used for queues, streams and acks
->   (`queue_producer`, `stream_producer`, `ack_batcher`).
+> **New in v0.5:**
+> - **Replicated queues (Raft, 3 nodes).** A queue created with `"replicas": 3` is copied
+>   to every node. A publish is acknowledged once a majority has it. When the leader dies,
+>   another node takes over and redelivers what was in flight.
+>   - Measured with three real processes ([docs/REPLICATION.md](docs/REPLICATION.md)):
+>     failover in about 0.8 s, nothing acknowledged lost, no acked job returned.
+>   - With two nodes down, writes are refused rather than split.
+>   - 310–330k batched publishes/s on one shared disk.
+> - **Transactions.** One atomic publish to several streams and queues. Either everything
+>   is written or nothing is, and a committed transaction survives a crash
+>   (`publish_txn`, protocol op 16).
+> - **10M–100M queued jobs with flat memory.** `lazy` queues keep a bounded window in
+>   memory and the rest on disk.
+>   - Measured at 100M jobs ([docs/benchmarks/scale.md](docs/benchmarks/scale.md)): 143 MiB
+>     of broker heap, against about 67 GB for the in-memory queue.
+>   - Publishing ran at 2.3M jobs/s, a restart took 0.5 s, and draining ran at 467k jobs/s.
+>   - Every job was delivered exactly once.
+> - **100–1,000 concurrent producers and consumers.** Every job delivered exactly once and
+>   spread evenly, with 18 MiB of broker heap at 2,000 connections.
 > - **Crash-tested durability.** `rstratix-crashtest` kills the broker 20 times while it is
 >   publishing and acknowledging. Nothing acknowledged was lost and no acked job came back
 >   ([docs/ENGINEERING.md](docs/ENGINEERING.md#8-crash-testing)). The test found one bug,
 >   now fixed: acked jobs could return after a restart that followed queue compaction.
 > - **Durable retry state.** A failing job's delivery count survives broker restarts, so
 >   `max_deliveries` still dead-letters it.
+> - **Less CPU per message.** A job costs about as much broker CPU as in Kafka (0.92 against
+>   0.71 core-seconds per 300k jobs), with batch publish and batch ack for queues
+>   ([docs/PROTOCOL.md](docs/PROTOCOL.md)).
+> - **Automatic batching in the C++ client.** It is used for queues, streams and acks
+>   (`queue_producer`, `stream_producer`, `ack_batcher`).
+> - **New tools** in `rstratix-cluster-tools`: `rstratix-crashtest`, `rstratix-scaletest`
+>   (depth, concurrency, soak) and `rstratix-repltest`.
 >
 > **New in v0.4:**
 > - Automatic resource management: detects capacity, sets safe limits, protects against
@@ -78,35 +88,36 @@ messages.
 | Built-in job queue: acks, retries, delays, priorities, dead letters | **RStratix** |
 | Raw throughput | **Kafka** (1.2M jobs/s); RStratix 0.5M jobs/s at similar CPU per job (0.92 against 0.71 core-s per 300k) |
 | Fan-out (events) throughput per CPU | Kafka / Redpanda; RStratix fan-out batching is next |
-| Replication across nodes, maturity, ecosystem | Kafka / Redpanda / NATS today; RStratix replication is in progress |
+| Replication across nodes | Kafka / Redpanda / NATS JetStream for streams; RStratix replicates queues (3 nodes, Raft), streams not yet |
+| Maturity, ecosystem | Kafka / Redpanda / NATS; RStratix is new and not yet proven in production |
 
 ## 1. Download
 
-Release files are in [`dist/v0.4.0/`](dist/v0.4.0/). Most users need **one file**:
+Release files are in [`dist/v0.5.0/`](dist/v0.5.0/). Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.4.0_amd64.deb`](dist/v0.4.0/rstratix_0.4.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.4.0-linux-x86_64.tar.gz`](dist/v0.4.0/rstratix-0.4.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.4.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.5.0_amd64.deb`](dist/v0.5.0/rstratix_0.5.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.5.0-linux-x86_64.tar.gz`](dist/v0.5.0/rstratix-0.5.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.5.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.4.0_all.deb`](dist/v0.4.0/rstratix-monitoring_0.4.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.4.0_all.deb`](dist/v0.4.0/rstratix-logging_0.4.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.4.0_amd64.deb`](dist/v0.4.0/rstratix-cluster-tools_0.4.0_amd64.deb) | `rstratix-bench` and a cluster configuration template |
-| [`rstratix-docker_0.4.0_all.deb`](dist/v0.4.0/rstratix-docker_0.4.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.4.0_all.deb`](dist/v0.4.0/rstratix-kubernetes_0.4.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.5.0_all.deb`](dist/v0.5.0/rstratix-monitoring_0.5.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.5.0_all.deb`](dist/v0.5.0/rstratix-logging_0.5.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.5.0_amd64.deb`](dist/v0.5.0/rstratix-cluster-tools_0.5.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
+| [`rstratix-docker_0.5.0_all.deb`](dist/v0.5.0/rstratix-docker_0.5.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.5.0_all.deb`](dist/v0.5.0/rstratix-kubernetes_0.5.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.4.0
-curl -LO $BASE/rstratix_0.4.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.5.0
+curl -LO $BASE/rstratix_0.5.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.4.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.5.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -118,7 +129,7 @@ macOS are not supported (use Docker there).
 ### Debian / Ubuntu (recommended)
 
 ```bash
-sudo apt install ./rstratix_0.4.0_amd64.deb
+sudo apt install ./rstratix_0.5.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -127,8 +138,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.4.0-linux-x86_64.tar.gz
-cd rstratix-0.4.0
+tar xzf rstratix-0.5.0-linux-x86_64.tar.gz
+cd rstratix-0.5.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start

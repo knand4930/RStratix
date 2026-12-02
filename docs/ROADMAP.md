@@ -37,9 +37,9 @@ replication needs the cluster layer, and transactions need replication.
   `NOT_LEADER` redirects in the SDK.
 - Cluster-aware admin API, CLI and dashboard; rolling upgrades.
 
-## Phase 4: replication and HA (in progress)
+## Phase 4: replication and HA (queues done; streams in progress)
 
-Done on `main` (built and tested, not yet connected to the data plane):
+Done (v0.5):
 
 - **Raft core** (`src/raft/raft.cpp`):
   - leader election with pre-vote, check-quorum and a leader lease, so a stale leader
@@ -60,22 +60,35 @@ Done on `main` (built and tested, not yet connected to the data plane):
   - networked 3/4-node clusters on real disks: leader crash, failover, full restart,
     torn log tails, authentication, snapshot catch-up, adding a voter.
 
+- **Replicated queues** (`src/node/replication.cpp`, v0.5):
+  - a metadata group creates and deletes replicated queues on every replica;
+  - one Raft group per queue replicates publishes and settlements (acks, expiry,
+    dead-lettering), applied identically on every replica;
+  - only the leader dispatches, and in-flight jobs are redelivered after a failover;
+  - `not_leader` errors carry the leader's client address;
+  - `replication.status` and `queue.info` show the role, leader, commit and lag;
+  - snapshot install for lagging replicas;
+  - the leader sends to followers before its own fsync.
+- **Multi-process tests** (`rstratix-repltest`): leader SIGKILL under load, rejoin and
+  convergence, loss of quorum (writes refused), majority restored.
+  See [REPLICATION.md](REPLICATION.md).
+
 Next:
 
 - Streams on Raft: one group per partition, so partitions can have different leaders;
   replicated segments and committed offsets; consumer-group offsets replicated.
-- Queues on Raft: replicated jobs, acks, retries, delays, priorities and DLQ. Only the
-  leader dispatches, and in-flight jobs are redelivered after a failover.
-- Replication factors 1/3/5 per stream and queue; ack levels `leader` and `quorum`.
-- Leader routing (`NOT_LEADER` with a leader hint) in the SDKs.
-- Cluster status APIs: leader/follower per group, replication lag, committed and
-  replicated offsets.
-- Dashboard view.
-- Multi-process fault-injection tests: leader crash under load, partitions, disk
-  failure, multiple failures, membership changes.
-- Replication benchmarks.
+- Replicated queues: replicate retry counts and delays; `queue.update` / `queue.purge`;
+  transactions on replicated queues.
+- Replication factors 1/3/5 and runtime membership changes in the configuration;
+  ack levels `leader` and `quorum`.
+- Automatic leader following in the client SDK.
+- Dashboard view of groups and lag.
+- More fault injection: network partitions between processes, disk failure.
 
 ## Phase 5: transactions and exactly-once
+- Done (v0.5): atomic publish to several streams and queues (`publish_txn`), crash-safe
+  through a transaction log; recovery re-applies the missing part of a committed
+  transaction.
 - Transaction coordinator; transactional producers with epochs; commit / abort
   markers; `read_committed` consumers.
 - Atomic consume-transform-produce (offset commit inside the transaction).

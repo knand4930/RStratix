@@ -41,10 +41,10 @@ documented feature sets in general terms, not a version-by-version audit.
 | 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
 | 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
 | 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window, survives restart | `dedup`, `stream`, `queue` |
-| 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); no transactions yet | `dedup`, `pipeline` |
+| 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; no consume-transform-produce transactions | `dedup`, `pipeline`, `broker` |
 | 20 | At-least-once | ● | ● | ● | ● | ● | ✅ | queues, groups |
 | 21 | At-most-once | ● | ● | ● | ● | ● | ✅ core subjects, fire-and-forget publish | |
-| 47 | Transactional messaging | – | ● | ● | ● | ○ | ⏳ design in ARCHITECTURE §6.5 | |
+| 47 | Transactional messaging | – | ● | ● | ● | ○ | ✅ atomic publish to several streams and queues (`publish_txn`, op 16): all-or-nothing, crash-safe through a transaction log. No read isolation; local queues only | `broker` |
 | 48 | Distributed transactions | – | ● | ● | ● | – | ⏳ | |
 | – | Publisher confirms | ● | ● | ● | ● | ● | ✅ per-publish ack with offsets | `tcp_server` |
 
@@ -75,13 +75,13 @@ documented feature sets in general terms, not a version-by-version audit.
 | # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Notes |
 |---|---|---|---|---|---|---|---|---|
 | 27 | Stream processing | ○ | ● Streams | ● transforms | ● Functions | – | 🟡 stateless pipelines (filter / map / route / mirror), plugins | `pipeline` |
-| 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 local mirrors via pipelines. Raft replication groups are built and tested (`raft/`); streams and queues are not on them yet ⏳ | `raft` |
+| 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 queues: ✅ replicated on three nodes with Raft (`"replicas": 3`, [REPLICATION.md](REPLICATION.md)); streams: local mirrors via pipelines, replication ⏳ | `raft`, `node/replication` |
 | 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ⏳ | design §6.4 |
 | 30 | Geo-replication | ● | ○ | ● | ● | ○ | ⏳ | |
 | 31 | High availability | ● | ● | ● | ● | ● | 🟡 node failure detection + systemd restart; data HA ⏳ | `node/cluster` |
-| 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | 🟡 Raft election with pre-vote, check-quorum and leader lease, tested on real 3- and 5-node clusters; partitions do not use it yet ⏳ | `raft`, `node/cluster` |
+| 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and the cluster metadata | `raft`, `node/replication` |
 | 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer rebalancing ✅; replica placement ⏳ | |
-| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 inside a Raft group (a new leader in about 0.5 s at test settings); the data plane needs streams and queues on Raft first ⏳ | `raft` |
+| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (about 0.8 s after SIGKILL of the leader, nothing acknowledged lost); streams ⏳ | `raft`, `node/replication` |
 | 35 | Horizontal scaling | ● | ● | ● | ● | ● | ⏳ (vertical: multi-core I/O pool) | |
 | 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ⏳ | |
 | 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs | `node/cluster`, `control_plane` |
