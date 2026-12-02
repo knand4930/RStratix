@@ -1,0 +1,9 @@
+3 nodes up; queue leader node 2
+partition: leader node 2 isolated from every peer
+  writes resumed on the majority after 847 ms (new leader node 3)
+  isolated node: writes refused
+split: minority of 1 cut off; majority resumed writes after 985 ms
+full partition: writes refused everywhere
+links healed: writes resumed after 70 ms
+verify: 1992 published, 1050 acks confirmed, 947 still queued; lost 0, resurrected 0, redeliveries 2
+RESULT {"scenario":"partition","nodes":3,"first_leader_ms":1.526723938E3,"isolated_leader_failover_ms":847,"new_leader":3,"isolated_node_writes_refused":true,"heal_rejoin_ms":2.000840155E3,"split_minority_size":1,"split_failover_ms":985,"full_partition_writes_refused":true,"majority_recovery_ms":70,"published_acknowledged":1992,"acks_confirmed":1050,"remaining":947,"lost":0,"resurrected_acks":0,"redeliveries":2,"nacks":0,"publish_errors":6,"final_depths_equal":true,"ok":true}

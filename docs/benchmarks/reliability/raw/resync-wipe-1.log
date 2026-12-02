@@ -1,0 +1,4 @@
+leader 3, follower 1 killed; publishing 10000000 jobs
+follower 1 caught up: yes in 17.9 s; copies equal
+drained 9980188 of 9980188 expected from the resynced replica; acked returned 0; retry counts kept 40000 / lost 0
+RESULT {"scenario":"resync","backlog":10000000,"wipe":true,"tls":false,"publish_errors":0,"publish_per_s":2.331198987905894E5,"leader_depth":9980000,"resync_ms":1.7921677272E4,"copies_equal":true,"leader_publish_p50_ms_during_resync":7.3506649E1,"leader_publish_max_ms_during_resync":3.80284578E2,"resynced_replica_leads":true,"drained":9980188,"expected":9980188,"acked_jobs_returned":0,"retry_counts_kept":40000,"retry_counts_lost":0,"ok":true}

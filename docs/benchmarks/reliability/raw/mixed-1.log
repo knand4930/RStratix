@@ -1,0 +1,2 @@
+mixed: 200000 jobs -> 184628 acked, 14990 expired, 382 dead-lettered; 52842 nacks, peak unacked 23415
+RESULT {"scenario":"mixed","publish_errors":0,"jobs":200000,"with_ttl":40012,"acked_jobs":184628,"expired":14990,"dead_lettered":382,"nacks":52842,"held_unacked":26167,"peak_unacked":23415,"double_acked":0,"mean_first_delivery_position_by_priority":{"0":1.4721437151849418E5,"5":4.1551885021703885E4,"9":9.599988540472967E3},"seconds":1.6013820298E1,"ok":true}

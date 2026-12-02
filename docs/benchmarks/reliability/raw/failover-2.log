@@ -1,0 +1,9 @@
+queue created; leader is node 2 (3207 ms after start)
+throughput 330804 publishes/s (3 replicas, majority-acked), 0 errors; p50 6.44 ms
+SIGKILL leader node 2
+publishing resumed 799 ms after the kill; new leader node 1
+node 2 rejoined; copies converged (890 ms)
+two nodes down: writes refused (no majority)
+majority back: writes resumed (359 ms)
+verify: 2347 published, 1239 acks confirmed, 1109 still queued; lost 0, resurrected 0, redeliveries 0
+RESULT {"scenario":"replication","replicas":3,"tls":false,"throughput_publish_per_s":3.3080355285926844E5,"throughput_errors":0,"publish_latency_p50_ms":6.436713E0,"publish_latency_p99_ms":1.1758038E1,"throughput_drain_per_s":6.406811210148674E4,"failover_ms":799,"rejoin_converged_ms":8.90473135E2,"quorum_loss_writes_refused":true,"quorum_restored_ms":3.58516091E2,"published_acknowledged":2347,"acks_confirmed":1239,"remaining_after_failover":1109,"lost":0,"resurrected_acks":0,"redeliveries":0,"publish_errors_during_failover":2,"final_depths_equal":true,"ok":true}

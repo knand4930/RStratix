@@ -1,0 +1,32 @@
+publishing 100000000 jobs of 256 bytes (lazy=true, window=100000)
+published in 79.2 s (1263016/s); depth 100000000, in memory 100000, rss 140 MiB (peak 140), disk 26.5 GiB
+restarted in 0.7 s; depth 100000000, rss 130 MiB
+  consumed      3535025 / 100000000  rss 195 MiB
+  consumed      7077881 / 100000000  rss 190 MiB
+  consumed     10732380 / 100000000  rss 187 MiB
+  consumed     14234535 / 100000000  rss 189 MiB
+  consumed     17513748 / 100000000  rss 192 MiB
+  consumed     20863493 / 100000000  rss 186 MiB
+  consumed     24403830 / 100000000  rss 190 MiB
+  consumed     28077287 / 100000000  rss 189 MiB
+  consumed     31692802 / 100000000  rss 195 MiB
+  consumed     35345804 / 100000000  rss 191 MiB
+  consumed     38749864 / 100000000  rss 193 MiB
+  consumed     42375082 / 100000000  rss 189 MiB
+  consumed     45854206 / 100000000  rss 170 MiB
+  consumed     49319598 / 100000000  rss 180 MiB
+  consumed     52909844 / 100000000  rss 174 MiB
+  consumed     56332796 / 100000000  rss 177 MiB
+  consumed     59889884 / 100000000  rss 175 MiB
+  consumed     63441936 / 100000000  rss 178 MiB
+  consumed     66819605 / 100000000  rss 144 MiB
+  consumed     70521596 / 100000000  rss 144 MiB
+  consumed     74049082 / 100000000  rss 142 MiB
+  consumed     77676437 / 100000000  rss 148 MiB
+  consumed     81304324 / 100000000  rss 146 MiB
+  consumed     85031164 / 100000000  rss 140 MiB
+  consumed     88528616 / 100000000  rss 131 MiB
+  consumed     92036976 / 100000000  rss 135 MiB
+  consumed     95511885 / 100000000  rss 127 MiB
+  consumed     99153946 / 100000000  rss 129 MiB
+RESULT {"scenario":"depth","messages":100000000,"payload_bytes":256,"lazy":true,"memory_window":100000,"publish_s":7.9175589966E1,"publish_rate_per_s":1.2630155334862994E6,"publish_errors":0,"rss_idle_mib":3,"rss_peak_publish_mib":140,"rss_loaded_mib":140,"disk_gib":2.6453360728919506E1,"depth_after_publish":100000000,"recovery_s":7.4794622E-1,"depth_after_restart":100000000,"rss_after_restart_mib":130,"drain_s":1.41681176217E2,"drain_rate_per_s":7.058100636236899E5,"rss_peak_drain_mib":211,"mapped_log_pages_mib":4109,"delivered_once":100000000,"missing":0,"duplicates":0,"left_in_queue":0,"ok":true}

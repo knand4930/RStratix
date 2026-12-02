@@ -1,0 +1,6 @@
+3 nodes up; queue leader node 1
+ack-kill: backlog of 200000 jobs on leader node 1
+SIGKILL leader node 1 after 2001 confirmed acks
+  acks resumed after 9163 ms on node 2
+verify: 200000 published, 3401 acks confirmed, 196598 still queued; lost 0, resurrected 0, redeliveries 0
+RESULT {"scenario":"ack-kill","nodes":3,"first_leader_ms":2.145533479E3,"acks_before_kill":2001,"new_leader_ms":7.77858371E2,"acks_resumed_ms":9.163483042E3,"published_acknowledged":200000,"acks_confirmed":3401,"remaining":196598,"lost":0,"resurrected_acks":0,"redeliveries":0,"nacks":0,"publish_errors":0,"final_depths_equal":true,"ok":true}

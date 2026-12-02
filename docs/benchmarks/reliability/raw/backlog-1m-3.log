@@ -1,0 +1,4 @@
+publishing 1000000 jobs of 256 bytes (lazy=true, window=100000)
+published in 0.4 s (2463513/s); depth 1000000, in memory 100000, rss 34 MiB (peak 34), disk 0.3 GiB
+restarted in 0.1 s; depth 1000000, rss 27 MiB
+RESULT {"scenario":"depth","messages":1000000,"payload_bytes":256,"lazy":true,"memory_window":100000,"publish_s":4.0592433E-1,"publish_rate_per_s":2.463513335108541E6,"publish_errors":0,"rss_idle_mib":3,"rss_peak_publish_mib":34,"rss_loaded_mib":34,"disk_gib":2.635673126205802E-1,"depth_after_publish":1000000,"recovery_s":1.01249297E-1,"depth_after_restart":1000000,"rss_after_restart_mib":27,"drain_s":1.400912896E0,"drain_rate_per_s":7.138202545320848E5,"rss_peak_drain_mib":100,"mapped_log_pages_mib":272,"delivered_once":1000000,"missing":0,"duplicates":0,"left_in_queue":0,"ok":true}

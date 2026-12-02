@@ -1,0 +1,48 @@
+stream: 20 crash iterations, fsync=interval
+  iteration  0: 0 acknowledged so far, 0 stored, lost 0, duplicates 0, CRC ok
+  iteration  1: 70319 acknowledged so far, 70320 stored, lost 0, duplicates 0, CRC ok
+  iteration  2: 213572 acknowledged so far, 213573 stored, lost 0, duplicates 0, CRC ok
+  iteration  3: 362524 acknowledged so far, 362526 stored, lost 0, duplicates 0, CRC ok
+  iteration  4: 503592 acknowledged so far, 503595 stored, lost 0, duplicates 0, CRC ok
+  iteration  5: 586191 acknowledged so far, 586194 stored, lost 0, duplicates 0, CRC ok
+  iteration  6: 624042 acknowledged so far, 624046 stored, lost 0, duplicates 0, CRC ok
+  iteration  7: 732723 acknowledged so far, 732728 stored, lost 0, duplicates 0, CRC ok
+  iteration  8: 787210 acknowledged so far, 787215 stored, lost 0, duplicates 0, CRC ok
+  iteration  9: 837462 acknowledged so far, 837467 stored, lost 0, duplicates 0, CRC ok
+  iteration 10: 927419 acknowledged so far, 927425 stored, lost 0, duplicates 0, CRC ok
+  iteration 11: 1032032 acknowledged so far, 1032040 stored, lost 0, duplicates 0, CRC ok
+  iteration 12: 1076510 acknowledged so far, 1076518 stored, lost 0, duplicates 0, CRC ok
+  iteration 13: 1186620 acknowledged so far, 1186628 stored, lost 0, duplicates 0, CRC ok
+  iteration 14: 1273351 acknowledged so far, 1273360 stored, lost 0, duplicates 0, CRC ok
+  iteration 15: 1312281 acknowledged so far, 1312290 stored, lost 0, duplicates 0, CRC ok
+  iteration 16: 1478065 acknowledged so far, 1478075 stored, lost 0, duplicates 0, CRC ok
+  iteration 17: 1551860 acknowledged so far, 1551871 stored, lost 0, duplicates 0, CRC ok
+  iteration 18: 1700013 acknowledged so far, 1700025 stored, lost 0, duplicates 0, CRC ok
+  iteration 19: 1815335 acknowledged so far, 1815349 stored, lost 0, duplicates 0, CRC ok
+stream result: 1920186 acknowledged publishes across 20 SIGKILLs, lost 0
+queue: 20 crash iterations, fsync=interval
+  iteration  0: published 0, acks confirmed 0, queued now 0 (depth 0), lost 0, resurrected acks 0
+  iteration  1: published 64736, acks confirmed 18042, queued now 46694 (depth 46694), lost 0, resurrected acks 0
+  iteration  2: published 102098, acks confirmed 31873, queued now 70226 (depth 70226), lost 0, resurrected acks 0
+  iteration  3: published 174059, acks confirmed 60923, queued now 113138 (depth 113138), lost 0, resurrected acks 0
+  iteration  4: published 250677, acks confirmed 87786, queued now 162893 (depth 162893), lost 0, resurrected acks 0
+  iteration  5: published 312197, acks confirmed 109156, queued now 203044 (depth 203044), lost 0, resurrected acks 0
+  iteration  6: published 421544, acks confirmed 147659, queued now 273889 (depth 273889), lost 0, resurrected acks 0
+  iteration  7: published 488550, acks confirmed 170994, queued now 317561 (depth 317561), lost 0, resurrected acks 0
+  iteration  8: published 512431, acks confirmed 179300, queued now 333137 (depth 333137), lost 0, resurrected acks 0
+  iteration  9: published 583492, acks confirmed 204200, queued now 379298 (depth 379298), lost 0, resurrected acks 0
+  iteration 10: published 641479, acks confirmed 224328, queued now 417157 (depth 417157), lost 0, resurrected acks 0
+  iteration 11: published 644536, acks confirmed 225359, queued now 419183 (depth 419183), lost 0, resurrected acks 0
+  iteration 12: published 682591, acks confirmed 238607, queued now 443990 (depth 443990), lost 0, resurrected acks 0
+  iteration 13: published 747280, acks confirmed 261084, queued now 486203 (depth 486203), lost 0, resurrected acks 0
+  iteration 14: published 832645, acks confirmed 290542, queued now 542111 (depth 542111), lost 0, resurrected acks 0
+  iteration 15: published 912094, acks confirmed 318063, queued now 594039 (depth 594039), lost 0, resurrected acks 0
+  iteration 16: published 931854, acks confirmed 324882, queued now 606980 (depth 606980), lost 0, resurrected acks 0
+  iteration 17: published 1007343, acks confirmed 351130, queued now 656222 (depth 656222), lost 0, resurrected acks 0
+  iteration 18: published 1014795, acks confirmed 353666, queued now 661139 (depth 661139), lost 0, resurrected acks 0
+  iteration 19: published 1073652, acks confirmed 374210, queued now 699452 (depth 699452), lost 0, resurrected acks 0
+  iteration 20: published 1155678, acks confirmed 402903, queued now 752786 (depth 752786), lost 0, resurrected acks 0
+diskfull: broker under RLIMIT_FSIZE
+  3931 accepted, 4069 refused, broker still up
+  after restart: 3931 of 3931 accepted present, CRC ok
+PASSED: all checks

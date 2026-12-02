@@ -1,0 +1,2 @@
+worker-crash: 200000 jobs, 14 worker SIGKILLs; never delivered 0, processed twice 14
+RESULT {"scenario":"worker-crash","jobs":200000,"workers":8,"worker_kills":14,"seconds":4.5347256E0,"missing":0,"processed_more_than_once":14,"queue_left":0,"ok":true}

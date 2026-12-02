@@ -1,0 +1,2 @@
+churn: 49155 connections (817/s), 24633 abrupt; 491550 jobs, lost 0; fds 21 -> 21, RSS 19 -> 68 MiB
+RESULT {"scenario":"churn","clients":50,"connects":49155,"connects_per_s":8.174753387678152E2,"connect_errors":0,"abrupt_disconnects":24633,"jobs_published":491550,"lost":0,"fds_before":21,"fds_after":21,"rss_mib_before":19,"rss_mib_after":68,"ok":true}

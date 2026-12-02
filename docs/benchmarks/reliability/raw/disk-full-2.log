@@ -1,0 +1,3 @@
+disk-full: 16357 x 16 KiB acknowledged, then refused: "queue append failed: write /var/tmp/rsx-rel-work/disk-full/data/queues/fill/messages/00000000000000000000.log: No space left on device"; broker up
+  read back 16357 of 16357; publishing resumed after freeing space
+RESULT {"scenario":"disk-full","tmpfs_mib":256,"acknowledged_before_full":16357,"acknowledged_mib":2.55578125E2,"first_error":"queue append failed: write /var/tmp/rsx-rel-work/disk-full/data/queues/fill/messages/00000000000000000000.log: No space left on device","broker_up_when_full":true,"acknowledged_read_back":16357,"publish_resumed_after_freeing":true,"resumed_after_s":3.4023641499E1,"ok":true}

@@ -1,0 +1,12 @@
+[scale-test 22:53:42] target 1000 connections: 1 node(s) x ~1000, 1 client process(es); nofile=524288, ports=28232, somaxconn=4096, tcp_mem=[371220	494963	742440]
+[scale-test 22:53:42] memory: MemAvailable 11612 MiB, guard 2048 MiB, estimated need 13 MiB (14500 B/conn)
+[scale-test 22:53:44] client0: 1000 connections from 127.0.0.2-127.0.0.2 (1 source IPs), 2000 in flight
+[scale-test 22:53:44] ramp done: 1000 established, 0 failed in 0.055s (wall 0.211s); client0: target reached; 
+[scale-test 22:53:44] holding 1000 idle connections for 10s, then probing for 5s
+
+target       nodes  established  ramp_s    conn/s     server_RSS_MiB B/conn     cpu_ramp  cpu_hold  PING p50/p95/p99 us        PUB p50/p95/p99 us        
+1000         1      1000         0.055     18182      17->23        6550       9.5%      0.2%      19.6/26.2/33.4             20.5/28.0/36.5            
+per node: node0 RSS 17->23 MiB; 
+host: MemAvailable 11587 -> 11140 MiB; Slab +2 MiB (SUnreclaim +2 MiB) = ~2986 B kernel slab per connection (client + server socket ends); TCP mem 701 pages; swapped out during run: 0 MiB
+stop reasons: client0: target reached; 
+SUMMARY {"target":1000,"nodes":1,"clients":1,"established":1000,"failed":0,"ramp_sec":0.055,"ramp_wall_sec":0.211,"conn_per_sec":18182,"server_rss_before":18432000,"server_rss_after":24981504,"bytes_per_conn":6550,"cpu_ramp_pct":9.5,"cpu_hold_pct":0.2,"ping_us":{"n":117307,"p50":19.6,"p95":26.2,"p99":33.4,"max":3453.2},"pub_us":{"n":117307,"p50":20.5,"p95":28.0,"p99":36.5,"max":1210.0},"memavail_before_kb":11866012,"memavail_after_kb":11407704,"slab_delta_kb":2916,"sunreclaim_delta_kb":2900,"kernel_slab_bytes_per_conn":2986,"swapout_mib":0,"stop":"client0: target reached; ","run_dir":"/var/tmp/rsx-rel-work/conn-1k/run-1000-20261202-225342"}
