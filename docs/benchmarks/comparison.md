@@ -38,8 +38,118 @@ the limits of the measurements themselves.
 
 ## Results
 
-<!-- RESULTS -->
-Results will be added when the matrix completes.
+These are single-node results on one host
+([limits of the measurements](#limits-of-the-measurements)). Each cell is the median of 3
+or more runs, with the min–max range in brackets.
+
+The RStratix rows come from the current code: commit fca4c2c or later, with batched
+fan-out and per-consumer byte budgets. **The fsync-before-ack rows are provisional.**
+They were measured while two 24-hour soaks wrote to the same disk, and every
+acknowledgement in that class waits for a disk sync. They will be re-measured on a quiet
+disk.
+
+### Reference configuration: 4 CPUs, 8 GB RAM, 256-byte messages
+
+Workload names:
+
+- **events:** 1 producer, 2 subscribers.
+- **events 4→4:** 4 producers, 4 subscribers.
+- **events 1→8:** fan-out to 8 subscribers.
+- **jobs:** 4 producers, 4 workers.
+- **jobs 1→1:** 1 producer, 1 worker.
+
+Rates are messages published per second. Each event reaches every subscriber.
+
+| Broker | Class | events | events 4→4 | events 1→8 | jobs | jobs 1→1 |
+|---|---|---|---|---|---|---|
+| RStratix | ack-then-fsync≤50ms | **933k** [879k–976k] | 425k [419k–456k] | **483k** [459k–521k] | 818k [741k–943k] | **870k** [751k–934k] |
+| Kafka | ack-then-fsync≤50ms | 300k [270k–349k] | **631k** [235k–786k] | 292k [267k–309k] | **1.11M** [950k–1.16M] | 261k [109k–320k] |
+| NATS JetStream | ack-then-fsync≤50ms | 114k [109k–116k] | 105k [91k–112k] | 45k [34k–56k] | 96k [91k–102k] | 102k [102k–103k] |
+| RStratix `fsync=always` (provisional) | fsync-before-ack | 45k [45k–47k] | 138k [136k–142k] | 45k [45k–45k] | 116k [114k–118k] | 35k [35k–36k] |
+| Redpanda (provisional) | fsync-before-ack | **149k** [145k–153k] | **430k** [394k–433k] | 24k [20k–111k] | **325k** [299k–349k] | **87k** [25k–91k] |
+| RabbitMQ (provisional) | fsync-before-ack | 19k [6k–19k] | 13k [7k–14k] | 7k | 42k [39k–43k] | 16k |
+| Pulsar (provisional) | fsync-before-ack | 114k [108k–116k] | 117k [112k–118k] | **62k** [61k–62k] | 242k [233k–273k] | 80k [80k–81k] |
+| NATS core | memory | 1.13M [1.10M–1.22M] | 637k [637k–671k] | 264k [236k–265k] | unsupported | unsupported |
+
+**Broker resource use, events (reference configuration):**
+
+| Broker | Broker CPU-s per million events | Peak memory (MiB) |
+|---|---|---|
+| RStratix | 1.00 | 103 |
+| Kafka | 7.46 | 864 |
+| NATS JetStream | 14.1 | 196 |
+| RStratix `fsync=always` | 1.21 | 98 |
+| Redpanda | 1.49 | 927 |
+| RabbitMQ | 84.3 | 587 |
+| Pulsar | 4.15 | 1,848 |
+| NATS core | 1.61 | 17 |
+
+Jobs follow the same pattern: RStratix 1.79 CPU-s per million against Kafka's 2.57.
+
+### Scaling from 1 to 9 CPUs (8 GB)
+
+| Broker | events, 1 → 9 CPUs | events 4→4, 1 → 9 CPUs | jobs, 1 → 9 CPUs |
+|---|---|---|---|
+| RStratix | 867k → 961k | 390k → 522k | 689k → 912k |
+| Kafka | 264k → 316k | 557k → 236k (bimodal runs, see limits) | 442k → 1.18M |
+| NATS JetStream | 131k → 117k | 95k → 115k | 86k → 98k |
+| RStratix `fsync=always` | 47k → 45k | 172k → 136k | 130k → 116k |
+| Redpanda | 29k → 150k | 406k → 422k | 104k → 320k |
+| RabbitMQ | 12k → 15k | 7k → 18k | 25k → 44k |
+| Pulsar | 107k → 117k | 116k → 121k | 230k → 72k [60k–237k] |
+| NATS core | 944k → 1.18M | 541k → 625k | unsupported |
+
+- **RStratix's broker uses well under its CPU allotment** with these client counts (0.3–0.6
+  of a core with one producer), so its curve mostly shows client limits, not broker limits.
+- **Redpanda gains most from cores** (×5.1 on events), because it pins one shard per core.
+
+### Memory limit (4 CPUs)
+
+The results barely change between 1 GB and 20 GB for every broker except these:
+
+- **Pulsar jobs fail at 1 GB.** The broker stops accepting connections: its JVM heap plus
+  direct memory do not fit the limit.
+- **Redpanda does not start with 8 CPUs and 1 GB.** It needs a minimum of memory per
+  core.
+- **RStratix `fsync=always`** events vary at 1 GB (10k–45k). That class is disk-bound
+  (see the provisional note above).
+
+The full tables and charts are in [scaling/REPORT.md](scaling/REPORT.md) (report B).
+
+### Large messages (4 CPUs, 8 GB)
+
+| Broker | jobs 64 KiB | events 1 MiB | jobs 1 MiB |
+|---|---|---|---|
+| RStratix | 7k | 341 | 450 |
+| Kafka | **12k** [11k–14k] | **756** | 486 |
+| NATS JetStream | 10k | 463 | **591** |
+| RStratix `fsync=always` | 2k | 247 | 468 |
+| Redpanda | 7k | 144 | 493 |
+| RabbitMQ | 7k | 230 | 555 |
+| Pulsar | 2k | 396 | 422 |
+
+**RStratix is behind Kafka and NATS JetStream with large messages.** Every producer
+sends with at most 16 MiB unconfirmed. At these sizes the copy and encode path
+dominates, while RStratix's lead at small sizes comes from per-message overhead.
+
+### Leaders per category
+
+These are at the reference configuration, within each durability class. There is no
+overall winner. [scaling/REPORT.md](scaling/REPORT.md) has the full table.
+
+| Category | ack-then-fsync≤50ms | fsync-before-ack (provisional) |
+|---|---|---|
+| Event throughput, 1 producer | RStratix | Redpanda |
+| Event throughput, 4 producers | Kafka | Redpanda |
+| Fan-out, 8 subscribers | RStratix | Pulsar |
+| Job throughput, 4 → 4 | Kafka | Redpanda |
+| Job throughput, 1 → 1 | RStratix | Redpanda |
+| Large messages (64 KiB – 1 MiB) | Kafka / NATS JetStream | Redpanda / RabbitMQ |
+| CPU and memory efficiency | RStratix (all efficiency rows) | RStratix `fsync=always` (most rows) |
+| Persistence: zero loss and zero duplicates in every run | RStratix, Kafka, NATS JetStream | RStratix `fsync=always`, Redpanda, RabbitMQ, Pulsar |
+
+Failover, crash and disk-full reliability are measured for RStratix only
+([reliability.md](reliability.md)).
 
 ## What each broker supports (workloads in the spec)
 
@@ -67,8 +177,21 @@ for the other brokers, so there is no cross-broker comparison for those rows.
 
 ## Limits of each broker found in these runs
 
-<!-- BROKER-LIMITS -->
-Results will be added when the matrix completes.
+| Broker | Limit observed | Where |
+|---|---|---|
+| RStratix | **Large messages:** behind Kafka and NATS JetStream at 64 KiB to 1 MiB. Before commit 6aeac43, 256 KiB–1 MiB jobs stalled workers (slow-consumer disconnects); fixed by `prefetch_bytes` | Large messages |
+| RStratix | **Events with 4 producers** reach 425k/s against Kafka's 631k/s: appends to one stream are serialized | Reference table |
+| RStratix | **Before commit f44b121, a full disk never recovered**: the active segment was not freed | [reliability.md](reliability.md) |
+| RStratix | **Without its own memory limit, admission control watches host memory:** other processes' memory use can make it refuse publishes | [reliability.md](reliability.md#soaks) |
+| Kafka | **Results split between two levels** (about 700k or 230k/s for events 4→4) at the same configuration. The 6 s consumer-group assignment, and the soak's disk writes, are the likely causes | CPU scaling |
+| Kafka | **Rejects 1 MiB payloads with its defaults**: `message.max.bytes` was raised to 2 MiB | Settings |
+| Redpanda | **Does not start with 8 cores under 1 GB** (memory per core) | RAM matrix |
+| Redpanda | **Rejects 1 MiB payloads with its defaults**: `kafka_batch_max_bytes` was raised to 2 MiB | Settings |
+| RabbitMQ | **Lowest persistent throughput** (quorum queues, confirms) and the highest CPU per message | Reference table |
+| NATS JetStream | **Refuses async publishes beyond its pending limit** ("too many requests", 10167) when the client keeps 256 MiB in flight. Pulls larger than the connection buffer lose events (no acks); both avoided with 16 MiB bounds | Harness notes |
+| Pulsar | **Jobs fail under 1 GB** (connection refused; JVM heap plus direct memory exceed the limit) | RAM matrix |
+| Pulsar | **Standalone does not fsync its journal by default** (`journalSyncData=false`); measured with `true` | Settings |
+| NATS core | **No persistence, no work queue**: jobs unsupported | All |
 
 ## Limits of the measurements
 
@@ -99,3 +222,14 @@ Results will be added when the matrix completes.
   efficiency is part of what is measured.
 - **Some workloads are RStratix-only.** Crash recovery, failover, backlog drain and
   disk-full behaviour have been measured for RStratix only.
+- **Superseded runs are kept but not reported.** The raw JSON lines in `/var/tmp` (not in
+  the repository) also contain runs made before harness or broker fixes. The report
+  ([scaling/](scaling/)) excludes them:
+  - 64 KiB–1 MiB runs before the byte-bounded producer window and JetStream fetches;
+  - RStratix large-job runs before the byte budget;
+  - Kafka and Redpanda 1 MiB runs before the 2 MiB message limit;
+  - RabbitMQ large-message runs that overlapped a harness rebuild;
+  - RStratix grid runs blocked by an installed RStratix service on the same port.
+
+  Every replacement run used the current harness. Each result line records its broker
+  configuration and the hash of the `rstratixd` binary.
