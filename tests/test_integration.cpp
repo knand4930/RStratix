@@ -392,3 +392,24 @@ TEST("integration/client batching: queue batch, adaptive producer, ack batcher, 
            info->as_object().at("unacked").to_number<std::uint64_t>() == 0;
   }));  // every batched ack landed
 }
+
+TEST("integration/transactions: client publishes to a stream and a queue atomically") {
+  TestServer s;
+  auto c = s.client();
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "tx-s"}, {"partitions", 1}}}}));
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "tx-q"}}}}));
+  std::vector<client::Client::TxnItem> items(2);
+  items[0].name = "tx-s";
+  items[0].msg.payload = "event";
+  items[1].queue = true;
+  items[1].name = "tx-q";
+  items[1].msg.payload = "job";
+  auto acks = REQUIRE_OK(c->publish_txn(items));
+  CHECK_EQ(acks.size(), 2u);
+  items[1].name = "missing";
+  CHECK(!c->publish_txn(items).has_value());  // refused as a whole
+  auto ev = REQUIRE_OK(c->fetch("tx-s", 0, 0, 10, 1 << 20, 0));
+  CHECK_EQ(ev.size(), 1u);
+  auto jobs = REQUIRE_OK(c->get("tx-q", 10));
+  CHECK_EQ(jobs.size(), 1u);
+}

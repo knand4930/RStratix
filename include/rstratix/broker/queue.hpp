@@ -3,10 +3,12 @@
 #include <boost/json.hpp>
 #include <filesystem>
 #include <functional>
+#include <atomic>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -31,6 +33,13 @@ struct QueueConfig {
   std::string description;
   bool durable = true;           // journal messages + acks to disk
   bool lazy = false;             // durable only: keep payloads on disk, not in memory
+  // lazy only: messages indexed in memory; the rest wait on disk and are read in as the
+  // window drains, so memory stays flat however deep the queue gets (0 = index all).
+  // Priorities and per-message TTL apply within the window.
+  std::uint64_t memory_window = 100'000;
+  // Copies kept by Raft (1 = this node only). >1 needs replication enabled on the node;
+  // all replicas of the cluster hold the queue, and the Raft leader serves it.
+  std::uint32_t replicas = 1;
   bool auto_delete = false;      // delete when the last consumer goes away
   std::vector<std::string> subjects;  // also capture core publishes on these filters
   std::int64_t message_ttl_ms = 0;    // per-queue TTL (messages may carry their own)
@@ -118,6 +127,32 @@ class Queue {
   boost::json::object info() const;
   std::size_t depth() const;  // ready + delayed
 
+  // -------- replication (Raft-replicated queues; see node/replication.hpp)
+  // Every node applies the same publish/settle sequence to its own copy, so sequence
+  // numbers agree everywhere. Plain publish()/publish_batch() are refused on a replicated
+  // queue; the leader runs prepare_replicated() and proposes, and every node then runs
+  // apply_publish(). Removals decided locally (expiry, dead-lettering, drop) are reported
+  // to `on_removed` so the leader can replicate them.
+  using RemovedFn = std::function<void(std::vector<std::uint64_t>)>;
+  void set_replicated(RemovedFn on_removed);
+  bool replicated() const;
+  // Leader-side checks before proposing: dedup, max_length/max_length_bytes, TTL and
+  // timestamp stamping. Returns, per message, -1 = accepted (to propose), or the result
+  // to reply with (a duplicate's original sequence, or an error).
+  std::vector<std::optional<Result<std::uint64_t>>> prepare_replicated(std::vector<Message>& ms);
+  // Stores every message unconditionally; returns the first sequence assigned.
+  std::uint64_t apply_publish(std::vector<Message> ms);
+  // Settles (removes) sequences in any state; unknown ones are ignored.
+  void apply_settle(std::span<const std::uint64_t> seqs);
+  std::uint64_t next_seq() const;
+  // Raw stored messages from `from` (settled ones included); transaction recovery.
+  std::vector<Message> read_stored(std::uint64_t from, std::size_t max) const;
+  // Snapshot image: next sequence and every unsettled message (sequence order).
+  std::pair<std::uint64_t, std::vector<Message>> export_state() const;
+  // Replaces this copy's content with an image: keeps what matches, settles what the
+  // image no longer has, appends what is missing (settled gaps as tombstones).
+  void import_state(std::uint64_t next_seq, std::vector<Message> unsettled);
+
  private:
   enum class State : std::uint8_t { none, ready, delayed, inflight };
   struct Entry {
@@ -160,11 +195,19 @@ class Queue {
   Message load_locked(const Entry& e) const;
   std::shared_ptr<const Message> load_shared_locked(const Entry& e) const;
   void journal_remove_locked(std::uint64_t seq);
+  void journal_range_locked(std::uint64_t from, std::uint64_t to);  // [from, to) settled
+  static std::string range_record(std::uint64_t from, std::uint64_t to);
+  Entry& index_locked(Message& m, std::size_t bytes, std::int64_t enqueued_at, std::int64_t now);
+  void refill_locked(std::int64_t now);
+  bool windowed() const { return store_ && cfg_.lazy && cfg_.memory_window; }
+  std::uint64_t window_limit() const { return windowed() ? cfg_.memory_window : ~0ull; }
   void journal_retry_locked(const Entry& e, std::int64_t deliver_at);
   void journal_append_locked(std::string_view rec);
   static std::string retry_record(std::uint64_t seq, std::uint32_t deliveries, std::int64_t deliver_at);
   static constexpr std::uint64_t kRetryBit = 1ull << 63;
   static constexpr std::uint64_t kFloorBits = 3ull << 62;  // both top bits: compaction floor
+  static constexpr std::uint64_t kRangeBit = 1ull << 62;   // bit 62 only: settled range
+  static constexpr std::size_t kRangeRecord = 20;
   static constexpr std::size_t kRetryRecord = 24;
   void open_ack_journal();
   void touch() { last_activity_ = now_ms_cached(); }
@@ -188,6 +231,9 @@ class Queue {
   std::unique_ptr<DispatchPolicy> dispatcher_;
   DedupWindow dedup_{0};
   DeadLetterFn dead_letter_;
+  RemovedFn on_removed_;
+  std::atomic<bool> replicated_{false};
+  std::vector<std::uint64_t> removed_out_;  // reported to on_removed_ after the lock
 
   mutable std::mutex mu_;
   std::unordered_map<std::uint64_t, Entry> entries_;
@@ -197,6 +243,17 @@ class Queue {
   std::deque<Consumer> removed_consumers_;
   std::map<std::string, std::uint64_t> dead_reasons_;
   std::uint64_t next_seq_ = 0, next_consumer_ = 1;
+  // Disk backlog (windowed lazy queues): store offsets >= read_pos_ are not indexed in
+  // memory; backlog_n_ of them are unsettled. Below read_pos_, every offset is either in
+  // entries_ or settled. skip_/skip_ranges_/pending_retry_ carry journal state for
+  // backlog offsets found at recovery.
+  std::uint64_t read_pos_ = 0, backlog_n_ = 0, backlog_bytes_ = 0;
+  std::set<std::uint64_t> skip_;
+  std::map<std::uint64_t, std::uint64_t> skip_ranges_;
+  std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::int64_t>> pending_retry_;
+  // Lazy read-ahead: payloads read with the one requested, waiting to be delivered.
+  static constexpr std::size_t kReadahead = 256;
+  mutable std::unordered_map<std::uint64_t, std::shared_ptr<const Message>> readahead_;
   std::size_t ready_n_ = 0, delayed_n_ = 0, inflight_n_ = 0;
   std::uint64_t bytes_ = 0;
   bool had_consumer_ = false;

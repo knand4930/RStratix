@@ -70,6 +70,8 @@ class Stream {
   // Updates mutable settings (retention, limits, subjects, partition count increase).
   Result<void> update(const StreamConfig& next);
   std::uint32_t partition_count() const;
+  // The partition publish() would choose for m (key / partitioner).
+  std::uint32_t select_partition(const Message& m) const;
   std::uint64_t start_offset(std::uint32_t p) const;
   std::uint64_t end_offset(std::uint32_t p) const;
 
@@ -100,7 +102,7 @@ class Stream {
   std::unique_ptr<Partitioner> partitioner_;
   DedupWindow dedup_;
   mutable std::shared_mutex mu_;   // protects cfg_, parts_ vector, partitioner_
-  std::mutex publish_mu_;          // serialises dedup check + append
+  mutable std::mutex publish_mu_;          // serialises dedup check + append
   std::function<void(std::uint32_t, std::uint64_t)> hook_;
   std::uint64_t published_ = 0, duplicates_ = 0;
 };

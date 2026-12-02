@@ -292,6 +292,101 @@ TEST("queue/acks below the compaction floor stay settled after restart") {
   CHECK_EQ(REQUIRE_OK(q->publish(m("next"))), 100u);
 }
 
+TEST("queue/lazy window: bounded memory, FIFO across refills, depth counts the disk backlog") {
+  rtest::TempDir d;
+  auto cfg = qc("win", true);
+  cfg.lazy = true;
+  cfg.memory_window = 100;
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  std::vector<Message> batch;
+  for (int i = 0; i < 1000; ++i) batch.push_back(m("w" + std::to_string(i)));
+  for (auto& r : q->publish_batch(std::move(batch))) CHECK(r.has_value());
+  CHECK_EQ(q->depth(), 1000u);
+  auto info = q->info();
+  CHECK_EQ(info.at("in_memory").to_number<std::uint64_t>(), 100u);
+  CHECK_EQ(info.at("on_disk_backlog").to_number<std::uint64_t>(), 900u);
+  CHECK_EQ(info.at("ready").to_number<std::uint64_t>(), 1000u);
+  int next = 0;
+  bool ordered = true;
+  for (int round = 0; round < 100 && next < 1000; ++round) {
+    auto got = q->pull(1, 37);
+    for (auto& g : got) {
+      ordered = ordered && g.message().payload == "w" + std::to_string(next);
+      ++next;
+      REQUIRE_OK(q->ack(g.tag));
+    }
+    CHECK(q->info().at("in_memory").to_number<std::uint64_t>() <= 100u);
+  }
+  CHECK_EQ(next, 1000);
+  CHECK(ordered);
+  CHECK_EQ(q->depth(), 0u);
+}
+
+TEST("queue/lazy window: restart keeps the backlog, acks and retries beyond the window") {
+  rtest::TempDir d;
+  auto cfg = qc("winr", true);
+  cfg.lazy = true;
+  cfg.memory_window = 50;
+  cfg.max_deliveries = 5;
+  std::set<std::string> acked;
+  {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    for (int i = 0; i < 500; ++i) REQUIRE_OK(q->publish(m("r" + std::to_string(i))));
+    // ack 120 (the window refills while draining), nack one for a retry record
+    for (int k = 0; k < 4; ++k)
+      for (auto& g : q->pull(1, 30)) {
+        acked.insert(g.message().payload);
+        REQUIRE_OK(q->ack(g.tag));
+      }
+    auto g = q->pull(1, 1);
+    CHECK_EQ(g.size(), 1u);
+    if (!g.empty()) REQUIRE_OK(q->nack(g[0].tag, true, 0));
+    q->compact();
+    q->flush();
+  }
+  {
+    // recovery with a small window leaves most of the backlog on disk; acks below it,
+    // then a restart with a larger window must agree
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    CHECK_EQ(q->depth(), 380u);
+    CHECK_EQ(q->info().at("in_memory").to_number<std::uint64_t>(), 50u);
+    for (auto& g : q->pull(1, 10)) {
+      if (g.message().payload == "r120") CHECK_EQ(g.delivery_count, 2u);  // retry state kept
+      acked.insert(g.message().payload);
+      REQUIRE_OK(q->ack(g.tag));
+    }
+    q->flush();
+  }
+  cfg.memory_window = 1000;
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  CHECK_EQ(q->depth(), 370u);
+  std::set<std::string> rest;
+  for (auto& g : q->pull(1, 1000)) rest.insert(g.message().payload);
+  CHECK_EQ(rest.size(), 370u);
+  for (auto& a : acked) CHECK(!rest.contains(a));
+  CHECK_EQ(acked.size() + rest.size(), 500u);
+}
+
+TEST("queue/lazy window: purge drops the disk backlog with one record") {
+  rtest::TempDir d;
+  auto cfg = qc("winp", true);
+  cfg.lazy = true;
+  cfg.memory_window = 10;
+  {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    for (int i = 0; i < 300; ++i) REQUIRE_OK(q->publish(m("p")));
+    CHECK_EQ(q->purge(), 300u);
+    CHECK_EQ(q->depth(), 0u);
+    REQUIRE_OK(q->publish(m("after")));
+    q->flush();
+  }
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  CHECK_EQ(q->depth(), 1u);
+  auto got = q->pull(1, 10);
+  CHECK_EQ(got.size(), 1u);
+  if (!got.empty()) CHECK_EQ(got[0].message().payload, "after");
+}
+
 TEST("queue/lazy durable queue serves payloads from disk") {
   rtest::TempDir d;
   auto cfg = qc("lazy", true);
@@ -373,4 +468,65 @@ TEST("queue/ack_batch: acks many tags, skips unknown or settled ones") {
   q.reset();
   auto q2 = REQUIRE_OK(Queue::open(qc("acks", true), d.path, lc()));
   CHECK_EQ(q2->depth(), 5u);  // the 15 acks were journaled with one write and survive
+}
+
+TEST("queue/replication primitives: identical apply, snapshot import with tombstones") {
+  rtest::TempDir d;
+  auto cfg = qc("rq", true);
+  cfg.replicas = 3;
+  cfg.lazy = true;
+  cfg.memory_window = 20;
+  auto a = REQUIRE_OK(Queue::open(cfg, d.path / "a", lc()));
+  auto b = REQUIRE_OK(Queue::open(cfg, d.path / "b", lc()));
+  a->set_replicated([](std::vector<std::uint64_t>) {});
+  b->set_replicated([](std::vector<std::uint64_t>) {});
+  // plain publishes are refused on a replicated queue
+  CHECK(!a->publish(m("direct")).has_value());
+  auto batch = [](int from, int n) {
+    std::vector<Message> v;
+    for (int i = from; i < from + n; ++i) v.push_back(m("x" + std::to_string(i)));
+    return v;
+  };
+  CHECK_EQ(a->apply_publish(batch(0, 50)), 0u);
+  CHECK_EQ(b->apply_publish(batch(0, 50)), 0u);
+  std::vector<std::uint64_t> settled;
+  for (std::uint64_t s = 0; s < 50; s += 3) settled.push_back(s);
+  settled.push_back(45);  // beyond the memory window: in the disk backlog
+  a->apply_settle(settled);
+  b->apply_settle(settled);
+  CHECK_EQ(a->depth(), b->depth());
+  CHECK_EQ(a->depth(), 33u);
+  // a third replica restores from a's snapshot: same depth, same next sequence
+  auto [next, msgs] = a->export_state();
+  CHECK_EQ(next, 50u);
+  CHECK_EQ(msgs.size(), 33u);
+  auto c = REQUIRE_OK(Queue::open(cfg, d.path / "c", lc()));
+  c->set_replicated([](std::vector<std::uint64_t>) {});
+  c->import_state(next, std::move(msgs));
+  CHECK_EQ(c->next_seq(), 50u);
+  CHECK_EQ(c->depth(), 33u);
+  // later entries keep identical sequences on every copy
+  CHECK_EQ(a->apply_publish(batch(50, 5)), 50u);
+  CHECK_EQ(c->apply_publish(batch(50, 5)), 50u);
+  // drain both (in-flight messages count against the memory window, so in rounds)
+  std::vector<std::pair<std::uint64_t, std::string>> da, dc;
+  for (int round = 0; round < 10; ++round) {
+    for (auto& g : a->pull(1, 100)) {
+      da.emplace_back(g.tag, g.message().payload);
+      a->apply_settle(std::vector<std::uint64_t>{g.tag});
+    }
+    for (auto& g : c->pull(1, 100)) {
+      dc.emplace_back(g.tag, g.message().payload);
+      c->apply_settle(std::vector<std::uint64_t>{g.tag});
+    }
+  }
+  CHECK_EQ(da.size(), 38u);
+  CHECK(da == dc);
+  CHECK_EQ(c->depth(), 0u);
+  // the restored copy survives a restart: tombstones and settlements stay settled
+  CHECK_EQ(c->apply_publish(batch(55, 3)), 55u);
+  c.reset();
+  auto c2 = REQUIRE_OK(Queue::open(cfg, d.path / "c", lc()));
+  CHECK_EQ(c2->depth(), 3u);
+  CHECK_EQ(c2->next_seq(), 58u);
 }

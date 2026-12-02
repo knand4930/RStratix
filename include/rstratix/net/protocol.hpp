@@ -20,7 +20,7 @@ inline constexpr std::size_t kPreAuthMaxFrame = 64 * 1024;  // before CONNECT su
 
 enum class Op : std::uint8_t {
   CONNECT = 1, PING = 2, PONG = 3,
-  PUB = 10, PUB_EXCHANGE = 11, PUB_STREAM = 12, PUB_QUEUE = 13, PUB_BATCH = 14, PUB_QUEUE_BATCH = 15,
+  PUB = 10, PUB_EXCHANGE = 11, PUB_STREAM = 12, PUB_QUEUE = 13, PUB_BATCH = 14, PUB_QUEUE_BATCH = 15, PUB_TXN = 16,
   SUB = 20, MSG = 21, UNSUB = 22,
   FETCH = 30, OFFSETS = 31,
   Q_CONSUME = 40, DELIVER = 41, Q_CANCEL = 42, Q_ACK = 43, Q_NACK = 44, Q_TERM = 45, Q_PROGRESS = 46,

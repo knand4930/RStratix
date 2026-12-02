@@ -2,9 +2,12 @@
 #include <atomic>
 #include <boost/json.hpp>
 #include <condition_variable>
+#include <functional>
 #include <map>
+#include <optional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -54,6 +57,13 @@ class Broker {
   void wait_pipeline_work(std::chrono::milliseconds max, std::stop_token st = {});
   void wake_pipelines();
 
+  // Extension for management operations handled outside the broker (replication):
+  // returns a result to use instead, or nullopt to let the broker handle the request.
+  // `who` is an auth::Principal.
+  using AdminExtension = std::function<std::optional<Result<boost::json::value>>(const void* who, const boost::json::object& req)>;
+  void set_admin_extension(AdminExtension fn);
+  AdminExtension admin_extension() const;
+
   // -------- core subject messaging (pub/sub, request/reply, queue groups)
   Result<PublishResult> publish(Message m);
   std::uint64_t subscribe(SubscriptionPtr sub);
@@ -84,6 +94,28 @@ class Broker {
   std::uint64_t add_waiter(const std::string& stream, std::uint32_t partition, std::uint64_t offset,
                            std::function<void()> fn);
   void cancel_waiter(std::uint64_t id);
+
+  // -------- transactions: one atomic publish to several streams and queues.
+  // All-or-nothing: every destination and limit is checked before anything is written;
+  // the whole transaction is then made durable in the transaction log (fdatasync), which
+  // is the commit point, and applied. After a crash, recovery re-applies whatever part
+  // of a committed transaction is missing (messages carry an `x-txn` header), so a
+  // committed transaction is never half applied. Consumers may observe its messages
+  // before all of them are written (no read isolation). Replicated queues are not
+  // supported in transactions.
+  struct TxnItem {
+    bool queue = false;  // false = stream
+    std::string name;
+    std::optional<std::uint32_t> partition;  // streams: explicit partition
+    Message msg;
+  };
+  struct TxnAck {
+    std::uint32_t partition = 0;
+    std::uint64_t offset = 0;  // stream offset or queue sequence
+    bool duplicate = false;
+  };
+  Result<std::vector<TxnAck>> publish_txn(std::vector<TxnItem> items);
+  std::uint64_t txn_recovered() const { return txn_recovered_; }
 
   // -------- queues
   Result<void> create_queue(const QueueConfig& cfg);
@@ -161,6 +193,16 @@ class Broker {
   mutable std::shared_mutex mu_;  // registries below
   std::map<std::string, std::shared_ptr<Stream>> streams_;
   std::map<std::string, std::shared_ptr<Queue>> queues_;
+  // transactions
+  std::mutex txn_mu_;  // serialises transactions and log truncation
+  int txn_fd_ = -1;
+  std::uint64_t txn_bytes_ = 0, txn_next_ = 0, txn_recovered_ = 0;
+  std::set<std::pair<bool, std::string>> txn_touched_;  // destinations since the last truncation
+  void open_txn_log();
+  void recover_txns(const std::string& data);
+  void truncate_txn_log_locked();
+  mutable std::mutex ext_mu_;
+  AdminExtension admin_ext_;
   std::map<std::string, std::shared_ptr<Exchange>> exchanges_;
   std::map<std::string, std::uint64_t> capture_ids_;  // target -> capture subscription ids (one per filter)
   std::multimap<std::string, std::uint64_t> capture_subs_;

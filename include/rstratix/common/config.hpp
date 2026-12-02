@@ -168,6 +168,18 @@ struct Config {
   std::uint32_t cluster_rpc_timeout_ms = 5000;
   std::string cluster_tls_ca;              // CA for https peers
 
+  // replication (Raft): replicated queues (queue config "replicas": 3). Off when
+  // replication_id is 0. Every node lists every replica: id=host:port of its Raft
+  // listener, and id=host:port of its client listener (for leader redirects).
+  std::uint64_t replication_id = 0;
+  std::string replication_host;            // empty = tcp_host
+  std::uint16_t replication_port = 7490;
+  std::string replication_peers;           // "1=10.0.0.1:7490,2=10.0.0.2:7490,3=10.0.0.3:7490"
+  std::string replication_clients;         // "1=10.0.0.1:7420,2=..." (where clients reach each node)
+  std::uint32_t replication_tick_ms = 100;
+  std::uint32_t replication_election_ticks = 10;
+  bool replication_fsync = true;           // fdatasync the Raft log before acknowledging
+
   // Parse argv; returns error string on failure. `--config=path` loads a file first.
   static std::optional<std::string> load(Config& out, int argc, const char* const* argv);
   // Apply a single key; returns false if unknown or invalid.

@@ -1,10 +1,19 @@
 #include "rstratix/broker/broker.hpp"
+#include <cstring>
+#include <tuple>
+
+#include <unistd.h>
+
+#include <fcntl.h>
+#include <random>
 
 #include <format>
 #include <set>
 
 #include "rstratix/broker/subject.hpp"
+#include "rstratix/common/bytes.hpp"
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
@@ -46,6 +55,7 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
       },
       meta_.get());
   replay_metadata();
+  open_txn_log();  // after streams and queues are open: recovery re-applies into them
 
   auto& reg = metrics::Registry::global();
   collector_id_ = reg.add_collector([this](std::string& out) {
@@ -244,6 +254,12 @@ void Broker::run_timers(std::int64_t now) {
 
 void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {
   last_retention_ = now;
+  {
+    // Before retention and compaction: once the destinations are flushed, no
+    // transaction needs re-applying, and none can then point at removed data.
+    std::lock_guard lk(txn_mu_);
+    truncate_txn_log_locked();
+  }
   groups_->expire(now);
   for (auto& s : streams()) {
     auto name = s->config().name;
@@ -545,6 +561,9 @@ Result<void> Broker::open_queue_locked(const QueueConfig& cfg) {
   if (!q) return std::unexpected(q.error());
   std::shared_ptr<Queue> sp = std::move(*q);
   wire_queue(sp);
+  // Replicated: refuse local publishes from the start; replication attaches the real
+  // removal hook once its Raft group runs.
+  if (cfg.replicas > 1) sp->set_replicated([](std::vector<std::uint64_t>) {});
   if (!cfg.subjects.empty()) add_capture_locked("q:" + cfg.name, cfg.subjects);
   queues_[cfg.name] = std::move(sp);
   return {};
@@ -1009,6 +1028,259 @@ json::object Broker::verify() {
   }
   o["ok"] = ok;
   return o;
+}
+
+
+void Broker::set_admin_extension(AdminExtension fn) {
+  std::lock_guard lk(ext_mu_);
+  admin_ext_ = std::move(fn);
+}
+
+Broker::AdminExtension Broker::admin_extension() const {
+  std::lock_guard lk(ext_mu_);
+  return admin_ext_;
+}
+
+// ------------------------------------------------------------------ transactions
+namespace {
+constexpr std::uint32_t kTxnMagic = 0x52535854;  // "RSXT"
+std::string txn_tag(std::uint64_t id, std::size_t i) { return std::format("{:016x}:{}", id, i); }
+}  // namespace
+
+void Broker::open_txn_log() {
+  auto path = fs::path(cfg_.data_dir) / "meta" / "txn.wal";
+  fs::create_directories(path.parent_path());
+  std::string data;
+  if (int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+    char buf[1 << 16];
+    for (ssize_t r; (r = ::read(fd, buf, sizeof buf)) > 0;) data.append(buf, static_cast<std::size_t>(r));
+    ::close(fd);
+  }
+  txn_fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  if (txn_fd_ < 0) throw std::system_error(errno, std::generic_category(), "open " + path.string());
+  std::random_device rd;
+  txn_next_ = (static_cast<std::uint64_t>(rd()) << 32 | rd()) & 0x7fffffffffff0000ull;
+  if (!data.empty()) recover_txns(data);
+  std::lock_guard lk(txn_mu_);
+  truncate_txn_log_locked();
+}
+
+// Record: u32 magic | u32 len | u32 crc32c(body) | body
+// body: u64 id | varint n | n x (u8 queue | str name | varint partition | message)
+//       | varint m | m x (u8 queue | str name | varint partition | varint position)
+void Broker::recover_txns(const std::string& data) {
+  struct Txn {
+    std::uint64_t id;
+    std::vector<TxnItem> items;
+  };
+  std::vector<Txn> txns;
+  std::map<std::tuple<bool, std::string, std::uint32_t>, std::uint64_t> from;  // scan start per destination
+  std::size_t pos = 0;
+  while (pos + 12 <= data.size()) {
+    Reader h(std::string_view(data).substr(pos, 12));
+    if (h.fixed<std::uint32_t>() != kTxnMagic) break;
+    auto len = h.fixed<std::uint32_t>();
+    auto crc = h.fixed<std::uint32_t>();
+    if (pos + 12 + len > data.size() || crc32c(0, data.data() + pos + 12, len) != crc) break;
+    Reader r(std::string_view(data).substr(pos + 12, len));
+    Txn t;
+    t.id = r.fixed<std::uint64_t>();
+    auto n = r.varint();
+    for (std::uint64_t i = 0; i < n; ++i) {
+      TxnItem it;
+      it.queue = r.u8() != 0;
+      it.name = r.str();
+      it.partition = static_cast<std::uint32_t>(r.varint());
+      it.msg = decode_message(r);
+      t.items.push_back(std::move(it));
+    }
+    auto m = r.varint();
+    for (std::uint64_t i = 0; i < m; ++i) {
+      bool q = r.u8() != 0;
+      auto name = r.str();
+      auto p = static_cast<std::uint32_t>(r.varint());
+      auto at = r.varint();
+      auto key = std::make_tuple(q, name, p);
+      if (auto it = from.find(key); it == from.end() || at < it->second) from[key] = at;
+    }
+    txns.push_back(std::move(t));
+    pos += 12 + len;
+  }
+  // Which transaction messages are already stored: one scan per destination.
+  std::set<std::string> present;
+  for (auto& [key, at] : from) {
+    auto& [isq, name, p] = key;
+    auto collect = [&](std::vector<Message>&& ms) {
+      for (auto& m : ms)
+        if (auto* t = m.header("x-txn")) present.insert(name + "\n" + *t);
+    };
+    if (isq) {
+      auto q = queue(name);
+      if (!q) continue;
+      for (auto off = at;;) {
+        auto ms = q->read_stored(off, 4096);
+        if (ms.empty()) break;
+        off = ms.back().offset + 1;
+        collect(std::move(ms));
+      }
+    } else {
+      auto s = stream(name);
+      if (!s) continue;
+      for (auto off = std::max(at, s->start_offset(p)); off < s->end_offset(p);) {
+        auto ms = s->fetch(p, off, 4096, 16 << 20);
+        if (!ms || ms->empty()) break;
+        off = ms->back().offset + 1;
+        collect(std::move(*ms));
+      }
+    }
+  }
+  std::uint64_t reapplied = 0;
+  for (auto& t : txns) {
+    for (std::size_t i = 0; i < t.items.size(); ++i) {
+      auto& it = t.items[i];
+      auto tag = txn_tag(t.id, i);
+      if (present.contains(it.name + "\n" + tag)) continue;
+      if (it.queue) {
+        if (auto q = queue(it.name)) {
+          std::vector<Message> one;
+          one.push_back(it.msg);
+          q->apply_publish(std::move(one));
+          ++reapplied;
+        }
+      } else if (auto s = stream(it.name)) {
+        if (s->publish(it.msg, it.partition)) ++reapplied;
+      }
+      txn_touched_.emplace(it.queue, it.name);
+    }
+  }
+  txn_recovered_ = reapplied;
+  if (!txns.empty())
+    log::emit(log::Level::info, "recovery", "transaction log recovered",
+              {{"transactions", std::to_string(txns.size())}, {"messages_reapplied", std::to_string(reapplied)}});
+}
+
+void Broker::truncate_txn_log_locked() {
+  if (txn_fd_ < 0 || (!txn_bytes_ && txn_touched_.empty())) return;
+  for (auto& [isq, name] : txn_touched_) {
+    if (isq) {
+      if (auto q = queue(name)) q->flush();
+    } else if (auto s = stream(name)) {
+      s->flush();
+    }
+  }
+  txn_touched_.clear();
+  if (::ftruncate(txn_fd_, 0) == 0) txn_bytes_ = 0;
+  (void)::fdatasync(txn_fd_);
+}
+
+Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> items) {
+  if (items.empty()) return std::vector<TxnAck>{};
+  std::lock_guard lk(txn_mu_);
+  if (txn_fd_ < 0) return err(Errc::unavailable, "transactions are not available on this node");
+  std::size_t max_payload;
+  {
+    std::lock_guard cl(cfg_mu_);
+    max_payload = cfg_.max_payload;
+  }
+  // 1. check everything before writing anything
+  std::map<std::string, std::shared_ptr<Queue>> qs;
+  std::map<std::string, std::shared_ptr<Stream>> ss;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& it = items[i];
+    if (max_payload && it.msg.payload.size() > max_payload) return err(Errc::limit_exceeded, std::format("item {}: payload exceeds max_payload", i));
+    if (it.queue) {
+      auto q = queue(it.name);
+      if (!q) return err(Errc::not_found, std::format("item {}: unknown queue {}", i, it.name));
+      if (q->replicated()) return err(Errc::invalid_argument, std::format("item {}: queue {} is replicated; transactions cover local queues only", i, it.name));
+      qs[it.name] = q;
+    } else {
+      auto s = stream(it.name);
+      if (!s) return err(Errc::not_found, std::format("item {}: unknown stream {}", i, it.name));
+      auto c = s->config();
+      if (c.sealed) return err(Errc::rejected, std::format("item {}: stream {} is sealed", i, it.name));
+      if (c.max_msg_size && it.msg.payload.size() > c.max_msg_size)
+        return err(Errc::limit_exceeded, std::format("item {}: message exceeds stream {} max_msg_size", i, it.name));
+      if (it.partition && *it.partition >= s->partition_count())
+        return err(Errc::invalid_argument, std::format("item {}: partition out of range for stream {}", i, it.name));
+      if (!it.partition) it.partition = s->select_partition(it.msg);
+      if (it.msg.subject.empty()) it.msg.subject = it.name;
+      ss[it.name] = s;
+    }
+  }
+  std::vector<TxnAck> acks(items.size());
+  std::vector<bool> skip(items.size(), false);
+  for (auto& [name, q] : qs) {  // queue limits, dedup, TTL stamping
+    std::vector<std::size_t> idx;
+    std::vector<Message> ms;
+    for (std::size_t i = 0; i < items.size(); ++i)
+      if (items[i].queue && items[i].name == name) idx.push_back(i), ms.push_back(items[i].msg);
+    auto pre = q->prepare_replicated(ms);
+    for (std::size_t k = 0; k < idx.size(); ++k) {
+      if (!pre[k]) {
+        items[idx[k]].msg = std::move(ms[k]);
+        continue;
+      }
+      if (!*pre[k]) return err(pre[k]->error().code, std::format("item {}: {}", idx[k], pre[k]->error().message));
+      acks[idx[k]] = TxnAck{0, **pre[k], true};  // duplicate id: already stored
+      skip[idx[k]] = true;
+    }
+  }
+  auto id = ++txn_next_;
+  for (std::size_t i = 0; i < items.size(); ++i) items[i].msg.headers.emplace_back("x-txn", txn_tag(id, i));
+  // 2. commit point: the whole transaction, durable
+  std::string body;
+  Writer w(body);
+  w.fixed(id);
+  w.varint(items.size());
+  for (auto& it : items) {
+    w.u8(it.queue);
+    w.str(it.name);
+    w.varint(it.partition.value_or(0));
+    encode_message(w, it.msg);
+  }
+  std::set<std::tuple<bool, std::string, std::uint32_t>> dests;
+  for (auto& it : items) dests.emplace(it.queue, it.name, it.queue ? 0 : *it.partition);
+  w.varint(dests.size());
+  for (auto& [isq, name, p] : dests) {
+    w.u8(isq);
+    w.str(name);
+    w.varint(p);
+    w.varint(isq ? qs[name]->next_seq() : ss[name]->end_offset(p));
+  }
+  std::string rec;
+  Writer hw(rec);
+  hw.fixed(kTxnMagic);
+  hw.fixed(static_cast<std::uint32_t>(body.size()));
+  hw.fixed(crc32c(0, body.data(), body.size()));
+  rec += body;
+  if (::write(txn_fd_, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size()) || ::fdatasync(txn_fd_) != 0)
+    return err(Errc::internal, std::string("transaction log write failed: ") + std::strerror(errno));
+  txn_bytes_ += rec.size();
+  // 3. apply (cannot be refused: everything was checked above)
+  for (auto& [name, q] : qs) {
+    std::vector<std::size_t> idx;
+    std::vector<Message> ms;
+    for (std::size_t i = 0; i < items.size(); ++i)
+      if (items[i].queue && items[i].name == name && !skip[i]) idx.push_back(i), ms.push_back(std::move(items[i].msg));
+    if (ms.empty()) continue;
+    auto first = q->apply_publish(std::move(ms));
+    for (std::size_t k = 0; k < idx.size(); ++k) acks[idx[k]] = TxnAck{0, first + k, false};
+    txn_touched_.emplace(true, name);
+  }
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& it = items[i];
+    if (it.queue) continue;
+    auto r = ss[it.name]->publish(std::move(it.msg), it.partition);
+    if (!r) {
+      // only an I/O failure gets here; the transaction log re-applies it at recovery
+      log::emit(log::Level::error, "storage", "transaction item not applied; recovery will retry", {{"stream", it.name}, {"error", r.error().message}});
+      return err(Errc::internal, std::format("item {}: {} (committed; re-applied at recovery)", i, r.error().message));
+    }
+    acks[i] = TxnAck{r->partition, r->offset, r->duplicate};
+    txn_touched_.emplace(false, it.name);
+  }
+  m_published.inc(items.size());
+  return acks;
 }
 
 }  // namespace rstratix

@@ -269,13 +269,25 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     try {
       while (node->has_ready()) {
         auto r = node->ready();
-        storage->save(r);  // 1. persist (one fdatasync)
-        ++metrics.readies;
-        for (auto& m : r.messages) {  // 2. send
+        // Leader-to-follower messages (append, heartbeat, snapshot, timeout_now) leave
+        // before the local fdatasync, so followers persist in parallel with the leader
+        // (Raft thesis 10.2.1). This is safe: their responses are handled on this strand
+        // only after save() returned, so the leader's own copy is durable before any
+        // commit counts it. Responses and votes promise durable state: they wait.
+        auto send = [&](Message& m) {
           // A node restarted from disk has the snapshot metadata but not its data.
           if (m.type == MsgType::snapshot && m.snapshot.data.empty() && m.snapshot.index == snap_index) m.snapshot.data = snap_data;
           transport.send(opts.group_id, m);
-        }
+        };
+        auto early = [](MsgType t) {
+          return t == MsgType::append || t == MsgType::heartbeat || t == MsgType::snapshot || t == MsgType::timeout_now;
+        };
+        for (auto& m : r.messages)
+          if (early(m.type)) send(m);
+        storage->save(r);  // 1. persist (one fdatasync)
+        ++metrics.readies;
+        for (auto& m : r.messages)  // 2. send
+          if (!early(m.type)) send(m);
         if (r.snapshot) install_snapshot(*r.snapshot);  // 3. apply
         for (auto& e : r.committed) apply_entry(e);
         node->advance(r);  // 4. advance

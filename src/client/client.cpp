@@ -648,6 +648,31 @@ Result<std::vector<proto::PubAckBody::StreamAck>> Client::publish_batch(const st
   return parse_stream_batch_reply(stream, *r);
 }
 
+Result<std::vector<Client::TxnAck>> Client::publish_txn(std::vector<TxnItem> items) {
+  std::string b;
+  Writer w(b);
+  w.varint(items.size());
+  for (auto& it : items) {
+    w.u8(it.queue);
+    w.str(it.name);
+    w.svarint(it.partition);
+    encode_message(w, it.msg);
+  }
+  auto r = call(Op::PUB_TXN, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  std::vector<TxnAck> out;
+  auto n = rd.varint();
+  for (std::uint64_t i = 0; i < n; ++i) {
+    TxnAck a;
+    a.partition = static_cast<std::uint32_t>(rd.varint());
+    a.offset = rd.varint();
+    a.duplicate = rd.u8() != 0;
+    out.push_back(a);
+  }
+  return out;
+}
+
 Result<std::vector<Message>> Client::fetch(const std::string& stream, std::uint32_t partition, std::uint64_t offset,
                                            std::uint32_t max_msgs, std::uint32_t max_bytes, std::uint32_t wait_ms) {
   std::string b;

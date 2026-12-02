@@ -15,6 +15,10 @@
 #include "rstratix/broker/admin.hpp"
 #include "rstratix/broker/broker.hpp"
 
+namespace rstratix {
+class Replication;
+}
+
 namespace rstratix::net {
 
 namespace asio = boost::asio;
@@ -64,6 +68,9 @@ class TcpServer {
   std::size_t close_where(const std::function<bool(std::uint64_t)>& pred, const std::string& reason);
   using AdminHandler = std::function<Result<boost::json::value>(const auth::Principal&, const boost::json::object&, const AdminContext&)>;
   void set_admin_handler(AdminHandler h) { admin_ = std::move(h); }
+  // Replicated queues are served through Raft (node/replication.hpp); null = none.
+  void set_replication(Replication* r) { repl_.store(r); }
+  Replication* replication() const { return repl_.load(std::memory_order_relaxed); }
   Result<boost::json::value> admin(const auth::Principal& p, const boost::json::object& req, const AdminContext& ctx);
 
   // Authentication policy per operation class (broker, producer, consumer, task, management).
@@ -124,6 +131,7 @@ class TcpServer {
   std::uint64_t last_revision_ = 0, blind_rev_ = 0;
   std::atomic<std::int64_t> next_expiry_{std::numeric_limits<std::int64_t>::max()};
   AdminHandler admin_;
+  std::atomic<Replication*> repl_{nullptr};
   PolicyFn policy_;
   std::atomic<std::uint64_t> local_epoch_{1};
   mutable std::mutex pol_mu_;

@@ -57,6 +57,8 @@ json::object QueueConfig::to_json() const {
   o["dispatch"] = dispatch;
   o["dispatch_params"] = dispatch_params;
   o["dedup_window_ms"] = dedup_window_ms;
+  o["memory_window"] = memory_window;
+  o["replicas"] = replicas;
   o["dispatch_scan_limit"] = dispatch_scan_limit;
   o["segment_bytes"] = segment_bytes;
   o["fsync"] = fsync;
@@ -100,6 +102,12 @@ Result<QueueConfig> QueueConfig::from_json(const json::object& o) {
   c.dispatch = jsonu::str(o, "dispatch", "round_robin");
   c.dispatch_params = jsonu::obj(o, "dispatch_params");
   c.dedup_window_ms = jsonu::num<std::int64_t>(o, "dedup_window_ms", 0);
+  c.memory_window = jsonu::num<std::uint64_t>(o, "memory_window", 100'000);
+  c.replicas = jsonu::num<std::uint32_t>(o, "replicas", 1);
+  if (c.replicas == 0) c.replicas = 1;
+  if (c.replicas > 1 && !c.durable) return err(Errc::invalid_argument, "replicated queues must be durable");
+  if (c.replicas > 1 && !c.subjects.empty())
+    return err(Errc::invalid_argument, "replicated queues take direct publishes only (no subject capture)");
   c.dispatch_scan_limit = jsonu::num<std::size_t>(o, "dispatch_scan_limit", 1024);
   c.segment_bytes = jsonu::num<std::size_t>(o, "segment_bytes", 0);
   c.fsync = jsonu::str(o, "fsync");
@@ -148,13 +156,13 @@ void Queue::set_admission(std::shared_ptr<Admission> a) {
   if (adm_) return;
   adm_ = std::move(a);
   if (!adm_) return;
-  adm_->tasks.fetch_add(entries_.size(), std::memory_order_relaxed);  // recovered messages
+  adm_->tasks.fetch_add(entries_.size() + backlog_n_, std::memory_order_relaxed);  // recovered messages
   adm_->workers.fetch_add(consumers_.size(), std::memory_order_relaxed);
 }
 
 Queue::~Queue() {
   if (adm_) {
-    Admission::release(adm_->tasks, entries_.size());
+    Admission::release(adm_->tasks, entries_.size() + backlog_n_);
     Admission::release(adm_->workers, consumers_.size());
   }
   if (ack_fd_ >= 0) {
@@ -176,6 +184,7 @@ void Queue::open_ack_journal() {
 // Ack journal record: [u64 seq][u32 crc32c(seq)]
 void Queue::recover() {
   std::unordered_set<std::uint64_t> removed;
+  std::map<std::uint64_t, std::uint64_t> ranges;  // settled [from, to)
   auto p = dir_ / "acks.wal";
   std::string data;
   if (int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
@@ -183,25 +192,36 @@ void Queue::recover() {
     for (ssize_t r; (r = ::read(fd, buf, sizeof buf)) > 0;) data.append(buf, static_cast<std::size_t>(r));
     ::close(fd);
   }
-  // Records: removal = [u64 seq][u32 crc]; floor = [u64 floor|kFloorBits][u32 crc]; retry = [u64 seq|kRetryBit][u32 deliveries]
-  // [i64 deliver_at_ms][u32 crc]. A retry record carries the delivery count across restarts,
-  // so max_deliveries and backoff still apply to a message that keeps failing.
-  std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::int64_t>> retries;
-  std::uint64_t floor = 0;  // everything below was settled before the last compaction
+  // Records (top two bits of the first word):
+  //   00 removal [u64 seq][u32 crc]
+  //   11 floor   [u64 floor|bits][u32 crc]            everything below was settled
+  //   01 range   [u64 from|bits][u64 to][u32 crc]     [from, to) settled
+  //   10 retry   [u64 seq|bits][u32 deliveries][i64 deliver_at_ms][u32 crc]
+  // A retry record carries the delivery count across restarts, so max_deliveries and
+  // backoff still apply to a message that keeps failing.
+  std::uint64_t floor = 0;
   std::size_t pos = 0;
   while (pos + 12 <= data.size()) {
     Reader r(std::string_view(data).substr(pos));
     auto word = r.fixed<std::uint64_t>();
-    if ((word & kFloorBits) == kFloorBits) {
+    auto kind = word & kFloorBits;
+    if (kind == kFloorBits) {
       if (crc32c(0, data.data() + pos, 8) != r.fixed<std::uint32_t>()) break;
       floor = std::max(floor, word & ~kFloorBits);
       pos += 12;
-    } else if (word & kRetryBit) {
+    } else if (kind == kRangeBit) {
+      if (pos + kRangeRecord > data.size()) break;
+      auto to = r.fixed<std::uint64_t>();
+      if (crc32c(0, data.data() + pos, kRangeRecord - 4) != r.fixed<std::uint32_t>()) break;
+      auto from = word & ~kFloorBits;
+      if (to > from) ranges[from] = std::max(ranges[from], to);
+      pos += kRangeRecord;
+    } else if (kind == kRetryBit) {
       if (pos + kRetryRecord > data.size()) break;
       auto deliveries = r.fixed<std::uint32_t>();
       auto at = r.fixed<std::int64_t>();
       if (crc32c(0, data.data() + pos, kRetryRecord - 4) != r.fixed<std::uint32_t>()) break;
-      retries[word & ~kRetryBit] = {deliveries, at};
+      pending_retry_[word & ~kFloorBits] = {deliveries, at};
       pos += kRetryRecord;
     } else {
       if (crc32c(0, data.data() + pos, 8) != r.fixed<std::uint32_t>()) break;
@@ -220,37 +240,140 @@ void Queue::recover() {
   // compact() moves the store's start only logically (whole segments are deleted later);
   // the journal's floor record restores it, so settled messages below it stay settled.
   if (floor > store_->start_offset()) store_->truncate_prefix(std::min(floor, store_->end_offset()));
+  // End of the settled range containing `off`, or `off` when it is in none.
+  auto range_end = [&](std::uint64_t off) {
+    auto it = ranges.upper_bound(off);
+    if (it == ranges.begin()) return off;
+    --it;
+    return off < it->second ? it->second : off;
+  };
   auto now = now_ms();
+  auto end = store_->end_offset();
+  auto limit = window_limit();
+  std::uint64_t off = store_->start_offset();
   std::size_t restored = 0;
-  for (auto off = store_->start_offset(); off < store_->end_offset();) {
+  bool full = false;
+  while (off < end && !full) {
+    if (auto j = range_end(off); j != off) {
+      off = j;
+      continue;
+    }
     auto batch = store_->read(off, 4096, 16 << 20);
     if (batch.empty()) break;
     for (auto& m : batch) {
-      off = m.offset + 1;
-      if (m.offset < floor || removed.contains(m.offset)) continue;
-      Entry e;
-      e.seq = m.offset;
-      e.prio = std::min(m.priority, cfg_.max_priority);
-      e.expires_at = m.expires_at_ms;
-      e.bytes = m.approx_bytes();
-      e.timer = timers_.end();
-      e.enqueued_at = m.timestamp_ms;
-      auto deliver_at = m.deliver_at_ms;
-      if (auto rt = retries.find(m.offset); rt != retries.end()) {
-        e.deliveries = rt->second.first;
-        deliver_at = std::max(deliver_at, rt->second.second);
+      if (entries_.size() >= limit) {
+        off = m.offset;
+        full = true;
+        break;
       }
+      if (range_end(m.offset) != m.offset) {  // a settled range starts inside this batch
+        off = m.offset;
+        break;
+      }
+      off = m.offset + 1;
+      if (removed.contains(m.offset)) continue;
       if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, m.offset, m.timestamp_ms);
-      if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
-      auto [it, _] = entries_.emplace(e.seq, std::move(e));
-      bytes_ += it->second.bytes;
-      if (deliver_at > now) make_delayed_locked(it->second, deliver_at);
-      else make_ready_locked(it->second);
+      auto bytes = m.approx_bytes();
+      index_locked(m, bytes, m.timestamp_ms, now);
       ++restored;
     }
   }
-  next_seq_ = store_->end_offset();
-  if (restored) log::emit(log::Level::info, "recovery", "queue recovered unacknowledged messages", {{"queue", cfg_.name}, {"messages", std::to_string(restored)}});
+  next_seq_ = end;
+  read_pos_ = std::min(off, end);
+  if (!full) read_pos_ = end;
+  // Whatever lies beyond the window stays on disk: count it and keep its journal state.
+  if (read_pos_ < end) {
+    std::uint64_t unsettled = end - read_pos_;
+    for (auto& [from, to] : ranges) {
+      auto a = std::max(from, read_pos_), b = std::min(to, end);
+      if (a >= b) continue;
+      skip_ranges_[a] = b;
+      unsettled -= std::min(unsettled, b - a);
+    }
+    for (auto seq : removed)
+      if (seq >= read_pos_ && seq < end && range_end(seq) == seq) {
+        skip_.insert(seq);
+        if (unsettled) --unsettled;
+      }
+    backlog_n_ = unsettled;
+    auto total = std::max<std::uint64_t>(1, end - store_->start_offset());
+    backlog_bytes_ = static_cast<std::uint64_t>(static_cast<double>(store_->size_bytes()) * static_cast<double>(end - read_pos_) / static_cast<double>(total));
+    // Deduplication must still see recent ids on disk: rescan the dedup window only.
+    if (dedup_.enabled()) {
+      auto from = std::max(read_pos_, store_->offset_for_timestamp(now - cfg_.dedup_window_ms).value_or(end));
+      for (auto o = from; o < end;) {
+        auto batch = store_->read(o, 4096, 16 << 20);
+        if (batch.empty()) break;
+        for (auto& m : batch) {
+          o = m.offset + 1;
+          if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, m.offset, m.timestamp_ms);
+        }
+      }
+    }
+  }
+  std::erase_if(pending_retry_, [&](auto& kv) { return kv.first < read_pos_; });
+  if (restored || backlog_n_)
+    log::emit(log::Level::info, "recovery", "queue recovered unacknowledged messages",
+              {{"queue", cfg_.name}, {"messages", std::to_string(restored + backlog_n_)}, {"in_memory", std::to_string(restored)},
+               {"on_disk", std::to_string(backlog_n_)}});
+}
+
+// Indexes a stored message in memory (ready or delayed); takes its payload unless lazy.
+Queue::Entry& Queue::index_locked(Message& m, std::size_t bytes, std::int64_t enqueued_at, std::int64_t now) {
+  Entry e;
+  e.seq = m.offset;
+  e.prio = std::min(m.priority, cfg_.max_priority);
+  e.expires_at = m.expires_at_ms;
+  e.bytes = bytes;
+  e.timer = timers_.end();
+  e.enqueued_at = enqueued_at;
+  auto deliver_at = m.deliver_at_ms;
+  if (!pending_retry_.empty())
+    if (auto rt = pending_retry_.find(m.offset); rt != pending_retry_.end()) {
+      e.deliveries = rt->second.first;
+      deliver_at = std::max(deliver_at, rt->second.second);
+      pending_retry_.erase(rt);
+    }
+  if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
+  auto [it, _] = entries_.emplace(e.seq, std::move(e));
+  bytes_ += it->second.bytes;
+  if (deliver_at > now) make_delayed_locked(it->second, deliver_at);
+  else make_ready_locked(it->second);
+  return it->second;
+}
+
+// Reads the disk backlog into the memory window. Runs once the window has drained to
+// three quarters, then fills it, so a store read serves many messages.
+void Queue::refill_locked(std::int64_t now) {
+  if (!backlog_n_ || !store_) return;
+  auto limit = window_limit();
+  if (limit != ~0ull && entries_.size() > limit - limit / 4) return;
+  auto end = store_->end_offset();
+  while (backlog_n_ && entries_.size() < limit && read_pos_ < end) {
+    auto want = static_cast<std::size_t>(std::min<std::uint64_t>(limit - entries_.size(), 4096));
+    auto batch = store_->read(read_pos_, want, 16 << 20);
+    if (batch.empty()) break;
+    for (auto& m : batch) {
+      while (!skip_ranges_.empty() && skip_ranges_.begin()->second <= m.offset) skip_ranges_.erase(skip_ranges_.begin());
+      if (!skip_ranges_.empty() && skip_ranges_.begin()->first <= m.offset) {
+        read_pos_ = skip_ranges_.begin()->second;
+        skip_ranges_.erase(skip_ranges_.begin());
+        break;  // read again from the end of the settled range
+      }
+      if (entries_.size() >= limit) break;
+      read_pos_ = m.offset + 1;
+      if (skip_.erase(m.offset)) continue;
+      auto bytes = m.approx_bytes();
+      backlog_bytes_ -= std::min(backlog_bytes_, static_cast<std::uint64_t>(bytes));
+      --backlog_n_;
+      index_locked(m, bytes, m.timestamp_ms, now);
+    }
+  }
+  if (backlog_n_ && read_pos_ >= end) {
+    log::emit(log::Level::warn, "storage", "queue backlog count corrected", {{"queue", cfg_.name}, {"count", std::to_string(backlog_n_)}});
+    backlog_n_ = 0;
+  }
+  if (!backlog_n_) backlog_bytes_ = 0;
 }
 
 void Queue::set_dead_letter(DeadLetterFn fn) {
@@ -305,7 +428,25 @@ void Queue::clear_state_locked(Entry& e) {
 
 std::shared_ptr<const Message> Queue::load_shared_locked(const Entry& e) const {
   if (e.msg) return e.msg;  // shared with the queue's entry: no copy
-  return std::make_shared<const Message>(load_locked(e));
+  // Lazy: read ahead. Deliveries are mostly in sequence order, so one store read serves
+  // the next messages too; only those still waiting to be delivered are kept (bounded).
+  if (auto it = readahead_.find(e.seq); it != readahead_.end()) {
+    auto p = std::move(it->second);
+    readahead_.erase(it);
+    return p;
+  }
+  readahead_.clear();
+  std::shared_ptr<const Message> out;
+  for (auto& m : store_->read(e.seq, kReadahead, 1 << 20)) {
+    if (m.offset == e.seq) {
+      out = std::make_shared<const Message>(std::move(m));
+    } else if (auto x = entries_.find(m.offset); x != entries_.end() && x->second.state == State::ready) {
+      auto off = m.offset;
+      readahead_.emplace(off, std::make_shared<const Message>(std::move(m)));
+    }
+  }
+  if (!out) throw std::runtime_error(std::format("queue {}: message {} missing from store", cfg_.name, e.seq));
+  return out;
 }
 
 Message Queue::load_locked(const Entry& e) const {
@@ -329,6 +470,20 @@ void Queue::journal_remove_locked(std::uint64_t seq) {
   w.fixed(seq);
   w.fixed(crc32c(0, rec.data(), 8));
   journal_append_locked(rec);
+}
+
+std::string Queue::range_record(std::uint64_t from, std::uint64_t to) {
+  std::string rec;
+  Writer w(rec);
+  w.fixed(from | kRangeBit);
+  w.fixed(to);
+  w.fixed(crc32c(0, rec.data(), rec.size()));
+  return rec;
+}
+
+void Queue::journal_range_locked(std::uint64_t from, std::uint64_t to) {
+  if (ack_fd_ < 0 || from >= to) return;
+  journal_append_locked(range_record(from, to));
 }
 
 std::string Queue::retry_record(std::uint64_t seq, std::uint32_t deliveries, std::int64_t at) {
@@ -388,6 +543,7 @@ void Queue::remove_locked(std::uint64_t seq, Effects* fx, const char* reason) {
     }
   }
   bytes_ -= std::min<std::uint64_t>(bytes_, e.bytes);
+  if (replicated_ && reason) removed_out_.push_back(seq);  // decided here: replicate it
   journal_remove_locked(seq);
   entries_.erase(it);
   if (adm_) Admission::release(adm_->tasks);
@@ -430,6 +586,16 @@ void Queue::requeue_locked(Entry& e, Effects& fx, std::int64_t delay_ms, std::in
 }
 
 void Queue::run_effects(Effects& fx) {
+  if (replicated_) {
+    std::vector<std::uint64_t> removed;
+    RemovedFn fn;
+    {
+      std::lock_guard lk(mu_);
+      removed.swap(removed_out_);
+      fn = on_removed_;
+    }
+    if (!removed.empty() && fn) fn(std::move(removed));
+  }
   for (auto& [fn, d] : fx.deliveries) {
     try {
       fn(std::move(d));
@@ -452,6 +618,7 @@ void Queue::run_effects(Effects& fx) {
 
 // ------------------------------------------------------------------ dispatch
 void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
+  if (backlog_n_) refill_locked(now);
   if (consumers_.empty() || ready_n_ == 0) return;
   std::vector<ConsumerView> views;
   views.reserve(consumers_.size());
@@ -530,6 +697,10 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
   for (std::size_t i = 0; i < ms.size(); ++i) results.push_back(err(Errc::internal, "not processed"));
   {
     std::lock_guard lk(mu_);
+    if (replicated_) {
+      for (auto& r : results) r = err(Errc::invalid_argument, std::format("queue {} is replicated: publish to it directly, through its leader", cfg_.name));
+      return results;
+    }
     auto now = now_ms();
     last_activity_ = now;
     std::vector<std::size_t> accepted;
@@ -554,8 +725,8 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
       }
       auto sz = m.approx_bytes();
       auto over = [&] {
-        return (cfg_.max_length && ready_n_ + delayed_n_ + pending_n >= cfg_.max_length) ||
-               (cfg_.max_length_bytes && bytes_ + pending_bytes + sz > cfg_.max_length_bytes);
+        return (cfg_.max_length && ready_n_ + delayed_n_ + backlog_n_ + pending_n >= cfg_.max_length) ||
+               (cfg_.max_length_bytes && bytes_ + backlog_bytes_ + pending_bytes + sz > cfg_.max_length_bytes);
       };
       if (over()) {
         if (cfg_.overflow == Overflow::reject_publish) {
@@ -571,6 +742,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
           continue;
         }
         // drop_head: discard the oldest ready messages to make room
+        if (ready_n_ == 0 && backlog_n_) refill_locked(now);
         while (over() && ready_n_ > 0) {
           for (auto& [_, set] : ready_)
             if (!set.empty()) {
@@ -578,6 +750,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
               remove_locked(*set.begin(), &fx, "maxlen");
               break;
             }
+          if (ready_n_ == 0 && backlog_n_) refill_locked(now);
         }
         if (over()) {
           results[i] = err(Errc::rejected, "queue is full (all messages in flight or delayed)");
@@ -620,21 +793,16 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
           auto seq = m.offset;
           next_seq_ = std::max(next_seq_, seq + 1);
           if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, seq, now);
-          Entry e;
-          e.seq = seq;
-          e.prio = m.priority;
-          e.expires_at = m.expires_at_ms;
-          e.bytes = sizes[accepted[k]];
-          e.timer = timers_.end();
-          e.enqueued_at = now;
-          auto deliver_at = m.deliver_at_ms;
-          if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
-          auto [it, _] = entries_.emplace(seq, std::move(e));
-          bytes_ += it->second.bytes;
           ++published_;
-          if (deliver_at > now) make_delayed_locked(it->second, deliver_at);
-          else make_ready_locked(it->second);
           results[accepted[k]] = seq;
+          if (backlog_n_ || entries_.size() >= window_limit()) {
+            // The window is full: the message waits on disk, read in as the window drains.
+            ++backlog_n_;
+            backlog_bytes_ += sizes[accepted[k]];
+            continue;
+          }
+          index_locked(m, sizes[accepted[k]], now, now);
+          read_pos_ = seq + 1;
         }
       }
     }
@@ -731,6 +899,7 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
     std::lock_guard lk(mu_);
     auto now = now_ms();
     last_activity_ = now;
+    if (backlog_n_) refill_locked(now);
     for (auto& [prio, set] : ready_) {
       for (auto it = set.begin(); it != set.end() && out.size() < max;) {
         auto seq = *it;
@@ -917,30 +1086,62 @@ std::size_t Queue::purge() {
     if (e.state != State::inflight) seqs.push_back(seq);
   for (auto s : seqs) remove_locked(s, nullptr, nullptr);
   std::erase_if(ready_, [](auto& kv) { return kv.second.empty(); });
-  return seqs.size();
+  auto n = seqs.size();
+  if (backlog_n_) {  // the whole disk backlog in one journal record
+    journal_range_locked(read_pos_, next_seq_);
+    n += backlog_n_;
+    if (adm_) Admission::release(adm_->tasks, backlog_n_);
+    backlog_n_ = backlog_bytes_ = 0;
+    read_pos_ = next_seq_;
+    skip_.clear();
+    skip_ranges_.clear();
+    pending_retry_.clear();
+  }
+  return n;
 }
 
 void Queue::compact() {
   std::lock_guard lk(mu_);
   if (!store_) return;
-  auto floor = next_seq_;
+  auto floor = backlog_n_ ? read_pos_ : next_seq_;
   for (auto& [seq, _] : entries_) floor = std::min(floor, seq);
   store_->truncate_prefix(floor);
-  // Rewrite the ack journal with only the removals still needed above the log start.
+  // Rewrite the ack journal: the floor, then what is settled above it as ranges between
+  // live messages (one record per gap, not per message), retry state, and the backlog's
+  // journal state.
   auto start = store_->start_offset();
   std::string out;
   Writer w(out);
   w.fixed(start | kFloorBits);  // must survive: segments below may still be on disk
   w.fixed(crc32c(0, out.data(), 8));
-  for (auto s = start; s < next_seq_; ++s) {
-    if (auto it = entries_.find(s); it != entries_.end()) {
-      auto& e = it->second;
-      if (e.deliveries) out += retry_record(s, e.deliveries, e.state == State::delayed && e.timer != timers_.end() ? e.timer->first : 0);
-      continue;
+  auto settled = [&](std::uint64_t a, std::uint64_t b) {
+    if (a >= b) return;
+    if (b - a == 1) {
+      auto pos = out.size();
+      w.fixed(a);
+      w.fixed(crc32c(0, out.data() + pos, 8));
+    } else {
+      out += range_record(a, b);
     }
-    auto pos = out.size();
-    w.fixed(s);
-    w.fixed(crc32c(0, out.data() + pos, 8));
+  };
+  std::vector<std::uint64_t> live;
+  live.reserve(entries_.size());
+  for (auto& [seq, _] : entries_) live.push_back(seq);
+  std::sort(live.begin(), live.end());
+  auto prev = start;
+  for (auto seq : live) {
+    if (seq < start) continue;
+    settled(prev, seq);
+    prev = seq + 1;
+    auto& e = entries_.at(seq);
+    if (e.deliveries) out += retry_record(seq, e.deliveries, e.state == State::delayed && e.timer != timers_.end() ? e.timer->first : 0);
+  }
+  auto top = backlog_n_ ? read_pos_ : next_seq_;
+  settled(prev, top);
+  if (backlog_n_) {
+    for (auto& [a, b] : skip_ranges_) settled(a, b);
+    for (auto seq : skip_) settled(seq, seq + 1);
+    for (auto& [seq, rt] : pending_retry_) out += retry_record(seq, rt.first, rt.second);
   }
   auto tmp = dir_ / "acks.wal.tmp";
   int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -969,7 +1170,7 @@ void Queue::destroy() {
   if (ack_fd_ >= 0) ::close(ack_fd_), ack_fd_ = -1;
   if (store_) store_->destroy(), store_.reset();
   if (adm_) {
-    Admission::release(adm_->tasks, entries_.size());
+    Admission::release(adm_->tasks, entries_.size() + backlog_n_);
     Admission::release(adm_->workers, consumers_.size());
     adm_.reset();
   }
@@ -998,8 +1199,8 @@ QueueConfig Queue::config() const {
 
 Result<void> Queue::update(const QueueConfig& next) {
   std::lock_guard lk(mu_);
-  if (next.name != cfg_.name || next.durable != cfg_.durable || next.lazy != cfg_.lazy)
-    return err(Errc::invalid_argument, "name, durable and lazy cannot change");
+  if (next.name != cfg_.name || next.durable != cfg_.durable || next.lazy != cfg_.lazy || next.replicas != cfg_.replicas)
+    return err(Errc::invalid_argument, "name, durable, lazy and replicas cannot change");
   if (next.max_priority != cfg_.max_priority) return err(Errc::invalid_argument, "max_priority cannot change");
   auto b = Backoffs::instance().create(next.backoff, next.backoff_params);
   if (!b) return err(Errc::invalid_argument, "unknown backoff policy: " + next.backoff);
@@ -1014,17 +1215,19 @@ Result<void> Queue::update(const QueueConfig& next) {
 
 std::size_t Queue::depth() const {
   std::lock_guard lk(mu_);
-  return ready_n_ + delayed_n_;
+  return ready_n_ + delayed_n_ + backlog_n_;
 }
 
 json::object Queue::info() const {
   std::lock_guard lk(mu_);
   json::object o;
   o["config"] = cfg_.to_json();
-  o["ready"] = ready_n_;
+  o["ready"] = ready_n_ + backlog_n_;  // includes messages waiting on disk (lazy window)
   o["delayed"] = delayed_n_;
   o["unacked"] = inflight_n_;
-  o["bytes"] = bytes_;
+  o["bytes"] = bytes_ + backlog_bytes_;
+  o["in_memory"] = entries_.size();
+  o["on_disk_backlog"] = backlog_n_;
   o["consumers"] = consumers_.size();
   std::uint64_t prefetch_total = 0;
   bool unbounded = consumers_.empty();
@@ -1085,6 +1288,245 @@ json::array Queue::consumers_info() const {
   for (auto& c : consumers_) a.push_back(describe(c, false));
   for (auto& c : removed_consumers_) a.push_back(describe(c, true));
   return a;
+}
+
+// ------------------------------------------------------------------ replication
+void Queue::set_replicated(RemovedFn on_removed) {
+  std::lock_guard lk(mu_);
+  on_removed_ = std::move(on_removed);
+  replicated_ = true;
+}
+
+bool Queue::replicated() const {
+  std::lock_guard lk(mu_);
+  return replicated_;
+}
+
+std::vector<Message> Queue::read_stored(std::uint64_t from, std::size_t max) const {
+  std::lock_guard lk(mu_);
+  if (!store_) return {};
+  return store_->read(std::max(from, store_->start_offset()), max, 16 << 20);
+}
+
+std::uint64_t Queue::next_seq() const {
+  std::lock_guard lk(mu_);
+  return next_seq_;
+}
+
+std::vector<std::optional<Result<std::uint64_t>>> Queue::prepare_replicated(std::vector<Message>& ms) {
+  std::vector<std::optional<Result<std::uint64_t>>> out(ms.size());
+  std::lock_guard lk(mu_);
+  auto now = now_ms();
+  last_activity_ = now;
+  std::unordered_set<std::string> batch_ids;
+  std::uint64_t pending_n = 0, pending_bytes = 0;
+  for (std::size_t i = 0; i < ms.size(); ++i) {
+    auto& m = ms[i];
+    if (!m.msg_id.empty() && dedup_.enabled()) {
+      if (auto hit = dedup_.check(m.msg_id, now)) {
+        ++duplicates_;
+        out[i] = hit->offset;
+        continue;
+      }
+      if (!batch_ids.insert(m.msg_id).second) {
+        ++duplicates_;
+        out[i] = err(Errc::already_exists, "duplicate message id within the batch");
+        continue;
+      }
+    }
+    auto sz = m.approx_bytes();
+    // Replicated queues refuse when full (overflow=reject_publish): dropping or
+    // dead-lettering would have to be decided identically on every node.
+    if ((cfg_.max_length && ready_n_ + delayed_n_ + backlog_n_ + pending_n >= cfg_.max_length) ||
+        (cfg_.max_length_bytes && bytes_ + backlog_bytes_ + pending_bytes + sz > cfg_.max_length_bytes)) {
+      out[i] = err(Errc::rejected, "queue is full");
+      continue;
+    }
+    if (cfg_.message_ttl_ms && !m.expires_at_ms) m.expires_at_ms = now + cfg_.message_ttl_ms;
+    m.priority = std::min(m.priority, cfg_.max_priority);
+    if (!m.timestamp_ms) m.timestamp_ms = now;
+    ++pending_n;
+    pending_bytes += sz;
+  }
+  return out;
+}
+
+std::uint64_t Queue::apply_publish(std::vector<Message> ms) {
+  Effects fx;
+  std::uint64_t first;
+  {
+    std::lock_guard lk(mu_);
+    first = next_seq_;
+    if (ms.empty()) return first;
+    auto now = now_ms();
+    if (store_) store_->append(std::span<Message>(ms));
+    else
+      for (auto& m : ms) m.offset = next_seq_++;
+    if (adm_) adm_->tasks.fetch_add(ms.size(), std::memory_order_relaxed);
+    first = ms.front().offset;
+    for (auto& m : ms) {
+      auto seq = m.offset;
+      next_seq_ = std::max(next_seq_, seq + 1);
+      if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, seq, m.timestamp_ms ? m.timestamp_ms : now);
+      ++published_;
+      auto sz = m.approx_bytes();
+      if (backlog_n_ || entries_.size() >= window_limit()) {
+        ++backlog_n_;
+        backlog_bytes_ += sz;
+        continue;
+      }
+      index_locked(m, sz, m.timestamp_ms ? m.timestamp_ms : now, now);
+      read_pos_ = seq + 1;
+    }
+    dispatch_locked(fx, now);
+  }
+  run_effects(fx);
+  return first;
+}
+
+void Queue::apply_settle(std::span<const std::uint64_t> seqs) {
+  Effects fx;
+  {
+    std::lock_guard lk(mu_);
+    journal_batch_ = true;
+    for (auto seq : seqs) {
+      if (entries_.contains(seq)) {
+        remove_locked(seq, nullptr, nullptr);
+        ++acked_;
+      } else if (backlog_n_ && seq >= read_pos_ && seq < next_seq_ && !skip_.contains(seq)) {
+        auto r = skip_ranges_.upper_bound(seq);
+        if (r != skip_ranges_.begin() && std::prev(r)->second > seq) continue;  // settled already
+        skip_.insert(seq);
+        --backlog_n_;
+        journal_remove_locked(seq);
+        if (adm_) Admission::release(adm_->tasks);
+        ++acked_;
+      }
+    }
+    journal_batch_ = false;
+    flush_journal_locked();
+    dispatch_locked(fx, now_ms());
+  }
+  run_effects(fx);
+}
+
+std::pair<std::uint64_t, std::vector<Message>> Queue::export_state() const {
+  std::lock_guard lk(mu_);
+  std::vector<std::uint64_t> seqs;
+  seqs.reserve(entries_.size());
+  for (auto& [seq, _] : entries_) seqs.push_back(seq);
+  std::sort(seqs.begin(), seqs.end());
+  std::vector<Message> out;
+  out.reserve(seqs.size() + backlog_n_);
+  for (auto seq : seqs) {
+    auto m = load_locked(entries_.at(seq));
+    m.offset = seq;
+    out.push_back(std::move(m));
+  }
+  if (backlog_n_ && store_) {
+    for (auto off = read_pos_; off < next_seq_;) {
+      auto batch = store_->read(off, 4096, 16 << 20);
+      if (batch.empty()) break;
+      for (auto& m : batch) {
+        off = m.offset + 1;
+        if (skip_.contains(m.offset)) continue;
+        auto r = skip_ranges_.upper_bound(m.offset);
+        if (r != skip_ranges_.begin() && std::prev(r)->second > m.offset) continue;
+        out.push_back(std::move(m));
+      }
+    }
+  }
+  return {next_seq_, std::move(out)};
+}
+
+void Queue::import_state(std::uint64_t next, std::vector<Message> unsettled) {
+  Effects fx;
+  {
+    std::lock_guard lk(mu_);
+    auto now = now_ms();
+    std::unordered_map<std::uint64_t, Message*> image;
+    image.reserve(unsettled.size());
+    for (auto& m : unsettled) image.emplace(m.offset, &m);
+    // 1. what this copy holds below the image's end but the image settled
+    std::vector<std::uint64_t> gone;
+    for (auto& [seq, _] : entries_)
+      if (seq < next && !image.contains(seq)) gone.push_back(seq);
+    for (auto seq : gone) remove_locked(seq, nullptr, nullptr);
+    if (backlog_n_) {
+      auto top = std::min(next, next_seq_);
+      for (auto off = read_pos_; off < top;) {
+        auto batch = store_->read(off, 4096, 16 << 20);
+        if (batch.empty()) break;
+        for (auto& m : batch) {
+          off = m.offset + 1;
+          if (m.offset >= top) break;
+          if (image.contains(m.offset) || skip_.contains(m.offset)) continue;
+          auto r = skip_ranges_.upper_bound(m.offset);
+          if (r != skip_ranges_.begin() && std::prev(r)->second > m.offset) continue;
+          skip_.insert(m.offset);
+          if (backlog_n_) --backlog_n_;
+          journal_remove_locked(m.offset);
+          if (adm_) Admission::release(adm_->tasks);
+        }
+      }
+    }
+    // 2. what this copy is missing: append in sequence order, settled gaps as tombstones
+    if (next_seq_ < next && store_) {
+      std::vector<Message> chunk;
+      std::uint64_t tomb_from = next_seq_;
+      bool in_tomb = false;
+      auto flush = [&] {
+        if (chunk.empty()) return;
+        store_->append(std::span<Message>(chunk));
+        for (auto& m : chunk) {
+          next_seq_ = std::max(next_seq_, m.offset + 1);
+          if (m.payload.empty() && m.headers.size() == 1 && m.headers[0].first == "x-rstratix-tombstone") {
+            // settled: below the window it only moves the read position; in the disk
+            // backlog, refill must skip it (merged into ranges)
+            if (!backlog_n_) {
+              read_pos_ = m.offset + 1;
+            } else if (!skip_ranges_.empty() && skip_ranges_.rbegin()->second == m.offset) {
+              skip_ranges_.rbegin()->second = m.offset + 1;
+            } else {
+              skip_ranges_[m.offset] = m.offset + 1;
+            }
+            continue;
+          }
+          if (adm_) adm_->tasks.fetch_add(1, std::memory_order_relaxed);
+          if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, m.offset, m.timestamp_ms ? m.timestamp_ms : now);
+          auto sz = m.approx_bytes();
+          if (backlog_n_ || entries_.size() >= window_limit()) {
+            ++backlog_n_;
+            backlog_bytes_ += sz;
+            continue;
+          }
+          index_locked(m, sz, m.timestamp_ms ? m.timestamp_ms : now, now);
+          read_pos_ = m.offset + 1;
+        }
+        chunk.clear();
+      };
+      for (auto seq = next_seq_; seq < next; ++seq) {
+        if (auto it = image.find(seq); it != image.end()) {
+          if (in_tomb) journal_range_locked(tomb_from, seq), in_tomb = false;
+          chunk.push_back(std::move(*it->second));
+        } else {
+          if (!in_tomb) tomb_from = seq, in_tomb = true;
+          Message t;
+          t.headers.emplace_back("x-rstratix-tombstone", "1");
+          chunk.push_back(std::move(t));
+        }
+        if (chunk.size() >= 4096) flush();
+      }
+      flush();
+      if (in_tomb) journal_range_locked(tomb_from, next);
+      if (!backlog_n_) read_pos_ = next_seq_;
+    } else if (next_seq_ > next) {
+      log::emit(log::Level::warn, "replication", "queue copy is ahead of the snapshot it was given",
+                {{"queue", cfg_.name}, {"local_next", std::to_string(next_seq_)}, {"snapshot_next", std::to_string(next)}});
+    }
+    dispatch_locked(fx, now);
+  }
+  run_effects(fx);
 }
 
 }  // namespace rstratix

@@ -373,4 +373,10 @@ void Stream::set_append_hook(std::function<void(std::uint32_t, std::uint64_t)> h
   hook_ = std::move(h);
 }
 
+std::uint32_t Stream::select_partition(const Message& m) const {
+  std::shared_lock lk(mu_);
+  std::lock_guard pl(publish_mu_);
+  return partitioner_->select(m, static_cast<std::uint32_t>(parts_.size()));
+}
+
 }  // namespace rstratix

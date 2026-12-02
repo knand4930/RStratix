@@ -224,3 +224,94 @@ TEST("broker/admin api enforces permissions") {
   auto list = REQUIRE_OK(admin_call(b, limited, {{"op", "stream.list"}}));
   CHECK_EQ(list.as_array().size(), 1u);  // only team-a is visible to "limited"
 }
+
+namespace {
+std::vector<Broker::TxnItem> txn3(int k) {
+  std::vector<Broker::TxnItem> v;
+  v.push_back({false, "orders", std::nullopt, m("orders", "order-" + std::to_string(k))});
+  v.push_back({false, "audit", 0u, m("audit", "audit-" + std::to_string(k))});
+  v.push_back({true, "billing", std::nullopt, m("billing", "bill-" + std::to_string(k))});
+  return v;
+}
+void setup_txn_dests(Broker& b) {
+  StreamConfig s1;
+  s1.name = "orders";
+  s1.partitions = 2;
+  REQUIRE_OK(b.create_stream(s1));
+  StreamConfig s2;
+  s2.name = "audit";
+  REQUIRE_OK(b.create_stream(s2));
+  QueueConfig q;
+  q.name = "billing";
+  q.max_length = 5;
+  q.overflow = Overflow::reject_publish;
+  REQUIRE_OK(b.create_queue(q));
+}
+std::uint64_t stream_total(Broker& b, const std::string& n) {
+  auto s = b.stream(n);
+  std::uint64_t t = 0;
+  for (std::uint32_t p = 0; p < s->partition_count(); ++p) t += s->end_offset(p) - s->start_offset(p);
+  return t;
+}
+}  // namespace
+
+TEST("broker/transactions: all or nothing across streams and a queue") {
+  rtest::TempDir d;
+  Broker b(cfg(d));
+  setup_txn_dests(b);
+  for (int k = 0; k < 5; ++k) {
+    auto acks = REQUIRE_OK(b.publish_txn(txn3(k)));
+    CHECK_EQ(acks.size(), 3u);
+    CHECK_EQ(acks[2].offset, static_cast<std::uint64_t>(k));  // queue sequence
+  }
+  CHECK_EQ(stream_total(b, "orders"), 5u);
+  CHECK_EQ(stream_total(b, "audit"), 5u);
+  CHECK_EQ(b.queue("billing")->depth(), 5u);
+  // the queue is full: the whole transaction is refused, the streams get nothing
+  auto full = b.publish_txn(txn3(5));
+  CHECK(!full.has_value());
+  CHECK_EQ(stream_total(b, "orders"), 5u);
+  CHECK_EQ(stream_total(b, "audit"), 5u);
+  // an unknown destination anywhere refuses everything
+  auto bad = txn3(6);
+  bad[2].name = "nope";
+  CHECK(!b.publish_txn(std::move(bad)).has_value());
+  CHECK_EQ(stream_total(b, "orders"), 5u);
+  // every message carries its transaction tag
+  auto got = REQUIRE_OK(b.fetch("audit", 0, 0, 10, 1 << 20));
+  CHECK(got.size() == 5u && got[0].header("x-txn") != nullptr);
+}
+
+TEST("broker/transactions: recovery re-applies a committed transaction exactly once") {
+  rtest::TempDir a, d;
+  {
+    Broker b(cfg(a));
+    setup_txn_dests(b);
+    for (int k = 0; k < 3; ++k) REQUIRE_OK(b.publish_txn(txn3(k)));
+    // the log still holds the three transactions (truncated only by housekeeping)
+    std::filesystem::copy_file(a.path / "meta" / "txn.wal", d.path / "txn.wal.saved");
+    b.stop();
+  }
+  // A node whose destinations never received the data (as if it crashed right after the
+  // commit point) gets the committed log: recovery writes every item.
+  {
+    Broker b(cfg(d));
+    setup_txn_dests(b);
+    b.stop();
+  }
+  std::filesystem::copy_file(d.path / "txn.wal.saved", d.path / "meta" / "txn.wal", std::filesystem::copy_options::overwrite_existing);
+  {
+    Broker b(cfg(d));
+    CHECK_EQ(b.txn_recovered(), 9u);
+    CHECK_EQ(stream_total(b, "orders"), 3u);
+    CHECK_EQ(stream_total(b, "audit"), 3u);
+    CHECK_EQ(b.queue("billing")->depth(), 3u);
+    b.stop();
+  }
+  // The same log again: everything is already present, nothing is applied twice.
+  std::filesystem::copy_file(d.path / "txn.wal.saved", d.path / "meta" / "txn.wal", std::filesystem::copy_options::overwrite_existing);
+  Broker b(cfg(d));
+  CHECK_EQ(b.txn_recovered(), 0u);
+  CHECK_EQ(stream_total(b, "orders"), 3u);
+  CHECK_EQ(b.queue("billing")->depth(), 3u);
+}

@@ -1,6 +1,7 @@
 #include "rstratix/common/exec.hpp"
 #include "rstratix/storage/sync.hpp"
 #include "rstratix/net/tcp_server.hpp"
+#include "rstratix/node/replication.hpp"
 
 #include <openssl/x509.h>
 
@@ -76,7 +77,7 @@ std::shared_ptr<asio::ssl::context> make_server_tls(const std::string& cert, con
 // Operation class of a binary-protocol op ("" = always allowed: CONNECT, PING).
 std::string op_class(Op op) {
   switch (op) {
-    case Op::PUB: case Op::PUB_EXCHANGE: case Op::PUB_STREAM: case Op::PUB_BATCH: return "producer";
+    case Op::PUB: case Op::PUB_EXCHANGE: case Op::PUB_STREAM: case Op::PUB_BATCH: case Op::PUB_TXN: return "producer";
     case Op::PUB_QUEUE: case Op::PUB_QUEUE_BATCH: case Op::Q_ACK_BATCH: case Op::Q_CONSUME: case Op::Q_CANCEL: case Op::Q_ACK: case Op::Q_NACK: case Op::Q_TERM:
     case Op::Q_PROGRESS: case Op::Q_GET: case Op::Q_PREFETCH: return "task";
     case Op::SUB: case Op::UNSUB: case Op::FETCH: case Op::OFFSETS: case Op::G_JOIN: case Op::G_HEARTBEAT: case Op::G_LEAVE:
@@ -555,6 +556,18 @@ class Session final : public SessionBase {
           deny(f.corr, "publish", qn);
           break;
         }
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
+          std::vector<Message> one;
+          one.push_back(std::move(m));
+          auto self = std::static_pointer_cast<Session>(shared_from_this());
+          R->publish(qn, std::move(one), [self, corr = f.corr, qn](std::vector<Result<std::uint64_t>> res) {
+            if (!res.front()) return self->reply_err(corr, res.front().error());
+            PublishResult pr;
+            pr.queued.emplace_back(qn, *res.front());
+            self->send_puback(corr, pr);
+          });
+          break;
+        }
         storage::DeferScope ds;
         auto res = b_.publish_queue(qn, std::move(m));
         if (!res) {
@@ -579,6 +592,20 @@ class Session final : public SessionBase {
         std::vector<Message> msgs;
         msgs.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) msgs.push_back(decode_message(r));
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
+          auto self = std::static_pointer_cast<Session>(shared_from_this());
+          R->publish(qn, std::move(msgs), [self, corr = f.corr](std::vector<Result<std::uint64_t>> res) {
+            if (!corr) return;
+            self->send_encoded(Op::OK, corr, [&](Writer& w) {
+              w.varint(res.size());
+              for (auto& x : res) {
+                w.u8(x ? 0 : static_cast<std::uint8_t>(x.error().code));
+                w.varint(x ? *x : 0);
+              }
+            });
+          });
+          break;
+        }
         storage::DeferScope ds;
         auto res = b_.publish_queue_batch(qn, std::move(msgs));
         after_durable(ds.take(), f.corr, [this, corr = f.corr, res = std::move(res)] {
@@ -609,11 +636,61 @@ class Session final : public SessionBase {
         std::vector<std::uint64_t> tags;
         tags.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) tags.push_back(r.varint());
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
+          // Settled on every replica once committed (the leader's copy included).
+          auto self = std::static_pointer_cast<Session>(shared_from_this());
+          auto count = tags.size();
+          R->settle(qn, std::move(tags), [self, corr = f.corr, count](Result<void> res) {
+            if (!corr) return;
+            if (!res) return self->reply_err(corr, res.error());
+            self->send_encoded(Op::OK, corr, [&](Writer& w) { w.varint(count); });
+          });
+          break;
+        }
         storage::DeferScope ds;
         auto acked = q->ack_batch(tags);
         after_durable(ds.take(), f.corr, [this, corr = f.corr, acked] {
           if (corr) send_encoded(Op::OK, corr, [&](Writer& w) { w.varint(acked); });
         });
+        break;
+      }
+      case Op::PUB_TXN: {
+        // varint n, n x (u8 kind (0 stream, 1 queue), str name, svarint partition (-1 = any), msg)
+        //   ->  varint n, n x (varint partition, varint offset, u8 duplicate)   (all or nothing)
+        auto n = r.varint();
+        co_await throttle(n);
+        if (!co_await admit_publish(f.corr)) break;
+        std::vector<Broker::TxnItem> items;
+        items.reserve(std::min<std::uint64_t>(n, r.remaining()));
+        bool denied = false;
+        for (std::uint64_t i = 0; i < n; ++i) {
+          Broker::TxnItem it;
+          it.queue = r.u8() != 0;
+          it.name = r.str();
+          auto p = r.svarint();
+          if (p >= 0) it.partition = static_cast<std::uint32_t>(p);
+          it.msg = decode_message(r);
+          if (!denied && !P->can_publish(it.name)) {
+            deny(f.corr, "publish", it.name);
+            denied = true;
+          }
+          items.push_back(std::move(it));
+        }
+        if (denied) break;
+        auto res = b_.publish_txn(std::move(items));
+        if (!res) {
+          reply_err(f.corr, res.error());
+          break;
+        }
+        if (f.corr)
+          send_encoded(Op::OK, f.corr, [&](Writer& w) {
+            w.varint(res->size());
+            for (auto& a : *res) {
+              w.varint(a.partition);
+              w.varint(a.offset);
+              w.u8(a.duplicate);
+            }
+          });
         break;
       }
       case Op::PUB_BATCH: {
@@ -758,6 +835,10 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn) && !R->leader(qn).local) {
+          reply_err(f.corr, R->not_leader(qn));  // consumers attach to the leader
+          break;
+        }
         std::weak_ptr<SessionBase> weak = weak_from_this();
         if (conn_) conn_->consumers.fetch_add(1);
         auto cid = q->add_consumer(owner_, prefetch, [weak](Delivery d) {
@@ -797,6 +878,23 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
+          if (!R->leader(qn).local) {
+            reply_err(f.corr, R->not_leader(qn));
+            break;
+          }
+          if (f.op == Op::Q_ACK) {
+            auto self = std::static_pointer_cast<Session>(shared_from_this());
+            R->settle(qn, {tag}, [self, corr = f.corr](Result<void> res) {
+              if (!res) {
+                if (corr) self->reply_err(corr, res.error());
+                return;
+              }
+              self->reply_ok(corr);
+            });
+            break;
+          }
+        }
         storage::DeferScope ds;
         Result<void> res;
         if (f.op == Op::Q_ACK) res = q->ack(tag, r.u8() != 0);
@@ -822,6 +920,10 @@ class Session final : public SessionBase {
         auto q = b_.queue(qn);
         if (!q) {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn) && !R->leader(qn).local) {
+          reply_err(f.corr, R->not_leader(qn));  // consumers attach to the leader
           break;
         }
         auto ds = q->pull(owner_, max ? max : 1);

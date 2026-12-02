@@ -398,6 +398,27 @@ void Runtime::build_listeners() {
   auto blc = cfg_.listener("broker");
   tcp_ = std::make_unique<net::TcpServer>(io_, *broker_, *auth_, blc.tls ? tls_ : nullptr);
   setup_tcp(*tcp_, blc);
+  if (cfg_.replication_id) {
+    if (cfg_.cluster_secret.empty()) throw std::runtime_error("replication needs cluster_secret (authenticates the Raft transport)");
+    auto peers = parse_replica_map(cfg_.replication_peers);
+    if (!peers) throw std::runtime_error("replication_peers: " + peers.error().message);
+    auto clients = parse_replica_map(cfg_.replication_clients);
+    if (!clients) throw std::runtime_error("replication_clients: " + clients.error().message);
+    if (!peers->contains(cfg_.replication_id)) throw std::runtime_error("replication_peers must list this node's replication_id");
+    ReplicationOptions ro;
+    ro.id = cfg_.replication_id;
+    ro.host = cfg_.replication_host.empty() ? cfg_.tcp_host : cfg_.replication_host;
+    ro.port = cfg_.replication_port;
+    ro.secret = cfg_.cluster_secret;
+    ro.peers = std::move(*peers);
+    ro.clients = std::move(*clients);
+    ro.dir = (fs::path(cfg_.data_dir) / "raft").string();
+    ro.tick_ms = static_cast<int>(cfg_.replication_tick_ms);
+    ro.election_ticks = static_cast<int>(cfg_.replication_election_ticks);
+    ro.fsync = cfg_.replication_fsync;
+    repl_ = std::make_unique<Replication>(*broker_, std::move(ro));
+    tcp_->set_replication(repl_.get());
+  }
   if (blc.enabled) listeners_.push_back({"tcp-listener", "tcp", {"broker"}, blc, blc.tls && tls_, nullptr, tcp_.get()});
   if (cfg_.task_enabled) {
     auto tlc = cfg_.listener("task");
@@ -831,6 +852,7 @@ void Runtime::build_services() {
 void Runtime::start() {
   if (started_.exchange(true)) return;
   services_.start_all();
+  if (repl_) repl_->start();  // after the broker opened its queues
   services_.start_supervisor(1000);
   log::emit(log::Level::info, "node", "node started",
             {{"node_id", node_id_}, {"tcp_port", std::to_string(tcp_port())}, {"http_port", std::to_string(http_port())},
@@ -842,6 +864,8 @@ void Runtime::stop() {
   if (started_) {
     log::emit(log::Level::info, "node", "graceful shutdown started");
     set_draining(true);
+    if (tcp_) tcp_->set_replication(nullptr);
+    if (repl_) repl_->stop();
     services_.stop_all();
   } else {
     broker_->stop();

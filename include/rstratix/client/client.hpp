@@ -81,6 +81,20 @@ class Client {
   Result<proto::PubAckBody> publish_stream(const std::string& stream, Message m,
                                            std::optional<std::uint32_t> partition = std::nullopt);
   Result<std::vector<proto::PubAckBody::StreamAck>> publish_batch(const std::string& stream, std::vector<Message> msgs);
+  // Transaction: publishes to several streams and queues atomically (all or nothing;
+  // a committed transaction survives a broker crash). One result per item, in order.
+  struct TxnItem {
+    bool queue = false;  // false = stream
+    std::string name;
+    std::int32_t partition = -1;  // streams: -1 = chosen by key
+    Message msg;
+  };
+  struct TxnAck {
+    std::uint32_t partition = 0;
+    std::uint64_t offset = 0;  // stream offset or queue sequence
+    bool duplicate = false;
+  };
+  Result<std::vector<TxnAck>> publish_txn(std::vector<TxnItem> items);
   Result<std::vector<Message>> fetch(const std::string& stream, std::uint32_t partition, std::uint64_t offset,
                                      std::uint32_t max_msgs = 1000, std::uint32_t max_bytes = 1 << 20,
                                      std::uint32_t wait_ms = 0);

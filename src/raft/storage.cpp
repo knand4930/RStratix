@@ -298,14 +298,19 @@ void DiskStorage::save(const Ready& r) {
       put_entry(buf, e);
     }
   }
+  // Only term, vote, entries and snapshots must be durable before replying. The commit
+  // index is recomputed after a restart, so a commit-only change is written unsynced
+  // (it saves one fdatasync on the commit path of every proposal).
+  bool need_sync = r.snapshot || !r.entries.empty();
   if (r.hard_state) {
+    need_sync = need_sync || r.hard_state->term != hs_.term || r.hard_state->vote != hs_.vote;
     hs_ = *r.hard_state;
     put_hard_state(buf, hs_);
   }
   if (buf.empty()) return;
   write_all(fd_, buf.data(), buf.size(), log_size_, dir_ + "/log");
   log_size_ += buf.size();
-  if (fsync_) {
+  if (fsync_ && need_sync) {
     if (::fdatasync(fd_) != 0) fail("fdatasync " + dir_ + "/log");
     ++syncs_;
   }
