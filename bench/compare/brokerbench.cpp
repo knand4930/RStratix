@@ -211,11 +211,16 @@ struct Consumer {
     rd_kafka_destroy(rk);
   }
 };
-void dr_cb(rd_kafka_t*, const rd_kafka_message_t* m, void*) { static_cast<Sem*>(m->_private)->release(); }
-void produce(const std::string& topic, const Plan& plan, std::uint64_t producers) {
+std::atomic<std::uint64_t> g_kafka_errors{0};
+void dr_cb(rd_kafka_t*, const rd_kafka_message_t* m, void*) {
+  if (m->err) g_kafka_errors.fetch_add(1);
+  static_cast<Sem*>(m->_private)->release();
+}
+// Returns the number of messages the client or broker rejected.
+std::uint64_t produce(const std::string& topic, const Plan& plan, std::uint64_t producers) {
   char err[512];
   auto* c = conf({{"acks", "all"}, {"linger.ms", "2"}, {"batch.size", "262144"}, {"compression.type", "none"},
-                  {"queue.buffering.max.messages", "1000000"}});
+                  {"queue.buffering.max.messages", "1000000"}, {"message.max.bytes", "2097152"}});
   rd_kafka_conf_set_dr_msg_cb(c, dr_cb);
   auto* rk = rd_kafka_new(RD_KAFKA_PRODUCER, c, err, sizeof err);
   std::atomic<bool> done{false};
@@ -232,10 +237,20 @@ void produce(const std::string& topic, const Plan& plan, std::uint64_t producers
         win->acquire();
         auto pl = payload(plan.size);
         auto key = std::to_string(i);
-        while (rd_kafka_producev(rk, RD_KAFKA_V_TOPIC(topic.c_str()), RD_KAFKA_V_VALUE(pl.data(), pl.size()),
-                                 RD_KAFKA_V_KEY(key.data(), key.size()), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-                                 RD_KAFKA_V_OPAQUE(win), RD_KAFKA_V_END) == RD_KAFKA_RESP_ERR__QUEUE_FULL)
-          std::this_thread::sleep_for(100us);
+        for (;;) {
+          auto e = rd_kafka_producev(rk, RD_KAFKA_V_TOPIC(topic.c_str()), RD_KAFKA_V_VALUE(pl.data(), pl.size()),
+                                     RD_KAFKA_V_KEY(key.data(), key.size()), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+                                     RD_KAFKA_V_OPAQUE(win), RD_KAFKA_V_END);
+          if (e == RD_KAFKA_RESP_ERR__QUEUE_FULL) {
+            std::this_thread::sleep_for(100us);
+            continue;
+          }
+          if (e) {  // rejected locally (e.g. too large): no delivery report will come
+            g_kafka_errors.fetch_add(1);
+            win->release();
+          }
+          break;
+        }
       });
       for (std::size_t k = 0; k < plan.window; ++k) win->acquire();  // all acknowledged
       for (std::size_t k = 0; k < plan.window; ++k) win->release();
@@ -245,6 +260,7 @@ void produce(const std::string& topic, const Plan& plan, std::uint64_t producers
   done = true;
   poller.join();
   rd_kafka_destroy(rk);
+  return g_kafka_errors.load();
 }
 }  // namespace kafka
 
@@ -582,6 +598,9 @@ int main(int argc, char** argv) {
   // P producers; C subscribers (events: each gets every message) or workers (jobs)
   std::uint64_t producers = std::max<std::uint64_t>(1, env_n("P", jobs ? 4 : 1));
   std::uint64_t consumers = std::max<std::uint64_t>(1, env_n("C", jobs ? 4 : 2));
+  // Each producer sends total/producers: round the total down so every counted message is
+  // actually sent (18,750 over 4 producers would otherwise wait forever for the last 2).
+  plan.total -= plan.total % producers;
   std::uint64_t expect = jobs ? plan.total : plan.total * consumers;
   Sink sink;
   sink.lat.reserve(expect + 1024);  // no reallocation (and no copy under the lock) while measuring
@@ -683,7 +702,7 @@ int main(int argc, char** argv) {
   auto t0 = std::chrono::steady_clock::now();
   sink.t0_us = now_us();
   if (kafka_like) {
-    kafka::produce(topic, plan, producers);
+    publish_errors = kafka::produce(topic, plan, producers);
   } else if (broker == "nats-core") {
     std::vector<std::thread> ts;
     for (std::uint64_t p = 0; p < producers; ++p)

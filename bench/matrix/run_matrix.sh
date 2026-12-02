@@ -101,10 +101,10 @@ start_broker() {
     kafka)
       local heap=$((mb / 2 < 1024 ? mb / 2 : 1024))
       DUR='ack-then-fsync<=50ms'
-      CFG="KRaft single node, heap ${heap}m, ActiveProcessorCount=$n, log.flush.interval.ms=50, producer acks=all"
+      CFG="KRaft single node, heap ${heap}m, ActiveProcessorCount=$n, log.flush.interval.ms=50, message.max.bytes=2097152, producer acks=all"
       rm -rf "$dir"
       (cd "$ROOT/build/compare" && KAFKA_HEAP_OPTS="-Xms${heap}m -Xmx${heap}m" KAFKA_OPTS="-XX:ActiveProcessorCount=$n" \
-        "${run[@]}" "$KAFKA_HOME/bin/kafka-server-start.sh" "$KAFKA_PROPS" --override log.flush.interval.ms=50 > "$DATA/kafka.log" 2>&1 &)
+        "${run[@]}" "$KAFKA_HOME/bin/kafka-server-start.sh" "$KAFKA_PROPS" --override log.flush.interval.ms=50 --override message.max.bytes=2097152 > "$DATA/kafka.log" 2>&1 &)
       wait_port 19092 60 ;;
     nats-js|nats-core)
       local lim=$((mb * 85 / 100))
@@ -116,7 +116,7 @@ start_broker() {
     redpanda)
       local mem=$((mb * 80 / 100))
       DUR=fsync-before-ack
-      CFG="own instance (production mode: fsync on), --smp $n --memory ${mem}M --reserve-memory 0M"
+      CFG="own instance (production mode: fsync on), --smp $n --memory ${mem}M --reserve-memory 0M, kafka_batch_max_bytes=2097152"
       mkdir -p "$dir/data"
       cat > "$dir/redpanda.yaml" <<YAML
 redpanda:
@@ -128,6 +128,8 @@ redpanda:
   developer_mode: false
 rpk: {tune_aio_events: false}
 YAML
+      # cluster properties read at first start: allow 1 MiB payloads (default batch limit is 1 MiB)
+      printf 'kafka_batch_max_bytes: 2097152\n' > "$dir/.bootstrap.yaml"
       "${run[@]}" redpanda --redpanda-cfg "$dir/redpanda.yaml" --smp "$n" --memory "${mem}M" --reserve-memory 0M \
         --overprovisioned --unsafe-bypass-fsync=false > "$dir/out.log" 2>&1 &
       wait_port 29092 60 ;;
