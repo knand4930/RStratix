@@ -436,12 +436,21 @@ std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms
     if (!m.timestamp_ms) m.timestamp_ms = now;
     route_of[i] = &it->second;
   }
-  // 1. live subscribers, in publish order (they encode their own copy)
+  // 1. live subscribers, in publish order (they encode their own copy). Subscribers
+  // with deliver_batch get all their messages of this batch in one call.
   std::uint64_t delivered = 0, bytes = 0;
+  std::vector<std::pair<Subscription*, std::vector<const Message*>>> batched;
   for (std::size_t i = 0; i < ms.size(); ++i) {
     if (!route_of[i]) continue;
     std::uint32_t n = 0;
     for (auto& sp : route_of[i]->subs) {
+      if (sp->deliver_batch && !sp->max_msgs) {
+        auto it = std::find_if(batched.begin(), batched.end(), [&](auto& e) { return e.first == sp.get(); });
+        if (it == batched.end()) it = batched.insert(batched.end(), {sp.get(), {}});
+        it->second.push_back(&ms[i]);
+        ++n;
+        continue;
+      }
       auto k = sp->delivered.fetch_add(1) + 1;
       if (sp->max_msgs && k > sp->max_msgs) continue;
       sp->deliver(ms[i]);
@@ -451,6 +460,10 @@ std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms
     out[i] = n;
     delivered += n;
     bytes += ms[i].payload.size();
+  }
+  for (auto& [sp, list] : batched) {  // before captures move the messages
+    sp->delivered.fetch_add(list.size());
+    sp->deliver_batch(list);
   }
   // 2. captures: one batched append per stream / queue; a message captured once is
   // moved, not copied

@@ -6,6 +6,7 @@
 #include <mutex>
 #include <memory>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -22,6 +23,10 @@ struct Subscription {
   std::string filter;
   std::string queue_group;
   std::function<void(const Message&)> deliver;  // must not block
+  // Optional: every message of one publish batch for this subscriber in one call, in
+  // order (one encode pass and one output-buffer lock instead of one per message).
+  // Used only when max_msgs is 0.
+  std::function<void(std::span<const Message* const>)> deliver_batch;
   std::atomic<std::uint64_t> delivered{0};
   std::uint64_t max_msgs = 0;                    // auto-unsubscribe after N (0 = unlimited)
   std::string target;                            // internal routing target ("s:<stream>" / "q:<queue>")

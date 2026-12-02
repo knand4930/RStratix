@@ -205,6 +205,48 @@ class Session final : public SessionBase {
     send_encoded(op, corr, [&](Writer& w) { w.raw(body); }, droppable);
   }
 
+  // Encodes `count` frames (fill(w, i) writes frame i's body) under one buffer lock and
+  // one writer wake-up. A frame that would exceed max_pending is handled as in
+  // send_encoded; with drop_slow, it and the rest of the batch are dropped.
+  template <class Fill>
+  void send_frames(Op op, std::size_t count, Fill&& fill, bool droppable = false) {
+    bool schedule = false, overflow = false;
+    {
+      std::lock_guard lk(out_mu_);
+      if (closed_out_) return;
+      auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+      Writer w(out_buf_);
+      std::size_t sent = 0;
+      for (; sent < count; ++sent) {
+        auto start = out_buf_.size();
+        w.fixed<std::uint32_t>(0);  // length, patched below
+        w.u8(static_cast<std::uint8_t>(op));
+        w.fixed<std::uint32_t>(0);
+        fill(w, sent);
+        auto len = static_cast<std::uint32_t>(out_buf_.size() - start - 4);
+        if constexpr (std::endian::native == std::endian::big) len = std::byteswap(len);
+        std::memcpy(out_buf_.data() + start, &len, 4);
+        if (max && out_buf_.size() > max) {
+          out_buf_.resize(start);
+          m_slow.inc();
+          if (!(droppable && srv_.limits().drop_slow.load(std::memory_order_relaxed))) overflow = closed_out_ = true;
+          break;
+        }
+      }
+      if (conn_) conn_->frames_out.fetch_add(sent, std::memory_order_relaxed);
+      if (!overflow && !write_scheduled_ && !out_buf_.empty()) schedule = write_scheduled_ = true;
+    }
+    if (!overflow && !schedule) return;
+    auto self = std::static_pointer_cast<Session>(shared_from_this());
+    if (overflow) {
+      log::emit(log::Level::warn, "flow-control", "slow consumer disconnected: outbound buffer exceeded max_pending_bytes",
+                {{"connection", std::to_string(owner_)}, {"principal", principal_.name}, {"remote", peer_}});
+      close_with("slow consumer (max_pending_bytes exceeded)");
+    } else {
+      asio::dispatch(stream_.get_executor(), [self] { self->signal_.cancel(); });
+    }
+  }
+
   // Encodes a frame directly into the outbound buffer (no intermediate body string);
   // the writer coroutine flushes everything queued with one write.
   template <class Fill>
@@ -867,11 +909,18 @@ class Session final : public SessionBase {
         sub->deliver = [weak, sid](const Message& m) {
           auto s = std::static_pointer_cast<Session>(weak.lock());
           if (!s) return;
-          std::string body;
-          Writer w(body);
-          w.varint(sid);
-          encode_message(w, m);
-          s->send(Op::MSG, 0, body, true);
+          s->send_encoded(Op::MSG, 0, [&](Writer& w) {
+            w.varint(sid);
+            encode_message(w, m);
+          }, true);
+        };
+        sub->deliver_batch = [weak, sid](std::span<const Message* const> ms) {
+          auto s = std::static_pointer_cast<Session>(weak.lock());
+          if (!s) return;
+          s->send_frames(Op::MSG, ms.size(), [&](Writer& w, std::size_t i) {
+            w.varint(sid);
+            encode_message(w, *ms[i]);
+          }, true);
         };
         if (auto old = subs_.find(sid); old != subs_.end()) b_.unsubscribe(old->second);
         subs_[sid] = b_.subscribe(sub);
