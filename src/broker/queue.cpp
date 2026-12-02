@@ -183,13 +183,31 @@ void Queue::recover() {
     for (ssize_t r; (r = ::read(fd, buf, sizeof buf)) > 0;) data.append(buf, static_cast<std::size_t>(r));
     ::close(fd);
   }
+  // Records: removal = [u64 seq][u32 crc]; floor = [u64 floor|kFloorBits][u32 crc]; retry = [u64 seq|kRetryBit][u32 deliveries]
+  // [i64 deliver_at_ms][u32 crc]. A retry record carries the delivery count across restarts,
+  // so max_deliveries and backoff still apply to a message that keeps failing.
+  std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::int64_t>> retries;
+  std::uint64_t floor = 0;  // everything below was settled before the last compaction
   std::size_t pos = 0;
-  for (; pos + 12 <= data.size(); pos += 12) {
-    Reader r(std::string_view(data).substr(pos, 12));
-    auto seq = r.fixed<std::uint64_t>();
-    auto crc = r.fixed<std::uint32_t>();
-    if (crc32c(0, data.data() + pos, 8) != crc) break;
-    removed.insert(seq);
+  while (pos + 12 <= data.size()) {
+    Reader r(std::string_view(data).substr(pos));
+    auto word = r.fixed<std::uint64_t>();
+    if ((word & kFloorBits) == kFloorBits) {
+      if (crc32c(0, data.data() + pos, 8) != r.fixed<std::uint32_t>()) break;
+      floor = std::max(floor, word & ~kFloorBits);
+      pos += 12;
+    } else if (word & kRetryBit) {
+      if (pos + kRetryRecord > data.size()) break;
+      auto deliveries = r.fixed<std::uint32_t>();
+      auto at = r.fixed<std::int64_t>();
+      if (crc32c(0, data.data() + pos, kRetryRecord - 4) != r.fixed<std::uint32_t>()) break;
+      retries[word & ~kRetryBit] = {deliveries, at};
+      pos += kRetryRecord;
+    } else {
+      if (crc32c(0, data.data() + pos, 8) != r.fixed<std::uint32_t>()) break;
+      removed.insert(word);
+      pos += 12;
+    }
   }
   if (pos != data.size()) {
     log::emit(log::Level::warn, "storage", "queue ack journal recovery: truncating corrupt tail",
@@ -199,6 +217,9 @@ void Queue::recover() {
   }
   open_ack_journal();
 
+  // compact() moves the store's start only logically (whole segments are deleted later);
+  // the journal's floor record restores it, so settled messages below it stay settled.
+  if (floor > store_->start_offset()) store_->truncate_prefix(std::min(floor, store_->end_offset()));
   auto now = now_ms();
   std::size_t restored = 0;
   for (auto off = store_->start_offset(); off < store_->end_offset();) {
@@ -206,7 +227,7 @@ void Queue::recover() {
     if (batch.empty()) break;
     for (auto& m : batch) {
       off = m.offset + 1;
-      if (removed.contains(m.offset)) continue;
+      if (m.offset < floor || removed.contains(m.offset)) continue;
       Entry e;
       e.seq = m.offset;
       e.prio = std::min(m.priority, cfg_.max_priority);
@@ -215,6 +236,10 @@ void Queue::recover() {
       e.timer = timers_.end();
       e.enqueued_at = m.timestamp_ms;
       auto deliver_at = m.deliver_at_ms;
+      if (auto rt = retries.find(m.offset); rt != retries.end()) {
+        e.deliveries = rt->second.first;
+        deliver_at = std::max(deliver_at, rt->second.second);
+      }
       if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, m.offset, m.timestamp_ms);
       if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
       auto [it, _] = entries_.emplace(e.seq, std::move(e));
@@ -303,6 +328,25 @@ void Queue::journal_remove_locked(std::uint64_t seq) {
   Writer w(rec);
   w.fixed(seq);
   w.fixed(crc32c(0, rec.data(), 8));
+  journal_append_locked(rec);
+}
+
+std::string Queue::retry_record(std::uint64_t seq, std::uint32_t deliveries, std::int64_t at) {
+  std::string rec;
+  Writer w(rec);
+  w.fixed(seq | kRetryBit);
+  w.fixed(deliveries);
+  w.fixed(at);
+  w.fixed(crc32c(0, rec.data(), rec.size()));
+  return rec;
+}
+
+void Queue::journal_retry_locked(const Entry& e, std::int64_t at) {
+  if (ack_fd_ < 0) return;
+  journal_append_locked(retry_record(e.seq, e.deliveries, at));
+}
+
+void Queue::journal_append_locked(std::string_view rec) {
   if (journal_batch_ && defaults_.fsync != FsyncPolicy::always) {
     // fsync=always writes immediately: a sync ticket must never precede its data.
     journal_buf_ += rec;  // written once by flush_journal_locked() (batch acks)
@@ -380,6 +424,7 @@ void Queue::requeue_locked(Entry& e, Effects& fx, std::int64_t delay_ms, std::in
     return;
   }
   auto d = delay_ms >= 0 ? delay_ms : backoff_->delay_ms(std::max<std::uint32_t>(1, e.deliveries));
+  if (e.deliveries) journal_retry_locked(e, d > 0 ? now + d : 0);
   if (d > 0) make_delayed_locked(e, now + d);
   else make_ready_locked(e);
 }
@@ -885,8 +930,14 @@ void Queue::compact() {
   auto start = store_->start_offset();
   std::string out;
   Writer w(out);
+  w.fixed(start | kFloorBits);  // must survive: segments below may still be on disk
+  w.fixed(crc32c(0, out.data(), 8));
   for (auto s = start; s < next_seq_; ++s) {
-    if (entries_.contains(s)) continue;
+    if (auto it = entries_.find(s); it != entries_.end()) {
+      auto& e = it->second;
+      if (e.deliveries) out += retry_record(s, e.deliveries, e.state == State::delayed && e.timer != timers_.end() ? e.timer->first : 0);
+      continue;
+    }
     auto pos = out.size();
     w.fixed(s);
     w.fixed(crc32c(0, out.data() + pos, 8));

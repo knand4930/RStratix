@@ -47,6 +47,9 @@ int main(int argc, char** argv) {
   for (int s : {SIGINT, SIGTERM, SIGHUP}) sigaddset(&set, s);
   pthread_sigmask(SIG_BLOCK, &set, nullptr);
   ::signal(SIGPIPE, SIG_IGN);
+  // A write beyond RLIMIT_FSIZE must fail with EFBIG (handled like a full disk), not
+  // kill the broker.
+  ::signal(SIGXFSZ, SIG_IGN);
 
   std::unique_ptr<node::Runtime> rt;
   try {

@@ -229,6 +229,69 @@ TEST("queue/durable recovery keeps only unacked") {
   CHECK_EQ(seq, 5u);  // sequence continues after recovery
 }
 
+TEST("queue/retry state survives restart and compaction") {
+  rtest::TempDir d;
+  auto cfg = qc("retry", true);
+  cfg.max_deliveries = 3;
+  {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    REQUIRE_OK(q->publish(m("poison")));
+    REQUIRE_OK(q->publish(m("fine")));
+    for (int i = 0; i < 2; ++i) {
+      auto got = q->pull(1, 1);
+      CHECK_EQ(got.size(), 1u);
+      if (got.size() != 1u) return;
+      CHECK_EQ(got[0].message().payload, "poison");
+      REQUIRE_OK(q->nack(got[0].tag, true, 0));
+    }
+    q->flush();
+  }
+  {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    q->compact();  // rewritten journal must keep the retry record
+  }
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  std::vector<std::string> dead;
+  q->set_dead_letter([&](const QueueConfig&, Message msg, const std::string&) { dead.push_back(msg.payload); });
+  auto got = q->pull(1, 2);
+  CHECK_EQ(got.size(), 2u);
+  for (auto& g : got) {
+    if (g.message().payload == "poison") {
+      CHECK_EQ(g.delivery_count, 3u);  // two attempts before the restart, not forgotten
+      CHECK(g.redelivered);
+      REQUIRE_OK(q->nack(g.tag, true));
+    } else {
+      CHECK_EQ(g.delivery_count, 1u);
+      REQUIRE_OK(q->ack(g.tag));
+    }
+  }
+  CHECK_EQ(dead.size(), 1u);
+  CHECK_EQ(q->depth(), 0u);
+}
+
+TEST("queue/acks below the compaction floor stay settled after restart") {
+  // compact() advances the store start logically; segments below it may remain on disk.
+  // Regression: the rewritten journal dropped removals below the floor, so acked
+  // messages in a still-present segment came back after a restart.
+  rtest::TempDir d;
+  auto log = lc();
+  log.segment_bytes = 1 << 20;  // everything in one segment: nothing is deleted physically
+  {
+    auto q = REQUIRE_OK(Queue::open(qc("floor", true), d.path, log));
+    for (int i = 0; i < 100; ++i) REQUIRE_OK(q->publish(m("m" + std::to_string(i))));
+    auto got = q->pull(1, 60);
+    for (auto& g : got) REQUIRE_OK(q->ack(g.tag));
+    q->compact();
+    q->compact();  // a second rewrite must keep the floor too
+  }
+  auto q = REQUIRE_OK(Queue::open(qc("floor", true), d.path, log));
+  CHECK_EQ(q->depth(), 40u);
+  auto got = q->pull(1, 100);
+  CHECK_EQ(got.size(), 40u);
+  if (!got.empty()) CHECK_EQ(got[0].message().payload, "m60");
+  CHECK_EQ(REQUIRE_OK(q->publish(m("next"))), 100u);
+}
+
 TEST("queue/lazy durable queue serves payloads from disk") {
   rtest::TempDir d;
   auto cfg = qc("lazy", true);

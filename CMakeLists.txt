@@ -138,6 +138,8 @@ target_link_libraries(rsxctl PRIVATE rstratix_client rstratix_options)
 add_executable(rstratix src/cli/rstratix.cpp)
 target_link_libraries(rstratix PRIVATE rstratix_client rstratix_options)
 
+add_executable(rstratix-crashtest tools/crashtest.cpp)  # persistence reliability under SIGKILL / disk full
+target_link_libraries(rstratix-crashtest PRIVATE rstratix_client rstratix_options)
 include(cmake/RStratixCompare.cmake)
 add_executable(rstratix-bench bench/bench.cpp bench/bench_crc.cpp bench/bench_compute.cpp)
 target_link_libraries(rstratix-bench PRIVATE rstratix_server_lib rstratix_client rstratix_options)

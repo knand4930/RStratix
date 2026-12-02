@@ -160,6 +160,12 @@ class Queue {
   Message load_locked(const Entry& e) const;
   std::shared_ptr<const Message> load_shared_locked(const Entry& e) const;
   void journal_remove_locked(std::uint64_t seq);
+  void journal_retry_locked(const Entry& e, std::int64_t deliver_at);
+  void journal_append_locked(std::string_view rec);
+  static std::string retry_record(std::uint64_t seq, std::uint32_t deliveries, std::int64_t deliver_at);
+  static constexpr std::uint64_t kRetryBit = 1ull << 63;
+  static constexpr std::uint64_t kFloorBits = 3ull << 62;  // both top bits: compaction floor
+  static constexpr std::size_t kRetryRecord = 24;
   void open_ack_journal();
   void touch() { last_activity_ = now_ms_cached(); }
   static std::int64_t now_ms_cached();
