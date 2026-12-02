@@ -275,6 +275,11 @@ natsConnection* connect() {
   }
   return nc;
 }
+std::atomic<std::uint64_t> g_js_errors{0};
+void pub_err(jsCtx*, jsPubAckErr* e, void*) {  // async publish rejected or timed out
+  if (g_js_errors.fetch_add(1) == 0)
+    std::cerr << "nats-js publish error: " << natsStatus_GetText(e->Err) << " (" << e->ErrCode << ") " << (e->ErrText ? e->ErrText : "") << "\n";
+}
 void on_msg(natsConnection*, natsSubscription*, natsMsg* m, void* closure) {
   static_cast<Sink*>(closure)->record(natsMsg_GetData(m), static_cast<std::size_t>(natsMsg_GetDataLength(m)));
   natsMsg_Destroy(m);
@@ -286,6 +291,7 @@ struct JS {
     jsOptions o;
     jsOptions_Init(&o);
     o.PublishAsync.MaxPending = static_cast<int64_t>(max_pending);
+    o.PublishAsync.ErrHandler = pub_err;
     natsConnection_JetStream(&js, nc, &o);
   }
   ~JS() {
@@ -326,6 +332,8 @@ struct PullWorkers {
         std::cerr << "js_PullSubscribe failed (" << jerr << ")\n";
         std::exit(2);
       }
+      // no client-side drop of large fetches (the default pending limit is 64 MiB / 65,536 msgs)
+      natsSubscription_SetPendingLimits(sub, -1, -1);
       ts.emplace_back([this, sub, ack, &sink] {
         while (!stop) {
           natsMsgList list{};
@@ -592,6 +600,9 @@ int main(int argc, char** argv) {
   plan.total = latency_mode ? plan.rate * env_n("T", 5) : env_n("N", 200000);
   plan.window = env_n("W", 1000);
   plan.size = env_n("SIZE", 256);
+  // Unconfirmed messages per producer: W, but at most WINDOW_BYTES (16 MiB) of payload, so
+  // large messages do not put hundreds of MiB in flight (same rule for every broker).
+  plan.window = std::max<std::size_t>(1, std::min<std::size_t>(plan.window, env_n("WINDOW_BYTES", 16ull << 20) / std::max<std::size_t>(plan.size, 1)));
   std::mt19937_64 rng(std::random_device{}());
   auto run = std::format("{:012x}", rng() & 0xffffffffffffull);
   bool jobs = workload == "jobs";
@@ -734,6 +745,7 @@ int main(int argc, char** argv) {
           js_PublishAsync(j.js, subject.c_str(), pl.data(), static_cast<int>(pl.size()), nullptr);
         });
         js_PublishAsyncComplete(j.js, nullptr);
+        publish_errors = nats::g_js_errors.load();
       });
     for (auto& t : ts) t.join();
   } else {  // rstratix
@@ -794,6 +806,7 @@ int main(int argc, char** argv) {
                                             {"producers", producers},
                                             {"subscribers", consumers},
                                             {"payload_bytes", plan.size},
+                                            {"window", plan.window},
                                             {"lost", [&] {
                                               std::uint64_t want = jobs ? 1 : consumers, lost = 0;
                                               for (std::uint64_t i = 0; i < plan.total; ++i) {
