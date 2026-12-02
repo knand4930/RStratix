@@ -12,5 +12,7 @@ if [ "$1" = "configure" ]; then
   # Not started or enabled automatically: configure first, then
   #   sudo systemctl enable --now rstratix     (or: sudo rstratix enable && sudo rstratix start)
   echo "RStratix installed. Start it with: sudo rstratix start   (enable at boot: sudo rstratix enable)"
+  echo "Then create your administrator token (there are no users yet): sudo rstratix generate --token"
+  echo "Dashboard: http://127.0.0.1:7480   Optional: sudo rstratix component install monitoring logging"
 fi
 exit 0

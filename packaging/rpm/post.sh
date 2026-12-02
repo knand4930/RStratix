@@ -4,3 +4,5 @@ install -d -o rstratix -g rstratix -m 0750 /var/lib/rstratix /var/log/rstratix
 install -d -m 0755 /etc/rstratix/conf.d
 [ -d /run/systemd/system ] && systemctl daemon-reload >/dev/null 2>&1 || true
 echo "RStratix installed. Start it with: sudo rstratix start   (enable at boot: sudo rstratix enable)"
+echo "Then create your administrator token (there are no users yet): sudo rstratix generate --token"
+echo "Dashboard: http://127.0.0.1:7480   Optional: sudo rstratix component install monitoring logging"

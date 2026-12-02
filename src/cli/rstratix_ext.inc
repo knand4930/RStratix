@@ -144,7 +144,7 @@ int cmd_config_interactive(const Args& a) {
   };
   auto edit_section = [&](const Section& sec) {
     for (;;) {
-      std::cout << "\n" << sec.title << (sec.title.starts_with("Replication") ? "  (note: data replication is not implemented yet; these are cluster membership settings)" : "") << "\n";
+      std::cout << "\n" << sec.title << (sec.title.starts_with("Replication") ? "  (cluster membership; queues are replicated per queue with \"replicas\": 3, see docs/REPLICATION.md)" : "") << "\n";
       std::vector<std::string> keys;
       for (auto& k : sec.keys)
         if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
@@ -391,7 +391,7 @@ int cmd_generate(const Args& a) {
   }
   // No stored token: authenticate the creator with env token, the node's bootstrap file, or a user/password.
   Api api{p, ""};
-  std::string bootstrap_id;
+  std::string bootstrap_id, unreadable_bootstrap;
   if (api.p.token.empty()) {
     std::vector<std::string> candidates;
     if (a.has("bootstrap-file")) candidates.push_back(a.get("bootstrap-file"));
@@ -399,8 +399,16 @@ int cmd_generate(const Args& a) {
     Config local;
     std::vector<std::string> e;
     if (load_config_file(config_file_path(a), local, e)) candidates.push_back(local.data_dir + "/bootstrap.token");
+    candidates.push_back("/var/lib/rstratix/bootstrap.token");  // packaged default (the config may be unreadable without sudo)
     candidates.push_back("./data/bootstrap.token");
     for (auto& f : candidates) {
+      std::error_code ec;
+      if (std::filesystem::exists(f, ec) && ::access(f.c_str(), R_OK) != 0) {
+        // Fresh installs have no users yet: the bootstrap token is the only credential,
+        // and it is readable by the service account only.
+        unreadable_bootstrap = f;
+        continue;
+      }
       std::ifstream in(f);
       std::string t;
       if (in && std::getline(in, t) && t.starts_with("rsx_")) {
@@ -415,6 +423,9 @@ int cmd_generate(const Args& a) {
     auto probe = api.call("GET", "/api/v1/whoami", {}, true);
     bool open_node = probe.is_object() && probe.as_object().contains("name") && !probe.as_object().contains("error");
     if (!open_node) {
+      if (!unreadable_bootstrap.empty())
+        die("the node's bootstrap token " + unreadable_bootstrap +
+            " is readable only by the service account.\n  On a new installation there are no users yet: run `sudo rstratix generate --token`");
       if (!::isatty(0)) die("no credentials: set RSTRATIX_TOKEN, pass --data-dir (bootstrap token), or run interactively");
       api.p.user = prompt("Administrator username");
       api.p.password = read_secret("Password: ");

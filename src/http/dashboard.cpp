@@ -203,7 +203,7 @@ tr.wl td{background:var(--warn-bg)}
 const $=s=>document.querySelector(s);
 const TK="rstratix.token";
 let token=null;try{token=sessionStorage.getItem(TK)}catch(e){}
-let me=null,anonOk=false,NODES=[],ACTIVE_INC=[],INC_ERR=null;
+let me=null,anonOk=false,NODES=[],ACTIVE_INC=[],INC_ERR=null,MON=null;/* MON: monitoring surface served on this port (null = unknown) */
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const enc=encodeURIComponent;
 class ApiError extends Error{constructor(status,code,msg,rid){super(msg);this.status=status;this.code=code;this.rid=rid}}
@@ -235,6 +235,11 @@ const del=p=>api("DELETE",p);
 const op=(name,params)=>post("/api/v1/admin",Object.assign({op:name},params||{}));
 function errHtml(e){
   if(!(e instanceof ApiError))return `<div class="errbox" role="alert"><b>Error</b>: ${esc(e&&e.message||e)}</div>`;
+  /* An optional component that is not installed (core-only node): explain, don't alarm. */
+  const off=e.status===404&&/the (monitoring|logging) surface is not served/.exec(e.message||"");
+  if(off)return `<div class="note">The <b>${off[1]}</b> component is not enabled on this node, so this section has no data. `+
+    `Enable it with <code>sudo rstratix component install ${off[1]}</code> and <code>sudo rstratix restart</code>, `+
+    `or install the <code>rstratix-${off[1]}</code> package from the release.</div>`;
   return `<div class="errbox" role="alert"><b>${e.status?"HTTP "+e.status+" ":""}${esc(e.code)}</b>: ${esc(e.message)}${e.rid?`<span class="rid">X-Request-Id: ${esc(e.rid)}</span>`:""}</div>`;
 }
 const can=c=>!!me&&Array.isArray(me.capabilities)&&(me.capabilities.includes("*")||me.capabilities.includes(c));
@@ -469,13 +474,17 @@ function enter(){
   $("#who").innerHTML=`<span>Signed in as <b>${esc(me.name||"anonymous")}</b></span><span>${tags(me.roles)}</span>${me.token_id?`<span class="mono faint" title="token id">${esc(me.token_id)}</span>`:""}`;
   $("#logoutBtn").textContent=token?"Log out":"Sign in";
   renderNav();
+  if(MON===null)fetch("/metrics",{headers:token?{Authorization:"Bearer "+token}:{},cache:"no-store",credentials:"omit"})
+    .then(r=>{MON=r.status!==404;renderNav()}).catch(()=>{});
   if(canAny("node.read"))get("/api/v1/nodes").then(n=>{NODES=n}).catch(()=>{});
   route();
 }
 function renderNav(){
   $("#nav").innerHTML=NAV.map(([k,l,cs])=>{const ok=!cs.length||canAny(...cs);
     return `<a href="#/${k}" data-k="${k}" class="${k===cur?"on":""} ${ok?"":"off"}"${k===cur?' aria-current="page"':""}${ok?"":` title="Requires ${esc(cs.join(" or "))}"`}>${esc(l)}${k==="alerts"&&ACTIVE_INC.length?`<span class="cnt" title="active incidents">${ACTIVE_INC.length}</span>`:""}</a>`}).join("")+
-    `<div class="foot">Refreshes every 2.5 s while this tab is visible.<br><a href="/metrics">Prometheus /metrics</a></div>`;
+    `<div class="foot">Refreshes every 2.5 s while this tab is visible.<br>${MON===false
+      ?`<span title="sudo rstratix component install monitoring &amp;&amp; sudo rstratix restart">Prometheus /metrics: monitoring not enabled</span>`
+      :`<a href="/metrics">Prometheus /metrics</a>`}</div>`;
 }
 function route(){
   if(!me)return;

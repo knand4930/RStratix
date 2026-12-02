@@ -126,7 +126,7 @@ TEST("install/CLI install, components, uninstall levels (prefix, no systemd)") {
   auto [rc3, o3] = sh(cli + " component list --prefix " + P);
   CHECK(o3.find("logging") != std::string::npos);
   CHECK(o3.find("rstratix component") != std::string::npos);
-  CHECK(o3.find("not implemented") != std::string::npos);  // replication honestly unavailable
+  CHECK(o3.find("configured per queue") != std::string::npos);  // replication: per queue, not an installable component
   auto [rc4, o4] = sh(cli + " component install replication --prefix " + P);
   CHECK(rc4 != 0);
   auto [rc5, o5] = sh(cli + " component remove dashboard --prefix " + P + " --yes");

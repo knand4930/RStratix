@@ -132,7 +132,8 @@ const std::vector<Component>& components() {
       {"logging", "structured log store: search, export, live tail (instead of journald only)", {{"logging_enabled", "true"}, {"log_files", "true"}, {"log_stderr", "false"}}},
       {"stream-engine", "stream processing pipelines worker", {{"pipelines_enabled", "true"}}},
       {"cluster", "cluster membership (requires --secret and --seeds)", {}},
-      {"replication", "data replication", {}, false, "not implemented in this version"},
+      {"replication", "configured per queue: \"replicas\": 3 (Raft, needs the cluster component)", {}, false,
+       "not a separate component"},
   };
   return c;
 }
@@ -329,7 +330,9 @@ int cmd_install(const Args& a) {
     for (auto* c : {"management", "monitoring"})
       if (std::find(comps.begin(), comps.end(), c) == comps.end()) comps.push_back(c);
 
-  auto pkg = owning_package("/usr/bin/rstratixd");
+  // A package provides the binaries only in /usr/bin: an install elsewhere (--prefix)
+  // still copies its own.
+  auto pkg = fs::path(l.bindir) == fs::path("/usr/bin") ? owning_package("/usr/bin/rstratixd") : std::string();
   bool use_systemd = have_systemd() && !a.has("no-systemd") && (is_root() || l.user_mode);
   std::string svc_user = (!l.user_mode && is_root()) ? a.get("user", "rstratix") : std::string();
   // ---- plan

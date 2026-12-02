@@ -622,7 +622,12 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     auto& P = t.parts;
     auto surface = surface_of(P);
     if (surface != "probe" && !srv_.serves(surface))
-      return reply_json(404, json::object{{"error", "not_found"}, {"message", "the " + surface + " surface is not served on this port"}});
+      return reply_json(404, json::object{
+          {"error", "not_found"},
+          {"message", "the " + surface + " surface is not served on this port"},
+          {"hint", surface == "monitoring" || surface == "logging"
+                       ? "the " + surface + " component is not enabled on this node, or listens on another port (see `rstratix auth status`). Enable it with: sudo rstratix component install " + surface + " && sudo rstratix restart"
+                       : "this surface listens on another port or is disabled; `rstratix auth status` lists the listeners"}});
     if (P.empty() || (P.size() == 1 && P[0] == "index.html")) {
       if (!b_.config().dashboard_enabled) return reply(404, "{}");
       return reply(200, srv_.dashboard_page(), "text/html; charset=utf-8");
