@@ -159,6 +159,8 @@ add_executable(rstratix-crashtest tools/crashtest.cpp)  # persistence reliabilit
 target_link_libraries(rstratix-crashtest PRIVATE rstratix_client rstratix_options)
 add_executable(rstratix-scaletest tools/scaletest.cpp)  # queue depth 10M-100M, 100-1,000 connections
 target_link_libraries(rstratix-scaletest PRIVATE rstratix_client rstratix_options)
+add_executable(rstratix-benchreport tools/benchreport.cpp)  # scaling matrix -> CSV/JSON/Markdown/SVG
+target_link_libraries(rstratix-benchreport PRIVATE rstratix_core rstratix_options)
 add_executable(rstratix-repltest tools/repltest.cpp)  # 3-node replication: failover, rejoin, quorum loss
 target_link_libraries(rstratix-repltest PRIVATE rstratix_client rstratix_options)
 include(cmake/RStratixCompare.cmake)

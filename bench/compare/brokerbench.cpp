@@ -57,6 +57,9 @@ std::string env_s(const char* k, std::string d) {
 // Delivered count + latency samples (identical recording cost for every broker).
 struct Sink {
   std::atomic<std::uint64_t> got{0};
+  // copies received per message id (bytes 8..15 of the payload): loss and duplicates
+  std::unique_ptr<std::atomic<std::uint8_t>[]> copies;
+  std::uint64_t ids = 0;
   std::mutex mu;
   std::vector<std::uint32_t> lat;
   // Samples slower than SLOW_US with their offset into the run (tail analysis).
@@ -72,14 +75,23 @@ struct Sink {
       lat.push_back(static_cast<std::uint32_t>(std::min<std::uint64_t>(d, 0xffffffffu)));
       if (slow_us && d >= slow_us && slow.size() < 1000) slow.emplace_back((now - t0_us) / 1000, static_cast<std::uint32_t>(d));
     }
+    if (len >= 16 && copies) {
+      std::uint64_t id;
+      std::memcpy(&id, static_cast<const char*>(data) + 8, 8);
+      if (id < ids) copies[id].fetch_add(1, std::memory_order_relaxed);
+    }
     got.fetch_add(1, std::memory_order_relaxed);
   }
 };
 
+std::atomic<std::uint64_t> g_next_id{0};
+// [0,8) send time (µs), [8,16) unique message id, then padding
 std::string payload(std::size_t size) {
-  std::string p(std::max<std::size_t>(size, 8), 'x');
+  std::string p(std::max<std::size_t>(size, 16), 'x');
   auto t = now_us();
+  auto id = g_next_id.fetch_add(1, std::memory_order_relaxed);
   std::memcpy(p.data(), &t, 8);
+  std::memcpy(p.data() + 8, &id, 8);
   return p;
 }
 
@@ -353,11 +365,15 @@ int main(int argc, char** argv) {
   std::mt19937_64 rng(std::random_device{}());
   auto run = std::format("{:012x}", rng() & 0xffffffffffffull);
   bool jobs = workload == "jobs";
-  std::uint64_t producers = jobs ? 4 : 1;
-  std::uint64_t expect = jobs ? plan.total : plan.total * 2;
+  // P producers; C subscribers (events: each gets every message) or workers (jobs)
+  std::uint64_t producers = std::max<std::uint64_t>(1, env_n("P", jobs ? 4 : 1));
+  std::uint64_t consumers = std::max<std::uint64_t>(1, env_n("C", jobs ? 4 : 2));
+  std::uint64_t expect = jobs ? plan.total : plan.total * consumers;
   Sink sink;
   sink.lat.reserve(expect + 1024);  // no reallocation (and no copy under the lock) while measuring
   sink.slow_us = env_n("SLOW_US", 0);
+  sink.ids = plan.total + 1024;
+  sink.copies = std::make_unique<std::atomic<std::uint8_t>[]>(sink.ids);
   bool kafka_like = broker == "kafka" || broker == "redpanda";
 
   // ---- consumers first
@@ -365,7 +381,8 @@ int main(int argc, char** argv) {
   std::vector<natsConnection*> ncore;
   std::vector<natsSubscription*> nsubs;
   std::unique_ptr<nats::JS> js_admin;
-  std::unique_ptr<nats::PullWorkers> npull, npull2;
+  std::unique_ptr<nats::PullWorkers> npull;
+  std::vector<std::unique_ptr<nats::PullWorkers>> npulls;
   std::vector<std::unique_ptr<rstratix::client::Client>> rcons;
   std::vector<std::shared_ptr<rstratix::client::Client::AckBatcher>> ackers;
   std::unique_ptr<rstratix::client::Client> radmin;
@@ -374,9 +391,9 @@ int main(int argc, char** argv) {
 
   if (kafka_like) {
     kafka::admin_topic(topic, jobs ? 8 : 1, true);
-    for (int i = 0; i < (jobs ? 4 : 2); ++i) kcons.push_back(std::make_unique<kafka::Consumer>(topic, jobs ? "workers-" + run : std::format("g{}-{}", i, run), sink));
+    for (std::uint64_t i = 0; i < consumers; ++i) kcons.push_back(std::make_unique<kafka::Consumer>(topic, jobs ? "workers-" + run : std::format("g{}-{}", i, run), sink));
   } else if (broker == "nats-core") {
-    for (int i = 0; i < 2; ++i) {
+    for (std::uint64_t i = 0; i < consumers; ++i) {
       auto* nc = nats::connect();
       natsSubscription* s = nullptr;
       natsConnection_Subscribe(&s, nc, subject.c_str(), nats::on_msg, &sink);
@@ -387,17 +404,15 @@ int main(int argc, char** argv) {
   } else if (broker == "nats-js") {
     js_admin = std::make_unique<nats::JS>();
     nats::add_stream(js_admin->js, (jobs ? "JOB" : "EV") + run, subject, jobs);
-    if (jobs) npull = std::make_unique<nats::PullWorkers>(subject, "workers", true, sink, 4);
-    else {
-      npull = std::make_unique<nats::PullWorkers>(subject, "g0", false, sink, 1);
-      npull2 = std::make_unique<nats::PullWorkers>(subject, "g1", false, sink, 1);
-    }
+    if (jobs) npull = std::make_unique<nats::PullWorkers>(subject, "workers", true, sink, static_cast<int>(consumers));
+    else
+      for (std::uint64_t i = 0; i < consumers; ++i) npulls.push_back(std::make_unique<nats::PullWorkers>(subject, std::format("g{}", i), false, sink, 1));
   } else if (broker == "rstratix") {
     radmin = rsx::connect("bench-admin");
     if (jobs) {
       // RSX_SHARDS: shards of the queue (Kafka/Redpanda use an 8-partition topic here)
       (void)radmin->admin({{"op", "queue.create"}, {"config", {{"name", queue}, {"shards", env_n("RSX_SHARDS", 1)}}}});
-      for (int i = 0; i < static_cast<int>(env_n("RSX_CONSUMERS", 4)); ++i) {
+      for (std::uint64_t i = 0; i < env_n("RSX_CONSUMERS", consumers); ++i) {
         auto c = rsx::connect("bench-worker");
         auto acker = c->ack_batcher(queue);
         auto* cp = c.get();
@@ -411,7 +426,7 @@ int main(int argc, char** argv) {
       }
     } else {
       (void)radmin->admin({{"op", "stream.create"}, {"config", {{"name", "ev" + run}, {"subjects", {subject}}, {"storage", "file"}}}});
-      for (int i = 0; i < 2; ++i) {
+      for (std::uint64_t i = 0; i < consumers; ++i) {
         auto c = rsx::connect("bench-sub");
         (void)c->subscribe(subject, [&sink](rstratix::Message m) { sink.record(m.payload.data(), m.payload.size()); });
         (void)c->flush();
@@ -504,7 +519,25 @@ int main(int argc, char** argv) {
                                             {"workload", workload},
                                             {"mode", mode},
                                             {"messages", plan.total},
-                                            {"subscribers", jobs ? 4 : 2},
+                                            {"producers", producers},
+                                            {"subscribers", consumers},
+                                            {"payload_bytes", plan.size},
+                                            {"lost", [&] {
+                                              std::uint64_t want = jobs ? 1 : consumers, lost = 0;
+                                              for (std::uint64_t i = 0; i < plan.total; ++i) {
+                                                auto c = sink.copies[i].load();
+                                                if (c < want) lost += want - c;
+                                              }
+                                              return lost;
+                                            }()},
+                                            {"duplicates", [&] {
+                                              std::uint64_t want = jobs ? 1 : consumers, dup = 0;
+                                              for (std::uint64_t i = 0; i < plan.total; ++i) {
+                                                auto c = sink.copies[i].load();
+                                                if (c > want) dup += c - want;
+                                              }
+                                              return dup;
+                                            }()},
                                             {"delivered", sink.got.load()},
                                             {"expected", expect},
                                             {"complete", complete},
@@ -525,7 +558,7 @@ int main(int argc, char** argv) {
   for (auto* s : nsubs) natsSubscription_Destroy(s);
   for (auto* nc : ncore) natsConnection_Destroy(nc);
   npull.reset();
-  npull2.reset();
+  npulls.clear();
   if (kafka_like) kafka::admin_topic(topic, 0, false);
   if (js_admin) {
     jsErrCode jerr = static_cast<jsErrCode>(0);
