@@ -143,6 +143,9 @@ if(NOT RSTRATIX_JEMALLOC STREQUAL "OFF" AND NOT RSTRATIX_SANITIZE)
   find_library(RSTRATIX_JEMALLOC_LIB NAMES jemalloc libjemalloc.so.2)
   if(RSTRATIX_JEMALLOC_LIB)
     target_link_libraries(rstratixd PRIVATE ${RSTRATIX_JEMALLOC_LIB})
+    # The binary tarball ships libjemalloc.so.2 in lib/ next to bin/. Installed (packaged)
+    # binaries drop this build-tree search path and use the system library (Depends).
+    set_target_properties(rstratixd PROPERTIES BUILD_RPATH "\$ORIGIN/../lib")
     message(STATUS "rstratix: rstratixd uses jemalloc (${RSTRATIX_JEMALLOC_LIB})")
   elseif(RSTRATIX_JEMALLOC STREQUAL "ON")
     message(FATAL_ERROR "RSTRATIX_JEMALLOC=ON but jemalloc was not found (install libjemalloc2 / libjemalloc-dev)")
@@ -326,6 +329,8 @@ add_custom_target(binary-tarball
   COMMAND strip ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratixd ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratix ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rsxctl
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/packaging ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/packaging
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/share/dashboard/index.html ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/share/rstratix/dashboard/index.html
+  COMMAND ${CMAKE_COMMAND} -DLIB=${RSTRATIX_JEMALLOC_LIB} -DDEST=${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}
+          -P ${CMAKE_SOURCE_DIR}/cmake/BundleJemalloc.cmake
   COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_BINARY_DIR}/tarball tar -czf ${CMAKE_BINARY_DIR}/rstratix-${PROJECT_VERSION}-linux-${CMAKE_SYSTEM_PROCESSOR}.tar.gz rstratix-${PROJECT_VERSION}
   DEPENDS rstratixd rstratix rsxctl rstratix_dashboard_asset
   COMMENT "binary tarball: install with ./rstratix-${PROJECT_VERSION}/bin/rstratix install")
