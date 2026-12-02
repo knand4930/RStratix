@@ -131,7 +131,7 @@ machine with one shared NVMe disk:
 | One publish at a time, commit latency p50 / p99 | 6.5 ms / 11.4 ms |
 | Leader killed with SIGKILL during traffic: publishing resumes after | 0.77–1.37 s |
 | Two of three nodes down | writes refused (no majority), no split brain |
-| Wiped follower resynchronized: 1M / 10M / 100M-job backlog | 2.8 s / 7.6 s / 90 s |
+| Wiped follower resynchronized: 1M / 10M / 100M-job backlog | 2.8 s / 7.6 s / 90–113 s, drained exactly |
 | Acknowledged publishes lost / acked jobs returned | 0 / 0 |
 
 This is one machine with one shared disk. It validates the replication logic, not

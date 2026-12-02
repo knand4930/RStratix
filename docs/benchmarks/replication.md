@@ -81,15 +81,16 @@ What the scenario does:
 | 1,000,000 | kept | 2.1 s | 6.6 / 14.8 ms | 980,079 of 980,079 | 0 | 40,000 / 40,000 |
 | 1,000,000 | wiped | 2.8 s | 7.0 / 20.6 ms | 980,103 of 980,103 | 0 | 40,000 / 40,000 |
 | 10,000,000 | wiped | 7.6 s | 6.8 / 63.6 ms | 9,980,273 of 9,980,273 | 0 | 40,000 / 40,000 |
-| 100,000,000 | wiped | 89.8 s | 10.0 / 412 ms | see below | 0 | 40,000 / 40,000 |
+| 100,000,000 | wiped | 90–113 s (2 runs) | 10.0–11.9 / 412–610 ms | 99,982,518 of 99,982,518 | 0 | 40,000 / 40,000 |
 
-**100M jobs.** The wiped follower rebuilt 100 million jobs in 90 s, and its copy matched
-the leader's. The leader kept serving the whole time.
+**100M jobs.** The wiped follower rebuilt 100 million jobs (about 26 GB of queue data per
+replica) without either side holding the backlog in memory, while the leader kept
+serving. After leadership moved to it, every expected job was drained from its copy
+exactly once.
 
-The first run's final drain stopped after 1.84M jobs. At 10M the same check drained every
-job. The test loop treated a temporary empty read during the replica's window refill as
-the end of the queue; the loop has been fixed, and a full 100M rerun is in progress. Its
-result will replace this row.
+An earlier run stopped its final drain after 1.84M jobs. The test loop had treated a
+temporary empty read (the replica refilling its memory window) as the end of the queue.
+The loop was fixed, and the rerun above passed every check.
 
 **How the resync works.**
 

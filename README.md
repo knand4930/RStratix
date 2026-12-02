@@ -29,7 +29,7 @@ persisted for replay and queued for workers.
 >   (`replication_tls_*`); a node presenting another node's certificate is refused.
 > - **Chunked replica resynchronization.** A lagging or wiped replica copies the queue in
 >   chunks of at most 4 MiB, without either side holding the backlog in memory. 100M
->   jobs resynchronized in 90 s while the leader kept serving
+>   jobs resynchronized in 90–113 s while the leader kept serving, and drained exactly
 >   ([docs/benchmarks/replication.md](docs/benchmarks/replication.md)).
 > - **Safe rejoin after disk loss.** A replica that lost its disk cannot vote until it
 >   has caught up. Retry counts are replicated.
