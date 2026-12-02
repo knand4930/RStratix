@@ -3,6 +3,7 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <future>
@@ -50,7 +51,10 @@ namespace {
 
 constexpr std::uint64_t kMetaGroup = 1;
 constexpr std::uint64_t kQueueGroupBase = 1000;  // queue group id = metadata index + base
-enum : std::uint8_t { kPublish = 1, kSettle = 2 };
+enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3 };
+constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
+constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2;  // transport side channels
+constexpr std::size_t kChunkBytes = 4u << 20, kChunkItems = 100'000;
 
 struct Pool {
   asio::io_context io;
@@ -85,6 +89,11 @@ struct QueueSM final : raft::StateMachine {
   std::map<std::uint64_t, std::uint64_t> firsts;  // raft index -> first sequence (publish)
   std::atomic<bool> is_leader{false};
   std::atomic<std::uint64_t> leader{0};
+  std::uint64_t self = 0;
+  std::vector<std::uint64_t> peers;  // every replica id
+  // Pulls one chunk [from, until) from `peer` (nullopt on failure / timeout).
+  std::function<std::optional<Queue::Chunk>(std::uint64_t peer, std::uint64_t from, std::uint64_t until, std::uint64_t have)> fetch;
+  std::atomic<std::uint64_t> resyncs{0}, resync_items{0};
 
   void apply(const raft::Entry& e) override {
     if (e.data.empty()) return;  // leader no-op
@@ -118,26 +127,73 @@ struct QueueSM final : raft::StateMachine {
       seqs.reserve(n);
       for (std::uint64_t i = 0; i < n; ++i) seqs.push_back(r.varint());
       q->apply_settle(seqs);
+    } else if (op == kRetry) {
+      auto n = r.varint();
+      for (std::uint64_t i = 0; i < n; ++i) {
+        Queue::Retry rt;
+        rt.seq = r.varint();
+        rt.deliveries = static_cast<std::uint32_t>(r.varint());
+        rt.deliver_at = r.svarint();
+        q->apply_retry(rt);
+      }
     }
   }
+  // The snapshot is a manifest (source replica, next sequence): cheap to take, never
+  // holds queue data. A replica that installs it pulls the data in bounded chunks.
   std::string snapshot() override {
-    auto [next, msgs] = q->export_state();
     std::string s;
     Writer w(s);
-    w.varint(next);
-    w.varint(msgs.size());
-    for (auto& m : msgs) encode_message(w, m);
+    w.u8(kManifest);
+    w.varint(self);
+    w.varint(apply_seq);
     return s;
   }
   void restore(const std::string& data) override {
     Reader r(data);
-    auto next = r.varint();
-    auto n = r.varint();
-    std::vector<Message> msgs;
-    msgs.reserve(n);
-    for (std::uint64_t i = 0; i < n; ++i) msgs.push_back(decode_message(r));
-    q->import_state(next, std::move(msgs));
-    apply_seq = next;
+    if (data.empty() || static_cast<std::uint8_t>(data[0]) != kManifest) {  // legacy full image
+      auto next = r.varint();
+      auto n = r.varint();
+      std::vector<Message> msgs;
+      msgs.reserve(n);
+      for (std::uint64_t i = 0; i < n; ++i) msgs.push_back(decode_message(r));
+      q->import_state(next, std::move(msgs));
+      apply_seq = next;
+      return;
+    }
+    r.u8();
+    auto source = r.varint();
+    auto until = r.varint();
+    if (source != self) resync(source, until);  // our own snapshot: the local copy is authoritative
+    apply_seq = until;
+  }
+  // Brings this copy in line with the cluster up to `until`, chunk by chunk, from any
+  // replica that has it. Sequences already stored travel as numbers only.
+  void resync(std::uint64_t source, std::uint64_t until) {
+    auto pos = q->first_seq();
+    std::vector<std::uint64_t> order{source};
+    for (auto p : peers)
+      if (p != source && p != self) order.push_back(p);
+    std::size_t at = 0, failures = 0;
+    log::emit(log::Level::info, "replication", "replica resynchronisation started",
+              {{"queue", name}, {"from", std::to_string(pos)}, {"until", std::to_string(until)}, {"source", std::to_string(source)}});
+    ++resyncs;
+    while (pos < until) {
+      auto peer = order[at % order.size()];
+      auto c = fetch(peer, pos, until, q->next_seq());
+      if (!c || c->to <= pos) {
+        ++at;
+        if (++failures % order.size() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::size_t>(2000, 100 * failures)));
+        if (failures % 50 == 0)
+          log::emit(log::Level::warn, "replication", "replica resynchronisation waiting for a source",
+                    {{"queue", name}, {"at", std::to_string(pos)}, {"until", std::to_string(until)}});
+        continue;
+      }
+      failures = 0;
+      resync_items += c->items.size();
+      q->import_range(pos, c->to, std::move(c->items));
+      pos = c->to;
+    }
+    log::emit(log::Level::info, "replication", "replica resynchronisation finished", {{"queue", name}, {"until", std::to_string(until)}});
   }
   void on_role_change(raft::Role role, raft::NodeId l, std::uint64_t term) override {
     (void)term;
@@ -186,6 +242,104 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   std::map<std::string, std::shared_ptr<QueueReplica>> queues;
   std::map<std::string, std::pair<json::object, std::uint64_t>> meta_state;  // name -> (config, group)
   std::atomic<bool> running{false};
+  // chunk transfer requests in flight (this node pulling)
+  std::mutex fetch_mu;
+  std::map<std::uint64_t, std::shared_ptr<std::promise<std::string>>> fetches;
+  std::atomic<std::uint64_t> next_fetch{1};
+  std::atomic<std::uint64_t> chunks_served{0}, bytes_served{0};
+
+  std::optional<Queue::Chunk> fetch_chunk(std::uint64_t peer, const std::string& queue, std::uint64_t from, std::uint64_t until,
+                                          std::uint64_t have) {
+    auto id = next_fetch.fetch_add(1);
+    auto p = std::make_shared<std::promise<std::string>>();
+    auto f = p->get_future();
+    {
+      std::lock_guard lk(fetch_mu);
+      fetches[id] = p;
+    }
+    std::string req;
+    Writer w(req);
+    w.fixed(id);
+    w.str(queue);
+    w.varint(from);
+    w.varint(until);
+    w.varint(have);
+    bool sent = transport && transport->send_raw(peer, kFetchReq, req);
+    auto ok = sent && f.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
+    {
+      std::lock_guard lk(fetch_mu);
+      fetches.erase(id);
+    }
+    if (!ok) return std::nullopt;
+    try {
+      auto body = f.get();
+      Reader r(body);
+      if (r.u8() != 0) return std::nullopt;
+      Queue::Chunk c;
+      c.to = r.varint();
+      auto n = r.varint();
+      c.items.reserve(n);
+      for (std::uint64_t i = 0; i < n; ++i) {
+        Queue::ChunkItem it;
+        it.seq = r.varint();
+        it.deliveries = static_cast<std::uint32_t>(r.varint());
+        if (r.u8()) it.msg = decode_message(r);
+        c.items.push_back(std::move(it));
+      }
+      return c;
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
+
+  // Transport side channel (transport threads): serve chunk requests on the Raft pool,
+  // complete our own pending requests.
+  void on_raw(std::uint64_t from, std::uint64_t channel, std::string_view bytes) {
+    if (channel == kFetchResp) {
+      if (bytes.size() < 8) return;
+      std::uint64_t id;
+      std::memcpy(&id, bytes.data(), 8);
+      std::shared_ptr<std::promise<std::string>> p;
+      {
+        std::lock_guard lk(fetch_mu);
+        if (auto it = fetches.find(id); it != fetches.end()) p = it->second, fetches.erase(it);
+      }
+      if (p) p->set_value(std::string(bytes.substr(8)));
+      return;
+    }
+    if (channel != kFetchReq || !raftp) return;
+    asio::post(raftp->io, [self = shared_from_this(), from, req = std::string(bytes)] {
+      std::string out;
+      Writer w(out);
+      try {
+        Reader r(req);
+        auto id = r.fixed<std::uint64_t>();
+        auto queue = r.str();
+        auto f = r.varint(), until = r.varint(), have = r.varint();
+        w.fixed(id);
+        auto rep = self->find(queue);
+        if (!rep) {
+          w.u8(1);
+        } else {
+          auto c = rep->sm->q->export_range(f, until, have, kChunkBytes, kChunkItems);
+          w.u8(0);
+          w.varint(c.to);
+          w.varint(c.items.size());
+          for (auto& it : c.items) {
+            w.varint(it.seq);
+            w.varint(it.deliveries);
+            w.u8(it.msg.has_value());
+            if (it.msg) encode_message(w, *it.msg);
+          }
+        }
+      } catch (const std::exception&) {
+        return;
+      }
+      ++self->chunks_served;
+      self->bytes_served += out.size();
+      if (self->transport) self->transport->send_raw(from, kFetchResp, out);
+    });
+  }
 
   Impl(Broker& b, ReplicationOptions opts) : broker(b), o(std::move(opts)) { meta_sm.r = this; }
 
@@ -201,6 +355,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     g.raft.id = o.id;
     g.raft.voters = voters();
     g.raft.election_ticks = o.election_ticks;
+    g.raft.safe_rejoin = true;  // a replica that lost its disk never votes before catching up
     g.dir = (std::filesystem::path(o.dir) / sub).string();
     g.fsync = o.fsync;
     g.tick_ms = o.tick_ms;
@@ -237,15 +392,40 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     rep->sm = std::make_unique<QueueSM>();
     rep->sm->name = name;
     rep->sm->q = q;
+    rep->sm->self = o.id;
+    rep->sm->peers = voters();
+    std::weak_ptr<Impl> wself = weak_from_this();
+    rep->sm->fetch = [wself, name](std::uint64_t peer, std::uint64_t from, std::uint64_t until, std::uint64_t have) -> std::optional<Queue::Chunk> {
+      auto self = wself.lock();
+      if (!self) return std::nullopt;
+      return self->fetch_chunk(peer, name, from, until, have);
+    };
     std::weak_ptr<Impl> weak = weak_from_this();
     std::weak_ptr<QueueReplica> wrep = rep;
     // Removals decided by the leader's copy (expiry, dead-lettering) are replicated.
-    q->set_replicated([weak, wrep](std::vector<std::uint64_t> seqs) {
-      auto self = weak.lock();
-      auto rp = wrep.lock();
-      if (!self || !rp || !rp->group || !rp->sm->is_leader) return;
-      rp->group->propose(encode_settle(seqs), [](const raft::Result&) {});
-    });
+    q->set_replicated(
+        [weak, wrep](std::vector<std::uint64_t> seqs) {
+          auto self = weak.lock();
+          auto rp = wrep.lock();
+          if (!self || !rp || !rp->group || !rp->sm->is_leader) return;
+          rp->group->propose(encode_settle(seqs), [](const raft::Result&) {});
+        },
+        // retry counts and delays decided on the leader (nack, ack timeout)
+        [weak, wrep](std::vector<Queue::Retry> rs) {
+          auto self = weak.lock();
+          auto rp = wrep.lock();
+          if (!self || !rp || !rp->group || !rp->sm->is_leader) return;
+          std::string d;
+          Writer w(d);
+          w.u8(kRetry);
+          w.varint(rs.size());
+          for (auto& x : rs) {
+            w.varint(x.seq);
+            w.varint(x.deliveries);
+            w.svarint(x.deliver_at);
+          }
+          rp->group->propose(std::move(d), [](const raft::Result&) {});
+        });
     rep->group = std::make_unique<raft::Group>(raftp->io.get_executor(), *transport, group_opts(gid, std::format("q-{}", gid)), *rep->sm);
     {
       std::lock_guard lk(mu);
@@ -374,10 +554,14 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
     for (auto& [n, rep] : queues) {
       auto gs = rep->group->status().to_json();
       gs["leader_client"] = client_addr(rep->sm->leader.load());
+      gs["resyncs"] = rep->sm->resyncs.load();
+      gs["resync_items"] = rep->sm->resync_items.load();
       qs[n] = std::move(gs);
     }
     st["queues"] = std::move(qs);
     st["transport"] = transport ? transport->stats() : json::object{};
+    st["chunks_served"] = chunks_served.load();
+    st["chunk_bytes_served"] = bytes_served.load();
     return Result<json::value>(json::value(std::move(st)));
   }
   if (op == "queue.create" && jsonu::num<std::uint32_t>(cfg, "replicas", 1) > 1) {
@@ -416,6 +600,16 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       if (!r) return Result<json::value>(std::unexpected(r.error()));
       return ok();
     }
+    if (op == "replication.transfer") {  // move the queue's leadership to another replica
+      if (!who.can_manage(name)) return Result<json::value>(err(Errc::forbidden, "not permitted: replication.transfer " + name));
+      auto rep = find(name);
+      auto to = jsonu::num<std::uint64_t>(req, "to", 0);
+      auto v = voters();
+      if (!to || std::find(v.begin(), v.end(), to) == v.end()) return Result<json::value>(err(Errc::invalid_argument, "to must be a replica id"));
+      if (!rep->sm->is_leader) return Result<json::value>(std::unexpected(not_leader_error("queue " + name, rep->sm->leader, client_addr(rep->sm->leader))));
+      rep->group->transfer_leadership(to);
+      return ok();
+    }
     if (op == "queue.update" || op == "queue.purge")
       return Result<json::value>(err(Errc::invalid_argument, op + " is not supported on replicated queues yet; delete and re-create the queue"));
     if (op == "queue.info") {
@@ -426,6 +620,7 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       if (!q || !rep) return std::nullopt;
       auto info = q->info();
       auto l = rep->sm->leader.load();
+      info["next_seq"] = q->next_seq();
       info["replication"] = json::object{{"group", rep->group_id},
                                          {"role", rep->sm->is_leader ? "leader" : "follower"},
                                          {"leader", l},
@@ -458,6 +653,10 @@ void Replication::start() {
               "replication traffic is not encrypted: set replication_tls_cert/key/ca (authentication alone does not protect the data)",
               {{"listen", I.o.host}});
   }
+  std::weak_ptr<Impl> wraw = impl_;
+  I.transport->set_raw_handler([wraw](raft::NodeId from, std::uint64_t ch, std::string_view b) {
+    if (auto self = wraw.lock()) self->on_raw(from, ch, b);
+  });
   I.transport->start();
   I.meta = std::make_unique<raft::Group>(I.raftp->io.get_executor(), *I.transport, I.group_opts(kMetaGroup, "meta"), I.meta_sm);
   std::weak_ptr<Impl> weak = impl_;

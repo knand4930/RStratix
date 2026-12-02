@@ -100,6 +100,12 @@ struct Config {
   bool pre_vote = true;
   bool check_quorum = true;
   std::uint64_t seed = 0;  // randomized timeouts (0 = from id)
+  // Safe rejoin: a node that starts with empty Raft state (new, or its disk was lost)
+  // must not vote or campaign while a cluster exists, because its empty log would let it
+  // elect a leader that lacks committed entries. It recovers once a leader's appends
+  // bring it to the leader's commit index; if it hears from nobody for three election
+  // timeouts it treats the start as a fresh cluster bootstrap.
+  bool safe_rejoin = false;
 };
 
 // What the node needs from durable storage when it (re)starts.
@@ -206,7 +212,12 @@ class Node {
   void handle_append_resp(const Message& m);
   void handle_heartbeat(const Message& m);
   void handle_snapshot(const Message& m);
-  bool promotable() const { return voters_.contains(id_); }
+  bool promotable() const { return voters_.contains(id_) && !recovering_; }
+ public:
+  bool recovering() const { return recovering_; }
+ private:
+  bool recovering_ = false, heard_cluster_ = false;
+  int recovering_ticks_ = 0;
 
   NodeId id_;
   Config cfg_;

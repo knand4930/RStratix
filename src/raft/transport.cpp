@@ -154,6 +154,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
   std::map<NodeId, std::shared_ptr<PeerConn>> peers;
   std::map<std::uint64_t, std::shared_ptr<Handler>> groups;
   std::shared_ptr<Handler> fallback;
+  std::shared_ptr<RawHandler> raw;
   std::set<std::shared_ptr<InConn>> inbound;
   std::map<NodeId, InStats> in_stats;
   bool started = false;
@@ -452,6 +453,18 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
     try {
       Reader r(payload.substr(0, 8));
       group = r.fixed<std::uint64_t>();
+      if (group & kRawChannel) {  // side channel: opaque bytes from an authenticated peer
+        std::shared_ptr<RawHandler> h;
+        {
+          std::lock_guard lk(mu);
+          auto& st = in_stats[c.peer];
+          st.bytes += payload.size() + 4;
+          ++st.frames;
+          h = raw;
+        }
+        if (h && *h) (*h)(c.peer, group & ~kRawChannel, payload.substr(8));
+        return true;
+      }
       m = Message::decode(payload.substr(8));
     } catch (const std::exception&) {
       ++decode_errors;
@@ -625,6 +638,38 @@ std::map<NodeId, std::string> Transport::peers() const {
     out[id] = p->addr;
   }
   return out;
+}
+
+void Transport::set_raw_handler(RawHandler h) {
+  std::lock_guard lk(impl_->mu);
+  impl_->raw = std::make_shared<RawHandler>(std::move(h));
+}
+
+bool Transport::send_raw(NodeId to, std::uint64_t channel, std::string_view bytes) {
+  auto& im = *impl_;
+  if (im.stopped) return false;
+  std::shared_ptr<PeerConn> p;
+  {
+    std::lock_guard lk(im.mu);
+    auto it = im.peers.find(to);
+    if (it != im.peers.end()) p = it->second;
+  }
+  if (!p) return false;
+  std::string frame(4, '\0');
+  Writer(frame).fixed<std::uint64_t>(channel | kRawChannel);
+  frame.append(bytes);
+  put_len(frame, 0);
+  {
+    std::lock_guard lk(p->mu);
+    if (p->removed || p->out.size() + frame.size() > kMaxQueueBytes) {
+      ++p->dropped;
+      return false;
+    }
+    p->out += frame;
+    ++p->out_frames;
+  }
+  Impl::kick(p);
+  return true;
 }
 
 void Transport::send(std::uint64_t group, const Message& m) {

@@ -530,3 +530,65 @@ TEST("queue/replication primitives: identical apply, snapshot import with tombst
   CHECK_EQ(c2->depth(), 3u);
   CHECK_EQ(c2->next_seq(), 58u);
 }
+
+TEST("queue/chunked resync: empty and lagging replicas converge chunk by chunk, retry counts kept") {
+  rtest::TempDir d;
+  auto cfg = qc("rs", true);
+  cfg.replicas = 3;
+  cfg.lazy = true;
+  cfg.memory_window = 30;
+  auto open = [&](const char* n) {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path / n, lc()));
+    q->set_replicated([](std::vector<std::uint64_t>) {});
+    return q;
+  };
+  auto leader = open("leader"), lag = open("lag"), empty = open("empty");
+  auto batch = [](int from, int n) {
+    std::vector<Message> v;
+    for (int i = from; i < from + n; ++i) v.push_back(m("p" + std::to_string(i)));
+    return v;
+  };
+  leader->apply_publish(batch(0, 300));
+  lag->apply_publish(batch(0, 120));  // fell behind after 120
+  std::vector<std::uint64_t> acked;
+  for (std::uint64_t s = 0; s < 300; s += 4) acked.push_back(s);
+  leader->apply_settle(acked);
+  leader->apply_retry({5, 3, 0});    // in memory
+  leader->apply_retry({250, 2, 0});  // in the disk backlog
+  auto sync = [&](Queue& to) {
+    auto pos = to.first_seq();
+    int chunks = 0;
+    while (pos < 300) {
+      auto c = leader->export_range(pos, 300, to.next_seq(), 2000, 17);  // tiny chunks
+      CHECK(c.to > pos);
+      if (c.to <= pos) break;
+      to.import_range(pos, c.to, std::move(c.items));
+      pos = c.to;
+      ++chunks;
+    }
+    return chunks;
+  };
+  CHECK(sync(*empty) > 5);
+  CHECK(sync(*lag) > 5);
+  for (Queue* q : {empty.get(), lag.get()}) {
+    CHECK_EQ(q->next_seq(), 300u);
+    CHECK_EQ(q->depth(), leader->depth());
+  }
+  auto drain = [](Queue& q) {
+    std::vector<std::tuple<std::uint64_t, std::string, std::uint32_t>> out;
+    for (int round = 0; round < 50; ++round)
+      for (auto& g : q.pull(1, 100)) {
+        out.emplace_back(g.tag, g.message().payload, g.delivery_count);
+        q.apply_settle(std::vector<std::uint64_t>{g.tag});
+      }
+    return out;
+  };
+  auto a = drain(*leader), b = drain(*empty), c = drain(*lag);
+  CHECK_EQ(a.size(), 225u);
+  CHECK(a == b);
+  CHECK(a == c);
+  bool retry_kept = false;
+  for (auto& [tag, p, dc] : b)
+    if (tag == 250) retry_kept = dc == 3;  // 2 earlier attempts + this delivery
+  CHECK(retry_kept);
+}

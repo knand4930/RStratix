@@ -45,6 +45,10 @@ namespace {
 
 struct Args {
   std::string daemon = "rstratixd", data = "rstratix-repltest-data";
+  std::string scenario = "failover";  // failover | resync
+  std::uint64_t backlog = 1'000'000;  // resync: jobs published while a follower is down
+  bool wipe = false;                  // resync: the follower restarts with an empty disk
+  std::uint64_t snapshot_every = 200;
   std::string pki;  // optional: ca.pem + node<N>.pem/.key (CN rstratix-node-N) -> Raft over mutual TLS
   int port = 18620, seconds = 10;
 };
@@ -98,7 +102,8 @@ class Cluster {
                                        "--replication_peers=" + peers(),
                                        "--replication_clients=" + clients(),
                                        "--replication_tick_ms=50",
-                                       "--replication_election_ticks=10"};
+                                       "--replication_election_ticks=10",
+                                       std::format("--replication_snapshot_every={}", a_.snapshot_every)};
       if (!a_.pki.empty()) {
         auto f = [&](const std::string& n) { return (fs::path(a_.pki) / n).string(); };
         args.push_back("--replication_tls_cert=" + f(std::format("node{}.pem", i)));
@@ -184,6 +189,172 @@ std::uint64_t depth_of(const json::object& o) {
   return n("ready") + n("delayed") + n("unacked");
 }
 
+
+// A follower misses a large backlog (killed, optionally with its disk wiped), restarts
+// behind the leader's compacted log and resynchronises in chunks; then it takes over
+// leadership and its copy is drained and checked job by job.
+int resync_scenario(const Args& a) {
+  const std::string q = "jobs";
+  json::object result{{"scenario", "resync"}, {"backlog", a.backlog}, {"wipe", a.wipe}, {"tls", !a.pki.empty()}};
+  Cluster c(a);
+  for (int i = 1; i <= 3; ++i) c.start(i);
+  bool created = false;
+  for (auto t = Clock::now(); !created && ms_since(t) < 20000; std::this_thread::sleep_for(100ms))
+    for (int i = 1; i <= 3 && !created; ++i)
+      if (auto cl = c.connect(i, 5s))
+        created = cl->admin({{"op", "queue.create"}, {"config", {{"name", q}, {"replicas", 3}, {"lazy", true}, {"ack_wait_ms", 0}}}}).has_value();
+  if (!created) return std::cerr << "could not create the queue\n", 1;
+  int L = c.wait_leader(q);
+  int F = L == 1 ? 2 : 1;
+  c.kill(F, SIGKILL);
+  std::cerr << std::format("leader {}, follower {} killed; publishing {} jobs\n", L, F, a.backlog);
+  // 1. backlog while F is down
+  auto t0 = Clock::now();
+  {
+    auto cl = c.connect(L);
+    auto prod = cl->queue_producer(q, 1000, 8);
+    std::mutex mu;
+    std::condition_variable cv;
+    std::uint64_t out = 0;
+    std::atomic<std::uint64_t> bad{0};
+    for (std::uint64_t i = 0; i < a.backlog; ++i) {
+      {
+        std::unique_lock lk(mu);
+        cv.wait(lk, [&] { return out < 50'000; });
+        ++out;
+      }
+      Message m;
+      m.payload = payload(i);
+      prod->publish(std::move(m), [&](Result<std::uint64_t> r) {
+        if (!r) ++bad;
+        std::lock_guard lk(mu);
+        --out;
+        cv.notify_one();
+      });
+      if (i && i % 10'000'000 == 0) std::cerr << std::format("  {} published\n", i);
+    }
+    std::unique_lock lk(mu);
+    cv.wait(lk, [&] { return out == 0; });
+    result["publish_errors"] = bad.load();
+    if (bad) fail(std::format("{} publish errors", bad.load()));
+  }
+  result["publish_per_s"] = static_cast<double>(a.backlog) / (ms_since(t0) / 1000);
+  // 2. settle a third of the first jobs; the rest of them get a retry (consumer closes)
+  std::set<std::uint64_t> acked, retried;
+  {
+    auto w = c.connect(L);
+    std::uint64_t want = std::min<std::uint64_t>(a.backlog, 60'000);
+    std::vector<std::uint64_t> tags;
+    for (std::uint64_t got = 0; got < want;) {
+      auto ds = w->get(q, 5000);
+      if (!ds || ds->empty()) break;
+      for (auto& d : *ds) {
+        auto id = id_of(d.msg.payload);
+        if (id % 3 == 0) tags.push_back(d.tag), acked.insert(id);
+        else retried.insert(id);
+        ++got;
+      }
+    }
+    for (std::size_t i = 0; i < tags.size(); i += 5000)
+      (void)w->ack_batch(q, std::vector<std::uint64_t>(tags.begin() + static_cast<std::ptrdiff_t>(i),
+                                                        tags.begin() + static_cast<std::ptrdiff_t>(std::min(tags.size(), i + 5000))),
+                         true);
+  }  // connection closed: the unacked deliveries are requeued (retry count 1, replicated)
+  std::this_thread::sleep_for(1s);
+  auto linfo = c.info(L, q);
+  auto target_next = linfo.at("next_seq").to_number<std::uint64_t>();
+  result["leader_depth"] = depth_of(linfo);
+  // 3. restart F (optionally with an empty disk), measure the resync and the leader meanwhile
+  if (a.wipe) fs::remove_all(fs::path(a.data) / std::format("n{}", F));
+  auto t1 = Clock::now();
+  c.start(F);
+  std::atomic<bool> probing{true};
+  std::vector<double> probe;
+  std::mutex pmu;
+  std::set<std::uint64_t> probes;
+  std::thread prober([&] {
+    auto cl = c.connect(L);
+    for (std::uint64_t i = 0; probing && cl; ++i) {
+      Message m;
+      m.payload = payload(1'000'000'000'000ull + i);
+      auto t = Clock::now();
+      if (cl->publish_queue(q, std::move(m))) {
+        std::lock_guard lk(pmu);
+        probe.push_back(ms_since(t));
+        probes.insert(1'000'000'000'000ull + i);
+      }
+      std::this_thread::sleep_for(20ms);
+    }
+  });
+  bool caught_up = false;
+  while (ms_since(t1) < 3'600'000) {
+    auto fi = c.info(F, q);
+    if (!fi.empty() && fi.contains("next_seq") && fi.at("next_seq").to_number<std::uint64_t>() >= target_next) {
+      caught_up = true;
+      break;
+    }
+    std::this_thread::sleep_for(200ms);
+  }
+  auto resync_ms = ms_since(t1);
+  probing = false;
+  prober.join();
+  // depths equal once the probes are replicated too
+  bool equal = false;
+  for (auto t = Clock::now(); ms_since(t) < 60000 && !equal; std::this_thread::sleep_for(200ms))
+    equal = depth_of(c.info(F, q)) == depth_of(c.info(L, q));
+  std::sort(probe.begin(), probe.end());
+  result["resync_ms"] = caught_up ? resync_ms : -1.0;
+  result["copies_equal"] = equal;
+  if (!probe.empty()) {
+    result["leader_publish_p50_ms_during_resync"] = probe[probe.size() / 2];
+    result["leader_publish_max_ms_during_resync"] = probe.back();
+  }
+  std::cerr << std::format("follower {} caught up: {} in {:.1f} s; copies {}\n", F, caught_up ? "yes" : "NO", resync_ms / 1000,
+                           equal ? "equal" : "DIFFER");
+  if (!caught_up || !equal) fail("the follower did not converge");
+  // 4. F leads; drain its copy and check every job
+  if (auto cl = c.connect(L)) (void)cl->admin({{"op", "replication.transfer"}, {"name", q}, {"to", F}});
+  bool f_leads = false;
+  for (auto t = Clock::now(); ms_since(t) < 15000 && !f_leads; std::this_thread::sleep_for(100ms)) f_leads = c.leader(q) == F;
+  result["resynced_replica_leads"] = f_leads;
+  if (!f_leads) fail("leadership did not move to the resynced replica");
+  std::uint64_t got = 0, wrong = 0, retry_ok = 0, retry_lost = 0;
+  {
+    auto w = c.connect(f_leads ? F : c.leader(q));
+    std::vector<std::uint64_t> tags;
+    for (;;) {
+      auto ds = w->get(q, 20'000);
+      if (!ds || ds->empty()) break;
+      tags.clear();
+      for (auto& d : *ds) {
+        auto id = id_of(d.msg.payload);
+        ++got;
+        if (acked.contains(id)) ++wrong;
+        if (retried.contains(id)) (d.delivery_count >= 2 ? retry_ok : retry_lost)++;
+        tags.push_back(d.tag);
+      }
+      (void)w->ack_batch(q, tags, true);
+    }
+  }
+  auto expected = a.backlog - acked.size() + probes.size();
+  result["drained"] = got;
+  result["expected"] = expected;
+  result["acked_jobs_returned"] = wrong;
+  result["retry_counts_kept"] = retry_ok;
+  result["retry_counts_lost"] = retry_lost;
+  std::cerr << std::format("drained {} of {} expected from the resynced replica; acked returned {}; retry counts kept {} / lost {}\n", got,
+                           expected, wrong, retry_ok, retry_lost);
+  if (got != expected) fail(std::format("drained {} jobs, expected {}", got, expected));
+  if (wrong) fail("acked jobs came back");
+  if (retry_lost) fail("retry counts were lost in the resync");
+  result["ok"] = g_fail == 0;
+  std::cout << "RESULT " << json::serialize(result) << std::endl;
+  for (int i = 1; i <= 3; ++i) c.kill(i, SIGTERM);
+  std::error_code ec;
+  if (!g_fail) fs::remove_all(a.data, ec);
+  return g_fail ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -196,11 +367,16 @@ int main(int argc, char** argv) {
     else if (k == "--port") a.port = std::stoi(v);
     else if (k == "--seconds") a.seconds = std::stoi(v);
     else if (k == "--pki") a.pki = fs::absolute(v).string();
+    else if (k == "--scenario") a.scenario = v;
+    else if (k == "--backlog") a.backlog = std::stoull(v);
+    else if (k == "--wipe") a.wipe = v != "0";
+    else if (k == "--snapshot-every") a.snapshot_every = std::stoull(v);
     else return std::cerr << "unknown option " << k << "\n", 2;
   }
   a.daemon = fs::absolute(a.daemon).string();
   std::error_code ec;
   fs::remove_all(a.data, ec);
+  if (a.scenario == "resync") return resync_scenario(a);
   const std::string q = "jobs";
   json::object result{{"scenario", "replication"}, {"replicas", 3}, {"tls", !a.pki.empty()}};
 

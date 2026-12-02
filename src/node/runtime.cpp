@@ -420,6 +420,8 @@ void Runtime::build_listeners() {
     ro.tls_key = cfg_.replication_tls_key;
     ro.tls_ca = cfg_.replication_tls_ca;
     ro.tls_cn_prefix = cfg_.replication_tls_cn_prefix;
+    ro.compact_every = std::max<std::uint64_t>(10, cfg_.replication_snapshot_every);
+    ro.compact_tail = std::max<std::uint64_t>(2, ro.compact_every / 10);
     if (!ro.tls_cert.empty() && (ro.tls_key.empty() || ro.tls_ca.empty()))
       throw std::runtime_error("replication TLS needs replication_tls_cert, replication_tls_key and replication_tls_ca");
     repl_ = std::make_unique<Replication>(*broker_, std::move(ro));

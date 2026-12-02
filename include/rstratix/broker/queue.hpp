@@ -134,7 +134,16 @@ class Queue {
   // apply_publish(). Removals decided locally (expiry, dead-lettering, drop) are reported
   // to `on_removed` so the leader can replicate them.
   using RemovedFn = std::function<void(std::vector<std::uint64_t>)>;
-  void set_replicated(RemovedFn on_removed);
+  struct Retry {
+    std::uint64_t seq = 0;
+    std::uint32_t deliveries = 0;
+    std::int64_t deliver_at = 0;  // 0 = ready now
+  };
+  using RetryFn = std::function<void(std::vector<Retry>)>;
+  // on_retry: requeues decided here (nack, ack timeout), so retry counts and delays
+  // survive a failover.
+  void set_replicated(RemovedFn on_removed, RetryFn on_retry = {});
+  void apply_retry(const Retry& r);
   bool replicated() const;
   // Leader-side checks before proposing: dedup, max_length/max_length_bytes, TTL and
   // timestamp stamping. Returns, per message, -1 = accepted (to propose), or the result
@@ -152,6 +161,25 @@ class Queue {
   // Replaces this copy's content with an image: keeps what matches, settles what the
   // image no longer has, appends what is missing (settled gaps as tombstones).
   void import_state(std::uint64_t next_seq, std::vector<Message> unsettled);
+
+  // Chunked state transfer (replica resynchronisation without building the whole image).
+  // A chunk describes [from, to): every unsettled sequence in it with its retry count;
+  // payloads only for sequences >= have_until (the receiver stores the rest already).
+  struct ChunkItem {
+    std::uint64_t seq = 0;
+    std::uint32_t deliveries = 0;
+    std::optional<Message> msg;
+  };
+  struct Chunk {
+    std::uint64_t to = 0;
+    std::vector<ChunkItem> items;
+  };
+  Chunk export_range(std::uint64_t from, std::uint64_t until, std::uint64_t have_until, std::size_t max_bytes,
+                     std::size_t max_items) const;
+  // Applies a chunk: settles what the chunk does not list, records retry counts, appends
+  // what is missing (requires from <= next_seq()).
+  void import_range(std::uint64_t from, std::uint64_t to, std::vector<ChunkItem> items);
+  std::uint64_t first_seq() const;  // lowest stored sequence (everything below is settled)
 
  private:
   enum class State : std::uint8_t { none, ready, delayed, inflight };
@@ -232,6 +260,8 @@ class Queue {
   DedupWindow dedup_{0};
   DeadLetterFn dead_letter_;
   RemovedFn on_removed_;
+  RetryFn on_retry_;
+  std::vector<Retry> retries_out_;
   std::atomic<bool> replicated_{false};
   std::vector<std::uint64_t> removed_out_;  // reported to on_removed_ after the lock
 

@@ -86,6 +86,7 @@ struct Cluster {
   std::optional<std::filesystem::path> pki;            // TLS: certs node<N>.pem/.key, ca.pem
   std::map<NodeId, NodeId> cert_of;                    // node -> whose certificate it presents
   std::set<NodeId> plain;                              // nodes without TLS
+  bool safe_rejoin = false;
   std::map<NodeId, TNode> nodes;  // destroyed before the pools
 
   explicit Cluster(int n, std::uint64_t every = 0, std::uint64_t tail = 0) : compact_every(every), compact_tail(tail) {
@@ -127,6 +128,7 @@ struct Cluster {
     o.raft.id = id;
     o.raft.voters = std::move(voters);
     o.raft.election_ticks = 10;
+    o.raft.safe_rejoin = safe_rejoin;
     o.dir = dir(id);
     o.fsync = true;
     o.tick_ms = 20;
@@ -537,4 +539,19 @@ TEST("raft/group transport TLS: mutual TLS cluster replicates; impersonation and
     std::this_thread::sleep_for(500ms);
     CHECK(c.nodes[3].sm->get().size() < 20u);
   }
+}
+
+TEST("raft/group: a replica that lost its disk stays out of elections and is repaired from the leader") {
+  Cluster c(3);
+  c.safe_rejoin = true;
+  auto l = c.wait_leader();
+  CHECK_EQ(c.propose_many(l, "a", 300), 300);
+  CHECK(c.wait_converged(300));
+  NodeId lost = l == 3 ? 2 : 3;
+  c.stop_node(lost);
+  std::filesystem::remove_all(c.dir(lost));  // disk replaced
+  CHECK_EQ(c.propose_many(c.wait_leader(), "b", 100), 100);
+  c.restart_node(lost);
+  CHECK(c.wait_converged(400));  // repaired: heartbeat reports its real log, leader re-probes
+  CHECK_EQ(c.nodes[lost].sm->get().front(), "a0");
 }

@@ -230,6 +230,7 @@ const std::vector<Field>& fields() {
       str("replication_tls_cert", &Config::replication_tls_cert, false, "this node's certificate for Raft TLS (PEM chain)"),
       str("replication_tls_key", &Config::replication_tls_key, false, "private key for replication_tls_cert"),
       str("replication_tls_ca", &Config::replication_tls_ca, false, "cluster CA that signs every node's certificate"),
+      num("replication_snapshot_every", &Config::replication_snapshot_every, false, "Raft entries between snapshots; lagging replicas behind the compacted log resynchronise in chunks"),
       str("replication_tls_cn_prefix", &Config::replication_tls_cn_prefix, false, "require CN <prefix><replication_id> on node certificates, e.g. rstratix-node-"),
       boolean("allow_unauthenticated_exposure", &Config::allow_unauthenticated_exposure, false,
               "permit auth=none/optional on listeners bound to non-loopback addresses without an allowlist"),

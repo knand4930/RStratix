@@ -183,6 +183,7 @@ struct Config {
   // CA; with a CN prefix, node N's certificate must have CN "<prefix>N".
   std::string replication_tls_cert, replication_tls_key, replication_tls_ca;
   std::string replication_tls_cn_prefix;
+  std::uint64_t replication_snapshot_every = 20'000;  // Raft entries between snapshots (manifests)
 
   // Parse argv; returns error string on failure. `--config=path` loads a file first.
   static std::optional<std::string> load(Config& out, int argc, const char* const* argv);

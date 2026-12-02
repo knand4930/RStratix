@@ -76,6 +76,14 @@ class Transport {
   bool has_peer(NodeId id) const;
   std::map<NodeId, std::string> peers() const;
 
+  // Side channel on the same authenticated connections: opaque byte messages on a
+  // channel number (< 2^63), e.g. bulk data transfer next to Raft. Delivered to the raw
+  // handler with the authenticated sender id; best effort like Raft frames.
+  static constexpr std::uint64_t kRawChannel = 1ull << 63;
+  using RawHandler = std::function<void(NodeId from, std::uint64_t channel, std::string_view bytes)>;
+  void set_raw_handler(RawHandler h);
+  bool send_raw(NodeId to, std::uint64_t channel, std::string_view bytes);
+
   // Queues m for m.to (dropped when the peer is unknown or its queue is full).
   void send(std::uint64_t group, const Message& m);
 

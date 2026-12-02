@@ -6,6 +6,10 @@
 
 namespace rstratix::raft {
 
+namespace {
+constexpr std::uint64_t kHasLastIndex = ~0ull;  // heartbeat_resp: index carries the follower's last index
+}
+
 const char* role_name(Role r) {
   switch (r) {
     case Role::follower: return "follower";
@@ -141,6 +145,7 @@ Node::Node(Config cfg, InitialState init) : id_(cfg.id), cfg_(std::move(cfg)), r
   // driver re-applies committed entries (including conf changes) after a restart.
   prev_hs_ = HardState{term_, vote_, commit_};
   become_follower(term_, 0);
+  recovering_ = cfg_.safe_rejoin && term_ == 0 && last_index() == 0 && voters_.size() > 1;
 }
 
 std::uint64_t Node::term_at(std::uint64_t index) const {
@@ -330,6 +335,7 @@ void Node::tick() {
     return;
   }
   ++election_elapsed_;
+  if (recovering_ && !heard_cluster_ && ++recovering_ticks_ >= 3 * cfg_.election_ticks) recovering_ = false;  // fresh cluster
   if (promotable() && election_elapsed_ >= randomized_timeout_) {
     election_elapsed_ = 0;
     campaign();
@@ -338,6 +344,7 @@ void Node::tick() {
 
 // ------------------------------------------------------------------ message handling
 void Node::step(const Message& m) {
+  if (m.term > 0) heard_cluster_ = true;
   if (m.term > term_) {
     bool pre_req = m.type == MsgType::pre_vote;
     bool pre_ok = m.type == MsgType::pre_vote_resp && !m.reject;
@@ -384,6 +391,7 @@ void Node::step(const Message& m) {
       leader_ = m.from;
       election_elapsed_ = 0;
       handle_append(m);
+      if (recovering_ && commit_ >= m.commit) recovering_ = false;  // caught up with the leader
       break;
     case MsgType::heartbeat:
       if (role_ != Role::follower) become_follower(m.term, m.from);
@@ -396,6 +404,7 @@ void Node::step(const Message& m) {
       leader_ = m.from;
       election_elapsed_ = 0;
       handle_snapshot(m);
+      if (recovering_ && commit_ >= m.commit && commit_ > 0) recovering_ = false;  // usually not yet: appends follow
       break;
     case MsgType::append_resp:
       if (role_ == Role::leader) handle_append_resp(m);
@@ -406,6 +415,14 @@ void Node::step(const Message& m) {
           auto& p = it->second;
           p.recent_active = true;
           p.paused = false;
+          // A follower whose log is shorter than what it acknowledged (disk lost or
+          // replaced) is repaired from its real position (or by a snapshot).
+          if (m.log_term == kHasLastIndex && m.index < p.match) {
+            p.match = m.index;
+            p.next = m.index + 1;
+            p.state = Progress::State::probe;
+            p.inflight = 0;
+          }
           // Appends sent while the follower was unreachable are lost and their slots
           // never freed: a full window with a lagging follower means re-probe from
           // its last confirmed index (or send a snapshot), otherwise it stalls forever.
@@ -426,7 +443,7 @@ void Node::step(const Message& m) {
 void Node::handle_vote(const Message& m) {
   bool pre = m.type == MsgType::pre_vote;
   bool can_vote = pre ? m.term > term_ : (vote_ == m.from || (vote_ == 0 && leader_ == 0));
-  bool grant = can_vote && up_to_date(m.index, m.log_term);
+  bool grant = can_vote && !recovering_ && up_to_date(m.index, m.log_term);
   Message r;
   r.type = pre ? MsgType::pre_vote_resp : MsgType::vote_resp;
   r.to = m.from;
@@ -551,6 +568,8 @@ void Node::handle_heartbeat(const Message& m) {
   r.type = MsgType::heartbeat_resp;
   r.to = m.from;
   r.term = term_;
+  r.index = last_index();  // lets the leader notice a follower that lost its log
+  r.log_term = kHasLastIndex;
   send(std::move(r));
 }
 
@@ -626,6 +645,7 @@ void Node::send_append(NodeId to, bool allow_empty) {
     m.type = MsgType::snapshot;
     m.to = to;
     m.snapshot = snap_;
+    m.commit = commit_;  // a recovering follower stays out of elections until it reaches this
     p.state = Progress::State::snapshot;
     p.pending_snapshot = snap_.index;
     p.snapshot_wait = 0;
