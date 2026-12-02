@@ -12,7 +12,8 @@
 //            (no majority: writes refused), heal (recovery); then verify
 // ack-kill   SIGKILL the leader while a consumer confirms acks on a backlog; verify that
 //            no confirmed ack comes back and nothing acknowledged is lost
-// soak       mixed workload for --minutes: producers, consumers acking or nack-retrying,
+// soak       mixed workload for --minutes: 2 producers, 3 consumers acking or nack-retrying,
+//            producers pausing above 50,000 outstanding jobs (steady state),
 //            a follower SIGKILL every 5 minutes and a leader SIGKILL every 15 minutes;
 //            one JSON line per minute (rates, publish p99, max replication lag, RSS per node)
 //
@@ -402,9 +403,12 @@ struct Ledger {
 // nacked (requeued for retry) instead of acked.
 class Workload {
  public:
-  Workload(Cluster& c, std::string q, Ledger& L, int producers, int nack_pct) : c_(c), q_(std::move(q)), L_(L) {
+  // max_backlog > 0: producers pause while more than this many published jobs are not
+  // yet acked (steady state for long runs instead of an ever-growing queue)
+  Workload(Cluster& c, std::string q, Ledger& L, int producers, int nack_pct, int consumers = 1, std::uint64_t max_backlog = 0)
+      : c_(c), q_(std::move(q)), L_(L), max_backlog_(max_backlog) {
     for (int p = 0; p < producers; ++p) ts_.emplace_back([this] { produce(); });
-    ts_.emplace_back([this, nack_pct] { consume(nack_pct); });
+    for (int k = 0; k < consumers; ++k) ts_.emplace_back([this, nack_pct, k] { consume(nack_pct, 42 + static_cast<unsigned>(k)); });
   }
   ~Workload() { stop(); }
   void stop() {
@@ -438,6 +442,17 @@ class Workload {
           continue;
         }
       }
+      if (max_backlog_) {
+        std::size_t outstanding;
+        {
+          std::lock_guard lk(L_.mu);
+          outstanding = L_.published.size() - std::min(L_.published.size(), L_.confirmed_acked.size());
+        }
+        if (outstanding > max_backlog_) {
+          std::this_thread::sleep_for(10ms);
+          continue;
+        }
+      }
       auto id = next_id_.fetch_add(1);
       Message m;
       m.payload = payload(id);
@@ -456,8 +471,8 @@ class Workload {
       }
     }
   }
-  void consume(int nack_pct) {
-    std::mt19937 rng(42);
+  void consume(int nack_pct, unsigned seed) {
+    std::mt19937 rng(seed);
     while (!stop_) {
       int l = pick_leader();
       auto w = l ? c_.connect(l, 1s) : nullptr;
@@ -506,6 +521,7 @@ class Workload {
   Cluster& c_;
   std::string q_;
   Ledger& L_;
+  std::uint64_t max_backlog_ = 0;
   std::atomic<bool> stop_{false};
   std::atomic<std::uint64_t> next_id_{1};
   std::vector<std::thread> ts_;
@@ -745,7 +761,7 @@ int ack_kill_scenario(Cluster& c, const std::string& q, const Args& a, json::obj
 
 int soak_scenario(Cluster& c, const std::string& q, const Args& a, json::object& result) {
   Ledger L;
-  Workload w(c, q, L, 2, 10);  // 10% of deliveries nacked for retry
+  Workload w(c, q, L, 2, 10, 3, 50'000);  // 10% of deliveries nacked for retry; backlog capped at 50k
   std::ofstream out;
   if (!a.out.empty()) out.open(a.out, std::ios::app);
   std::mt19937 rng(7);
@@ -800,6 +816,7 @@ int soak_scenario(Cluster& c, const std::string& q, const Args& a, json::object&
                      {"publish_errors_total", errs},
                      {"leader", ln},
                      {"max_replication_lag", lag},
+                     {"queue_depth", ln ? c.depth(ln, q) : 0},
                      {"rss_kib", rss},
                      {"event", event}};
     prev_pub = pub;
