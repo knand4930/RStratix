@@ -101,7 +101,7 @@ Next:
 - Dashboard view of groups and lag.
 - More fault injection: network partitions between processes, disk failure.
 
-## Cache (v0.10, in progress)
+## Cache (v0.10)
 - Done: in-memory key-value engine with the Redis protocol (RESP2/RESP3) on the broker
   port and an HTTP API; strings and counters, TTL with lazy and active expiry, a memory
   limit with eight eviction policies, capabilities `cache.read` / `cache.write` /

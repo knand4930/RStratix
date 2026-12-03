@@ -13,16 +13,16 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.9.0** (files in [`dist/v0.9.0/`](../dist/v0.9.0/)). Download the
+Current release: **0.10.0** (files in [`dist/v0.10.0/`](../dist/v0.10.0/)). Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
 prints a harmless `_apt ... Permission denied` notice.
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.9.0/rstratix_0.9.0_amd64.deb
-sudo apt install ./rstratix_0.9.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.10.0/rstratix_0.10.0_amd64.deb
+sudo apt install ./rstratix_0.10.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.9.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.10.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -222,6 +222,19 @@ Check the installed version with `rstratix version`.
   implicitly.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.10
+
+- No data migration: data directories from 0.5 and later open unchanged.
+- New: the cache on the broker port (Redis protocol) and at `/api/v1/cache`, enabled by
+  default with a memory limit of a quarter of `max_memory`. It uses memory only when
+  clients store keys. Set `cache_enabled = false` to turn it off (restart required).
+  Settings: `cache_max_memory`, `cache_eviction_policy`, and the other `cache_*` keys in
+  [CACHE.md](CACHE.md#configuration).
+- New capabilities `cache.read`, `cache.write`, `cache.admin` and role `cache_client`.
+  Existing tokens keep their permissions; `operations` and administrators get the cache
+  capabilities automatically.
+- From 0.8 or older, the notes below also apply.
 
 ### Upgrading to 0.9
 

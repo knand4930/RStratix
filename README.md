@@ -18,13 +18,28 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.9 (latest release).** Queues can be replicated across three nodes with
+> **Status: v0.10 (latest release).** Queues can be replicated across three nodes with
 > Raft over mutual TLS; streams are still single-copy. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration. Stream replication
 > and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **New in v0.10:** a built-in cache that Redis clients use unchanged.
+> - **Redis protocol on the broker port.** `redis-cli -p 7420` and any Redis client library
+>   connect to the existing port (RESP2 and RESP3); the binary protocol on that port is
+>   unchanged. No new port, no extra service. Written from scratch inside RStratix.
+> - **Data types.** Strings and counters, hashes, lists, sets and sorted sets: about 140
+>   commands, with TTLs, `SCAN`, `RENAME`, `COPY`, pipelining and atomic multi-key commands.
+> - **Memory.** A memory limit (`cache_max_memory`, by default a quarter of the node's
+>   memory budget) with eight eviction policies (LRU, LFU, random, TTL, `noeviction`), exact
+>   accounting, and compact encodings for small collections.
+> - **Access control and tools.** Tokens need `cache.read` / `cache.write` / `cache.admin`
+>   (role `cache_client`); tenants are confined to their own key prefix. HTTP API at
+>   `/api/v1/cache`, a *Cache* section in the dashboard, Prometheus metrics.
+> - **Speed.** On 4 cores with 100 clients: SET 400k/s against Redis's 222k/s, LPUSH 490k/s
+>   against 231k/s, pipelined GET 2.48M/s against 1.22M/s ([docs/CACHE.md](docs/CACHE.md)).
 >
 > **New in v0.9:** subscribers that fall behind are no longer dropped during bursts.
 > - **Subscriber backpressure.** A subscriber more than half of `max_pending_bytes` behind
@@ -205,32 +220,32 @@ messages.
 
 ## 1. Download
 
-Release files are in [`dist/v0.9.0/`](dist/v0.9.0/). Most users need **one file**:
+Release files are in [`dist/v0.10.0/`](dist/v0.10.0/). Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.9.0_amd64.deb`](dist/v0.9.0/rstratix_0.9.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.9.0-linux-x86_64.tar.gz`](dist/v0.9.0/rstratix-0.9.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.9.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.10.0_amd64.deb`](dist/v0.10.0/rstratix_0.10.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.10.0-linux-x86_64.tar.gz`](dist/v0.10.0/rstratix-0.10.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.10.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.9.0_all.deb`](dist/v0.9.0/rstratix-monitoring_0.9.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.9.0_all.deb`](dist/v0.9.0/rstratix-logging_0.9.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.9.0_amd64.deb`](dist/v0.9.0/rstratix-cluster-tools_0.9.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
-| [`rstratix-docker_0.9.0_all.deb`](dist/v0.9.0/rstratix-docker_0.9.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.9.0_all.deb`](dist/v0.9.0/rstratix-kubernetes_0.9.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.10.0_all.deb`](dist/v0.10.0/rstratix-monitoring_0.10.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.10.0_all.deb`](dist/v0.10.0/rstratix-logging_0.10.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.10.0_amd64.deb`](dist/v0.10.0/rstratix-cluster-tools_0.10.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
+| [`rstratix-docker_0.10.0_all.deb`](dist/v0.10.0/rstratix-docker_0.10.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.10.0_all.deb`](dist/v0.10.0/rstratix-kubernetes_0.10.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
 cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.9.0
-curl -LO $BASE/rstratix_0.9.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.10.0
+curl -LO $BASE/rstratix_0.10.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.9.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.10.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -242,7 +257,7 @@ macOS are not supported (use Docker there).
 ### Debian / Ubuntu (recommended)
 
 ```bash
-sudo apt install ./rstratix_0.9.0_amd64.deb
+sudo apt install ./rstratix_0.10.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -251,8 +266,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.9.0-linux-x86_64.tar.gz
-cd rstratix-0.9.0
+tar xzf rstratix-0.10.0-linux-x86_64.tar.gz
+cd rstratix-0.10.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start
