@@ -40,6 +40,12 @@ persisted for replay and queued for workers.
 >   `host_memory_critical_own_pct`). This was the cause of both soak failures in
 >   [docs/benchmarks/reliability.md](docs/benchmarks/reliability.md).
 > - All new limits are settings with their defaults in `/etc/rstratix/rstratix.conf`.
+> - **Dashboard.** Tables keep their scroll position (both directions) and keyboard focus
+>   across refreshes, and can be scrolled with the arrow keys. The page behind the detail
+>   panel and dialogs stays still, each section opens at the top, and a *Top* button
+>   appears on long pages. On phones the page fits the screen and the section menu
+>   scrolls sideways. *Resources → Performance and memory protection* shows the new
+>   settings with live readings and edits them at runtime.
 >
 > **New in v0.6:**
 > - **Replication over mutual TLS.** Each node has its own certificate identity

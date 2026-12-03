@@ -42,12 +42,15 @@ input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-vis
 .linkbtn{background:none;border:0;padding:0;color:var(--accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
 /* layout */
 #app{display:none;min-height:100%}
-#app.on{display:grid;grid-template-columns:212px 1fr;grid-template-rows:auto 1fr}
-#top{grid-column:1/3;display:flex;align-items:center;gap:14px;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+#app.on{display:grid;grid-template-columns:212px minmax(0,1fr);grid-template-rows:auto auto 1fr}
+#top{grid-row:1}.banner{grid-row:2}#nav,main{grid-row:3}
+/* the page behind the detail drawer or a dialog does not scroll with it */
+body:has(#drawer.on),body:has(dialog[open]){overflow:hidden}
+#top{grid-column:1/3;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
 .brand{font-weight:700;letter-spacing:.2px;font-size:15px}
 .brand small{font-weight:400;color:var(--muted);margin-left:8px;font-size:12px}
 #top .sp{flex:1}
-.who{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:12.5px}
+.who{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--muted);font-size:12.5px;min-width:0}
 .who b{color:var(--fg);font-weight:600}
 #nav{background:var(--panel);border-right:1px solid var(--line);padding:12px 8px;position:sticky;top:49px;height:calc(100vh - 49px);overflow:auto}
 #nav a{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;margin:1px 0;border-radius:6px;color:var(--fg);text-decoration:none}
@@ -80,6 +83,8 @@ main{padding:18px 22px 40px;min-width:0}
 .kv{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;font-variant-numeric:tabular-nums}
 .kv dt{color:var(--muted)}.kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
 .tw{overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.tw:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+#totop{position:fixed;right:18px;bottom:18px;z-index:6;box-shadow:var(--shadow)}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);vertical-align:top;font-variant-numeric:tabular-nums}
 th{font-weight:600;color:var(--muted);font-size:12px;background:var(--sunk);position:sticky;top:0;white-space:nowrap}
@@ -141,13 +146,13 @@ details>summary{cursor:pointer;color:var(--accent);font-size:12.5px}
 #drawer.on,#scrim.on{display:flex}
 #drawer header{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
 #drawer header h2{font-size:16px;flex:1;min-width:0;overflow-wrap:anywhere}
-#dbody{padding:14px 16px;overflow:auto;flex:1}
+#dbody{padding:14px 16px;overflow:auto;flex:1;overscroll-behavior:contain}
 #dbody section{margin-bottom:16px}
 dialog{border:1px solid var(--line2);border-radius:10px;background:var(--panel);color:var(--fg);padding:0;width:min(560px,94vw);box-shadow:var(--shadow)}
 dialog.wide{width:min(820px,96vw)}
 dialog::backdrop{background:rgba(10,14,20,.45)}
 dialog .dh{padding:14px 18px 0;font-size:15px;font-weight:600}
-dialog .db{padding:12px 18px;max-height:70vh;overflow:auto}
+dialog .db{padding:12px 18px;max-height:70vh;overflow:auto;overscroll-behavior:contain}
 dialog .df{display:flex;justify-content:flex-end;gap:8px;padding:10px 18px 16px}
 .secret{display:flex;gap:8px}
 .secret input{flex:1;font-family:var(--mono);font-size:12.5px}
@@ -176,7 +181,9 @@ td.msgc{font-family:var(--mono);font-size:12px;max-width:640px;overflow:hidden;t
 tr.wl td{background:var(--warn-bg)}
 .limed{display:inline-flex;gap:4px;align-items:center}
 .limed input{width:120px;padding:2px 6px;font-size:12px;font-family:var(--mono)}
-@media (max-width:820px){#app.on{grid-template-columns:1fr}#nav{position:static;height:auto;display:flex;flex-wrap:wrap;gap:2px;border-right:0;border-bottom:1px solid var(--line)}#nav .foot{display:none}#top{grid-column:1}.banner{grid-column:1}.g2{grid-template-columns:1fr}}
+@media (max-width:820px){#app.on{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto 1fr}#nav{grid-row:3}main{grid-row:4}
+#nav{position:static;height:auto;display:flex;flex-wrap:nowrap;gap:2px;overflow-x:auto;overscroll-behavior-x:contain;border-right:0;border-bottom:1px solid var(--line)}#nav a{flex:none}
+#nav .foot{display:none}#top{grid-column:1}.banner{grid-column:1}.g2,.g3{grid-template-columns:minmax(0,1fr)}main{padding:14px 12px 40px}}
 </style></head><body>
 <div id="login" role="main"><form id="loginForm" autocomplete="off">
 <h1>RStratix Console</h1><p>Sign in with an access token to administer this cluster.</p>
@@ -195,6 +202,7 @@ tr.wl td{background:var(--warn-bg)}
 </div>
 <div id="scrim"></div>
 <aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="dtitle"><header><h2 id="dtitle"></h2><span class="upd" id="dupd"></span><button class="btn sm" id="dclose" type="button">Close</button></header><div id="dbody"></div></aside>
+<button id="totop" class="btn" type="button" title="Back to top" hidden>&uarr; Top</button>
 <dialog id="dlg"></dialog>
 <dialog id="secretDlg" class="wide"></dialog>
 <script>
@@ -317,11 +325,19 @@ async function fill(id,fn){
   if(ae&&el.contains(ae)&&/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName))return;
   const open=new Set([...el.querySelectorAll("details[data-k][open]")].map(d=>d.dataset.k));
   const closed=new Set([...el.querySelectorAll("details[data-k]:not([open])")].map(d=>d.dataset.k));
-  const st=[...el.querySelectorAll(".tw")].map(t=>t.scrollTop);
+  const sc=keepScroll(el);
   el.innerHTML=html;
   el.querySelectorAll("details[data-k]").forEach(d=>{if(open.has(d.dataset.k))d.open=true;else if(closed.has(d.dataset.k))d.open=false});
-  el.querySelectorAll(".tw").forEach((t,i)=>{if(st[i])t.scrollTop=st[i]});
+  restoreScroll(el,sc);
 }
+/* Scroll areas inside a region that is redrawn keep their position on both axes and keyboard
+   focus, and scrollable tables can be reached with Tab and scrolled with the arrow keys. */
+const scrollers=el=>[...el.querySelectorAll(".tw,pre,.checks")];
+function keepScroll(el){const s=scrollers(el);return {pos:s.map(t=>[t.scrollTop,t.scrollLeft]),focus:s.indexOf(document.activeElement)}}
+function restoreScroll(el,k){const s=scrollers(el);
+  s.forEach((t,i)=>{const p=k&&k.pos[i];if(p){if(p[0])t.scrollTop=p[0];if(p[1])t.scrollLeft=p[1]}});
+  el.querySelectorAll(".tw").forEach(t=>{if(!t.hasAttribute("tabindex")&&(t.scrollWidth>t.clientWidth||t.scrollHeight>t.clientHeight)){t.tabIndex=0;t.setAttribute("role","region");t.setAttribute("aria-label","Scrollable table")}});
+  if(k&&k.focus>=0&&s[k.focus]&&(document.activeElement===document.body||!document.activeElement))s[k.focus].focus({preventScroll:true})}
 const settle=async(...ps)=>Promise.allSettled(ps);
 
 /* ================================================================ dialogs */
@@ -491,6 +507,7 @@ function route(){
   let k=(location.hash.match(/^#\/(\w+)/)||[])[1];if(!VIEWS[k])k="overview";
   if(k!==cur){cur=k;gen++;closeDrawer();const v=VIEWS[k];
     $("#main").innerHTML=`<div class="vh"><h2>${esc(NAV.find(n=>n[0]===k)[1])}</h2><span class="sp"></span><span class="upd" id="upd"></span></div><div id="vbody"></div>`;
+    window.scrollTo(0,0);setTimeout(navReveal);
     const need=NAV.find(n=>n[0]===k)[2];
     if(need.length&&!canAny(...need)){$("#vbody").innerHTML=needHtml(need.join(" or "));renderNav();return}
     renderNav();const g=gen;
@@ -519,6 +536,12 @@ async function tick(){
     if(me&&!document.hidden&&g===gen){const iv=v&&v.interval!==undefined?v.interval:2500;pollT=setTimeout(tick,iv||2500)}}
 }
 document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(pollT);else if(me)refreshNow()});
+/* narrow screens: the section menu is one row that scrolls sideways; keep the current section in view */
+function navReveal(){const n=$("#nav"),a=n&&n.querySelector("a.on");if(a&&n.scrollWidth>n.clientWidth)n.scrollLeft+=a.getBoundingClientRect().left-n.getBoundingClientRect().left-(n.clientWidth-a.offsetWidth)/2}
+/* back to top, shown once the page is scrolled down */
+const toTop=$("#totop");
+window.addEventListener("scroll",()=>{toTop.hidden=!(me&&window.scrollY>600)},{passive:true});
+toTop.onclick=()=>{window.scrollTo({top:0,behavior:"smooth"});$("#main").focus({preventScroll:true})};
 /* delegated actions: data-act="name" */
 const ACT={};
 document.addEventListener("click",e=>{const t=e.target.closest("[data-act]");if(!t)return;const f=ACT[t.dataset.act];if(f){e.preventDefault();e.stopPropagation();f(t.dataset,t)}});
@@ -793,9 +816,9 @@ function lgRender(){const res=$("#lg-res");if(!res)return;
   $("#lg-err").innerHTML=(LG.err?errHtml(LG.err):"")+((LG.nodeErr||[]).length?`<div class="errbox">Some nodes did not answer: ${LG.nodeErr.map(x=>`${esc(x.node)}: ${esc(x.error)}`).join("; ")}</div>`:"");
   const r=LG.recs;
   $("#lg-info").innerHTML=`${num(r.length)} records${r.length?` from ${esc(localTime(r[r.length-1].ts_us/1000))} to ${esc(localTime(r[0].ts_us/1000))}`:""} &middot; newest first${LG.tail&&LG.f.range!=="custom"?" &middot; live tail on":""}`;
-  const shown=r.slice(0,3000);const tw=res.querySelector(".tw"),st=tw?tw.scrollTop:0;
+  const shown=r.slice(0,3000);const sc=keepScroll(res);
   res.innerHTML=logRows(shown,"No log records match these filters.",true)+(r.length>shown.length?`<div class="small muted">Showing the newest 3,000 of ${num(r.length)} loaded records; narrow the filters to see more.</div>`:"");
-  const tw2=res.querySelector(".tw");if(tw2&&st)tw2.scrollTop=st;
+  restoreScroll(res,sc);
 }
 function logRows(rs,empty,main){
   if(!main)LOGS_SIDE=rs;
@@ -1053,9 +1076,10 @@ function cfRender(force){const el=$("#cf-list");if(!el||(CF.edit&&!force))return
   $("#cf-node").textContent="node "+(CF.data.node||"");
   const q=CF.q.trim().toLowerCase(),W=can("config.write");
   const keys=(CF.data.keys||[]).filter(k=>(!CF.dyn||k.dynamic)&&(!q||(k.name+" "+k.description).toLowerCase().includes(q)));
+  const sc=keepScroll(el);
   el.innerHTML=table([["Key",k=>`<code>${esc(k.name)}</code>`],["Value",k=>CF.edit===k.name?`<input id="cf-in" class="mono" style="width:100%" value="${esc(CF.data.values[k.name])}" aria-label="New value for ${esc(k.name)}">`:`<code>${esc(CF.data.values[k.name])}</code>`],
     ["Change",k=>k.dynamic?pill("at runtime","ok"):`<span class="faint">restart required</span>`],["Description",k=>esc(k.description)],
-    ...(W?[["",k=>k.dynamic?(CF.edit===k.name?btn("Save","cfSave",{k:k.name},"primary")+btn("Cancel","cfCancel"):btn("Edit","cfEdit",{k:k.name})):"","acts"]]:[])],keys,{max:620,empty:"No keys match the filter."})}
+    ...(W?[["",k=>k.dynamic?(CF.edit===k.name?btn("Save","cfSave",{k:k.name},"primary")+btn("Cancel","cfCancel"):btn("Edit","cfEdit",{k:k.name})):"","acts"]]:[])],keys,{max:620,empty:"No keys match the filter."});restoreScroll(el,sc)}
 ACT.cfEdit=d=>{CF.edit=d.k;cfRender(true);const i=$("#cf-in");if(!i)return;i.focus();i.select();
   i.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();ACT.cfSave({k:d.k})}if(ev.key==="Escape"){ev.preventDefault();ev.stopPropagation();ACT.cfCancel()}}};
 ACT.cfCancel=()=>{CF.edit=null;cfRender()};
@@ -1107,6 +1131,9 @@ VIEWS.resources={
      <div class="card"><h3>Connections</h3><div id="rs-ch-conn"></div></div>
     </div>
     <div class="card"><h3>Protection</h3><div id="rs-prot"></div></div>
+    <div class="card"><h3>Performance and memory protection</h3>
+     <p class="small muted" style="margin:0 0 8px">Large messages, network threads, <code>fsync=always</code> logs and host memory. ${W?"Enter a new value and press Enter or Apply. It applies at once on this node unless a restart is required.":"Changing these needs the <code>config.write</code> permission."}</p>
+     <div id="rs-perf"></div></div>
     <div class="card"><h3>Execution pools</h3><div id="rs-pools"></div></div>
     <div class="card"><h3>Consumer scaling</h3><div id="rs-cons"></div></div>
     <div class="card"><h3>Cluster distribution</h3><div id="rs-dist"></div></div>
@@ -1117,17 +1144,34 @@ VIEWS.resources={
   async poll(){const g=gen,full=Date.now()-RS.full>=5000;
     const one=(k,p)=>get(p).then(v=>{RS[k]=v&&typeof v==="object"?v:null;RS.err[k]=null},e=>{RS[k]=null;RS.err[k]=e});
     const jobs=[one("mt","/api/v1/metrics/resources")];
-    if(full){RS.full=Date.now();jobs.push(one("res","/api/v1/resources"),one("sc","/api/v1/scaling"),one("pr","/api/v1/protection"),one("di","/api/v1/distribution"))}
+    if(full){RS.full=Date.now();jobs.push(one("res","/api/v1/resources"),one("sc","/api/v1/scaling"),one("pr","/api/v1/protection"),one("di","/api/v1/distribution"));if(can("config.read"))jobs.push(one("cf","/api/v1/config"))}
     await Promise.allSettled(jobs);if(g!==gen)return;
     rsSample(full);
     await settle(fill("rs-kpi",async()=>rsKpis()),fill("rs-det",async()=>rsDetected()),fill("rs-use",async()=>rsUsage()),
       fill("rs-auto",async()=>rsAutoCtl()),fill("rs-lim",async()=>rsLimits()),fill("rs-prot",async()=>rsProt()),
-      fill("rs-pools",async()=>rsPools()),fill("rs-cons",async()=>rsCons()),fill("rs-dist",async()=>rsDist()),fill("rs-hist",async()=>rsHist()));
+      fill("rs-perf",async()=>rsPerf()),fill("rs-pools",async()=>rsPools()),fill("rs-cons",async()=>rsCons()),fill("rs-dist",async()=>rsDist()),fill("rs-hist",async()=>rsHist()));
     if(g!==gen)return;
     rsChart("rs-ch-cpu","cpu",[{label:"process CPU",c:"--s1",get:p=>p.cpu}],v=>pct(v));
     rsChart("rs-ch-mem","mem",[{label:"memory",c:"--s1",get:p=>p.mem}],v=>pct(v));
     rsChart("rs-ch-conn","conns",[{label:"connections",c:"--s2",get:p=>p.conns}],v=>num(v));
   }};
+/* performance and memory-protection settings: [key, label, value text, live reading, meaning] */
+const RS_PERF=[
+ ["io_threads","Network I/O threads",v=>+v?num(+v):"automatic",()=>isNum(RS.sc?.io_threads)?`${num(RS.sc.io_threads)} running`:"","More threads serve more producers and subscribers in parallel. 2 suits a single fast producer on a small machine."],
+ ["zero_copy_min_bytes","Zero-copy threshold",v=>+v?bytes(+v):"off: always copy",()=>"","Messages at least this large are read in place and shared by every subscriber and worker instead of being copied for each connection."],
+ ["fsync_write_ahead_bytes","fsync write-ahead",v=>+v?bytes(+v):"off",V=>V.fsync?`fsync = <code>${esc(V.fsync)}</code>${V.fsync!=="always"?" (used only with always)":""}`:"","With fsync=always, logs keep zeros written this far ahead, so each disk sync needs no file-size journal commit. Applies to logs opened after a change."],
+ ["host_memory_low_pct","Host memory low",v=>+v?`below ${num(+v)}% available`:"ignored",()=>{const d=RS.res?.detected;return d&&d.memory_total>0?`host has ${pct(100*d.memory_available/d.memory_total)} available`:""},"When other processes leave the machine this short of memory, producers are slowed (elevated pressure) rather than refused."],
+ ["host_memory_critical_own_pct","Refuse publishes from",v=>`${num(+v)}% of own budget`,()=>isNum(rsU().memory_pct)?`broker uses ${pct(rsU().memory_pct)}`:"","While the host is short of memory, publishes are refused only once the broker itself holds this share of its memory budget."],
+ ["memory_high_pct","Memory elevated at",v=>`${num(+v)}% of budget`,()=>"","Producers are slowed from this share of the broker's memory budget."],
+ ["memory_critical_pct","Memory critical at",v=>`${num(+v)}% of budget`,()=>"","Publishes are refused from this share of the broker's memory budget."]];
+function rsPerf(){if(!can("config.read"))return `<div class="note">Reading these settings needs the <code>config.read</code> permission.</div>`;
+  const C=RS.cf;if(!C)return rsErr(RS.err.cf,"/api/v1/config");
+  const V=C.values||{},K={},W=can("config.write"),dash=`<span class="faint">&ndash;</span>`;(C.keys||[]).forEach(k=>{K[k.name]=k});
+  const rows=RS_PERF.filter(r=>r[0] in V);
+  if(!rows.length)return `<div class="note">This node does not have these settings (older version).</div>`;
+  return table([["Setting",r=>`<b>${esc(r[1])}</b><div class="faint small mono">${esc(r[0])}</div>`],
+    ["Value",r=>r[2](V[r[0]]),"nw"],["Now",r=>r[3](V)||dash],["What it does",r=>esc(r[4])],
+    ...(W?[["Change",r=>K[r[0]]?.dynamic?`<span class="limed"><input data-rsk="${esc(r[0])}" value="${esc(RS.draft[r[0]]??"")}" placeholder="${esc(V[r[0]])}" title="New value" aria-label="New value for ${esc(r[0])}" spellcheck="false" autocomplete="off">${btn("Apply","rsApply",{k:r[0]},"primary")}</span>`:`<span class="faint">restart required</span>`,"acts"]]:[])],rows)}
 /* client-side history: one point per new /metrics/resources sample (or per full /resources read
    when the lightweight endpoint is not available) */
 function rsSample(full){let t,u;
