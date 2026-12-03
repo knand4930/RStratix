@@ -147,6 +147,10 @@ example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
 | Goal | Settings |
 |---|---|
 | Lowest latency | `tcp_nodelay=true` (default), `io_threads` ≈ physical cores, `cpu_affinity` to isolated cores, small batches |
+| Many producers and subscribers | `io_threads = 0` (default: min(cores, 4), a quarter of the cores above 16); one fast producer on a small machine can be faster with `io_threads = 2`. Needs a restart |
+| Large messages (64 KiB and up) | `zero_copy_min_bytes` (default 65536): messages at least this large are read in place and shared by all subscribers and workers instead of copied per connection; `0` always copies |
+| `fsync=always` throughput | `fsync_write_ahead_bytes` (default 4 MiB): logs keep zeros written ahead so each disk sync avoids a file-size journal commit; `0` turns it off. Applies to logs opened after a change |
+| Shared hosts (other programs use memory) | `host_memory_low_pct` (default 5): below this share of available host memory producers are slowed, not refused; `0` ignores host memory. `host_memory_critical_own_pct` (default 40): refusals start only once the broker holds this share of its own budget |
 | Highest throughput | `PUB_BATCH` / `publish_batch`, larger `read_chunk_bytes`, `fsync=interval`, larger `socket_*_buffer` |
 | Many idle connections | lower `read_buffer_bytes` (per-connection read buffer) |
 | Very large queues | `lazy=true` (payloads stay on disk) |

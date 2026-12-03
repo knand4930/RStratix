@@ -98,7 +98,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 38 | Rate limiting | ✅ per-connection token bucket, runtime-tunable | `tcp_server` |
 | 39 | Consumer load balancing | ✅ 4 dispatch policies + 4 assignors, pluggable | `strategies` |
 | 44 | Compression | ⏳ (zstd / lz4 per batch; codec negotiated in CONNECT) | |
-| 62 | Zero-copy transfer | 🟡 mmap sealed segments, coalesced writes; sendfile ⏳ | `segment`, `tcp_server` |
+| 62 | Zero-copy transfer | 🟡 mmap sealed segments, coalesced writes; large payloads (≥ `zero_copy_min_bytes`) read in place, written with `pwritev` and shared by all subscribers with gathered writes; sendfile ⏳ | `segment`, `log`, `tcp_server`, `broker` |
 | 63 | Batch processing | ✅ batch append (one write), batch fetch, pipeline batches; queue batch publish and batch ack; the C++ client batches automatically (`queue_producer`, `stream_producer`, `ack_batcher`) | `log`, `PUB_BATCH`, `PUB_QUEUE_BATCH`, `Q_ACK_BATCH` |
 | 64 | Asynchronous I/O | ✅ Asio + C++20 coroutines | `net`, `http` |
 | 65 | Connection pooling / multiplexing | 🟡 one connection multiplexes all ops with correlation ids; client pool ⏳ | `client` |
@@ -140,6 +140,6 @@ documented feature sets in general terms, not a version-by-version audit.
 | systemd integration | ✅ units, reload via SIGHUP, CLI delegates to systemctl / journalctl | `packaging/systemd`, `rstratix_system.inc` |
 | Profiles | ✅ minimal, standard, full, cluster, production, management, custom | `config_validate.cpp` |
 | Install / uninstall / components | ✅ wizard, prefix installs, dry-run, levels, data preserved by default | `rstratix_system.inc` |
-| Upgrades | ✅ apt/dnf delegation; binary update with SHA-256, config pre-check, backup, health-checked rollback; storage format guard | `rstratix_system.inc`, `runtime.cpp` |
+| Upgrades | ✅ apt/dnf delegation; a running node is restarted on package upgrade; binary update with SHA-256, config pre-check, backup, health-checked rollback; storage format guard | `rstratix_system.inc`, `runtime.cpp`, `packaging/` |
 | Service supervision | ✅ systemd for the process; in-process supervisor for worker threads | `ops/service` |
 | Windows / macOS | ❌ not supported (Linux-specific runtime) | |

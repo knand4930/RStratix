@@ -73,6 +73,11 @@ Done (v0.5):
   identity; manifest snapshots with chunked resynchronization (bounded memory, from any
   up-to-date replica); replicated retry state; safe rejoin after disk loss; leadership
   transfer. Tested with 1M, 10M and 100M-job backlogs and wiped followers.
+- **v0.7 (performance):** large payloads read in place, written without a copy and shared
+  across subscribers; per-partition stream appends; cheaper `fsync=always` through
+  write-ahead zeroing; host memory shortage slows producers instead of refusing them
+  ([benchmarks/improvements.md](benchmarks/improvements.md)). Next: rerun the 24-hour soaks
+  on 0.7.
 - **Multi-process tests** (`rstratix-repltest`): leader SIGKILL under load, rejoin and
   convergence, loss of quorum (writes refused), majority restored.
   See [REPLICATION.md](REPLICATION.md).

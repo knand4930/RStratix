@@ -328,7 +328,8 @@ publishes refused and new connections closed, whoever used the memory. It now is
 level to **elevated** (producers slowed, no refusals), and to critical only while the broker
 itself holds at least 40 % of its budget. Both thresholds are settings
 (`host_memory_low_pct`, `host_memory_critical_own_pct`). Covered by the test "resources/host short of
-memory". Both soaks need to be rerun with this build; until then they count as failed.
+memory". The change ships in **v0.7.0**. Both soaks need to be rerun with it; until then
+they count as failed.
 
 ## Not yet measured
 

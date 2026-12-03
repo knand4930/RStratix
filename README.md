@@ -137,7 +137,7 @@ persisted for replay and queued for workers.
 > - **New tools** in `rstratix-cluster-tools`: `rstratix-crashtest`, `rstratix-scaletest`
 >   (depth, concurrency, soak) and `rstratix-repltest`.
 >
-> **New in v0.4 (previous release):**
+> **New in v0.4:**
 > - Automatic resource management: detects capacity, sets safe limits, protects against
 >   overload, and respects every limit you set ([docs/SCALING.md](docs/SCALING.md)).
 > - About 5 KB per idle connection; 1,000,000 concurrent connections measured

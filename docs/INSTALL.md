@@ -13,9 +13,14 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
+Current release: **0.7.0** (files in [`dist/v0.7.0/`](../dist/v0.7.0/)). Download the
+package into a folder every user can read, such as `/tmp`; from your home folder apt
+prints a harmless `_apt ... Permission denied` notice.
+
 ```bash
 # Debian / Ubuntu / Mint
-sudo apt install ./dist/v0.7.0/rstratix_0.7.0_amd64.deb   # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.7.0/rstratix_0.7.0_amd64.deb
+sudo apt install ./rstratix_0.7.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
 sudo dnf install ./rstratix-0.7.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
@@ -32,8 +37,10 @@ The core package `rstratix` installs only:
 | `/usr/share/doc/rstratix/` | documentation |
 
 The install script creates the system user `rstratix` and the directories
-`/var/lib/rstratix` (data) and `/var/log/rstratix`. Runtime dependencies are `libc6` and
-`libssl3`; the libstdc++ runtime is linked statically into portable packages.
+`/var/lib/rstratix` (data) and `/var/log/rstratix`. Runtime dependencies are `libc6`
+(2.38 or newer), `libssl3` and `libjemalloc2`; apt installs them. The libstdc++ runtime is
+linked statically. The binary tarball ships its own jemalloc and needs only glibc and
+OpenSSL 3.
 
 ### Optional component packages
 
@@ -184,8 +191,20 @@ without a secret.
 
 ## 8. Upgrades and rollback
 
-- **Package installs:** `sudo apt upgrade rstratix` (or `rstratix update`, which calls
-  apt or dnf). Configuration files are conffiles, so local edits are kept.
+Check the installed version with `rstratix version`.
+
+- **Package installs:** install the new `.deb` (`sudo apt install ./rstratix_<version>_amd64.deb`),
+  or `sudo apt upgrade rstratix`, or `rstratix update`, which calls apt or dnf.
+  - Data, tokens and users are kept.
+  - A node that is running is **restarted** with the new version; a stopped node stays
+    stopped.
+  - `/etc/rstratix/rstratix.conf` is a conffile: if you changed it, apt asks whether to keep
+    your version; if you did not, it is replaced by the new default. Settings you changed
+    at runtime (`rstratix config set`) are stored in the data directory and kept either way.
+  - Installing the same version again needs `sudo apt install --reinstall ./rstratix_<version>_amd64.deb`.
+- **Tarball installs:** unpack the new tarball and run `sudo ./bin/rstratix install` from it.
+  It replaces the binaries (safe while the node runs), keeps the existing configuration and
+  restarts a running node.
 - **Binary installs:** `rstratix update --check --url https://…/releases.json`, then
   `sudo rstratix update [--version X]`. The command:
   1. downloads the release;
@@ -203,6 +222,18 @@ without a secret.
   implicitly.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.7
+
+- No data migration: 0.5 and 0.6 data directories open unchanged.
+- New settings, all with working defaults (see [OPERATIONS.md](OPERATIONS.md#tuning)):
+  `zero_copy_min_bytes`, `fsync_write_ahead_bytes`, `host_memory_low_pct`,
+  `host_memory_critical_own_pct`. The default `io_threads` (0 = automatic) now gives
+  min(cores, 4) threads; set `io_threads = 2` to keep the old count on 4–8 cores.
+- A host short of memory because of other processes now slows producers instead of
+  refusing them.
+- Upgrading from 0.6.0 or older with the old package scripts left a running node on the
+  old version: run `sudo rstratix restart` once, then check `rstratix version`.
 
 ## 9. Uninstalling
 
