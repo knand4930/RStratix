@@ -18,18 +18,24 @@
 #include <atomic>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/associated_executor.hpp>
+#include <boost/asio/execution/context.hpp>
+#include <boost/asio/query.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
+#include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace rstratix::exec {
@@ -74,6 +80,14 @@ class Router {
   void stop();  // joins pool threads (process shutdown, tests)
   ~Router();
 
+  // Offloaded work whose completion goes back to an event loop (offload() below) is
+  // counted per execution context: a node stopping its event loop waits for its tasks to
+  // finish before tearing down what they use and the context they post their result to.
+  // false when `timeout` passed first.
+  void begin_offload(const void* ctx);
+  void end_offload(const void* ctx);
+  bool wait_offloads(const void* ctx, std::chrono::milliseconds timeout);
+
  private:
   Router();
   class Executor;
@@ -88,6 +102,9 @@ class Router {
   std::map<std::string, Pool, std::less<>> routes_;
   std::unique_ptr<Executor> blocking_, compute_;
   std::map<std::string, std::unique_ptr<WorkloadStats>, std::less<>> wstats_;
+  std::mutex off_mu_;
+  std::condition_variable off_cv_;
+  std::map<const void*, std::size_t> offloads_;
 };
 
 namespace detail {
@@ -111,7 +128,19 @@ auto offload(std::string workload, F f) -> boost::asio::awaitable<std::invoke_re
   auto out = co_await boost::asio::async_initiate<decltype(boost::asio::use_awaitable), void(std::exception_ptr, Out)>(
       [&](auto handler) {
         auto ex = boost::asio::get_associated_executor(handler);
-        Router::instance().post(workload, [f = std::move(f), h = std::move(handler), ex]() mutable {
+        const void* ctx = &boost::asio::query(ex, boost::asio::execution::context);
+        auto& router = Router::instance();
+        router.begin_offload(ctx);
+        struct Done {  // ends the count once the result is posted (or the task is dropped)
+          const void* ctx;
+          Done(const void* c) : ctx(c) {}
+          Done(Done&& o) noexcept : ctx(std::exchange(o.ctx, nullptr)) {}
+          ~Done() {
+            if (ctx) Router::instance().end_offload(ctx);
+          }
+        };
+        Done done(ctx);
+        router.post(workload, [f = std::move(f), h = std::move(handler), ex, done = std::move(done)]() mutable {
           std::exception_ptr ep;
           Out o;
           try {

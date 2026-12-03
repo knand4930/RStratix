@@ -7,6 +7,7 @@
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/broker/broker.hpp"
 #include "rstratix/client/client.hpp"
+#include "rstratix/common/exec.hpp"
 #include "rstratix/http/http_server.hpp"
 #include "rstratix/net/tcp_server.hpp"
 #include "test.hpp"
@@ -48,6 +49,7 @@ struct TestServer {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     io.stop();
     for (auto& t : threads) t.join();
+    rstratix::exec::Router::instance().wait_offloads(&static_cast<asio::execution_context&>(io), std::chrono::seconds(60));
     tcp.reset();
     http.reset();
     broker->stop();

@@ -371,6 +371,15 @@ int resync_scenario(const Args& a) {
 int main(int argc, char** argv) {
   ::signal(SIGPIPE, SIG_IGN);
   Args a;
+  auto usage = [](std::ostream& o) {
+    o << "usage: rstratix-repltest --daemon PATH --data DIR [--seconds N] [--port N] [--pki DIR]\n"
+         "                         [--scenario replication|resync] [--backlog N] [--wipe 0|1]\n"
+         "                         [--snapshot-every N]\n"
+         "Starts three rstratixd processes under DIR (wiped first and removed on success).\n";
+  };
+  for (int i = 1; i < argc; ++i)
+    if (std::string_view h = argv[i]; h == "--help" || h == "-h") return usage(std::cout), 0;
+  if (argc % 2 == 0) return std::cerr << "option " << argv[argc - 1] << " needs a value\n", usage(std::cerr), 2;
   for (int i = 1; i + 1 < argc; i += 2) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--daemon") a.daemon = fs::absolute(v).string();
@@ -382,7 +391,7 @@ int main(int argc, char** argv) {
     else if (k == "--backlog") a.backlog = std::stoull(v);
     else if (k == "--wipe") a.wipe = v != "0";
     else if (k == "--snapshot-every") a.snapshot_every = std::stoull(v);
-    else return std::cerr << "unknown option " << k << "\n", 2;
+    else return std::cerr << "unknown option " << k << "\n", usage(std::cerr), 2;
   }
   a.daemon = fs::absolute(a.daemon).string();
   std::error_code ec;

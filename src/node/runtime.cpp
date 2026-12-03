@@ -698,6 +698,10 @@ void Runtime::build_services() {
     for (auto& t : io_threads_)
       if (t.joinable()) t.join();
     io_threads_.clear();
+    // management work still running on the blocking / compute pools uses this node and
+    // posts its result to io_: let it finish before anything is torn down
+    if (!exec::Router::instance().wait_offloads(&static_cast<asio::execution_context&>(io_), std::chrono::seconds(60)))
+      log::warn("io shutdown: offloaded management work still running after 60 s");
     std::lock_guard lk(io_mu_);
     io_tids_.clear();
   };

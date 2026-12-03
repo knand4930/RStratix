@@ -221,6 +221,24 @@ Router& Router::instance() {
   return r;
 }
 
+void Router::begin_offload(const void* ctx) {
+  std::lock_guard lk(off_mu_);
+  ++offloads_[ctx];
+}
+
+void Router::end_offload(const void* ctx) {
+  std::lock_guard lk(off_mu_);
+  if (auto it = offloads_.find(ctx); it != offloads_.end() && --it->second == 0) {
+    offloads_.erase(it);
+    off_cv_.notify_all();
+  }
+}
+
+bool Router::wait_offloads(const void* ctx, std::chrono::milliseconds timeout) {
+  std::unique_lock lk(off_mu_);
+  return off_cv_.wait_for(lk, timeout, [&] { return !offloads_.contains(ctx); });
+}
+
 namespace {
 std::string_view trim_sv(std::string_view v) {
   while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
