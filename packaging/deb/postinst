@@ -9,10 +9,24 @@ if [ "$1" = "configure" ]; then
   install -d -m 0755 /etc/rstratix/conf.d
   chown root:rstratix /etc/rstratix/rstratix.conf && chmod 0640 /etc/rstratix/rstratix.conf || true
   if [ -d /run/systemd/system ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
-  # Not started or enabled automatically: configure first, then
-  #   sudo systemctl enable --now rstratix     (or: sudo rstratix enable && sudo rstratix start)
-  echo "RStratix installed. Start it with: sudo rstratix start   (enable at boot: sudo rstratix enable)"
-  echo "Then create your administrator token (there are no users yet): sudo rstratix generate --token"
-  echo "Dashboard: http://127.0.0.1:7480   Optional: sudo rstratix component install monitoring logging"
+  if [ -n "$2" ]; then
+    # Upgrade ($2 = previous version): data, tokens and settings are kept. A node that is
+    # running is restarted so that it runs the new version; a stopped node stays stopped.
+    restarted=""
+    if [ -d /run/systemd/system ]; then
+      for u in $(systemctl list-units --type=service --state=active --no-legend --plain 'rstratix.service' 'rstratix@*.service' 2>/dev/null | awk '{print $1}'); do
+        if systemctl try-restart "$u" >/dev/null 2>&1; then restarted="$restarted $u"
+        else echo "warning: $u did not restart; see: sudo rstratix status   and   sudo journalctl -u $u" >&2; fi
+      done
+    fi
+    if [ -n "$restarted" ]; then echo "RStratix upgraded from $2. Restarted:$restarted"
+    else echo "RStratix upgraded from $2. It is not running; start it with: sudo rstratix start"; fi
+  else
+    # Not started or enabled automatically: configure first, then
+    #   sudo systemctl enable --now rstratix     (or: sudo rstratix enable && sudo rstratix start)
+    echo "RStratix installed. Start it with: sudo rstratix start   (enable at boot: sudo rstratix enable)"
+    echo "Then create your administrator token (there are no users yet): sudo rstratix generate --token"
+    echo "Dashboard: http://127.0.0.1:7480   Optional: sudo rstratix component install monitoring logging"
+  fi
 fi
 exit 0

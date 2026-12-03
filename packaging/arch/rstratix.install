@@ -5,5 +5,12 @@ post_install() {
   systemctl daemon-reload >/dev/null 2>&1 || true
   echo "RStratix installed. Start it with: sudo rstratix start   (enable at boot: sudo rstratix enable)"
 }
-post_upgrade() { systemctl daemon-reload >/dev/null 2>&1 || true; }
+post_upgrade() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  # a running node is restarted so that it runs the new version; a stopped node stays stopped
+  if systemctl is-active --quiet rstratix.service; then
+    systemctl try-restart rstratix.service && echo "RStratix upgraded from $2 to $1. Restarted rstratix.service" ||
+      echo "warning: rstratix.service did not restart; see: sudo journalctl -u rstratix" >&2
+  else echo "RStratix upgraded from $2 to $1. It is not running; start it with: sudo rstratix start"; fi
+}
 pre_remove() { systemctl disable --now rstratix.service >/dev/null 2>&1 || true; }

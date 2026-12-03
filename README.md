@@ -194,6 +194,7 @@ Optional add-ons (small; install only if you want the feature):
 Download from the command line and verify:
 
 ```bash
+cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
 BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.7.0
 curl -LO $BASE/rstratix_0.7.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
@@ -381,17 +382,24 @@ Settings are read in this order, later ones winning:
 | `403 forbidden` | the token's role lacks the capability; create one with the right `--role` |
 | clients on other machines cannot connect | `tcp_host` is still `127.0.0.1`, or the firewall blocks 7420 (see [Ports](#4-ports)) |
 | node refuses config: "exposed without authentication" | keep `auth_required = true`, or add an `_allow` list or mutual TLS |
+| apt: `Notice: Download is performed unsandboxed as root ... couldn't be accessed by user '_apt'` | harmless: the `.deb` is in a folder (such as your home) that apt's `_apt` user cannot read, so apt read it as root. The installation is not affected. To avoid the notice, install from `/tmp` |
 | apt: `libc6 (>= 2.38)` not satisfiable | the distribution is too old: use a newer one or build from source |
 | lost the admin token | any other `super_admin` token can create a new one. If no active `super_admin` token is left (all revoked or expired), `sudo rstratix restart` writes a fresh one-time `/var/lib/rstratix/bootstrap.token`; then run `generate --token` again |
 
 ## 9. Upgrade and uninstall
 
 ```bash
-sudo apt install ./rstratix_<new-version>_amd64.deb    # upgrade; your config is kept
+sudo apt install ./rstratix_<new-version>_amd64.deb    # upgrade: data, tokens and settings are kept
 sudo apt remove rstratix                               # remove program, keep config + data
 sudo apt purge rstratix                                # remove everything, including ALL message data
 sudo rstratix uninstall [--purge]                      # for tarball installs (asks before deleting)
 ```
+
+An upgrade restarts a running node so that it runs the new version, and leaves a stopped
+node stopped. A changed `/etc/rstratix/rstratix.conf` is kept (apt asks whether to replace
+it); an unchanged one is replaced by the new default. For tarball installs, run
+`sudo ./bin/rstratix install` from the new tarball: it replaces the binaries, keeps the
+existing configuration and restarts a running node.
 
 ## 10. Docker and Kubernetes (optional)
 

@@ -340,6 +340,8 @@ int cmd_install(const Args& a) {
   bool copy_bins = pkg.empty() && fs::path(self_dir()) != fs::path(l.bindir);
   if (!pkg.empty()) plan.push_back("binaries already provided by package " + pkg.substr(4) + " (left unchanged)");
   else if (copy_bins) plan.push_back("copy rstratixd, rstratix, rsxctl from " + self_dir() + " to " + l.bindir);
+  if (copy_bins && fs::exists(fs::path(self_dir()) / ".." / "lib" / "libjemalloc.so.2"))
+    plan.push_back("copy the bundled jemalloc library to " + (fs::path(l.bindir).parent_path() / "lib").string());
   plan.push_back("create " + l.confdir + "/conf.d, " + l.datadir + ", " + l.logdir);
   auto conf = l.confdir + "/rstratix.conf";
   bool keep_conf = fs::exists(conf) && !a.has("force");
@@ -360,6 +362,22 @@ int cmd_install(const Args& a) {
     if (!fs::exists(d)) dirs.push_back(json::string(d));
     fs::create_directories(d);
   }
+  // A node already running from this installation is restarted at the end, so that it runs
+  // the binaries just installed (a reinstall or upgrade over a running node).
+  Unit svc{"rstratix.service", l.user_mode, true};
+  bool was_active = use_systemd && copy_bins &&
+                    run_capture(l.user_mode ? std::vector<std::string>{"systemctl", "--user", "is-active", "--quiet", svc.name}
+                                            : std::vector<std::string>{"systemctl", "is-active", "--quiet", svc.name})
+                            .rc == 0;
+  // Copies through a temporary file and a rename: overwriting the file of a running program in
+  // place fails with "Text file busy", and the rename leaves the running process its old copy.
+  auto install_file = [](const fs::path& src, const fs::path& dst) {
+    auto tmp = dst;
+    tmp += ".new";
+    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing);
+    fs::permissions(tmp, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec);
+    fs::rename(tmp, dst);
+  };
   if (copy_bins) {
     fs::create_directories(l.bindir);
     for (auto* b : {"rstratixd", "rstratix", "rsxctl"}) {
@@ -369,9 +387,16 @@ int cmd_install(const Args& a) {
         continue;
       }
       auto dst = fs::path(l.bindir) / b;
-      fs::copy_file(src, dst, fs::copy_options::overwrite_existing);
-      fs::permissions(dst, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec);
+      install_file(src, dst);
       files.push_back(json::string(dst.string()));
+    }
+    // The binary tarball bundles the jemalloc library rstratixd needs; the binaries find it in
+    // ../lib next to their own directory, so it goes to <bindir>/../lib.
+    if (auto lib = fs::path(self_dir()) / ".." / "lib" / "libjemalloc.so.2"; fs::exists(lib)) {
+      auto libdir = fs::path(l.bindir).parent_path() / "lib";
+      fs::create_directories(libdir);
+      install_file(lib, libdir / "libjemalloc.so.2");
+      files.push_back(json::string((libdir / "libjemalloc.so.2").string()));
     }
   }
   if (!keep_conf) {
@@ -415,7 +440,10 @@ int cmd_install(const Args& a) {
     Unit u{"rstratix.service", l.user_mode, true};
     run_capture(l.user_mode ? std::vector<std::string>{"systemctl", "--user", "daemon-reload"} : std::vector<std::string>{"systemctl", "daemon-reload"});
     if (a.has("enable")) systemctl(u, "enable");
-    if (a.has("start")) systemctl(u, "start");
+    if (was_active) {
+      systemctl(u, "restart");
+      std::cout << "the running node was restarted with the new binaries\n";
+    } else if (a.has("start")) systemctl(u, "start");
   }
   json::object m{{"version", RSTRATIX_VERSION}, {"profile", prof}, {"components", jsonu::to_array(comps)}, {"layout", l.to_json()},
                  {"files", std::move(files)}, {"dirs", std::move(dirs)}, {"unit", unit_path}, {"package", pkg},
