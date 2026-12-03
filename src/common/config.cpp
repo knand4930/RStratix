@@ -123,7 +123,7 @@ const std::vector<Field>& fields() {
       num("socket_send_buffer", &Config::socket_send_buffer, true, "SO_SNDBUF bytes (0 = OS default)"),
       num("socket_recv_buffer", &Config::socket_recv_buffer, true, "SO_RCVBUF bytes (0 = OS default)"),
       num("read_buffer_bytes", &Config::read_buffer_bytes, true, "initial per-connection read buffer"),
-      num("io_threads", &Config::io_threads, false, "I/O threads (0 = automatic: core budget / 4, 2..8)"),
+      num("io_threads", &Config::io_threads, false, "I/O threads (0 = automatic: min(cores, 4), cores / 4 above 16; 2..8)"),
       str("cpu_affinity", &Config::cpu_affinity, false, "pin I/O threads to CPUs, e.g. 0-7"),
       num("exec_blocking_threads", &Config::exec_blocking_threads, false, "threads for blocking work: disk scans, log search, webhooks, forwarding (0 = auto)"),
       num("exec_compute_threads", &Config::exec_compute_threads, false, "threads for CPU-heavy work: numeric kernels (0 = auto)"),
@@ -145,6 +145,8 @@ const std::vector<Field>& fields() {
       num("memory_reserve_pct", &Config::memory_reserve_pct, true, "share of RAM the automatic memory budget leaves to the OS"),
       num("memory_high_pct", &Config::memory_high_pct, true, "memory pressure: elevated at this % of the memory budget"),
       num("memory_critical_pct", &Config::memory_critical_pct, true, "memory pressure: critical at this % of the memory budget"),
+      num("host_memory_low_pct", &Config::host_memory_low_pct, true, "host available memory below this %: memory pressure at least elevated (producers slowed)"),
+      num("host_memory_critical_own_pct", &Config::host_memory_critical_own_pct, true, "a host short of memory makes pressure critical (publishes refused) only while the broker holds this % of its own budget"),
       num("cpu_high_pct", &Config::cpu_high_pct, true, "CPU pressure: elevated at this % of the core budget"),
       num("cpu_critical_pct", &Config::cpu_critical_pct, true, "CPU pressure: critical at this % of the core budget"),
       num("disk_free_low_pct", &Config::disk_free_low_pct, true, "disk pressure: elevated when free space falls to this %"),
@@ -158,6 +160,7 @@ const std::vector<Field>& fields() {
       num("consumers_max", &Config::consumers_max, true, "upper bound for consumer-scaling recommendations (0 = partitions / no bound)"),
       num("max_payload", &Config::max_payload, true, "max message payload bytes (0 = unlimited)"),
       num("max_pending_bytes", &Config::max_pending_bytes, true, "per-connection outbound buffer (0 = unlimited)"),
+      num("zero_copy_min_bytes", &Config::zero_copy_min_bytes, true, "payloads this large are read in place and shared with subscribers/workers, not copied (0 = always copy)"),
       str("slow_consumer_policy", &Config::slow_consumer_policy, true, "disconnect | drop when max_pending_bytes is hit"),
       num("publish_rate", &Config::publish_rate, true, "per-connection msgs/sec (0 = unlimited)"),
       num("publish_burst", &Config::publish_burst, true, "rate limiter burst (0 = publish_rate)"),
@@ -169,6 +172,7 @@ const std::vector<Field>& fields() {
       num("index_interval_bytes", &Config::index_interval_bytes, true, "sparse index density"),
       num("max_record_bytes", &Config::max_record_bytes, true, "max stored record (0 = unlimited)"),
       num("read_chunk_bytes", &Config::read_chunk_bytes, true, "storage read-ahead chunk"),
+      num("fsync_write_ahead_bytes", &Config::fsync_write_ahead_bytes, true, "fsync=always: zeros written this far ahead of appends for faster fdatasync (0 = off)"),
       {{"fsync", "always | interval | never", true},
        [](Config& c, const std::string& v) {
          if (v == "always") c.fsync = FsyncPolicy::always;

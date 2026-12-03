@@ -3,6 +3,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -122,6 +123,100 @@ TEST("integration/streams: publish, batch, fetch, long-poll, offsets") {
   CHECK(took >= 100ms && took < 2500ms);
   auto empty = REQUIRE_OK(c->fetch("events", p, offs.end + 1, 10, 1 << 20, 100));
   CHECK(empty.empty());
+}
+
+TEST("integration/large frames: read in place across reads, stored and fetched intact") {
+  // Frames of >= 64 KiB still incomplete after a read are read straight into the frame
+  // buffer; sizes chosen not to align with read chunks, several frames back to back.
+  TestServer srv;
+  auto c = srv.client();
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "big"}, {"subjects", {"big"}}}}}));
+  std::vector<std::string> sent;
+  std::vector<Message> batch;
+  for (std::size_t n : {65'537ul, 70'001ul, 3ul, 1'048'573ul, 200'003ul, 4'000'037ul}) {
+    std::string p(n, '\0');
+    for (std::size_t k = 0; k < n; ++k) p[k] = static_cast<char>(k * 31 + n);
+    sent.push_back(p);
+    batch.push_back(msg("big", std::move(p)));
+  }
+  for (std::size_t i = 0; i < 3; ++i) REQUIRE_OK(c->publish_stream("big", batch[i]));
+  auto acks = REQUIRE_OK(c->publish_batch("big", std::vector<Message>(batch.begin() + 3, batch.end())));
+  CHECK_EQ(acks.size(), 3u);
+  std::vector<Message> got;
+  for (std::uint64_t off = 0; got.size() < sent.size();) {
+    auto part = REQUIRE_OK(c->fetch("big", 0, off, 10, 8 << 20));
+    if (part.empty()) break;
+    off = part.back().offset + 1;
+    for (auto& m : part) got.push_back(std::move(m));
+  }
+  CHECK_EQ(got.size(), sent.size());
+  for (std::size_t i = 0; i < got.size() && i < sent.size(); ++i) CHECK(got[i].payload == sent[i]);
+}
+
+TEST("integration/large deliveries by reference: subscribers and workers get every byte in order") {
+  // Payloads >= 64 KiB go to subscribers as one shared message (moved when nothing
+  // captures it) and are written from it with gathered writes, between small frames.
+  TestServer srv;
+  auto pub = srv.client();
+  REQUIRE_OK(pub->admin({{"op", "stream.create"}, {"config", {{"name", "cap"}, {"subjects", {"big.cap"}}}}}));
+  REQUIRE_OK(pub->admin({{"op", "queue.create"}, {"config", {{"name", "bigq"}}}}));
+  auto make = [](std::size_t n, int seed) {
+    std::string p(n, '\0');
+    for (std::size_t k = 0; k < n; ++k) p[k] = static_cast<char>(k * 13 + seed);
+    return p;
+  };
+  std::vector<std::string> want;
+  for (int i = 0; i < 24; ++i) want.push_back(make(i % 3 == 0 ? 17 : (i % 3 == 1 ? 65'536 + i : 1'200'000 + i), i));
+  std::vector<std::unique_ptr<client::Client>> subs;
+  std::mutex mu;
+  std::map<std::pair<int, std::string>, std::vector<std::string>> got;  // (subscriber, subject) -> payloads
+  for (int s = 0; s < 3; ++s) {
+    subs.push_back(srv.client());
+    for (auto subj : {"big.plain", "big.cap"})
+      REQUIRE_OK(subs.back()->subscribe(subj, [&, s, subj = std::string(subj)](Message m) {
+        std::lock_guard lk(mu);
+        got[{s, subj}].push_back(std::move(m.payload));
+      }));
+    REQUIRE_OK(subs.back()->flush());
+  }
+  auto prod = pub->event_producer(8, 2);  // batches mixing small and large messages
+  std::vector<std::future<Result<std::uint32_t>>> acks;
+  for (auto subj : {"big.plain", "big.cap"})
+    for (auto& p : want) acks.push_back(prod->publish(msg(subj, p)));
+  for (auto& f : acks) CHECK(f.get().has_value());
+  CHECK(rtest::eventually([&] {
+    std::lock_guard lk(mu);
+    for (auto& [_, v] : got)
+      if (v.size() < want.size()) return false;
+    return got.size() == 6;
+  }, std::chrono::seconds(20)));
+  {
+    std::lock_guard lk(mu);
+    for (auto& [k, v] : got) {
+      CHECK_EQ(v.size(), want.size());
+      for (std::size_t i = 0; i < v.size() && i < want.size(); ++i) CHECK(v[i] == want[i]);
+    }
+  }
+  // the captured copies are intact in the stream too
+  auto stored = REQUIRE_OK(pub->fetch("cap", 0, 0, 100, 64 << 20));
+  CHECK_EQ(stored.size(), want.size());
+  for (std::size_t i = 0; i < stored.size() && i < want.size(); ++i) CHECK(stored[i].payload == want[i]);
+  // queue workers: deliveries written from the queue's shared message
+  for (auto& p : want) REQUIRE_OK(pub->publish_queue("bigq", msg("bigq", p)));
+  auto w = srv.client();
+  std::vector<std::string> jobs;
+  REQUIRE_OK(w->consume("bigq", 4, [&](client::Delivery d) {
+    std::lock_guard lk(mu);
+    jobs.push_back(d.msg.payload);
+    (void)w->ack("bigq", d.tag);  // not waiting: never blocks the delivery thread
+  }));
+  CHECK(rtest::eventually([&] {
+    std::lock_guard lk(mu);
+    return jobs.size() >= want.size();
+  }, std::chrono::seconds(20)));
+  std::lock_guard lk(mu);
+  CHECK_EQ(jobs.size(), want.size());
+  for (std::size_t i = 0; i < jobs.size() && i < want.size(); ++i) CHECK(jobs[i] == want[i]);
 }
 
 TEST("integration/queues: push consumers, nack redelivery, pull, priorities") {

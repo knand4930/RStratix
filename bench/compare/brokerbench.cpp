@@ -10,6 +10,7 @@
 //   env: N (200000), W (1000), R (10000), T (5), SIZE (256), KAFKA (host:port),
 //        NATS (nats://host:port), RSTRATIX_URL (host:port), RSTRATIX_TOKEN,
 //        RSX_BATCH (1: queue jobs use the batching producer/acker), RSX_INFLIGHT (4),
+//        RSX_SHARDS (queue shards, 1), RSX_PARTITIONS (event stream partitions, 1),
 //        RABBITMQ (host:port, guest/guest), PULSAR (pulsar://host:port), PREFETCH (500),
 //        P producers, C subscribers (events) or workers (jobs)
 //
@@ -686,7 +687,8 @@ int main(int argc, char** argv) {
         rcons.push_back(std::move(c));
       }
     } else {
-      (void)radmin->admin({{"op", "stream.create"}, {"config", {{"name", "ev" + run}, {"subjects", {subject}}, {"storage", "file"}}}});
+      // RSX_PARTITIONS: partitions of the capturing stream (default 1, like the Kafka topic here)
+      (void)radmin->admin({{"op", "stream.create"}, {"config", {{"name", "ev" + run}, {"subjects", {subject}}, {"storage", "file"}, {"partitions", env_n("RSX_PARTITIONS", 1)}}}});
       for (std::uint64_t i = 0; i < consumers; ++i) {
         auto c = rsx::connect("bench-sub");
         (void)c->subscribe(subject, [&sink](rstratix::Message m) { sink.record(m.payload.data(), m.payload.size()); });

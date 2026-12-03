@@ -2,6 +2,9 @@
 #include "rstratix/common/clock.hpp"
 #include <map>
 #include <set>
+#include <atomic>
+#include <format>
+#include <thread>
 
 #include "test.hpp"
 
@@ -48,6 +51,52 @@ TEST("stream/key partitioning is stable and ordered") {
       CHECK(std::stoi(x.payload) > last);
       last = std::stoi(x.payload);
     }
+}
+
+TEST("stream/concurrent producers: parallel partitions, contiguous offsets, dedup exactly once") {
+  // Partitions append under their own locks; messages with ids go through the dedup lock.
+  rtest::TempDir d;
+  StreamConfig c;
+  c.name = "par";
+  c.partitions = 4;
+  auto s = REQUIRE_OK(Stream::open(c, d.path, lc()));
+  constexpr int kThreads = 8, kPer = 400;
+  std::vector<std::thread> ts;
+  std::atomic<int> dup_acks{0};
+  for (int t = 0; t < kThreads; ++t)
+    ts.emplace_back([&, t] {
+      for (int i = 0; i < kPer; ++i) {
+        if (i % 4 == 0) {  // ids shared by every thread: each must be stored once
+          auto x = m("id-" + std::to_string(i));
+          x.msg_id = "id-" + std::to_string(i);
+          auto a = s->publish(x);
+          if (a && a->duplicate) dup_acks.fetch_add(1);
+        } else if (i % 4 == 1) {
+          std::vector<Message> b;
+          for (int k = 0; k < 5; ++k) b.push_back(m(std::format("b{}-{}-{}", t, i, k)));
+          (void)s->publish_batch(std::move(b));
+        } else {
+          (void)s->publish(m(std::format("t{}-{}", t, i), "key-" + std::to_string((t * kPer + i) % 13)));
+        }
+      }
+    });
+  for (auto& t : ts) t.join();
+  constexpr int ids = kPer / 4, batched = kThreads * (kPer / 4) * 5, plain = kThreads * (kPer / 2);
+  CHECK_EQ(dup_acks.load(), (kThreads - 1) * ids);
+  std::uint64_t total = 0;
+  std::map<std::string, int> seen;
+  for (std::uint32_t p = 0; p < 4; ++p) {
+    auto all = REQUIRE_OK(s->fetch(p, 0, 1'000'000, 1ull << 32));
+    for (std::size_t k = 0; k < all.size(); ++k) {
+      CHECK_EQ(all[k].offset, k);  // no gaps, no reuse
+      ++seen[all[k].payload];
+    }
+    total += all.size();
+  }
+  CHECK_EQ(total, static_cast<std::uint64_t>(ids + batched + plain));
+  for (int i = 0; i < kPer; i += 4) CHECK_EQ(seen["id-" + std::to_string(i)], 1);
+  s.reset();  // reopened: the same records recovered
+  CHECK_EQ(REQUIRE_OK(Stream::open(c, d.path, lc()))->info()["messages"].as_uint64(), total);
 }
 
 TEST("stream/deduplication survives restart") {

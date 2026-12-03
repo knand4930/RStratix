@@ -157,7 +157,10 @@ class Queue {
 
   bool idle_expired(std::int64_t now) const;
   bool auto_delete_due() const;
-  QueueConfig config() const;
+  QueueConfig config() const;  // a copy taken under the queue lock: not for hot paths
+  // Fixed at creation (update() refuses to change them): read without the queue lock.
+  std::uint32_t shard_count() const { return shards_; }
+  const std::string& name() const { return name_; }
   Result<void> update(const QueueConfig& next);
   boost::json::object info() const;
   std::size_t depth() const;  // ready + delayed
@@ -282,6 +285,8 @@ class Queue {
   static std::int64_t now_ms_cached();
 
   QueueConfig cfg_;
+  std::string name_;
+  std::uint32_t shards_ = 1;
   std::filesystem::path dir_;
   storage::LogConfig defaults_;
   std::unique_ptr<storage::PartitionStore> store_;  // null for transient queues

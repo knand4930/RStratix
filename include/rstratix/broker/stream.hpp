@@ -1,11 +1,13 @@
 #pragma once
 #include <boost/json.hpp>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -107,10 +109,19 @@ class Stream {
   std::unique_ptr<Partitioner> partitioner_;
   std::shared_ptr<const SchemaRegistry> schemas_;
   DedupWindow dedup_;
+  std::uint32_t select_locked(const Message& m) const;
+  // Appends one partition's messages under that partition's lock (max_msgs applied).
+  std::uint64_t append_partition(std::uint32_t p, std::span<Message> msgs);
+
   mutable std::shared_mutex mu_;   // protects cfg_, parts_ vector, partitioner_
-  mutable std::mutex publish_mu_;          // serialises dedup check + append
+  // Producers on different partitions append in parallel: each partition has its own
+  // append lock. publish_mu_ is taken only for messages with a msg_id while
+  // deduplication is on (check + append + record must not interleave between duplicates).
+  std::vector<std::unique_ptr<std::mutex>> part_mu_;
+  mutable std::mutex publish_mu_;
+  mutable std::mutex select_mu_;  // partitioners need not be thread-safe (plugins)
   std::function<void(std::uint32_t, std::uint64_t)> hook_;
-  std::uint64_t published_ = 0, duplicates_ = 0;
+  std::atomic<std::uint64_t> published_{0}, duplicates_{0};
 };
 
 }  // namespace rstratix

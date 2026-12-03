@@ -93,6 +93,8 @@ ConfigReport Config::validate() const {
   if (disk_free_critical_pct > disk_free_low_pct || disk_free_low_pct >= 100)
     err(std::format("disk_free_critical_pct ({}) must be <= disk_free_low_pct ({}) < 100", disk_free_critical_pct, disk_free_low_pct));
   if (memory_reserve_pct >= 90) err("memory_reserve_pct must be below 90");
+  if (host_memory_low_pct >= 100) err("host_memory_low_pct must be below 100 (0 = ignore host memory)");
+  if (host_memory_critical_own_pct > 100) err("host_memory_critical_own_pct must be at most 100");
   if (scaling_hysteresis_pct >= 50) err("scaling_hysteresis_pct must be below 50");
   if (resource_interval_ms < 50) err("resource_interval_ms must be at least 50");
   if (consumers_max && consumers_min > consumers_max) err("consumers_min must be <= consumers_max");

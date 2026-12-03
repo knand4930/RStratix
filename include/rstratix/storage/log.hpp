@@ -25,6 +25,9 @@ struct LogConfig {
   std::size_t index_interval = 4096;
   std::size_t max_record_bytes = 0;  // 0 = unlimited
   std::size_t read_chunk_bytes = 256 * 1024;
+  // fsync=always only: zeros written this far ahead of the appends (Segment::zero_ahead),
+  // so each group-commit fdatasync flushes data without a file-size journal commit. 0 = off.
+  std::size_t write_ahead_bytes = 4 << 20;
 };
 
 struct VerifyReport {

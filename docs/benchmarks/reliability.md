@@ -60,8 +60,8 @@ runs:
 | Cluster, 3 nodes | leader SIGKILL; follower rejoin; loss of the majority | 3 | failover 573 ms [559–799]; 0 lost, 0 acks returned | pass |
 | Cluster, 3 / 5 nodes | network partitions (isolated leader, minority split, full cut) | 3 / 3 | isolated node and minority refuse writes; majority resumes in 911 / 840 ms | pass |
 | Cluster, 3 / 5 nodes | leader SIGKILL while acks are being confirmed | 3 / 3 | new leader in 778 / 680 ms; 0 lost, 0 acks returned | pass |
-| Soak | 24 h, single node, 10,000 msg/s | in progress | see [Soaks](#soaks) | — |
-| Soak | 24 h, three nodes, mixed workload with SIGKILLs | in progress | see [Soaks](#soaks) | — |
+| Soak | 24 h, single node, 10,000 msg/s | 1 | 864M sent, every accepted message delivered, memory flat; 934,905 publishes refused in 5 minutes by host-memory admission | **fail** (fixed since: [Soaks](#soaks)) |
+| Soak | 24 h, three nodes, mixed workload with SIGKILLs | 1 | 13.4 h with 160 SIGKILLs: 4.89M published, 4.89M acked, memory flat; then every node refused new connections under host-memory pressure and the run stopped | **fail** after 804 min (fixed since: [Soaks](#soaks)) |
 
 ## Backlog and recovery
 
@@ -264,46 +264,71 @@ nodes directly.
 
 ## Soaks
 
-Both 24-hour soaks were still running when this report was written. The data in
-[reliability/soak/](reliability/soak/) is a snapshot and will be replaced by the
-complete files.
+Both soaks ran at the same time as every other test in this report, on the same disk and
+memory. Data: [reliability/soak/](reliability/soak/) (one JSON line per minute).
 
-**Single node** (`rstratix-scaletest --scenario soak --minutes 1440 --rate 10000`):
-676 minutes so far.
+**Both soaks failed for the same reason: admission control reacted to host memory used by
+other processes.** That rule has been changed (see [After the soaks](#after-the-soaks)).
+The soaks have not been rerun with the change yet.
+
+### Single node, 24 hours
+
+`rstratix-scaletest --scenario soak --minutes 1440 --rate 10000`, 1,440 minutes completed.
+Final line ([single-node-result.txt](reliability/soak/single-node-result.txt)):
+`sent 864,000,419, delivered 863,065,512, publish_errors 934,905, ok: false`.
 
 | Measure | Result |
 |---|---|
-| Rate | 10,000 messages/s |
-| Published | 405M |
-| Broker heap | 4 MiB at the start, 28–30 MiB since |
-| Delivery p99 | 0.4–6 ms in most minutes |
+| Messages accepted and delivered | sent − refused = 863,065,514; delivered 863,065,512 (2 in flight at the end) |
+| Broker heap | 4 MiB at start, 24–32 MiB over the last 10 hours |
+| Delivery p99 per minute | median 1.9 ms, 95th percentile 25.6 ms, worst 2.9 s |
+| Queue depth | at most 1,016 |
+| Redeliveries | 2 |
+| Publishes refused | 934,905, in 5 minutes only: 188, 465–466, 575, 1377 |
 
-There were **834,578 publish errors, all within 4 separate minutes**: about 15:55,
-20:32–20:33 and 22:22. Each coincides with a memory-heavy test run elsewhere on the
-host. The worst was the 1 MiB-job reproduction, which drove host memory to 92 %.
+Each refusal burst coincides with a memory-heavy test elsewhere on the host. Minute 1377
+(11:37) matches the three-node soak's own log line `memory pressure critical value_pct=92.0`
+at 06:06Z, with the broker's own memory at 0.1 % of its budget. **Result: fail.** No accepted
+message was lost; producers were refused while the broker itself used almost no memory.
 
-Without a cgroup memory limit, the broker's admission control measures
-**host-wide** available memory (`/proc/meminfo`) and refuses publishes under pressure
-("node is under resource pressure"). That is by design, to protect the node. The soak
-broker ran with logging off, so its own log cannot confirm the cause of each burst.
+### Three nodes, 24 hours planned
 
-**Deployment advice:** run the broker under its own memory limit (the systemd unit with
-`MemoryMax`), so its admission control uses its own budget rather than the host's.
+`rstratix-chaostest --scenario soak --minutes 1440`: 2 producers and 3 consumers, 10 % of
+deliveries nack-retried, producers pause above 50,000 outstanding jobs, a follower
+SIGKILL every 5 minutes and a leader SIGKILL every 15.
 
-**Three nodes** (`rstratix-chaostest --scenario soak --minutes 1440`), restarted at
-23:19:
-- **Workload:**
-  - 2 producers and 3 consumers;
-  - 10 % of deliveries nack-retried;
-  - producers pause above 50,000 outstanding jobs;
-  - a follower SIGKILL every 5 minutes, and a leader SIGKILL every 15.
-- **First 36 minutes:** publishes and acks are balanced at about 107/s, queue depth stays
-  near 0, node memory is flat at 25–34 MiB, and replication lag is 0–5 entries outside
-  the kill minutes.
-- **An earlier attempt was aborted.** Its single consumer could not keep up, so the queue
-  grew by about 2,300 jobs a minute (file `three-node-aborted-unbalanced.jsonl`; only
-  its first 30 minutes are valid). During those 30 minutes it handled 2 leader kills and
-  4 follower kills; lag recovered within a minute each time.
+For the first **803 minutes (13.4 h):**
+
+| Measure | Result |
+|---|---|
+| SIGKILLs | 53 leaders, 107 followers |
+| Published / acknowledged | 4,893,766 / 4,893,765 |
+| Publish errors | 116, almost all 2 per leader kill (the in-flight publishes at the kill) |
+| Queue depth | at most 6 |
+| Replication lag outside kill minutes | median 3, p99 6, max 7 entries |
+| Node memory | median of the largest node 31.6–35.8 MiB in every 100-minute window: no growth |
+| Memory at a restart | 3 readings of 388–818 MiB, each in the minute the node was killed and restarted (recovery peak; not investigated further) |
+
+At **07:28Z (minute 804)** host memory ran short. All three nodes logged
+`memory pressure critical value_pct=92.0` (their own memory was about 0.1 % of their
+budget), stayed critical, and refused every new connection. After the next kill the soak's
+clients could not reconnect, publishing stopped (minutes 805–808), and the run ended.
+Raft peers use their own listener and were not gated by this. Node logs:
+[three-node-logs/](reliability/soak/three-node-logs/). **Result: fail.**
+
+An earlier attempt was aborted. Its single consumer could not keep up, so the queue grew by
+about 2,300 jobs a minute ([three-node-aborted-unbalanced.jsonl](reliability/soak/three-node-aborted-unbalanced.jsonl);
+only its first 30 minutes are valid).
+
+### After the soaks
+
+The rule both soaks hit was: host available memory under 5 % → memory pressure critical →
+publishes refused and new connections closed, whoever used the memory. It now is
+(`memory_pressure_pct`, [SCALING.md](../SCALING.md)): a host short of memory raises the
+level to **elevated** (producers slowed, no refusals), and to critical only while the broker
+itself holds at least 40 % of its budget. Both thresholds are settings
+(`host_memory_low_pct`, `host_memory_critical_own_pct`). Covered by the test "resources/host short of
+memory". Both soaks need to be rerun with this build; until then they count as failed.
 
 ## Not yet measured
 

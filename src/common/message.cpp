@@ -8,7 +8,7 @@ enum Flags : std::uint8_t {
 };
 }
 
-void encode_message(Writer& w, const Message& m) {
+void encode_message_head(Writer& w, const Message& m) {
   std::uint8_t f = 0;
   if (!m.key.empty()) f |= kHasKey;
   if (!m.headers.empty()) f |= kHasHeaders;
@@ -34,7 +34,12 @@ void encode_message(Writer& w, const Message& m) {
   if (f & kHasDeliverAt) w.svarint(m.deliver_at_ms);
   if (f & kHasExpires) w.svarint(m.expires_at_ms);
   if (f & kHasPrio) w.u8(m.priority);
-  w.str(m.payload);
+  w.varint(m.payload.size());
+}
+
+void encode_message(Writer& w, const Message& m) {
+  encode_message_head(w, m);
+  w.raw(m.payload);
 }
 
 Message decode_message(Reader& r) {

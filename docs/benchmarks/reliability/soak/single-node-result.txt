@@ -1,0 +1,1 @@
+RESULT {"scenario":"soak","minutes":1440,"rate":10000,"sent":864000419,"delivered":863065512,"publish_errors":934905,"ok":false}

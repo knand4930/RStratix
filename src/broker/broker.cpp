@@ -93,6 +93,7 @@ storage::LogConfig Broker::log_defaults() const {
   lc.index_interval = cfg_.index_interval_bytes;
   lc.max_record_bytes = cfg_.max_record_bytes;
   lc.read_chunk_bytes = cfg_.read_chunk_bytes;
+  lc.write_ahead_bytes = cfg_.fsync_write_ahead_bytes;
   return lc;
 }
 
@@ -290,7 +291,7 @@ std::size_t Broker::purge_tenant(const std::string& tenant) {
   auto prefix = tenant + ".";
   std::size_t n = 0;
   for (auto& q : queues())
-    if (auto name = q->config().name; name.starts_with(prefix) && delete_queue(name)) ++n;
+    if (auto name = q->name(); name.starts_with(prefix) && delete_queue(name)) ++n;
   for (auto& s : streams())
     if (auto name = s->config().name; name.starts_with(prefix) && delete_stream(name)) ++n;
   return n;
@@ -313,7 +314,7 @@ void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {
   std::vector<std::string> doomed;
   for (auto& q : queues()) {
     q->compact();
-    if (q->idle_expired(now) || q->auto_delete_due()) doomed.push_back(q->config().name);
+    if (q->idle_expired(now) || q->auto_delete_due()) doomed.push_back(q->name());
   }
   for (auto& n : doomed) {
     log::info("queue {} expired/auto-deleted", n);
@@ -394,10 +395,11 @@ Result<PublishResult> Broker::publish(Message m) {
 
 std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms) {
   std::vector<Result<std::uint32_t>> out(ms.size(), 0u);
-  std::size_t max_payload;
+  std::size_t max_payload, zero_copy_min;
   {
     std::lock_guard lk(cfg_mu_);
     max_payload = cfg_.max_payload;
+    zero_copy_min = cfg_.zero_copy_min_bytes;
   }
   auto now = now_ms();
   // Per distinct subject (a batch usually repeats a few): validity, capture targets and
@@ -437,9 +439,10 @@ std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms
     route_of[i] = &it->second;
   }
   // 1. live subscribers, in publish order (they encode their own copy). Subscribers
-  // with deliver_batch get all their messages of this batch in one call.
+  // with deliver_batch get all their messages of this batch in one call; large payloads
+  // (zero_copy_min_bytes) go to them as one shared message instead of one copy each.
   std::uint64_t delivered = 0, bytes = 0;
-  std::vector<std::pair<Subscription*, std::vector<const Message*>>> batched;
+  std::vector<std::pair<Subscription*, std::vector<Subscription::Item>>> batched;
   for (std::size_t i = 0; i < ms.size(); ++i) {
     if (!route_of[i]) continue;
     std::uint32_t n = 0;
@@ -447,7 +450,7 @@ std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms
       if (sp->deliver_batch && !sp->max_msgs) {
         auto it = std::find_if(batched.begin(), batched.end(), [&](auto& e) { return e.first == sp.get(); });
         if (it == batched.end()) it = batched.insert(batched.end(), {sp.get(), {}});
-        it->second.push_back(&ms[i]);
+        it->second.push_back({&ms[i], nullptr});
         ++n;
         continue;
       }
@@ -460,6 +463,13 @@ std::vector<Result<std::uint32_t>> Broker::publish_batch(std::vector<Message> ms
     out[i] = n;
     delivered += n;
     bytes += ms[i].payload.size();
+    if (zero_copy_min && ms[i].payload.size() >= zero_copy_min && n) {
+      // Moved when nothing captures it (no copy at all), else copied once for everyone.
+      std::shared_ptr<const Message> shared =
+          route_of[i]->captures.empty() ? std::make_shared<const Message>(std::move(ms[i])) : std::make_shared<const Message>(ms[i]);
+      for (auto& [sp, list] : batched)
+        if (!list.empty() && (list.back().m == &ms[i])) list.back() = {shared.get(), shared};
+    }
   }
   for (auto& [sp, list] : batched) {  // before captures move the messages
     sp->delivered.fetch_add(list.size());
@@ -759,7 +769,7 @@ Result<void> Broker::update_queue(const QueueConfig& cfg) {
   for (std::uint32_t k = 1; k < cfg.shards; ++k)
     if (auto sq = queue(std::format("{}#{}", cfg.name, k))) {
       auto sc = cfg;
-      sc.name = sq->config().name;
+      sc.name = sq->name();
       sc.shard_of = cfg.name;
       sc.shards = 1;
       sc.subjects.clear();
@@ -775,8 +785,8 @@ Result<void> Broker::update_queue(const QueueConfig& cfg) {
 }
 
 Result<void> Broker::delete_queue(const std::string& name) {
-  if (auto q0 = queue(name); q0 && q0->config().shards > 1)
-    for (std::uint32_t k = 1; k < q0->config().shards; ++k) (void)delete_queue(std::format("{}#{}", name, k));
+  if (auto q0 = queue(name); q0 && q0->shard_count() > 1)
+    for (std::uint32_t k = 1; k < q0->shard_count(); ++k) (void)delete_queue(std::format("{}#{}", name, k));
   std::shared_ptr<Queue> q;
   {
     std::unique_lock lk(mu_);
@@ -811,7 +821,7 @@ std::vector<std::shared_ptr<Queue>> Broker::shards(const std::string& name) cons
   auto it = queues_.find(name);
   if (it == queues_.end()) return {};
   std::vector<std::shared_ptr<Queue>> v{it->second};
-  auto n = it->second->config().shards;
+  auto n = it->second->shard_count();
   for (std::uint32_t k = 1; k < n; ++k)
     if (auto s = queues_.find(std::format("{}#{}", name, k)); s != queues_.end()) v.push_back(s->second);
   return v;
@@ -819,7 +829,7 @@ std::vector<std::shared_ptr<Queue>> Broker::shards(const std::string& name) cons
 
 std::pair<std::shared_ptr<Queue>, std::uint64_t> Broker::shard_of_tag(const std::string& name, std::uint64_t tag) const {
   auto q = queue(name);
-  if (!q || q->config().shards <= 1) return {q, tag};
+  if (!q || q->shard_count() <= 1) return {q, tag};
   auto k = tag_shard(tag);
   if (k == 0) return {q, tag_seq(tag)};
   return {queue(std::format("{}#{}", name, k)), tag_seq(tag)};
@@ -835,10 +845,10 @@ std::uint32_t pick_shard(const Message& m, std::uint32_t n, std::uint64_t rr) {
 }  // namespace
 
 Result<std::uint64_t> Broker::queue_publish(const std::shared_ptr<Queue>& q, Message m) {
-  auto n = q->config().shards;
+  auto n = q->shard_count();
   if (n <= 1) return q->publish(std::move(m));
   auto k = pick_shard(m, n, shard_rr_.fetch_add(1, std::memory_order_relaxed));
-  auto sh = k == 0 ? q : queue(std::format("{}#{}", q->config().name, k));
+  auto sh = k == 0 ? q : queue(std::format("{}#{}", q->name(), k));
   if (!sh) return err(Errc::internal, "queue shard missing");
   auto r = sh->publish(std::move(m));
   if (!r) return r;
@@ -846,9 +856,9 @@ Result<std::uint64_t> Broker::queue_publish(const std::shared_ptr<Queue>& q, Mes
 }
 
 std::vector<Result<std::uint64_t>> Broker::queue_publish_batch(const std::shared_ptr<Queue>& q, std::vector<Message> ms) {
-  auto n = q->config().shards;
+  auto n = q->shard_count();
   if (n <= 1) return q->publish_batch(std::move(ms));
-  auto all = shards(q->config().name);
+  auto all = shards(q->name());
   std::vector<Result<std::uint64_t>> out(ms.size(), err(Errc::internal, "queue shard missing"));
   auto rr = shard_rr_.fetch_add(1, std::memory_order_relaxed);  // keyless messages of a batch stay together
   std::vector<std::uint32_t> to(ms.size());
@@ -1029,7 +1039,7 @@ Result<PublishResult> Broker::publish_exchange(const std::string& name, Message 
     }
     auto seq = queue_publish(q, std::move(m));
     if (!seq) return std::unexpected(seq.error());
-    r.queued.emplace_back(q->config().name, *seq);
+    r.queued.emplace_back(q->name(), *seq);
     return r;
   }
   auto ex = exchange(name);

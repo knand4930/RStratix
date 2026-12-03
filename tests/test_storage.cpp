@@ -66,6 +66,90 @@ TEST("storage/batch append is contiguous") {
   CHECK_EQ(log->read(0, 100).size(), 50u);
 }
 
+TEST("storage/large payloads written in place read back, verify and recover") {
+  // Payloads >= 4 KiB go to the file through pwritev (not copied into the record buffer);
+  // the records must be byte-identical to the copied form: CRCs verify, recovery keeps them.
+  rtest::TempDir d;
+  auto cfg = small();
+  cfg.segment_bytes = 1 << 20;
+  std::vector<std::string> want;
+  {
+    auto log = Log::open(d.path, cfg);
+    std::vector<Message> batch;
+    for (int i = 0; i < 40; ++i) {  // mixed sizes in one batch: inline, external, inline, ...
+      std::size_t n = i % 3 == 0 ? 10 + i : (i % 3 == 1 ? 4096 + i * 977 : 70'000 + i);
+      std::string p(n, '\0');
+      for (std::size_t k = 0; k < n; ++k) p[k] = static_cast<char>('a' + (k * 7 + i) % 26);
+      want.push_back(p);
+      auto m = msg(std::move(p), i % 2 ? "k" + std::to_string(i) : "");
+      batch.push_back(std::move(m));
+    }
+    CHECK_EQ(log->append(batch), 0u);
+    auto single = msg(std::string(5000, 'z'));
+    want.push_back(single.payload);
+    CHECK_EQ(log->append(single), 40u);
+    CHECK(log->segment_count() >= 2);  // rolled with external pieces in the batch
+    CHECK(log->verify().ok());
+  }
+  auto log = Log::open(d.path, cfg);  // recovery scan re-checks every CRC
+  CHECK_EQ(log->end_offset(), 41u);
+  auto all = log->read(0, 100, 1 << 30);
+  CHECK_EQ(all.size(), 41u);
+  for (std::size_t i = 0; i < all.size() && i < want.size(); ++i) {
+    CHECK_EQ(all[i].offset, i);
+    CHECK(all[i].payload == want[i]);
+  }
+  CHECK_EQ(all[1].key, "k1");
+  CHECK(log->verify().ok());
+}
+
+TEST("storage/fsync=always writes zeros ahead: invisible to readers, recovered after a crash, trimmed on seal and close") {
+  rtest::TempDir d, crash;
+  LogConfig cfg;
+  cfg.fsync = FsyncPolicy::always;
+  cfg.segment_bytes = 64 * 1024;
+  cfg.write_ahead_bytes = 16 * 1024;
+  auto data_size = [](const fs::path& dir) {
+    std::uintmax_t n = 0;
+    for (auto& e : fs::directory_iterator(dir))
+      if (e.path().extension() == ".log") n += fs::file_size(e.path());
+    return n;
+  };
+  {
+    auto log = Log::open(d.path, cfg);
+    for (int i = 0; i < 300; ++i) {
+      auto m = msg(std::string(400 + i, static_cast<char>('a' + i % 26)));
+      CHECK_EQ(log->append(m), static_cast<std::uint64_t>(i));
+    }
+    CHECK(log->segment_count() >= 2);
+    auto seg = last_segment(d.path);
+    std::uintmax_t sealed_total = 0;  // sealed files were trimmed: their size is their data
+    for (auto& e : fs::directory_iterator(d.path))
+      if (e.path().extension() == ".log" && e.path() != seg) sealed_total += fs::file_size(e.path());
+    CHECK(sealed_total < log->size_bytes());
+    // the active segment holds zeros ahead of its data
+    CHECK(fs::file_size(seg) > log->size_bytes() - sealed_total);
+    auto all = log->read(0, 1000, 1 << 30);
+    CHECK_EQ(all.size(), 300u);
+    CHECK(log->verify().ok());
+    // a crash now: the files as they are on disk, zeros included
+    for (auto& e : fs::directory_iterator(d.path)) fs::copy(e.path(), crash.path / e.path().filename());
+  }
+  CHECK_EQ(data_size(d.path), Log::open(d.path, cfg)->size_bytes());  // clean close trimmed the zeros
+  auto rec = Log::open(crash.path, cfg);  // recovery stops at the zeros, keeps every record
+  CHECK_EQ(rec->end_offset(), 300u);
+  CHECK_EQ(data_size(crash.path), rec->size_bytes());
+  auto m = msg("after-crash");
+  CHECK_EQ(rec->append(m), 300u);
+  auto back = rec->read(0, 1000, 1 << 30);
+  CHECK_EQ(back.size(), 301u);
+  if (back.size() == 301u) {
+    CHECK_EQ(back[299].payload, std::string(699, static_cast<char>('a' + 299 % 26)));
+    CHECK_EQ(back[300].payload, "after-crash");
+  }
+  CHECK(rec->verify().ok());
+}
+
 TEST("storage/reopen recovers state and index") {
   rtest::TempDir d;
   {

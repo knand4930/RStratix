@@ -59,7 +59,7 @@ struct Config {
   std::size_t read_buffer_bytes = 64 * 1024;
 
   // threading / resources
-  unsigned io_threads = 0;       // 0 = automatic: core budget / 4, between 2 and 8
+  unsigned io_threads = 0;       // 0 = automatic: min(cores, 4), a quarter of the cores above 16, between 2 and 8
   std::string cpu_affinity;      // e.g. "0-7" or "0,2,4"; empty = OS scheduling
   // execution router (common/exec.hpp) and group commit (storage/sync.hpp)
   unsigned exec_blocking_threads = 0;        // 0 = automatic (cores/4, 2..4)
@@ -85,6 +85,10 @@ struct Config {
   std::uint32_t scaling_hysteresis_pct = 5;  // a level clears only this far below its threshold
   std::uint32_t memory_reserve_pct = 15;     // automatic memory budget leaves this share to the OS
   std::uint32_t memory_high_pct = 80, memory_critical_pct = 92;  // of the memory budget
+  // A host with less than host_memory_low_pct % available raises memory pressure to
+  // elevated; to critical only while the broker holds host_memory_critical_own_pct % of its
+  // own budget (memory other processes hold never makes it refuse publishes).
+  std::uint32_t host_memory_low_pct = 5, host_memory_critical_own_pct = 40;
   std::uint32_t cpu_high_pct = 85, cpu_critical_pct = 97;        // of the CPU budget (cores)
   std::uint32_t disk_free_low_pct = 10, disk_free_critical_pct = 3;  // free space on the data volume
   std::uint32_t fd_high_pct = 85, fd_critical_pct = 95;          // of RLIMIT_NOFILE
@@ -94,6 +98,9 @@ struct Config {
   std::uint32_t consumers_min = 0, consumers_max = 0;  // bounds for consumer-scaling recommendations (0 = none)
   std::size_t max_payload = 0;
   std::size_t max_pending_bytes = 64 * 1024 * 1024;  // per-connection outbound buffer; slow-consumer guard
+  // Payloads of at least this size are read straight into their frame and shared with
+  // subscribers and workers instead of copied per connection (0 = always copy).
+  std::size_t zero_copy_min_bytes = 64 * 1024;
   std::string slow_consumer_policy = "disconnect";   // disconnect | drop
   std::uint64_t publish_rate = 0;                    // msgs/sec per connection
   std::uint64_t publish_burst = 0;                   // token bucket burst; 0 = publish_rate
@@ -104,6 +111,9 @@ struct Config {
   std::size_t index_interval_bytes = 4096;
   std::size_t max_record_bytes = 0;
   std::size_t read_chunk_bytes = 256 * 1024;
+  // fsync=always: zeros written this far ahead of appends, so each fdatasync flushes data
+  // without a file-size journal commit (0 = off).
+  std::size_t fsync_write_ahead_bytes = 4 * 1024 * 1024;
   FsyncPolicy fsync = FsyncPolicy::interval;
   std::uint32_t fsync_interval_ms = 50;
   std::uint32_t retention_check_ms = 30'000;

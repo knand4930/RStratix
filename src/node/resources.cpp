@@ -70,6 +70,12 @@ bool is_unlimited(std::uint64_t v) { return v >= (kUnlimited >> 1); }  // any "u
 
 }  // namespace
 
+double memory_pressure_pct(double own_pct, std::uint64_t host_total, std::uint64_t host_available, double high_pct,
+                           double critical_pct, double host_low_pct, double critical_own_pct) {
+  if (!host_total || static_cast<double>(host_available) >= static_cast<double>(host_total) * host_low_pct / 100) return own_pct;
+  return std::max(own_pct, own_pct >= critical_own_pct ? critical_pct : high_pct);
+}
+
 // ------------------------------------------------------------------ Capacity
 double Capacity::effective_cores() const {
   double c = cores_allowed ? cores_allowed : cores_online;
@@ -435,9 +441,9 @@ void ResourceManager::set_level_locked(const char* name, Dim& d, double value, d
 void ResourceManager::update_pressure_locked(std::int64_t now) {
   auto c = rt_.config();
   auto num = [&](const char* k) { return usage_.contains(k) ? usage_.at(k).to_number<double>() : 0.0; };
-  // memory: share of the budget; the whole host running out also counts
-  double mem = num("memory_pct");
-  if (cap_.memory_total && cap_.memory_available < cap_.memory_total / 20) mem = std::max(mem, static_cast<double>(c.memory_critical_pct));
+  // memory: share of the budget; a host running short counts as well (memory_pressure_pct)
+  double mem = memory_pressure_pct(num("memory_pct"), cap_.memory_total, cap_.memory_available, c.memory_high_pct,
+                                   c.memory_critical_pct, c.host_memory_low_pct, c.host_memory_critical_own_pct);
   set_level_locked("memory", dims_["memory"], mem, c.memory_high_pct, c.memory_critical_pct, false, now);
   set_level_locked("cpu", dims_["cpu"], num("cpu_pct_of_budget"), c.cpu_high_pct, c.cpu_critical_pct, false, now);
   set_level_locked("disk", dims_["disk"], 100.0 - num("disk_used_pct"), c.disk_free_low_pct, c.disk_free_critical_pct, true, now);

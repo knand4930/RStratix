@@ -183,6 +183,28 @@ TEST("resources/memory pressure: producers refused (retryable), connections clos
   CHECK(cl->publish_queue("q", m).has_value());
 }
 
+TEST("resources/host short of memory: producers slowed, refused only when the broker holds the memory") {
+  using node::memory_pressure_pct;
+  constexpr std::uint64_t G = 1ull << 30;
+  // plenty available on the host: the broker's own share decides
+  CHECK_EQ(memory_pressure_pct(10, 32 * G, 8 * G, 80, 92), 10.0);
+  CHECK_EQ(memory_pressure_pct(95, 32 * G, 8 * G, 80, 92), 95.0);
+  // host under 5% available, the broker small (other processes took the memory): elevated
+  // (delay producers), never critical (refusing publishes would free nothing)
+  CHECK_EQ(memory_pressure_pct(2, 32 * G, G, 80, 92), 80.0);
+  CHECK_EQ(memory_pressure_pct(39, 32 * G, G, 80, 92), 80.0);
+  // host short and the broker holds a real share of its budget: critical
+  CHECK_EQ(memory_pressure_pct(40, 32 * G, G, 80, 92), 92.0);
+  // unknown host size: own share only
+  CHECK_EQ(memory_pressure_pct(30, 0, 0, 80, 92), 30.0);
+  // configurable: host_memory_low_pct 10 (2 GiB of 32 counts as short), host_memory_critical_own_pct 90
+  CHECK_EQ(memory_pressure_pct(50, 32 * G, 2 * G, 80, 92, 10, 90), 80.0);
+  CHECK_EQ(memory_pressure_pct(90, 32 * G, 2 * G, 80, 92, 10, 90), 92.0);
+  CHECK_EQ(memory_pressure_pct(50, 32 * G, 2 * G, 80, 92, 5, 40), 50.0);  // 6 % available: not short at 5 %
+  // host_memory_low_pct 0: host memory never counts
+  CHECK_EQ(memory_pressure_pct(50, 32 * G, 0, 80, 92, 0, 40), 50.0);
+}
+
 TEST("resources/worker pools grow on demand within bounds and freeze under pressure") {
   auto& r = exec::Router::instance();
   r.stop();

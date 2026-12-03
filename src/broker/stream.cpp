@@ -105,6 +105,7 @@ Result<std::unique_ptr<Stream>> Stream::open(StreamConfig cfg, const std::filesy
   } catch (const std::exception& e) {
     return err(Errc::internal, std::format("opening stream {}: {}", cfg.name, e.what()));
   }
+  for (std::size_t p = 0; p < s->parts_.size(); ++p) s->part_mu_.push_back(std::make_unique<std::mutex>());
   s->dedup_.configure(cfg.dedup_window_ms, cfg.dedup_max_entries);
   s->cfg_ = std::move(cfg);
   s->rebuild_dedup();
@@ -139,34 +140,44 @@ Result<void> Stream::validate(Message& m) const {
   return validate_message(schemas_.get(), subject, m);
 }
 
+std::uint32_t Stream::select_locked(const Message& m) const {
+  std::lock_guard sl(select_mu_);
+  return partitioner_->select(m, static_cast<std::uint32_t>(parts_.size()));
+}
+
+std::uint64_t Stream::append_partition(std::uint32_t p, std::span<Message> msgs) {
+  std::lock_guard pl(*part_mu_[p]);
+  auto first = parts_[p]->append(msgs);
+  if (cfg_.max_msgs && parts_[p]->end_offset() - parts_[p]->start_offset() > cfg_.max_msgs)
+    parts_[p]->truncate_prefix(parts_[p]->end_offset() - cfg_.max_msgs);
+  return first;
+}
+
+// Called with mu_ shared.
 Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_t> partition) {
   if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
   if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
     return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
+  if (partition && *partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
   auto now = now_ms();
-  if (!m.msg_id.empty() && dedup_.enabled()) {
+  bool dedup = !m.msg_id.empty() && dedup_.enabled();
+  std::unique_lock dl(publish_mu_, std::defer_lock);
+  if (dedup) {
+    dl.lock();
     if (auto hit = dedup_.check(m.msg_id, now)) {
-      ++duplicates_;
+      duplicates_.fetch_add(1, std::memory_order_relaxed);
       return PublishAck{cfg_.name, hit->partition, hit->offset, true};
     }
   }
-  std::uint32_t p;
-  if (partition) {
-    if (*partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
-    p = *partition;
-  } else {
-    p = partitioner_->select(m, static_cast<std::uint32_t>(parts_.size()));
-  }
+  std::uint32_t p = partition ? *partition : select_locked(m);
   std::uint64_t off;
   try {
-    off = parts_[p]->append(std::span<Message>(&m, 1));
+    off = append_partition(p, std::span<Message>(&m, 1));
   } catch (const std::exception& e) {
     return err(Errc::internal, std::string("append failed: ") + e.what());
   }
-  if (!m.msg_id.empty()) dedup_.record(m.msg_id, p, off, now);
-  if (cfg_.max_msgs && parts_[p]->end_offset() - parts_[p]->start_offset() > cfg_.max_msgs)
-    parts_[p]->truncate_prefix(parts_[p]->end_offset() - cfg_.max_msgs);
-  ++published_;
+  if (dedup) dedup_.record(m.msg_id, p, off, now);
+  published_.fetch_add(1, std::memory_order_relaxed);
   return PublishAck{cfg_.name, p, off, false};
 }
 
@@ -176,7 +187,6 @@ Result<PublishAck> Stream::publish(Message m, std::optional<std::uint32_t> parti
   std::function<void(std::uint32_t, std::uint64_t)> hook;
   {
     std::shared_lock lk(mu_);
-    std::lock_guard pl(publish_mu_);
     r = publish_locked(m, partition);
     hook = hook_;
   }
@@ -192,21 +202,28 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
   std::function<void(std::uint32_t, std::uint64_t)> hook;
   {
     std::shared_lock lk(mu_);
-    std::lock_guard pl(publish_mu_);
     if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
     auto now = now_ms();
+    bool dedup = false;
+    for (auto& m : msgs) {
+      if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
+        return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
+      dedup |= !m.msg_id.empty();
+    }
+    dedup = dedup && dedup_.enabled();
+    // Batches with message ids hold the dedup lock across check, append and record.
+    std::unique_lock dl(publish_mu_, std::defer_lock);
+    if (dedup) dl.lock();
     std::map<std::uint32_t, std::vector<std::size_t>> groups;
     for (std::size_t i = 0; i < msgs.size(); ++i) {
       auto& m = msgs[i];
-      if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
-        return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
-      if (!m.msg_id.empty() && dedup_.enabled())
+      if (dedup && !m.msg_id.empty())
         if (auto hit = dedup_.check(m.msg_id, now)) {
           acks[i] = {cfg_.name, hit->partition, hit->offset, true};
-          ++duplicates_;
+          duplicates_.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
-      groups[partitioner_->select(m, static_cast<std::uint32_t>(parts_.size()))].push_back(i);
+      groups[select_locked(m)].push_back(i);
     }
     for (auto& [p, idx] : groups) {
       std::vector<Message> batch;
@@ -214,18 +231,16 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
       for (auto i : idx) batch.push_back(std::move(msgs[i]));
       std::uint64_t first;
       try {
-        first = parts_[p]->append(batch);
+        first = append_partition(p, batch);
       } catch (const std::exception& e) {
         return err(Errc::internal, std::string("append failed: ") + e.what());
       }
       for (std::size_t k = 0; k < idx.size(); ++k) {
         acks[idx[k]] = {cfg_.name, p, first + k, false};
-        if (!batch[k].msg_id.empty()) dedup_.record(batch[k].msg_id, p, first + k, now);
+        if (dedup && !batch[k].msg_id.empty()) dedup_.record(batch[k].msg_id, p, first + k, now);
       }
       touched[p] = first + idx.size();
-      published_ += idx.size();
-      if (cfg_.max_msgs && parts_[p]->end_offset() - parts_[p]->start_offset() > cfg_.max_msgs)
-        parts_[p]->truncate_prefix(parts_[p]->end_offset() - cfg_.max_msgs);
+      published_.fetch_add(idx.size(), std::memory_order_relaxed);
     }
     hook = hook_;
   }
@@ -282,6 +297,7 @@ Result<void> Stream::update(const StreamConfig& next) {
   } catch (const std::exception& e) {
     return err(Errc::internal, e.what());
   }
+  while (part_mu_.size() < parts_.size()) part_mu_.push_back(std::make_unique<std::mutex>());
   for (auto& part : parts_) part->set_retention(next.retention_bytes, next.retention_ms);
   dedup_.configure(next.dedup_window_ms, next.dedup_max_entries);
   auto subjects = next.subjects.empty() ? std::vector<std::string>{next.name} : next.subjects;
@@ -372,8 +388,8 @@ json::object Stream::info() const {
   o["partitions"] = std::move(parts);
   o["messages"] = msgs;
   o["bytes"] = bytes;
-  o["published"] = published_;
-  o["duplicates"] = duplicates_;
+  o["published"] = published_.load();
+  o["duplicates"] = duplicates_.load();
   o["persistent"] = parts_.empty() ? false : parts_[0]->persistent();
   return o;
 }
@@ -393,8 +409,7 @@ void Stream::set_append_hook(std::function<void(std::uint32_t, std::uint64_t)> h
 
 std::uint32_t Stream::select_partition(const Message& m) const {
   std::shared_lock lk(mu_);
-  std::lock_guard pl(publish_mu_);
-  return partitioner_->select(m, static_cast<std::uint32_t>(parts_.size()));
+  return select_locked(m);
 }
 
 }  // namespace rstratix

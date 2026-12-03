@@ -145,6 +145,8 @@ Result<std::unique_ptr<Queue>> Queue::open(QueueConfig cfg, const std::filesyste
   q->defaults_ = defaults;
   q->dedup_.configure(cfg.dedup_window_ms, 0);
   q->cfg_ = std::move(cfg);
+  q->name_ = q->cfg_.name;
+  q->shards_ = std::max<std::uint32_t>(1, q->cfg_.shards);
   q->last_activity_ = now_ms();
   if (q->cfg_.durable) {
     auto lc = defaults;

@@ -7,6 +7,8 @@
 #include <system_error>
 #include <format>
 #include <mutex>
+#include <cstring>
+#include <bit>
 #include <unordered_map>
 
 #include "rstratix/common/clock.hpp"
@@ -78,26 +80,62 @@ std::uint64_t Log::append(std::span<Message> msgs) {
   scratch_.clear();
   std::vector<RecordInfo> infos;
   infos.reserve(msgs.size());
-  std::string body;
+  // Record = [len][crc32c][encoded message]. Payloads of at least kExternalPayload bytes stay
+  // where they are and go to the file through pwritev (CRC computed over the pieces): no
+  // copy into the scratch buffer, so large records hold the log lock for less time.
+  constexpr std::size_t kExternalPayload = 4096;
+  struct Piece {
+    std::size_t from, to;     // scratch_ range, or
+    const std::string* ext;   // a payload written in place
+  };
+  std::vector<Piece> pieces;
+  std::size_t mark = 0, total = 0;
   auto next = first;
   for (auto& m : msgs) {
     m.offset = next++;
     if (m.timestamp_ms == 0) m.timestamp_ms = ts;
-    body.clear();
-    Writer bw(body);
-    encode_message(bw, m);
-    if (cfg_.max_record_bytes && body.size() > cfg_.max_record_bytes) throw std::length_error("record exceeds maximum size");
+    bool ext = m.payload.size() >= kExternalPayload;
     Writer w(scratch_);
-    auto pos = scratch_.size();
-    w.fixed(static_cast<std::uint32_t>(body.size()));
-    w.fixed(crc32c(body));
-    w.raw(body);
-    infos.push_back({m.offset, m.timestamp_ms, pos, static_cast<std::uint32_t>(kRecordHeader + body.size())});
+    auto hdr = scratch_.size();
+    w.fixed<std::uint32_t>(0);  // length and CRC, patched below
+    w.fixed<std::uint32_t>(0);
+    auto body_at = scratch_.size();
+    encode_message_head(w, m);
+    if (!ext) w.raw(m.payload);
+    auto inline_len = scratch_.size() - body_at;
+    auto body_len = inline_len + (ext ? m.payload.size() : 0);
+    if (cfg_.max_record_bytes && body_len > cfg_.max_record_bytes) throw std::length_error("record exceeds maximum size");
+    auto crc = crc32c(0, scratch_.data() + body_at, inline_len);
+    if (ext) crc = crc32c(crc, m.payload.data(), m.payload.size());
+    std::uint32_t le_len = static_cast<std::uint32_t>(body_len), le_crc = crc;
+    if constexpr (std::endian::native == std::endian::big) le_len = std::byteswap(le_len), le_crc = std::byteswap(le_crc);
+    std::memcpy(scratch_.data() + hdr, &le_len, 4);
+    std::memcpy(scratch_.data() + hdr + 4, &le_crc, 4);
+    infos.push_back({m.offset, m.timestamp_ms, total, static_cast<std::uint32_t>(kRecordHeader + body_len)});
+    total += kRecordHeader + body_len;
+    if (ext) {
+      pieces.push_back({mark, scratch_.size(), nullptr});
+      pieces.push_back({0, 0, &m.payload});
+      mark = scratch_.size();
+    }
   }
-  auto& seg = roll_if_needed(scratch_.size());
+  auto& seg = roll_if_needed(total);
+  if (cfg_.fsync == FsyncPolicy::always && cfg_.write_ahead_bytes)
+    seg.zero_ahead(seg.size_bytes() + total, std::min<std::uint64_t>(cfg_.write_ahead_bytes, cfg_.segment_bytes));
   auto base_pos = seg.size_bytes();
   for (auto& ri : infos) ri.position += base_pos;
-  seg.append(scratch_, infos);
+  if (pieces.empty()) {
+    seg.append(scratch_, infos);
+  } else {
+    pieces.push_back({mark, scratch_.size(), nullptr});
+    std::vector<iovec> iov;
+    iov.reserve(pieces.size());
+    for (auto& p : pieces) {
+      if (p.ext) iov.push_back({const_cast<char*>(p.ext->data()), p.ext->size()});
+      else if (p.to > p.from) iov.push_back({scratch_.data() + p.from, p.to - p.from});
+    }
+    seg.append(iov, total, infos);
+  }
   dirty_ = true;
   auto seq = sync_->note_write();
   if (scratch_.capacity() > (8u << 20)) std::string().swap(scratch_);

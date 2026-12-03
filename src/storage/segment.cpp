@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <format>
 #include <system_error>
@@ -37,13 +38,53 @@ void pwrite_all(int fd, const char* p, std::size_t n, std::uint64_t pos, const s
     n -= static_cast<std::size_t>(w);
   }
 }
+void pwritev_all(int fd, std::span<const iovec> pieces, std::uint64_t pos, const std::string& what) {
+  std::vector<iovec> v(pieces.begin(), pieces.end());
+  std::size_t i = 0;
+  while (i < v.size()) {
+    int cnt = static_cast<int>(std::min<std::size_t>(v.size() - i, IOV_MAX));
+    auto w = ::pwritev(fd, v.data() + i, cnt, static_cast<off_t>(pos));
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      throw_errno(what);
+    }
+    pos += static_cast<std::uint64_t>(w);
+    auto left = static_cast<std::size_t>(w);  // skip what was written (short writes resume mid-piece)
+    while (i < v.size() && left >= v[i].iov_len) left -= v[i++].iov_len;
+    if (left) {
+      v[i].iov_base = static_cast<char*>(v[i].iov_base) + left;
+      v[i].iov_len -= left;
+    }
+  }
+}
 }  // namespace
 
 std::string Segment::file_name(std::uint64_t base, const char* ext) { return std::format("{:020}{}", base, ext); }
 
 Segment::~Segment() {
   if (map_) ::munmap(const_cast<char*>(map_), map_len_);
-  if (fd_ >= 0) ::close(fd_);
+  if (fd_ >= 0) {
+    trim_zeros();
+    ::close(fd_);
+  }
+}
+
+void Segment::trim_zeros() {
+  if (fd_ < 0 || zeroed_end_ <= size_) return;
+  if (::ftruncate(fd_, static_cast<off_t>(size_)) != 0) log::warn("ftruncate {}: {}", path_.string(), std::strerror(errno));
+  zeroed_end_ = 0;
+}
+
+void Segment::zero_ahead(std::uint64_t upto, std::uint64_t chunk) {
+  if (sealed_ || upto <= zeroed_end_) return;
+  static const std::string zeros(1 << 20, '\0');
+  auto from = std::max(size_, zeroed_end_), to = std::max(upto, from) + chunk;
+  for (auto pos = from; pos < to;) {
+    auto n = std::min<std::uint64_t>(zeros.size(), to - pos);
+    pwrite_all(fd_, zeros.data(), n, pos, "write " + path_.string());
+    pos += n;
+  }
+  zeroed_end_ = to;
 }
 
 std::unique_ptr<Segment> Segment::open(const std::filesystem::path& dir, std::uint64_t base, bool recover,
@@ -65,9 +106,13 @@ std::unique_ptr<Segment> Segment::open(const std::filesystem::path& dir, std::ui
   std::vector<RecordInfo> infos;
   auto res = s->scan(&infos);
   if (res.valid_bytes != s->size_) {
-    log::emit(log::Level::warn, "storage", std::format("segment recovery: {}, truncating {} trailing bytes",
-                                                       res.corrupted ? "corrupt record" : "torn write", s->size_ - res.valid_bytes),
-              {{"segment", s->path_.string()}, {"kept_bytes", std::to_string(res.valid_bytes)}});
+    if (res.zero_tail)  // a crash or kill while space was written ahead: nothing lost
+      log::emit(log::Level::info, "storage", std::format("segment recovery: removing {} bytes of space written ahead", s->size_ - res.valid_bytes),
+                {{"segment", s->path_.string()}, {"kept_bytes", std::to_string(res.valid_bytes)}});
+    else
+      log::emit(log::Level::warn, "storage", std::format("segment recovery: {}, truncating {} trailing bytes",
+                                                         res.corrupted ? "corrupt record" : "torn write", s->size_ - res.valid_bytes),
+                {{"segment", s->path_.string()}, {"kept_bytes", std::to_string(res.valid_bytes)}});
     if (::ftruncate(s->fd_, static_cast<off_t>(res.valid_bytes)) != 0) throw_errno("ftruncate");
     ::fdatasync(s->fd_);
     s->size_ = res.valid_bytes;
@@ -100,6 +145,10 @@ ScanResult Segment::scan(std::vector<RecordInfo>* out) const {
     auto len = hr.fixed<std::uint32_t>();
     auto crc = hr.fixed<std::uint32_t>();
     bool too_big = max_record_ && len > max_record_;
+    if (len == 0 && crc == 0) {  // zeros written ahead of the appends: the end of the data
+      r.zero_tail = true;
+      break;
+    }
     if (len == 0 || too_big || pos + kRecordHeader + len > size_) {
       r.corrupted = len == 0 || too_big;  // otherwise: clean torn tail
       break;
@@ -133,6 +182,13 @@ void Segment::append(std::string_view framed, const std::vector<RecordInfo>& inf
   size_ += framed.size();
 }
 
+void Segment::append(std::span<const iovec> pieces, std::size_t bytes, const std::vector<RecordInfo>& infos) {
+  if (sealed_) throw std::logic_error("append to sealed segment");
+  pwritev_all(fd_, pieces, size_, "write " + path_.string());
+  for (auto& ri : infos) index_record(ri);
+  size_ += bytes;
+}
+
 void Segment::flush() {
   static auto& h = metrics::Registry::global().histogram("rstratix_fsync_seconds", "", "fdatasync latency of log segments");
   if (fd_ < 0) return;
@@ -143,6 +199,7 @@ void Segment::flush() {
 
 void Segment::seal() {
   if (sealed_) return;
+  trim_zeros();
   flush();
   sealed_ = true;
   write_index();

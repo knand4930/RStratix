@@ -1,6 +1,7 @@
 #include "rstratix/storage/sync.hpp"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -76,7 +77,22 @@ struct SyncService::Shard {
 
 SyncService& SyncService::instance() {
   static SyncService s;
+  static const bool fork_handler = [] {
+    // A forked child has none of the parent's sync threads: forget them (leaked, never
+    // joined: they do not exist there) so the child starts its own on first use.
+    // Without this a child writing with fsync=always waits forever on a dead shard.
+    ::pthread_atfork(nullptr, nullptr, [] { SyncService::instance().forget_after_fork(); });
+    return true;
+  }();
+  (void)fork_handler;
   return s;
+}
+
+void SyncService::forget_after_fork() {
+  // Only the forking thread exists in the child: locks other threads held are re-created.
+  new (&mu_) std::mutex();
+  for (auto& sh : shards_) (void)sh.release();
+  shards_.clear();
 }
 
 SyncService::~SyncService() { stop(); }

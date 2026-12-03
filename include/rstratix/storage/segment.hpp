@@ -1,4 +1,7 @@
 #pragma once
+#include <sys/uio.h>
+
+#include <span>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -27,6 +30,7 @@ struct RecordInfo {
 struct ScanResult {
   std::uint64_t valid_bytes = 0;  // prefix of the file containing intact records
   bool corrupted = false;         // true if a CRC/format error (not a clean EOF) stopped the scan
+  bool zero_tail = false;         // stopped at an all-zero header: space written ahead (zero_ahead)
   std::uint64_t records = 0;
 };
 
@@ -46,7 +50,16 @@ class Segment {
 
   // Appends pre-framed records (one write syscall). `infos` describe each record.
   void append(std::string_view framed, const std::vector<RecordInfo>& infos);
+  // The same from pieces (pwritev; IOV_MAX pieces per call): large payloads are written
+  // from where they are instead of being copied into one buffer first.
+  void append(std::span<const iovec> pieces, std::size_t bytes, const std::vector<RecordInfo>& infos);
   void flush();
+  // Keeps zeros written in the file up to at least `upto` (+ `chunk` when extending), so
+  // appends overwrite allocated blocks and the file size changes once per chunk: an
+  // fdatasync after an append then flushes data only, without a journal commit for the
+  // new size (ext4: about 4.5 ms instead of 7.3 ms on this machine's NVMe). Readers never
+  // see the zeros (reads stop at size_bytes()); seal() and close trim them.
+  void zero_ahead(std::uint64_t upto, std::uint64_t chunk);
   void seal();  // stop accepting writes, persist index, mmap for reads
   void remove();
 
@@ -81,7 +94,9 @@ class Segment {
   int fd() const { return fd_; }  // for the group-commit sync handle (dup'ed there)
 
  private:
+  void trim_zeros();
   std::uint64_t base_ = 0, next_ = 0, size_ = 0, count_ = 0;
+  std::uint64_t zeroed_end_ = 0;  // file bytes [size_, zeroed_end_) are zeros we wrote
   std::int64_t max_ts_ = 0;
   std::size_t index_interval_ = 4096;
   std::size_t max_record_ = 0;

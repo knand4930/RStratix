@@ -97,6 +97,7 @@ class SyncService {
   Shard& shard_for(const SyncHandle* h);
   void ensure_started();
   void run(Shard& s);
+  void forget_after_fork();
 
   mutable std::mutex mu_;
   std::vector<std::unique_ptr<Shard>> shards_;

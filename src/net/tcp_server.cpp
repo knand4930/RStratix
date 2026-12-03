@@ -37,6 +37,7 @@ auto& m_slow = metrics::Registry::global().counter("rstratix_slow_consumers_tota
 void ServerLimits::refresh(const Config& c) {
   max_payload = c.max_payload;
   max_pending = c.max_pending_bytes;
+  zero_copy_min = c.zero_copy_min_bytes;
   max_connections = c.max_connections;
   max_subscriptions = c.max_subscriptions;
   publish_rate = c.publish_rate;
@@ -200,6 +201,24 @@ class Session final : public SessionBase {
   }
 
   // ------------------------------------------------------------- outbound path
+  // Only inside a send_encoded / send_frames fill (out_mu_ held): the bytes follow what
+  // the fill has written so far.
+  void add_ref_locked(std::shared_ptr<const void> keep, std::string_view bytes) {
+    out_refs_.push_back({out_buf_.size(), std::move(keep), bytes});
+    out_ref_bytes_ += bytes.size();
+  }
+  // encode_message, with a large payload of a shared message queued by reference.
+  void encode_message_locked(Writer& w, const Message& m, const std::shared_ptr<const Message>& shared) {
+    // zero_copy_min_bytes: written from the shared message instead of being copied into
+    // the output buffer (one copy fewer per subscriber, no buffer regrowth)
+    auto min = srv_.limits().zero_copy_min.load(std::memory_order_relaxed);
+    if (shared && min && m.payload.size() >= min) {
+      encode_message_head(w, m);
+      add_ref_locked(shared, m.payload);
+    } else {
+      encode_message(w, m);
+    }
+  }
   // Thread-safe: called from broker threads (deliveries) and the session strand.
   void send(Op op, std::uint32_t corr, std::string_view body, bool droppable = false) {
     send_encoded(op, corr, [&](Writer& w) { w.raw(body); }, droppable);
@@ -219,15 +238,19 @@ class Session final : public SessionBase {
       std::size_t sent = 0;
       for (; sent < count; ++sent) {
         auto start = out_buf_.size();
+        auto refs = out_refs_.size();
+        auto ref_bytes = out_ref_bytes_;
         w.fixed<std::uint32_t>(0);  // length, patched below
         w.u8(static_cast<std::uint8_t>(op));
         w.fixed<std::uint32_t>(0);
         fill(w, sent);
-        auto len = static_cast<std::uint32_t>(out_buf_.size() - start - 4);
+        auto len = static_cast<std::uint32_t>(out_buf_.size() - start - 4 + (out_ref_bytes_ - ref_bytes));
         if constexpr (std::endian::native == std::endian::big) len = std::byteswap(len);
         std::memcpy(out_buf_.data() + start, &len, 4);
-        if (max && out_buf_.size() > max) {
+        if (max && out_buf_.size() + out_ref_bytes_ > max) {
           out_buf_.resize(start);
+          out_refs_.resize(refs);
+          out_ref_bytes_ = ref_bytes;
           m_slow.inc();
           if (!(droppable && srv_.limits().drop_slow.load(std::memory_order_relaxed))) overflow = closed_out_ = true;
           break;
@@ -258,16 +281,20 @@ class Session final : public SessionBase {
       auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
       if (conn_) conn_->frames_out.fetch_add(1, std::memory_order_relaxed);
       auto start = out_buf_.size();
+      auto refs = out_refs_.size();
+      auto ref_bytes = out_ref_bytes_;
       Writer w(out_buf_);
       w.fixed<std::uint32_t>(0);  // length, patched below
       w.u8(static_cast<std::uint8_t>(op));
       w.fixed(corr);
       fill(w);
-      auto len = static_cast<std::uint32_t>(out_buf_.size() - start - 4);
+      auto len = static_cast<std::uint32_t>(out_buf_.size() - start - 4 + (out_ref_bytes_ - ref_bytes));
       if constexpr (std::endian::native == std::endian::big) len = std::byteswap(len);
       std::memcpy(out_buf_.data() + start, &len, 4);
-      if (max && out_buf_.size() > max) {
+      if (max && out_buf_.size() + out_ref_bytes_ > max) {
         out_buf_.resize(start);
+        out_refs_.resize(refs);
+        out_ref_bytes_ = ref_bytes;
         m_slow.inc();
         if (droppable && srv_.limits().drop_slow.load(std::memory_order_relaxed)) return;
         overflow = true;
@@ -292,11 +319,13 @@ class Session final : public SessionBase {
   awaitable<void> writer() {
     auto self = shared_from_this();
     std::string local;
+    std::vector<OutRef> refs;
+    std::vector<asio::const_buffer> bufs;
     while (!closed_) {
       {
         std::lock_guard lk(out_mu_);
         if (out_buf_.empty()) write_scheduled_ = false;
-        else local.swap(out_buf_);
+        else local.swap(out_buf_), refs.swap(out_refs_), out_ref_bytes_ = 0;
         writing_ = !local.empty();
       }
       if (local.empty()) {
@@ -305,7 +334,21 @@ class Session final : public SessionBase {
         continue;
       }
       boost::system::error_code ec;
-      auto n = co_await asio::async_write(stream_, asio::buffer(local), asio::redirect_error(use_awaitable, ec));
+      std::size_t n;
+      if (refs.empty()) {
+        n = co_await asio::async_write(stream_, asio::buffer(local), asio::redirect_error(use_awaitable, ec));
+      } else {  // gather: buffer pieces interleaved with the referenced payloads
+        bufs.clear();
+        std::size_t at = 0;
+        for (auto& r : refs) {
+          if (r.at > at) bufs.emplace_back(local.data() + at, r.at - at);
+          bufs.emplace_back(r.bytes.data(), r.bytes.size());
+          at = r.at;
+        }
+        if (at < local.size()) bufs.emplace_back(local.data() + at, local.size() - at);
+        n = co_await asio::async_write(stream_, bufs, asio::redirect_error(use_awaitable, ec));
+        refs.clear();  // releases the messages
+      }
       if (ec) {
         do_close();
         co_return;
@@ -314,6 +357,7 @@ class Session final : public SessionBase {
       if (conn_) conn_->bytes_out.fetch_add(n, std::memory_order_relaxed);
       if (local.capacity() > 4096) std::string().swap(local);  // idle sessions keep no write buffer
       else local.clear();
+      if (refs.capacity() > 64) std::vector<OutRef>().swap(refs);
       {
         std::lock_guard lk(out_mu_);
         writing_ = false;
@@ -344,8 +388,33 @@ class Session final : public SessionBase {
       for (;;) {
         co_await stream_.async_wait(tcp::socket::wait_read, use_awaitable);
         for (;;) {
-          auto& buf = thread_read_buffer(srv_.limits().read_buffer.load());
           boost::system::error_code ec;
+          // A large frame is incomplete (its size was already checked against the limit by
+          // consume): read the rest (zero_copy_min_bytes or more) straight into `in`, at
+          // most 16 MiB of growth per read.
+          // Saves the staging copy and the repeated regrowth of `in` for large payloads.
+          if (in.size() >= 4) {
+            std::size_t need = 4 + static_cast<std::size_t>(proto::peek_length(in));
+            auto direct = srv_.limits().zero_copy_min.load(std::memory_order_relaxed);
+            if (direct && need > in.size() && need - in.size() >= direct) {
+              auto have = in.size(), want = std::min(need, have + (std::size_t{16} << 20));
+              std::size_t n = 0;
+              in.resize_and_overwrite(want, [&](char* p, std::size_t) {
+                n = stream_.read_some(asio::buffer(p + have, want - have), ec);
+                return have + (ec ? 0 : n);
+              });
+              if (ec == asio::error::would_block || ec == asio::error::try_again) break;
+              if (ec) throw boost::system::system_error(ec);
+              on_bytes_in(n);
+              if (in.size() < 4 + proto::peek_length(in)) {
+                if (n < want - have) break;  // drained the socket: wait for more
+                continue;
+              }
+              if (!co_await consume(in)) co_return;
+              continue;
+            }
+          }
+          auto& buf = thread_read_buffer(srv_.limits().read_buffer.load());
           auto n = stream_.read_some(asio::buffer(buf), ec);
           if (ec == asio::error::would_block || ec == asio::error::try_again) break;
           if (ec) throw boost::system::system_error(ec);
@@ -706,7 +775,7 @@ class Session final : public SessionBase {
         std::vector<std::uint64_t> tags;
         tags.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) tags.push_back(r.varint());
-        if (q->config().shards > 1) {  // group by shard, one batch each
+        if (q->shard_count() > 1) {  // group by shard, one batch each
           auto all = b_.shards(qn);
           std::vector<std::vector<std::uint64_t>> by(all.size());
           for (auto t : tags)
@@ -914,12 +983,12 @@ class Session final : public SessionBase {
             encode_message(w, m);
           }, true);
         };
-        sub->deliver_batch = [weak, sid](std::span<const Message* const> ms) {
+        sub->deliver_batch = [weak, sid](std::span<const Subscription::Item> ms) {
           auto s = std::static_pointer_cast<Session>(weak.lock());
           if (!s) return;
           s->send_frames(Op::MSG, ms.size(), [&](Writer& w, std::size_t i) {
             w.varint(sid);
-            encode_message(w, *ms[i]);
+            s->encode_message_locked(w, *ms[i].m, ms[i].shared);
           }, true);
         };
         if (auto old = subs_.find(sid); old != subs_.end()) b_.unsubscribe(old->second);
@@ -1006,7 +1075,7 @@ class Session final : public SessionBase {
         std::weak_ptr<SessionBase> weak = weak_from_this();
         if (conn_) conn_->consumers.fetch_add(1);
         std::uint64_t cid = 0;
-        if (q->config().shards > 1) {
+        if (q->shard_count() > 1) {
           // One consumer per shard; the client sees one consumer id and tags naming shards.
           auto all = b_.shards(qn);
           std::vector<std::uint64_t> ids;
@@ -1017,7 +1086,8 @@ class Session final : public SessionBase {
               if (!s) return;
               s->send_encoded(Op::DELIVER, 0, [&](Writer& w) {
                 // shard 0's consumer id is the primary; it may deliver before `primary` is set
-                proto::encode_deliver(w, qn, k == 0 ? d.consumer : primary->load(), shard_tag(k, d.tag), d.delivery_count, d.redelivered, d.message());
+                proto::encode_deliver_head(w, qn, k == 0 ? d.consumer : primary->load(), shard_tag(k, d.tag), d.delivery_count, d.redelivered);
+                s->encode_message_locked(w, d.message(), d.shared);
               });
             });
             if (!id) {
@@ -1037,7 +1107,8 @@ class Session final : public SessionBase {
             auto s = std::static_pointer_cast<Session>(weak.lock());
             if (!s) return;
             s->send_encoded(Op::DELIVER, 0, [&](Writer& w) {
-              proto::encode_deliver(w, d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered, d.message());
+              proto::encode_deliver_head(w, d.queue, d.consumer, d.tag, d.delivery_count, d.redelivered);
+              s->encode_message_locked(w, d.message(), d.shared);
             });
           });
         }
@@ -1082,7 +1153,7 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
-        if (q->config().shards > 1) {  // the tag names its shard
+        if (q->shard_count() > 1) {  // the tag names its shard
           auto [sq, st] = b_.shard_of_tag(qn, tag);
           if (!sq) {
             reply_err(f.corr, {Errc::not_found, std::format("unknown delivery tag {}", tag)});
@@ -1143,7 +1214,7 @@ class Session final : public SessionBase {
           reply_err(f.corr, R->not_leader(qn));  // consumers attach to the leader
           break;
         }
-        if (q->config().shards > 1) {  // pull across the shards, starting where the last pull stopped
+        if (q->shard_count() > 1) {  // pull across the shards, starting where the last pull stopped
           auto all = b_.shards(qn);
           std::uint64_t want = max ? max : 1;
           std::string body;
@@ -1231,7 +1302,7 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
-        if (q->config().shards > 1) {
+        if (q->shard_count() > 1) {
           auto [sq, st] = b_.shard_of_tag(qn, seq);
           if (!sq) {
             if (f.corr) send_encoded(Op::OK, f.corr, [&](Writer& w) { w.u8(static_cast<std::uint8_t>(Queue::CancelOutcome::not_found)); });
@@ -1476,6 +1547,16 @@ class Session final : public SessionBase {
 
   std::mutex out_mu_;
   std::string out_buf_;
+  // Large payloads queued by reference instead of copied into out_buf_: `at` is where
+  // their bytes go in the byte stream (after out_buf_[0, at)). Kept alive by `keep`
+  // until written. Both under out_mu_.
+  struct OutRef {
+    std::size_t at;
+    std::shared_ptr<const void> keep;
+    std::string_view bytes;
+  };
+  std::vector<OutRef> out_refs_;
+  std::size_t out_ref_bytes_ = 0;
   bool write_scheduled_ = false, closed_out_ = false, writing_ = false;
 
   bool authed_ = false;

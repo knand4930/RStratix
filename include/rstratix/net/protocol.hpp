@@ -68,6 +68,9 @@ struct DeliverBody {
 };
 void encode(Writer& w, const DeliverBody& d);
 // Same wire format as DeliverBody, without building one (no copies on the hot path).
+// encode_deliver without the message (the caller encodes it next).
+void encode_deliver_head(Writer& w, std::string_view queue, std::uint64_t consumer, std::uint64_t tag, std::uint32_t delivery_count,
+                         bool redelivered);
 void encode_deliver(Writer& w, std::string_view queue, std::uint64_t consumer, std::uint64_t tag, std::uint32_t delivery_count,
                     bool redelivered, const Message& m);
 DeliverBody decode_deliver(Reader& r);

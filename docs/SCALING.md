@@ -74,7 +74,7 @@ Every `resource_interval_ms` (1 s), each dimension is rated **ok**, **elevated**
 
 | Dimension | Measure | Elevated / critical (defaults) |
 |---|---|---|
-| memory | RSS as a share of the memory budget; also critical when the host has < 5% available | `memory_high_pct` 80 / `memory_critical_pct` 92 |
+| memory | RSS as a share of the memory budget. A host with < 5% available raises it to elevated (producers slowed), and to critical only while the broker itself is at `host_memory_critical_own_pct` (40) % or more of its budget: memory other processes hold never makes it refuse publishes. `host_memory_low_pct` (5) sets the host threshold; 0 ignores host memory | `memory_high_pct` 80 / `memory_critical_pct` 92 |
 | cpu | process CPU as a share of the core budget (smoothed) | `cpu_high_pct` 85 / `cpu_critical_pct` 97 |
 | disk | free space on the data volume | `disk_free_low_pct` 10 / `disk_free_critical_pct` 3 |
 | fds | descriptors as a share of `RLIMIT_NOFILE` | `fd_high_pct` 85 / `fd_critical_pct` 95 |

@@ -85,7 +85,7 @@ with power-loss protection flushes in microseconds instead of milliseconds.
 
 | Pool | Threads (default) | Runs |
 |---|---|---|
-| event loops (`io_threads`) | all cores (minimal profile: 2) | network, protocol, routing, delivery |
+| event loops (`io_threads`) | min(cores, 4); a quarter of the cores above 16, at most 8 (minimal profile: 2) | network, protocol, routing, delivery |
 | `blocking` | cores/4, 2–4 (minimal: 1) | workloads `diagnostics`, `storage_verify`, `log_query`, `log_export`, `config_backup`, `webhook`, `forward` |
 | `compute` | cores/2, 1–8 (minimal: 1) | no default workload (see §5); available as a routing target |
 | `sync` | cores/4, 1–4 (minimal: 1) | group-commit `fdatasync` |

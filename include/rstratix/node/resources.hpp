@@ -57,6 +57,16 @@ struct Limit {
   boost::json::object to_json() const;
 };
 
+// The value the memory pressure level is computed from (percent of the memory budget).
+// It is the broker's own memory (RSS) against its budget. A host short of memory (under
+// `host_low_pct` % available) raises it to at least `high_pct` (producers slowed, pool
+// growth frozen), and to `critical_pct` (publishes refused) only while the broker itself
+// holds at least `critical_own_pct` % of its budget: when other processes took the
+// memory, refusing publishes frees nothing and only fails producers.
+// Defaults: host_memory_low_pct 5, host_memory_critical_own_pct 40.
+double memory_pressure_pct(double own_pct, std::uint64_t host_total, std::uint64_t host_available, double high_pct,
+                           double critical_pct, double host_low_pct = 5, double critical_own_pct = 40);
+
 class ResourceManager {
  public:
   explicit ResourceManager(Runtime& rt);

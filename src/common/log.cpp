@@ -51,6 +51,7 @@ struct State {
   std::condition_variable q_cv;
   std::vector<std::string> q;  // serialized JSON lines
   std::size_t q_bytes = 0;
+  bool draining = false;  // the writer holds a batch taken from q (under q_mu)
   std::thread writer;
   std::atomic<bool> writer_on{false}, writer_stop{false};
   std::mutex file_mu;  // guards file/file_size; order: q_mu -> file_mu -> opt_mu
@@ -166,10 +167,15 @@ void writer_loop() {
       S().q_cv.wait_for(lk, std::chrono::milliseconds(200), [] { return !S().q.empty() || S().writer_stop; });
       batch.swap(S().q);
       S().q_bytes = 0;
+      S().draining = !batch.empty();
       if (batch.empty() && S().writer_stop) break;
     }
     drain(batch);
     batch.clear();
+    {
+      std::lock_guard lk(S().q_mu);
+      S().draining = false;
+    }
   }
   std::lock_guard fl(S().file_mu);
   if (S().file) {
@@ -504,10 +510,10 @@ bool writer_running() { return S().writer_on.load(); }
 
 void flush() {
   if (!S().writer_on) return;
-  for (int i = 0; i < 200; ++i) {  // wait up to ~1s for the queue to drain
+  for (int i = 0; i < 200; ++i) {  // wait up to ~1s for the queue to drain and be written
     {
       std::lock_guard lk(S().q_mu);
-      if (S().q.empty()) break;
+      if (S().q.empty() && !S().draining) break;
     }
     S().q_cv.notify_one();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));

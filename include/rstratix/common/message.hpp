@@ -39,6 +39,10 @@ struct Message {
 
 // Compact binary encoding shared by the storage engine and the wire protocol.
 void encode_message(Writer& w, const Message& m);
+// Everything encode_message writes except the payload bytes (it ends with the payload
+// length): encode_message == encode_message_head + raw(payload). Lets a caller send a large
+// payload from where it already is instead of copying it into the encoded record.
+void encode_message_head(Writer& w, const Message& m);
 Message decode_message(Reader& r);
 
 }  // namespace rstratix
