@@ -17,13 +17,29 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.6 (latest release).** Queues can be replicated across three nodes with
+> **Status: v0.7 (latest release).** Queues can be replicated across three nodes with
 > Raft over mutual TLS; streams are still single-copy. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration. Stream replication
 > and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **New in v0.7:**
+> - **Faster large messages.** Payloads of 64 KiB and more are read straight into place,
+>   written to the log without a copy, and shared by every subscriber and worker instead
+>   of copied per connection (`zero_copy_min_bytes`). Against v0.6.0 on 4 cores: 64 KiB
+>   jobs +107 %, 1 MiB jobs +106 %, 1 MiB events +86 %
+>   ([docs/benchmarks/improvements.md](docs/benchmarks/improvements.md)).
+> - **Parallel stream appends.** Each partition appends under its own lock, and the
+>   default I/O thread count rises to min(cores, 4): 4 producers to 4 subscribers +50 %.
+> - **Cheaper `fsync=always`.** Logs write zeros ahead of the appends, so a disk sync
+>   needs no file-size journal commit (`fsync_write_ahead_bytes`): +17 to +31 % on events.
+> - **Host memory shortage slows producers instead of refusing them.** Only the broker's
+>   own memory use can make it refuse (`host_memory_low_pct`,
+>   `host_memory_critical_own_pct`). This was the cause of both soak failures in
+>   [docs/benchmarks/reliability.md](docs/benchmarks/reliability.md).
+> - All new limits are settings with their defaults in `/etc/rstratix/rstratix.conf`.
 >
 > **New in v0.6:**
 > - **Replication over mutual TLS.** Each node has its own certificate identity
@@ -151,31 +167,31 @@ messages.
 
 ## 1. Download
 
-Release files are in [`dist/v0.6.0/`](dist/v0.6.0/). Most users need **one file**:
+Release files are in [`dist/v0.7.0/`](dist/v0.7.0/). Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.6.0_amd64.deb`](dist/v0.6.0/rstratix_0.6.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.6.0-linux-x86_64.tar.gz`](dist/v0.6.0/rstratix-0.6.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.6.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.7.0_amd64.deb`](dist/v0.7.0/rstratix_0.7.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.7.0-linux-x86_64.tar.gz`](dist/v0.7.0/rstratix-0.7.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.7.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.6.0_all.deb`](dist/v0.6.0/rstratix-monitoring_0.6.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.6.0_all.deb`](dist/v0.6.0/rstratix-logging_0.6.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.6.0_amd64.deb`](dist/v0.6.0/rstratix-cluster-tools_0.6.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
-| [`rstratix-docker_0.6.0_all.deb`](dist/v0.6.0/rstratix-docker_0.6.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.6.0_all.deb`](dist/v0.6.0/rstratix-kubernetes_0.6.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.7.0_all.deb`](dist/v0.7.0/rstratix-monitoring_0.7.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.7.0_all.deb`](dist/v0.7.0/rstratix-logging_0.7.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.7.0_amd64.deb`](dist/v0.7.0/rstratix-cluster-tools_0.7.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
+| [`rstratix-docker_0.7.0_all.deb`](dist/v0.7.0/rstratix-docker_0.7.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.7.0_all.deb`](dist/v0.7.0/rstratix-kubernetes_0.7.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.6.0
-curl -LO $BASE/rstratix_0.6.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.7.0
+curl -LO $BASE/rstratix_0.7.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.6.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.7.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -187,7 +203,7 @@ macOS are not supported (use Docker there).
 ### Debian / Ubuntu (recommended)
 
 ```bash
-sudo apt install ./rstratix_0.6.0_amd64.deb
+sudo apt install ./rstratix_0.7.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -196,8 +212,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.6.0-linux-x86_64.tar.gz
-cd rstratix-0.6.0
+tar xzf rstratix-0.7.0-linux-x86_64.tar.gz
+cd rstratix-0.7.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start

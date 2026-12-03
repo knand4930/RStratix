@@ -1,15 +1,15 @@
-# Throughput improvements after v0.6.0
+# Throughput improvements in v0.7.0
 
-Audience: operators and engineers comparing the current build with the v0.6.0 release.
+Audience: operators and engineers comparing v0.7.0 with v0.6.0.
 
 Measured on the same machine as the [comparison](comparison.md) (i7-12700F, NVMe, ext4).
 The broker ran with its defaults on 4 CPUs (0–3) and the clients on CPUs 8–15, with the
-data on disk. Each row is the median of 3 runs, alternating v0.6.0 and the current build.
+data on disk. Each row is the median of 3 runs, alternating v0.6.0 and v0.7.0.
 Every run delivered every message: 0 lost, 0 duplicates. Raw lines:
 [improvements/ab.txt](improvements/ab.txt). Reproduce with
 `bench/matrix/ab_versions.sh <old-rstratixd> <new-rstratixd> out.txt`.
 
-| Durability | Workload | Payload | v0.6.0 msg/s | Current msg/s | Change |
+| Durability | Workload | Payload | v0.6.0 msg/s | v0.7.0 msg/s | Change |
 |---|---|---|---|---|---|
 | fsync ≤ 50 ms | jobs 4 → 4 | 64 KiB | 8.4k | 17.3k | +107 % |
 | fsync ≤ 50 ms | jobs 4 → 4 | 1 MiB | 547 | 1,126 | +106 % |
@@ -45,4 +45,4 @@ All settings are in `/etc/rstratix/rstratix.conf` (installed packages) and
 [config/rstratix.conf](../../config/rstratix.conf), with their defaults shown.
 
 The matrix results in [comparison.md](comparison.md) and [scaling/](scaling/) were measured
-with v0.6.0 and have not been re-measured with this build.
+with v0.6.0 and have not been re-measured with v0.7.0.

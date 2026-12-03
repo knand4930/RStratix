@@ -15,9 +15,9 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ```bash
 # Debian / Ubuntu / Mint
-sudo apt install ./dist/v0.6.0/rstratix_0.6.0_amd64.deb   # includes the web dashboard
+sudo apt install ./dist/v0.7.0/rstratix_0.7.0_amd64.deb   # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.6.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.7.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
