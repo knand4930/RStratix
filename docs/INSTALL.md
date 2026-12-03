@@ -13,16 +13,16 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.10.0** (files in [`dist/v0.10.0/`](../dist/v0.10.0/)). Download the
+Current release: **0.11.0** (files in [`dist/v0.11.0/`](../dist/v0.11.0/)). Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
 prints a harmless `_apt ... Permission denied` notice.
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.10.0/rstratix_0.10.0_amd64.deb
-sudo apt install ./rstratix_0.10.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.11.0/rstratix_0.11.0_amd64.deb
+sudo apt install ./rstratix_0.11.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.10.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.11.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -222,6 +222,16 @@ Check the installed version with `rstratix version`.
   implicitly.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.11
+
+- No data migration and no new settings: data directories and configuration files from
+  0.10 work unchanged.
+- New cache commands: transactions (`MULTI` / `EXEC` / `WATCH`), blocking pops, sorted-set
+  algebra, lexicographic ranges and bitmaps. See the [cache guide](CACHE-GUIDE.md).
+- Behaviour changes: `MGET` now reads its keys atomically, and tenant-confined tokens are
+  refused by `SINTERCARD` on keys outside their prefix (it was not checked before).
+- From 0.9 or older, the notes below also apply.
 
 ### Upgrading to 0.10
 

@@ -1,6 +1,6 @@
 # Arch Linux package (optional). Build with: makepkg -si   (from a source checkout)
 pkgname=rstratix
-pkgver=0.10.0
+pkgver=0.11.0
 pkgrel=1
 pkgdesc="RStratix messaging, event streaming and task distribution"
 arch=('x86_64' 'aarch64')
