@@ -91,6 +91,7 @@ struct Settings {
 
 struct Stats {
   std::uint64_t keys = 0, keys_with_ttl = 0;
+  std::uint64_t keys_by_type[5] = {};  // indexed by Type
   std::uint64_t used_memory = 0;  // allocator bytes of entries and tables
   std::uint64_t max_memory = 0;
   std::uint64_t hits = 0, misses = 0, writes = 0, deletes = 0;

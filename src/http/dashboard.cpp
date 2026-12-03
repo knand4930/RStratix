@@ -764,42 +764,88 @@ const LG={f:{service:"",node:"",level:"",component:"",search:"",trace_id:"",requ
 const LG_RANGES=[["15m","Last 15 minutes"],["1h","Last hour"],["6h","Last 6 hours"],["24h","Last 24 hours"],["7d","Last 7 days"],["all","All retained"],["custom","Custom range"]];
 const rangeMs={"15m":9e5,"1h":36e5,"6h":216e5,"24h":864e5,"7d":6048e5};
 /* ================================================================ Cache */
-let CA={prev:null,match:"*",cursor:"0",pages:["0"]};
+let CA={prev:null,match:"*",type:"",cursor:"0",pages:["0"],hist:[]};
+const CA_TYPES=["string","hash","list","set","zset"];
+const CA_POL=["allkeys-lru","allkeys-lfu","allkeys-random","volatile-lru","volatile-lfu","volatile-random","volatile-ttl","noeviction"];
 VIEWS.cache={
-  mount(el){CA={prev:null,match:"*",cursor:"0",pages:["0"]};
+  mount(el){CA={prev:null,match:"*",type:"",cursor:"0",pages:["0"],hist:[]};
     el.innerHTML=`<div id="ca-kpi"></div>
+    <div class="grid g2">
+     <div class="card"><h3>Commands per second</h3><div id="ca-ch-ops"></div></div>
+     <div class="card"><h3>Memory</h3><div id="ca-ch-mem"></div></div>
+    </div>
+    <div class="grid g2">
+     <div class="card"><h3>Keys by type</h3><div id="ca-types"></div></div>
+     <div class="card"><h3>Settings</h3>
+      <p class="small muted" style="margin:0 0 8px">${can("config.write")?"Changes apply at once to this node and are kept across restarts. Memory accepts units (<code>512MB</code>, <code>4GB</code>); <code>0</code> = a quarter of the node's memory budget.":"Read-only: changing settings requires <code>config.write</code>."}</p>
+      <div id="ca-set"></div></div>
+    </div>
     <div class="card"><h3>Keys<span class="sp"></span>${can("cache.admin")?btn("Flush all keys","caFlush",{},"danger"):""}</h3>
-     <p class="small muted" style="margin:0 0 8px">Redis clients connect to the broker port (RESP2/RESP3); HTTP clients use <code>/api/v1/cache</code>. Patterns use glob syntax (<code>user:*</code>, <code>sess?</code>, <code>[ab]*</code>).</p>
-     <form class="filters" id="ca-f"><label>Pattern<input id="ca-m" value="*" autocomplete="off"></label><button class="btn sm" type="submit">Search</button>
+     <p class="small muted" style="margin:0 0 8px">Redis clients connect to the broker port (RESP2/RESP3), for example <code>redis-cli -p 7420</code>; HTTP clients use <code>/api/v1/cache</code>. Patterns use glob syntax (<code>user:*</code>, <code>sess?</code>, <code>[ab]*</code>).</p>
+     <form class="filters" id="ca-f"><label>Pattern<input id="ca-m" value="*" autocomplete="off"></label>
+      <label>Type<select id="ca-t">${sel([["","Any"],...CA_TYPES.map(t=>[t,t])],"")}</select></label><button class="btn sm" type="submit">Search</button>
       <span class="sp"></span><button class="btn sm" type="button" id="ca-prev">&larr; Previous</button><button class="btn sm" type="button" id="ca-next">Next &rarr;</button></form>
      <div id="ca-keys"></div></div>
     <div class="card"><h3>Engine</h3><div id="ca-eng"></div></div>`;
-    $("#ca-f").onsubmit=e=>{e.preventDefault();CA.match=$("#ca-m").value||"*";CA.pages=["0"];caKeys()};
+    $("#ca-f").onsubmit=e=>{e.preventDefault();CA.match=$("#ca-m").value||"*";CA.type=$("#ca-t").value;CA.pages=["0"];caKeys()};
     $("#ca-next").onclick=()=>{if(CA.cursor!=="0"){CA.pages.push(CA.cursor);caKeys()}};
     $("#ca-prev").onclick=()=>{if(CA.pages.length>1){CA.pages.pop();caKeys()}};
     caKeys()},
   async poll(){await settle(
-    fill("ca-kpi",async()=>{const s=await get("/api/v1/cache"),t=Date.now();let ops="&ndash;",hr="&ndash;";
-      if(CA.prev){const dt=(t-CA.prev.t)/1000;if(dt>0){ops=rate((s.commands-CA.prev.s.commands)/dt);
+    fill("ca-kpi",async()=>{const s=await get("/api/v1/cache"),t=Date.now();let ops=null,hr="&ndash;";
+      if(CA.prev){const dt=(t-CA.prev.t)/1000;if(dt>0){ops=(s.commands-CA.prev.s.commands)/dt;
         const h=s.hits-CA.prev.s.hits,mi=s.misses-CA.prev.s.misses;hr=h+mi?pct(100*h/(h+mi)):"&ndash;"}}
       CA.prev={s,t};
+      if(ops!=null){CA.hist.push({ts_ms:t,ops,mem:s.memory_bytes,lim:s.max_memory_bytes});if(CA.hist.length>150)CA.hist.shift()}
+      chart("ca-ch-ops",CA.hist,[{label:"commands/s",c:"--s1",get:p=>p.ops}],rate);
+      chart("ca-ch-mem",CA.hist,[{label:"used",c:"--s1",get:p=>p.mem},{label:"limit",c:"--s2",get:p=>p.lim||null}],bytes);
+      caTypes(s);caSettings(s);
       const lim=s.max_memory_bytes?100*s.memory_bytes/s.max_memory_bytes:null;
-      $("#ca-eng")&&($("#ca-eng").innerHTML=kv(null,[["Eviction policy",`<code>${esc(s.eviction_policy)}</code>`],["Memory limit",s.max_memory_bytes?bytes(s.max_memory_bytes):"unlimited"],
-        ["Shards",num(s.shards)],["Table slots",num(s.table_slots)],["Keys with a TTL",num(s.keys_with_ttl)],["Writes",num(s.writes)],["Deletes",num(s.deletes)],
-        ["Expired",num(s.expired)],["Evicted",`<span class="${s.evicted?"vwarn":""}">${num(s.evicted)}</span>`],["Refused (out of memory)",`<span class="${s.oom_rejections?"vbad":""}">${num(s.oom_rejections)}</span>`]]));
-      return `<div class="kpis">${m("Keys",num(s.keys))}${m("Memory",bytes(s.memory_bytes)+(lim!=null?` <small>${pct(lim)}</small>`:""),lim>90?"vwarn":"")}
-        ${m("Hit ratio (all time)",pct(100*s.hit_ratio))}${m("Hit ratio (now)",hr)}${m("Commands/s",ops)}${m("RESP connections",num(s.connections))}</div>`}))}};
+      $("#ca-eng")&&($("#ca-eng").innerHTML=kv(null,[["Shards",num(s.shards)],["Table slots",num(s.table_slots)],["Keys with a TTL",num(s.keys_with_ttl)],
+        ["Hits / misses",`${num(s.hits)} / ${num(s.misses)}`],["Writes",num(s.writes)],["Deletes",num(s.deletes)],
+        ["Expired",num(s.expired)],["Evicted",`<span class="${s.evicted?"vwarn":""}">${num(s.evicted)}</span>`],["Refused (out of memory)",`<span class="${s.oom_rejections?"vbad":""}">${num(s.oom_rejections)}</span>`],
+        ["Commands (since start)",num(s.commands)]]));
+      return `<div class="kpis">${m("Keys",num(s.keys))}${m("Memory",bytes(s.memory_bytes)+(lim!=null?` <small>${pct(lim)} of ${bytes(s.max_memory_bytes)}</small>`:""),lim>90?"vwarn":"")}
+        ${m("Hit ratio (now)",hr)}${m("Hit ratio (all time)",pct(100*s.hit_ratio))}${m("Commands/s",ops==null?"&ndash;":rate(ops))}${m("RESP connections",num(s.connections))}
+        ${m("Evicted",num(s.evicted),s.evicted?"vwarn":"")}</div>`}))}};
+function caTypes(s){const el=$("#ca-types");if(!el)return;const T=s.keys_by_type||{},tot=Math.max(1,s.keys);
+  el.innerHTML=CA_TYPES.map(t=>{const n=T[t]||0,p=100*n/tot;
+    return `<div class="userow"><span style="display:inline-block;width:70px"><code>${t}</code></span><span style="display:inline-block;width:110px" class="n">${num(n)}</span>
+      <span style="display:inline-block;width:45%;height:8px;background:var(--line,#e5e5e5);border-radius:4px;vertical-align:middle"><span style="display:block;height:8px;width:${p.toFixed(1)}%;background:var(--s1,#3b82f6);border-radius:4px"></span></span>
+      <span class="small muted"> ${pct(p)}</span></div>`}).join("")}
+function caSettings(s){const el=$("#ca-set");if(!el||el.contains(document.activeElement))return;const W=can("config.write");
+  const rows=[["cache_max_memory","Memory limit",String(s.max_memory_bytes),bytes(s.max_memory_bytes)],
+    ["cache_eviction_policy","Eviction policy",s.eviction_policy,`<code>${esc(s.eviction_policy)}</code>`],
+    ["cache_eviction_samples","Eviction samples",String(s.eviction_samples),num(s.eviction_samples)],
+    ["cache_compact_max_entries","Packed collections up to (elements)",String(s.compact_max_entries),num(s.compact_max_entries)],
+    ["cache_compact_max_value_bytes","Packed elements up to (bytes)",String(s.compact_max_value_bytes),num(s.compact_max_value_bytes)]];
+  el.innerHTML=table([["Setting",r=>`${esc(r[1])}<div class="faint small"><code>${r[0]}</code></div>`],
+    ["Value",r=>!W?r[3]:r[0]==="cache_eviction_policy"?`<select data-ck="${r[0]}">${sel(CA_POL.map(p=>[p,p]),r[2])}</select>`
+      :`<input data-ck="${r[0]}" value="${esc(r[2])}" size="12" autocomplete="off">`],
+    ["",r=>W?btn("Apply","caSet",{k:r[0]}):"","acts"]],rows)}
+ACT.caSet=async d=>{const inp=document.querySelector(`[data-ck="${d.k}"]`);if(!inp)return;
+  try{await put("/api/v1/config/"+enc(d.k),{value:inp.value.trim()});toast(`${d.k} updated`);inp.blur();refreshNow()}
+  catch(e){if(e.status!==401)info("Setting rejected",errHtml(e))}};
 async function caKeys(){
   const c=CA.pages[CA.pages.length-1];
-  await fill("ca-keys",async()=>{const r=await get(`/api/v1/cache/keys?match=${enc(CA.match)}&count=200&cursor=${enc(c)}`);CA.cursor=r.cursor;
+  await fill("ca-keys",async()=>{const r=await get(`/api/v1/cache/keys?detail=true&match=${enc(CA.match)}&count=200&cursor=${enc(c)}${CA.type?"&type="+enc(CA.type):""}`);CA.cursor=r.cursor;
     $("#ca-next").disabled=r.cursor==="0";$("#ca-prev").disabled=CA.pages.length<2;
-    return table([["Key",k=>`<code>${esc(k)}</code>`],["",k=>btn("View","caKey",{k})+(can("cache.write")?btn("Delete","caDel",{k},"danger"):""),"acts"]],r.keys.map(k=>k),
+    return table([["Key",k=>`<code>${esc(k.key)}</code>`],["Type",k=>`<span class="tag">${esc(k.type)}</span>`],["TTL",k=>k.ttl_ms<0?`<span class="faint">none</span>`:durMs(k.ttl_ms),"nw"],
+      ["Memory",k=>bytes(k.memory_bytes),"n"],
+      ["",k=>btn("View","caKey",{k:k.key})+(can("cache.write")?btn("Delete","caDel",{k:k.key},"danger"):""),"acts"]],r.keys,
       {empty:CA.pages.length>1?"No more keys.":"No keys match."})})}
 const caPath=k=>"/api/v1/cache/keys/"+k.split("/").map(enc).join("/");
-ACT.caKey=d=>openDrawer("Key "+d.k,async()=>{const v=await get(caPath(d.k));
-  const val=v.value!==undefined?v.value:v.value_base64;
-  return `<section>${kv(null,[["Key",`<code>${esc(v.key)}</code>`],["TTL",v.ttl_ms<0?"none":durMs(v.ttl_ms)],["Encoding",v.value!==undefined?"text":"binary (base64 below)"],["Size",bytes(val.length)]])}</section>
-   <section><h3>Value</h3><pre>${esc(val.length>65536?val.slice(0,65536)+"\n… (truncated)":val)}</pre></section>`});
+const caTxt=v=>v&&typeof v==="object"?`<span class="faint">base64:</span>${esc(v.base64)}`:esc(v);
+ACT.caKey=d=>openDrawer("Key "+d.k,async()=>{const v=await get(caPath(d.k)+"?limit=200");
+  const head=kv(null,[["Key",`<code>${esc(v.key)}</code>`],["Type",`<span class="tag">${esc(v.type)}</span> <span class="faint small">${esc(v.encoding||"")}</span>`],
+    ["TTL",v.ttl_ms<0?"none":durMs(v.ttl_ms)],[v.type==="string"?"Length":"Elements",num(v.length)],["Memory",bytes(v.memory_bytes)]]);
+  let body;
+  if(v.type==="string"){const val=v.value!==undefined?v.value:v.value_base64;
+    body=`<h3>Value${v.value===undefined?" (binary, base64)":""}</h3><pre>${esc(val.length>65536?val.slice(0,65536)+"\n… (truncated)":val)}</pre>`}
+  else{const more=v.truncated?`<p class="small muted">First ${num(v.items.length)} of ${num(v.length)} elements.</p>`:"";
+    const cols=v.type==="hash"?[["Field",i=>caTxt(i.field)],["Value",i=>caTxt(i.value)]]:v.type==="zset"?[["Member",i=>caTxt(i.member)],["Score",i=>esc(i.score),"n"]]:[["Element",i=>caTxt(i)]];
+    body=`<h3>Elements</h3>${more}${table(cols,v.items,{empty:"Empty."})}`}
+  return `<section>${head}</section><section>${body}</section>`});
 ACT.caDel=async d=>{if(!await confirmDo("Delete key",`Delete <code>${esc(d.k)}</code> from the cache?`,"Delete",true))return;act(()=>del(caPath(d.k)).then(caKeys),"Key deleted")};
 ACT.caFlush=async()=>{if(!await confirmDo("Flush the cache","Delete <b>every key</b> in this node's cache? This cannot be undone.","Flush",true))return;
   act(()=>post("/api/v1/cache/flush").then(()=>{CA.pages=["0"];return caKeys()}),"Cache flushed")};
@@ -1263,7 +1309,7 @@ function rsDetected(){if(!RS.res)return rsErr(RS.err.res,"/api/v1/resources");co
 function rsUsage(){const U=rsU(),P=rsP(),L=RS.res?.limits||{};
   if(!Object.keys(U).length)return rsErr(RS.err.mt||RS.err.res,"/api/v1/metrics/resources");
   return useRow("Connections",U.connections_pct,P.connections,`${num(U.connections)} of ${limFmt("connections",L.connections?.value)}`)+
-   useRow("Memory",U.memory_pct,P.memory,`RSS ${bytes(U.rss_bytes)} of ${limFmt("memory",L.memory?.value)}`)+
+   useRow("Memory",U.memory_pct,P.memory,`RSS ${bytes(U.rss_bytes)} of ${limFmt("memory",L.memory?.value)}`+(U.cache_bytes?` <span class="faint">(${bytes(U.cache_bytes)} of it is the cache, which has its own limit)</span>`:""))+
    useRow("File descriptors",U.fds_pct,P.fds,`${num(U.fds_used)} open`)+
    useRow("Pending tasks",U.tasks_pct,undefined,`${num(U.tasks_pending)} of ${limFmt("tasks",L.tasks?.value)}`)+
    useRow("CPU",U.cpu_pct,P.cpu,`cores limit ${limFmt("cores",L.cores?.value)}`)+

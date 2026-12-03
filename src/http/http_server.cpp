@@ -1,3 +1,4 @@
+#include "rstratix/cache/types.hpp"
 #include "rstratix/common/exec.hpp"
 #include "rstratix/storage/sync.hpp"
 #include "rstratix/http/http_server.hpp"
@@ -694,7 +695,14 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       if (auto e = need("cache.read")) return e;
       auto st = c.stats();
       double ratio = st.hits + st.misses ? static_cast<double>(st.hits) / static_cast<double>(st.hits + st.misses) : 0.0;
+      json::object by_type;
+      for (int ty = 0; ty < 5; ++ty) by_type[cache::type_name(static_cast<cache::Type>(ty))] = st.keys_by_type[ty];
+      auto cs = c.settings();
       return reply_json(200, json::object{{"keys", st.keys},
+                                          {"keys_by_type", std::move(by_type)},
+                                          {"eviction_samples", cs.samples},
+                                          {"compact_max_entries", cs.compact_max_entries},
+                                          {"compact_max_value_bytes", cs.compact_max_value},
                                           {"keys_with_ttl", st.keys_with_ttl},
                                           {"memory_bytes", st.used_memory},
                                           {"max_memory_bytes", st.max_memory},
@@ -723,8 +731,26 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       std::uint64_t cur = t.qn("cursor", 0);
       auto count = std::clamp<std::uint64_t>(t.qn("count", 100), 1, 10000);
       auto match = t.q("match", "*");
+      std::optional<cache::Type> type;
+      if (auto ty = t.q("type"); !ty.empty()) {
+        for (int k = 0; k < 5; ++k)
+          if (ty == cache::type_name(static_cast<cache::Type>(k))) type = static_cast<cache::Type>(k);
+        if (!type) return reply_err({Errc::invalid_argument, "type must be string, hash, list, set or zset"});
+      }
+      std::vector<std::string> names;
+      auto next = c.scan(cur, match, count, [&](std::string_view k) { names.emplace_back(k); }, type);
       json::array keys;
-      auto next = c.scan(cur, match, count, [&](std::string_view k) { keys.push_back(json::string(k)); });
+      bool detail = t.q("detail") == "true" || t.q("detail") == "1";
+      for (auto& k : names) {
+        if (!detail) {
+          keys.push_back(json::string(k));
+          continue;
+        }
+        auto ty = c.type(k);
+        if (!ty) continue;  // expired meanwhile
+        keys.push_back(json::object{{"key", k}, {"type", std::string(cache::type_name(*ty))}, {"ttl_ms", c.pttl(k)},
+                                    {"memory_bytes", c.memory_usage(k).value_or(0)}});
+      }
       return reply_json(200, json::object{{"cursor", std::to_string(next)}, {"keys", std::move(keys)}});
     }
     if (P.size() >= 5 && P[3] == "keys") {
@@ -732,6 +758,9 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       for (std::size_t i = 5; i < P.size(); ++i) key += "/" + P[i];  // keys may contain '/'
       if (method == bhttp::verb::get) {
         if (auto e = need("cache.read")) return e;
+        auto ty = c.type(key);
+        if (!ty) return reply_err({Errc::not_found, "no such key"});
+        if (*ty != cache::Type::string) return reply_json(200, collection_json(c, key, *ty, t));
         std::string v;
         if (!c.get(key, [&](std::string_view x) { v.assign(x); })) return reply_err({Errc::not_found, "no such key"});
         auto ttl = c.pttl(key);
@@ -740,7 +769,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
           res.set("X-RStratix-TTL-Ms", std::to_string(ttl));
           return res;
         }
-        json::object o{{"key", key}, {"ttl_ms", ttl}};
+        json::object o{{"key", key}, {"type", "string"}, {"ttl_ms", ttl}, {"length", v.size()},
+                       {"memory_bytes", c.memory_usage(key).value_or(0)}, {"encoding", c.encoding(key).value_or("")}};
         if (valid_utf8(v)) o["value"] = v;
         else o["value_base64"] = b64_encode(v);
         return reply_json(200, o);
@@ -777,6 +807,48 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       }
     }
     return reply_err({Errc::not_found, "no such cache endpoint"});
+  }
+  // A collection: its size, encoding, memory and up to `limit` elements (?limit=, default 100).
+  static json::value text_or_b64(std::string_view v) {
+    if (valid_utf8(v)) return json::string(v);
+    return json::object{{"base64", b64_encode(v)}};
+  }
+  json::object collection_json(cache::Cache& c, const std::string& key, cache::Type ty, const Target& t) {
+    auto limit = std::clamp<std::uint64_t>(t.qn("limit", 100), 1, 10000);
+    json::object o{{"key", key}, {"type", std::string(cache::type_name(ty))}, {"ttl_ms", c.pttl(key)},
+                   {"memory_bytes", c.memory_usage(key).value_or(0)}, {"encoding", c.encoding(key).value_or("")}};
+    json::array items;
+    std::size_t len = 0;
+    c.with(key, ty, cache::Access::read, [&](cache::Obj* x) {
+      if (!x) return;
+      len = x->size();
+      std::size_t n = 0;
+      switch (ty) {
+        case cache::Type::hash:
+          static_cast<cache::HashObj*>(x)->map().for_each([&](std::string_view f, std::string_view v) {
+            if (n++ < limit) items.push_back(json::object{{"field", text_or_b64(f)}, {"value", text_or_b64(v)}});
+          });
+          break;
+        case cache::Type::set:
+          static_cast<cache::SetObj*>(x)->map().for_each([&](std::string_view m, std::string_view) {
+            if (n++ < limit) items.push_back(text_or_b64(m));
+          });
+          break;
+        case cache::Type::list:
+          static_cast<cache::ListObj*>(x)->range(0, static_cast<std::int64_t>(limit) - 1, [&](std::string_view v) { items.push_back(text_or_b64(v)); });
+          break;
+        case cache::Type::zset:
+          static_cast<cache::ZSetObj*>(x)->range_rank(0, limit - 1, false, [&](std::string_view m, double sc) {
+            items.push_back(json::object{{"member", text_or_b64(m)}, {"score", std::isfinite(sc) ? json::value(sc) : json::value(cache::format_score(sc))}});
+          });
+          break;
+        case cache::Type::string: break;
+      }
+    });
+    o["length"] = len;
+    o["items"] = std::move(items);
+    o["truncated"] = len > limit;
+    return o;
   }
   static bool valid_utf8(std::string_view s) {
     std::size_t i = 0;

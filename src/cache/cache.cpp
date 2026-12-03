@@ -187,6 +187,7 @@ struct Cache::Shard {
   std::uint64_t rng = 0;
   std::size_t index = 0;
   std::uint32_t tick = 0;  // LRU: logical clock of this shard (one step per access)
+  std::size_t types[5] = {};  // keys per Type
 
   std::size_t cap() const { return mask + 1; }
   ~Shard() {
@@ -468,6 +469,7 @@ void rehash(Cache::Shard& s, std::size_t cap) {
 static void remove_at(Cache& c, Cache::Shard& s, std::size_t i, void (*acct)(Cache&, Cache::Shard&, std::int64_t), bool keep_obj = false) {
   char* e = ptr_of(s.slots[i]);
   if (hdr(e)->flags & kTTL) --s.ttl;
+  --s.types[hdr(e)->type];
   acct(c, s, -static_cast<std::int64_t>(usable(e) + obj_mem(e)));
   if (keep_obj) std::free(e);
   else free_entry(e);
@@ -507,6 +509,7 @@ std::size_t insert_new(Cache& c, Cache::Shard& s, char* e, std::uint64_t h) {
   s.slots[i] = make_slot(e, h);
   ++s.size;
   if (hdr(e)->flags & kTTL) ++s.ttl;
+  ++s.types[hdr(e)->type];
   RSX_ACCT(c, s, static_cast<std::int64_t>(usable(e)));
   return i;
 }
@@ -1155,6 +1158,7 @@ void Cache::flush() {
     s.mask = kMinCap - 1;
     s.deletes += s.size;
     s.size = s.ttl = 0;
+    for (auto& t : s.types) t = 0;
     account(s, -freed - static_cast<std::int64_t>((old - kMinCap) * sizeof(std::uint64_t)));
     used_.fetch_add(s.bytes - s.published, std::memory_order_relaxed);
     s.published = s.bytes;
@@ -1392,6 +1396,7 @@ Stats Cache::stats() const {
     bytes += sp->bytes;  // exact (used_ is the batched estimate used on the write path)
     st.keys += sp->size;
     st.keys_with_ttl += sp->ttl;
+    for (int t = 0; t < 5; ++t) st.keys_by_type[t] += sp->types[t];
     st.hits += sp->hits;
     st.misses += sp->misses;
     st.writes += sp->writes;
