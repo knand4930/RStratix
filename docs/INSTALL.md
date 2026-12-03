@@ -13,16 +13,16 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.7.0** (files in [`dist/v0.7.0/`](../dist/v0.7.0/)). Download the
+Current release: **0.8.0** (files in [`dist/v0.8.0/`](../dist/v0.8.0/)). Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
 prints a harmless `_apt ... Permission denied` notice.
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.7.0/rstratix_0.7.0_amd64.deb
-sudo apt install ./rstratix_0.7.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.8.0/rstratix_0.8.0_amd64.deb
+sudo apt install ./rstratix_0.8.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.7.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.8.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -223,17 +223,19 @@ Check the installed version with `rstratix version`.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
 
-### Upgrading to 0.7
+### Upgrading to 0.8
 
-- No data migration: 0.5 and 0.6 data directories open unchanged.
-- New settings, all with working defaults (see [OPERATIONS.md](OPERATIONS.md#tuning)):
+- No data migration: data directories from 0.5, 0.6 and 0.7 open unchanged.
+- From 0.7.0: no setting changes. 0.8.0 fixes installation and upgrades only.
+- From 0.6 or older, the 0.7 changes also apply. New settings, all with working defaults (see [OPERATIONS.md](OPERATIONS.md#tuning)):
   `zero_copy_min_bytes`, `fsync_write_ahead_bytes`, `host_memory_low_pct`,
   `host_memory_critical_own_pct`. The default `io_threads` (0 = automatic) now gives
   min(cores, 4) threads; set `io_threads = 2` to keep the old count on 4–8 cores.
 - A host short of memory because of other processes now slows producers instead of
   refusing them.
-- Upgrading from 0.6.0 or older with the old package scripts left a running node on the
-  old version: run `sudo rstratix restart` once, then check `rstratix version`.
+- Upgrading to 0.8.0 restarts a running node automatically. Upgrades done with packages up
+  to 0.7.0 did not, and left the old version running: if you upgraded that way, run
+  `sudo rstratix restart` once, then check `rstratix version`.
 
 ## 9. Uninstalling
 

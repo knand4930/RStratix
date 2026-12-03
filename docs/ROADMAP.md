@@ -76,8 +76,10 @@ Done (v0.5):
 - **v0.7 (performance):** large payloads read in place, written without a copy and shared
   across subscribers; per-partition stream appends; cheaper `fsync=always` through
   write-ahead zeroing; host memory shortage slows producers instead of refusing them
-  ([benchmarks/improvements.md](benchmarks/improvements.md)). Next: rerun the 24-hour soaks
-  on 0.7.
+  ([benchmarks/improvements.md](benchmarks/improvements.md)).
+- **v0.8 (installation):** package upgrades restart a running node; the tarball installer
+  replaces running binaries safely and installs its bundled jemalloc. Next: rerun the
+  24-hour soaks on 0.8.
 - **Multi-process tests** (`rstratix-repltest`): leader SIGKILL under load, rejoin and
   convergence, loss of quorum (writes refused), majority restored.
   See [REPLICATION.md](REPLICATION.md).
