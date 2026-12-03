@@ -32,6 +32,9 @@ inline constexpr const char* diagnostics_run = "diagnostics.run";
 inline constexpr const char* audit_read = "audit.read";
 inline constexpr const char* messaging_read = "messaging.read";
 inline constexpr const char* messaging_manage = "messaging.manage";
+inline constexpr const char* cache_read = "cache.read";    // cache: GET, MGET, TTL, SCAN, ...
+inline constexpr const char* cache_write = "cache.write";  // cache: SET, DEL, INCR, EXPIRE, ... (includes reading)
+inline constexpr const char* cache_admin = "cache.admin";  // cache: FLUSHALL, CONFIG SET maxmemory*
 const std::vector<std::string>& all();
 }  // namespace cap
 

@@ -107,6 +107,17 @@ struct Config {
   // slow_consumer_policy applies). 0 = off: publishers are never slowed by subscribers.
   std::uint64_t subscriber_backpressure_ms = 2000;
   std::string slow_consumer_policy = "disconnect";   // disconnect | drop
+
+  // Cache (Redis-protocol key-value store on the broker port and the HTTP API; docs/CACHE.md)
+  bool cache_enabled = true;
+  std::uint64_t cache_max_memory = 0;                // bytes; 0 = a quarter of the memory budget (max_memory, else RAM)
+  std::string cache_eviction_policy = "allkeys-lru";  // noeviction | allkeys-lru | allkeys-lfu | allkeys-random | volatile-*
+  std::uint32_t cache_shards = 0;                    // 0 = automatic (8 per core, at least 64)
+  std::uint64_t cache_max_value_bytes = 512ull << 20;
+  std::uint32_t cache_eviction_samples = 5;          // keys compared per eviction (more = closer to exact LRU/LFU)
+  std::uint32_t cache_lfu_log_factor = 10;
+  std::uint32_t cache_lfu_decay_minutes = 1;
+  std::uint32_t cache_expiry_interval_ms = 100;      // active expiry cycle
   std::uint64_t publish_rate = 0;                    // msgs/sec per connection
   std::uint64_t publish_burst = 0;                   // token bucket burst; 0 = publish_rate
   std::uint64_t max_streams = 0, max_queues = 0, max_exchanges = 0, max_subscriptions = 0;

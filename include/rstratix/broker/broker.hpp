@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "rstratix/cache/cache.hpp"
 #include "rstratix/common/admission.hpp"
 #include "rstratix/broker/connections.hpp"
 #include "rstratix/broker/consumer_group.hpp"
@@ -157,6 +158,8 @@ class Broker {
   ConnectionRegistry& connections() { return connections_; }
   // Node-wide admission gates and counters (set by the resource manager).
   Admission& admission() { return *admission_; }
+  // The cache engine (docs/CACHE.md); independent of streams and queues.
+  cache::Cache& cache() { return *cache_; }
   std::vector<SubscriptionPtr> subscriptions() const { return subs_.all(); }
   Result<void> create_pipeline(const PipelineConfig& cfg);
   Result<void> delete_pipeline(const std::string& name);
@@ -208,6 +211,8 @@ class Broker {
 
   std::string node_id_;
   std::shared_ptr<Admission> admission_ = std::make_shared<Admission>();  // outlives queues (declared first)
+  std::unique_ptr<cache::Cache> cache_;
+  void apply_cache_settings();
   std::shared_ptr<SchemaRegistry> schemas_;  // outlives streams and queues
   std::unique_ptr<TenantStore> tenants_;
   std::int64_t last_tenant_refresh_ = 0;

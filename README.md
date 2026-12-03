@@ -12,6 +12,7 @@ built-in web dashboard.
 | **Queues** (RabbitMQ, task queues) | individual ack/nack/term/in-progress, redelivery with backoff, DLQ, priorities, delays, TTL, max-length, competing consumers with prefetch |
 | **Exchanges** (RabbitMQ) | direct, topic, fanout, headers, consistent-hash, alternate exchanges, exchange-to-exchange bindings |
 | **Pipelines** | continuous stream processing (filter / map / route / mirror), effectively-once output |
+| **Cache** (Redis protocol) | in-memory key-value cache on the broker port: Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([docs/CACHE.md](docs/CACHE.md)) |
 
 One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
@@ -312,11 +313,23 @@ rsxctl queue consume jobs
 
 Run `rsxctl --help` and `rstratix --help` to see every command.
 
+### Use the cache
+
+Any Redis client connects to the broker port. With authentication on, sign in with a
+token that has the `cache_client` role (`rstratix token create --name app --role cache_client`):
+
+```bash
+redis-cli -p 7420 AUTH "$RSTRATIX_TOKEN"
+redis-cli -p 7420 -a "$RSTRATIX_TOKEN" SET session:42 alice EX 3600
+redis-cli -p 7420 -a "$RSTRATIX_TOKEN" GET session:42
+curl -H "Authorization: Bearer $RSTRATIX_TOKEN" localhost:7480/api/v1/cache   # statistics
+```
+
 ## 4. Ports
 
 | Port | Protocol | Used for | Default bind |
 |---|---|---|---|
-| **7420** | TCP (binary protocol, optional TLS) | clients and SDKs: publish, subscribe, streams, queues, consumer groups; `rsxctl` | `127.0.0.1` |
+| **7420** | TCP (binary protocol, optional TLS) | clients and SDKs: publish, subscribe, streams, queues, consumer groups; `rsxctl`; Redis-protocol cache clients | `127.0.0.1` |
 | **7480** | HTTP / WebSocket (optional TLS) | web dashboard `/`, REST management API `/api/v1/…`, health `/healthz`, Prometheus `/metrics` (with monitoring), WebSocket gateway `/ws`, node-to-node cluster RPC; `rstratix` CLI | `127.0.0.1` |
 | 7421 | TCP | optional dedicated task-worker listener (`rstratix component install task-engine`) | off |
 
@@ -482,6 +495,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | configuration, security, deployment (Docker/Kubernetes), monitoring, backup, tuning |
 | [docs/API.md](docs/API.md) | HTTP REST API, WebSocket gateway, admin operations |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | binary wire protocol specification (port 7420) |
+| [docs/CACHE.md](docs/CACHE.md) | the cache: Redis commands, expiry, eviction policies, memory limit, permissions, HTTP API, metrics, design, performance |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | system design, threading, storage, networking, clustering and replication design |
 | [docs/FEATURES.md](docs/FEATURES.md) | feature comparison with the five reference platforms, feature-to-module map, status |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | extending RStratix: strategies, storage backends, auth providers, processors |

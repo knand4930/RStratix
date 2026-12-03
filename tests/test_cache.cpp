@@ -1,0 +1,298 @@
+// Cache engine: strings, expiry, eviction, memory accounting, concurrency.
+#include <map>
+#include <random>
+#include <thread>
+
+#include "rstratix/cache/cache.hpp"
+#include "rstratix/common/clock.hpp"
+#include "test.hpp"
+
+using namespace rstratix;
+using namespace rstratix::cache;
+using namespace std::chrono_literals;
+
+namespace {
+std::optional<std::string> get(Cache& c, std::string_view k) {
+  std::string v;
+  if (!c.get(k, [&](std::string_view x) { v.assign(x); })) return std::nullopt;
+  return v;
+}
+}  // namespace
+
+TEST("cache/set get del exists, overwrite in place and with a new size") {
+  Cache c(4);
+  CHECK(!get(c, "a"));
+  CHECK(c.set("a", "1") == Status::ok);
+  CHECK_EQ(*get(c, "a"), std::string("1"));
+  CHECK(c.set("a", std::string(1000, 'x')) == Status::ok);  // grows: new block
+  CHECK_EQ(get(c, "a")->size(), 1000u);
+  CHECK(c.set("a", "22") == Status::ok);  // shrinks: new block (old one too large)
+  CHECK_EQ(*get(c, "a"), std::string("22"));
+  CHECK(c.set("a", "33") == Status::ok);  // same size: in place
+  CHECK_EQ(*get(c, "a"), std::string("33"));
+  CHECK(c.exists("a"));
+  CHECK(c.del("a"));
+  CHECK(!c.del("a"));
+  CHECK(!c.exists("a"));
+  CHECK(c.set("", "empty key") == Status::ok);
+  CHECK_EQ(*get(c, ""), std::string("empty key"));
+  CHECK(c.set("bin", std::string("a\0b\r\n", 5)) == Status::ok);
+  CHECK_EQ(get(c, "bin")->size(), 5u);
+}
+
+TEST("cache/NX XX GET KEEPTTL options") {
+  Cache c(4);
+  CHECK(c.set("k", "v", {.nx = true}) == Status::ok);
+  CHECK(c.set("k", "w", {.nx = true}) == Status::not_set);
+  CHECK(c.set("missing", "w", {.xx = true}) == Status::not_set);
+  CHECK(!c.exists("missing"));
+  std::string old;
+  bool had = false;
+  auto keep = [&](std::string_view x) { old.assign(x); };
+  FnRef<void(std::string_view)> cb = keep;  // FnRef does not own: the lambda must outlive it
+  CHECK(c.set("k", "w", {}, &cb, &had) == Status::ok);
+  CHECK(had);
+  CHECK_EQ(old, std::string("v"));
+  auto at = now_ms() + 60'000;
+  CHECK(c.set("t", "1", {.expire_at_ms = at}) == Status::ok);
+  CHECK(c.set("t", "2", {.keep_ttl = true}) == Status::ok);
+  CHECK_EQ(c.expire_time("t"), at);
+  CHECK(c.set("t", "3") == Status::ok);  // plain SET clears the TTL
+  CHECK_EQ(c.pttl("t"), -1);
+}
+
+TEST("cache/expiry: lazy, active, EXPIRE conditions, PERSIST") {
+  Cache c(4);
+  CHECK(c.set("x", "1", {.expire_at_ms = now_ms() + 50}) == Status::ok);
+  CHECK(c.pttl("x") > 0);
+  std::this_thread::sleep_for(80ms);
+  CHECK(!get(c, "x"));  // lazy
+  CHECK_EQ(c.pttl("x"), -2);
+
+  for (int i = 0; i < 1000; ++i) CHECK(c.set("e" + std::to_string(i), "v", {.expire_at_ms = now_ms() + 30}) == Status::ok);
+  for (int i = 0; i < 100; ++i) CHECK(c.set("keep" + std::to_string(i), "v") == Status::ok);
+  std::this_thread::sleep_for(60ms);
+  for (int i = 0; i < 50; ++i) c.active_expire_cycle();
+  CHECK_EQ(c.dbsize(), 100u);  // active expiry removed the expired keys without access
+  CHECK_EQ(c.stats().keys_with_ttl, 0u);
+
+  CHECK(c.set("p", "v") == Status::ok);
+  CHECK(!c.expire("p", now_ms() + 10'000, ExpireCond::xx));  // no TTL yet
+  CHECK(!c.expire("p", now_ms() + 10'000, ExpireCond::gt));  // no TTL = infinite
+  CHECK(c.expire("p", now_ms() + 10'000, ExpireCond::nx));
+  CHECK(!c.expire("p", now_ms() + 20'000, ExpireCond::nx));
+  CHECK(c.expire("p", now_ms() + 20'000, ExpireCond::gt));
+  CHECK(!c.expire("p", now_ms() + 30'000, ExpireCond::lt));
+  CHECK(c.expire("p", now_ms() + 5'000, ExpireCond::lt));
+  CHECK(c.pttl("p") <= 5'000);
+  CHECK(c.persist("p"));
+  CHECK(!c.persist("p"));
+  CHECK_EQ(c.pttl("p"), -1);
+  CHECK_EQ(*get(c, "p"), std::string("v"));  // value intact through the TTL changes
+  CHECK(c.expire("p", now_ms() - 1));        // past: deleted
+  CHECK(!c.exists("p"));
+}
+
+TEST("cache/INCR family, APPEND, STRLEN, GETRANGE, SETRANGE, GETDEL, GETEX") {
+  Cache c(4);
+  std::int64_t r = 0;
+  CHECK(c.incr_by("n", 5, r) == Status::ok && r == 5);
+  CHECK(c.incr_by("n", -7, r) == Status::ok && r == -2);
+  CHECK(c.set("s", "abc") == Status::ok);
+  CHECK(c.incr_by("s", 1, r) == Status::not_integer);
+  CHECK(c.set("z", "007") == Status::ok);
+  CHECK(c.incr_by("z", 1, r) == Status::not_integer);  // leading zeros are not integers (Redis rules)
+  CHECK(c.set("big", "9223372036854775807") == Status::ok);
+  CHECK(c.incr_by("big", 1, r) == Status::overflow);
+  std::string f;
+  CHECK(c.incr_by_float("f", 10.5L, f) == Status::ok && f == "10.5");
+  CHECK(c.incr_by_float("f", 0.1L, f) == Status::ok && f == "10.6");
+  CHECK(c.incr_by_float("f", -10.6L, f) == Status::ok && f == "0");
+  std::size_t n = 0;
+  CHECK(c.append("ap", "hello", n) == Status::ok && n == 5);
+  for (int i = 0; i < 200; ++i) CHECK(c.append("ap", " world", n) == Status::ok);
+  CHECK_EQ(n, 5u + 200 * 6);
+  CHECK(c.strlen("ap", n) == Status::ok && n == 1205);
+  std::string part;
+  CHECK(c.getrange("ap", 0, 4, [&](std::string_view x) { part.assign(x); }) == Status::ok);
+  CHECK_EQ(part, std::string("hello"));
+  CHECK(c.getrange("ap", -5, -1, [&](std::string_view x) { part.assign(x); }) == Status::ok);
+  CHECK_EQ(part, std::string("world"));
+  CHECK(c.setrange("sr", 5, "x", n) == Status::ok && n == 6);
+  CHECK_EQ(*get(c, "sr"), std::string("\0\0\0\0\0x", 6));
+  std::string got;
+  CHECK(c.getdel("sr", [&](std::string_view x) { got.assign(x); }));
+  CHECK(!c.exists("sr"));
+  CHECK(c.getex("ap", now_ms() + 10'000, false, [&](std::string_view) {}));
+  CHECK(c.pttl("ap") > 0);
+  CHECK(c.getex("ap", std::nullopt, true, [&](std::string_view) {}));
+  CHECK_EQ(c.pttl("ap"), -1);
+  CHECK_EQ(get(c, "ap")->size(), 1205u);
+}
+
+TEST("cache/MSET MSETNX are atomic across shards") {
+  Cache c(16);
+  bool done = false;
+  std::vector<std::pair<std::string_view, std::string_view>> kv{{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}};
+  CHECK(c.mset(kv, false, done) == Status::ok && done);
+  CHECK_EQ(c.dbsize(), 4u);
+  std::vector<std::pair<std::string_view, std::string_view>> kv2{{"x", "1"}, {"a", "9"}};
+  CHECK(c.mset(kv2, true, done) == Status::ok && !done);  // a exists: nothing set
+  CHECK(!c.exists("x"));
+  CHECK_EQ(*get(c, "a"), std::string("1"));
+}
+
+TEST("cache/SCAN returns every key once without resizes; KEYS-style glob") {
+  Cache c(8);
+  for (int i = 0; i < 5000; ++i) CHECK(c.set("user:" + std::to_string(i), "v") == Status::ok);
+  for (int i = 0; i < 100; ++i) CHECK(c.set("order:" + std::to_string(i), "v") == Status::ok);
+  std::map<std::string, int> seen;
+  std::uint64_t cur = 0;
+  do cur = c.scan(cur, "user:*", 100, [&](std::string_view k) { ++seen[std::string(k)]; });
+  while (cur);
+  CHECK_EQ(seen.size(), 5000u);
+  for (auto& [k, n] : seen) CHECK_EQ(n, 1);
+  CHECK(Cache::glob("h?llo", "hello"));
+  CHECK(Cache::glob("h[ae]llo", "hallo"));
+  CHECK(!Cache::glob("h[^e]llo", "hello"));
+  CHECK(Cache::glob("h[a-b]llo", "hbllo"));
+  CHECK(Cache::glob("*", ""));
+  CHECK(Cache::glob("a*b*c", "aXXbYYc"));
+  CHECK(!Cache::glob("a*b*c", "aXXbYY"));
+  CHECK(Cache::glob("a\\*", "a*"));
+  CHECK(!Cache::glob("a\\*", "ab"));
+}
+
+TEST("cache/memory accounting returns to the baseline; flush frees everything") {
+  Cache c(8);
+  auto base = c.used_memory();
+  for (int i = 0; i < 100'000; ++i) CHECK(c.set("k" + std::to_string(i), std::string(100, 'v')) == Status::ok);
+  auto full = c.used_memory();
+  CHECK(full > base + 100'000 * 100);
+  auto st = c.stats();
+  CHECK_EQ(st.keys, 100'000u);
+  // per-key overhead: allocator block + table slots (key ~6 B, value 100 B)
+  auto per_key = static_cast<double>(full - base) / 100'000.0;
+  CHECK(per_key < 160);
+  for (int i = 0; i < 100'000; ++i) CHECK(c.del("k" + std::to_string(i)));
+  for (int i = 0; i < 20; ++i) c.active_expire_cycle();  // shrinks the tables
+  CHECK(c.used_memory() <= base + 8 * 16384 + 8 * 1024);
+  for (int i = 0; i < 1000; ++i) CHECK(c.set("k" + std::to_string(i), "v") == Status::ok);
+  c.flush();
+  CHECK_EQ(c.dbsize(), 0u);
+  CHECK_EQ(c.used_memory(), base);
+}
+
+TEST("cache/eviction keeps memory under cache_max_memory; noeviction refuses") {
+  for (auto pol : {Policy::allkeys_lru, Policy::allkeys_lfu, Policy::allkeys_random}) {
+    Cache c(8);
+    Settings s;
+    s.max_memory = 8 << 20;
+    s.policy = pol;
+    c.configure(s);
+    for (int i = 0; i < 200'000; ++i) CHECK(c.set("key:" + std::to_string(i), std::string(200, 'x')) == Status::ok);
+    CHECK(c.used_memory() <= s.max_memory + (1 << 20));
+    auto st = c.stats();
+    CHECK(st.evicted > 100'000);
+    CHECK(st.keys > 10'000);
+  }
+  {  // LRU keeps a hot key that is read between writes
+    Cache c(4);
+    Settings s;
+    s.max_memory = 4 << 20;
+    s.policy = Policy::allkeys_lru;
+    c.configure(s);
+    CHECK(c.set("hot", "h") == Status::ok);
+    for (int i = 0; i < 100'000; ++i) {
+      CHECK(c.set("cold:" + std::to_string(i), std::string(200, 'x')) == Status::ok);
+      if (i % 64 == 0) {
+        CHECK(get(c, "hot"));
+        c.active_expire_cycle();  // advances the LRU clock
+      }
+    }
+    CHECK(get(c, "hot"));
+  }
+  {  // volatile-ttl evicts the soonest-expiring keys and never a key without TTL
+    Cache c(4);
+    Settings s;
+    s.max_memory = 4 << 20;
+    s.policy = Policy::volatile_ttl;
+    c.configure(s);
+    CHECK(c.set("forever", "f") == Status::ok);
+    for (int i = 0; i < 50'000; ++i) CHECK(c.set("t:" + std::to_string(i), std::string(200, 'x'), {.expire_at_ms = now_ms() + 3'600'000 + i}) != Status::too_large);
+    CHECK(get(c, "forever"));
+    CHECK(c.stats().evicted > 0);
+  }
+  {
+    Cache c(4);
+    Settings s;
+    s.max_memory = 2 << 20;
+    s.policy = Policy::noeviction;
+    c.configure(s);
+    int oom = 0;
+    for (int i = 0; i < 50'000; ++i) oom += c.set("k" + std::to_string(i), std::string(200, 'x')) == Status::oom;
+    CHECK(oom > 0);
+    CHECK_EQ(c.stats().evicted, 0u);
+    CHECK(c.used_memory() <= s.max_memory + (1 << 20));
+    CHECK(c.del("k1"));  // deletes are still allowed
+  }
+}
+
+TEST("cache/concurrent writers and readers agree with a per-thread reference") {
+  Cache c(64);
+  constexpr int T = 8, N = 50'000;
+  std::atomic<int> bad{0};
+  std::vector<std::thread> ts;
+  for (int t = 0; t < T; ++t)
+    ts.emplace_back([&, t] {
+      std::mt19937_64 rng(static_cast<unsigned>(t));
+      std::map<std::string, std::string> ref;  // this thread's own keys
+      for (int i = 0; i < N; ++i) {
+        auto k = "t" + std::to_string(t) + ":" + std::to_string(rng() % 2000);
+        switch (rng() % 4) {
+          case 0:
+          case 1: {
+            auto v = std::to_string(rng()) + std::string(rng() % 300, 'v');
+            if (c.set(k, v) != Status::ok) ++bad;
+            ref[k] = v;
+            break;
+          }
+          case 2: {
+            auto g = get(c, k);
+            auto it = ref.find(k);
+            if ((it == ref.end()) != !g || (g && *g != it->second)) ++bad;
+            break;
+          }
+          default:
+            if (c.del(k) != (ref.erase(k) == 1)) ++bad;
+        }
+      }
+      for (auto& [k, v] : ref)
+        if (get(c, k) != v) ++bad;
+    });
+  for (auto& t : ts) t.join();
+  CHECK_EQ(bad.load(), 0);
+}
+
+TEST("cache/randomized operations match a reference map (deletes exercise backward shifting)") {
+  Cache c(1);  // one shard: long probe chains
+  std::map<std::string, std::string> ref;
+  std::mt19937_64 rng(42);
+  for (int i = 0; i < 300'000; ++i) {
+    auto k = std::to_string(rng() % 5000);
+    auto op = rng() % 3;
+    if (op == 0) {
+      auto v = std::to_string(i);
+      CHECK(c.set(k, v) == Status::ok);
+      ref[k] = v;
+    } else if (op == 1) {
+      CHECK_EQ(c.del(k), ref.erase(k) == 1);
+    } else {
+      auto g = get(c, k);
+      auto it = ref.find(k);
+      CHECK_EQ(static_cast<bool>(g), it != ref.end());
+      if (g && it != ref.end()) CHECK_EQ(*g, it->second);
+    }
+  }
+  CHECK_EQ(c.dbsize(), ref.size());
+}

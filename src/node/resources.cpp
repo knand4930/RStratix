@@ -356,6 +356,10 @@ void ResourceManager::measure_locked(std::int64_t now) {
     rss = res * static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
   }
   auto& b = rt_.broker();
+  // The cache has its own limit (cache_max_memory) and evicts within it: its memory must
+  // not make the broker slow or refuse publishes, so it is left out of the pressure figure.
+  std::uint64_t cache_bytes = b.cache().used_memory();
+  std::uint64_t own = rss > cache_bytes ? rss - cache_bytes : 0;
   auto conns = b.connections().active();
   // file descriptors: counting /proc/self/fd is O(n); with many connections estimate
   // from the connection count and the descriptors in use before them.
@@ -392,7 +396,8 @@ void ResourceManager::measure_locked(std::int64_t now) {
   usage_ = json::object{{"cpu_pct", cpu_ewma_},
                         {"cpu_pct_of_budget", pct(cpu_ewma_, 100.0 * lim("cores"))},
                         {"rss_bytes", rss},
-                        {"memory_pct", pct(static_cast<double>(rss), lim("memory"))},
+                        {"memory_pct", pct(static_cast<double>(own), lim("memory"))},
+                        {"cache_bytes", cache_bytes},
                         {"connections", conns},
                         {"connections_pct", pct(static_cast<double>(conns), lim("connections"))},
                         {"bytes_per_connection", per_conn_bytes_},

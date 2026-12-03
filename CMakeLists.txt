@@ -101,6 +101,8 @@ add_library(rstratix_core
   src/broker/broker.cpp
   src/broker/connections.cpp
   src/broker/admin.cpp
+  src/cache/cache.cpp
+  src/cache/resp.cpp
   src/auth/auth.cpp
   src/auth/token_store.cpp
   src/net/codec.cpp
@@ -185,6 +187,8 @@ if(RSTRATIX_BUILD_TESTS)
   add_executable(rstratix_tests
     tests/main.cpp
     tests/test_common.cpp
+    tests/test_cache.cpp
+    tests/test_cache_resp.cpp
     tests/test_storage.cpp
     tests/test_subject.cpp
     tests/test_queue.cpp

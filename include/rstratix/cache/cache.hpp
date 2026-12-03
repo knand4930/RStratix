@@ -1,0 +1,198 @@
+#pragma once
+// RStratix cache engine: an in-memory key-value store with expiry and eviction, served over
+// the Redis protocol (RESP2/RESP3) on the broker port and over the HTTP API. Implemented
+// here from scratch; no third-party cache code.
+//
+// Layout. Keys are spread over independent shards (each with its own lock and hash table)
+// by a 64-bit hash. A shard's table is open-addressed with linear probing and backward-shift
+// deletion (no tombstones). A slot is one 64-bit word: the entry pointer in the low 48 bits
+// and 16 bits of the key's hash above it, so most probes never touch the entry. An entry is
+// one allocation: a 12-byte header, the 8-byte expiry only for keys that have one, the key,
+// then the value.
+//
+// Expiry is lazy (on access) plus active: a background thread samples keys with a TTL and
+// deletes the expired ones. Over the memory limit, writes evict keys chosen by sampling
+// (approximated LRU / LFU / random / soonest TTL, like the policies of Redis), or are refused
+// with noeviction. Memory is counted by the allocator's real block sizes.
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace rstratix::cache {
+
+// Non-owning callable reference (no allocation; the callable must outlive the call).
+template <class Sig>
+class FnRef;
+template <class R, class... A>
+class FnRef<R(A...)> {
+ public:
+  template <class F, class = std::enable_if_t<!std::is_same_v<std::decay_t<F>, FnRef>>>
+  FnRef(F&& f) : obj_(const_cast<void*>(static_cast<const void*>(&f))), call_([](void* o, A... a) -> R {
+                   return (*static_cast<std::remove_reference_t<F>*>(o))(std::forward<A>(a)...);
+                 }) {}
+  R operator()(A... a) const { return call_(obj_, std::forward<A>(a)...); }
+
+ private:
+  void* obj_;
+  R (*call_)(void*, A...);
+};
+
+enum class Policy : std::uint8_t {
+  noeviction,
+  allkeys_lru,
+  allkeys_lfu,
+  allkeys_random,
+  volatile_lru,
+  volatile_lfu,
+  volatile_random,
+  volatile_ttl
+};
+std::optional<Policy> parse_policy(std::string_view s);  // "allkeys-lru", "noeviction", ...
+std::string_view policy_name(Policy p);
+
+enum class Type : std::uint8_t { string = 0 };
+
+enum class Status : std::uint8_t {
+  ok,
+  not_found,    // the key does not exist
+  not_set,      // NX / XX condition not met
+  wrong_type,   // the key holds another type
+  not_integer,  // value is not an integer (or out of range)
+  not_float,    // value is not a valid float
+  overflow,     // increment would overflow
+  oom,          // over cache_max_memory with noeviction
+  too_large,    // key or value larger than allowed
+};
+std::string_view status_message(Status s);
+
+struct Settings {
+  std::uint64_t max_memory = 0;  // bytes; 0 = unlimited
+  Policy policy = Policy::allkeys_lru;
+  std::uint32_t samples = 5;            // keys sampled per eviction
+  std::uint32_t lfu_log_factor = 10;    // LFU counter growth (higher = slower)
+  std::uint32_t lfu_decay_minutes = 1;  // LFU counter halves... decrements every N idle minutes
+  std::uint64_t max_value = 512ull << 20;
+  std::uint32_t expiry_interval_ms = 100;  // active expiry cycle
+};
+
+struct Stats {
+  std::uint64_t keys = 0, keys_with_ttl = 0;
+  std::uint64_t used_memory = 0;  // allocator bytes of entries and tables
+  std::uint64_t max_memory = 0;
+  std::uint64_t hits = 0, misses = 0, writes = 0, deletes = 0;
+  std::uint64_t expired = 0, evicted = 0, oom_rejections = 0;
+  std::uint64_t table_slots = 0;
+  unsigned shards = 0;
+  Policy policy = Policy::allkeys_lru;
+};
+
+struct SetOptions {
+  std::int64_t expire_at_ms = 0;  // absolute (epoch ms); 0 = none
+  bool nx = false, xx = false, keep_ttl = false;
+};
+
+// Expiry conditions of EXPIRE (Redis 7): NX only without a TTL, XX only with one, GT / LT
+// only when the new expiry is later / earlier.
+enum class ExpireCond : std::uint8_t { always, nx, xx, gt, lt };
+
+class Cache {
+ public:
+  // shards: 0 = automatic (a power of two, at least 64).
+  explicit Cache(unsigned shards = 0);
+  ~Cache();
+  Cache(const Cache&) = delete;
+  Cache& operator=(const Cache&) = delete;
+
+  void configure(const Settings& s);
+  Settings settings() const;
+  void start();  // background expiry; idempotent
+  void stop();   // stops the background thread; the data stays readable
+
+  // ---- strings. Values are handed to `out` while the key is locked: copy them out there.
+  // get: false when missing (or expired).
+  bool get(std::string_view key, FnRef<void(std::string_view)> out);
+  // set: `old` (if given) receives the previous value (GET option). Returns ok / not_set /
+  // wrong_type (only with old) / oom / too_large.
+  Status set(std::string_view key, std::string_view value, const SetOptions& o = {},
+             FnRef<void(std::string_view)>* old = nullptr, bool* had_old = nullptr);
+  Status incr_by(std::string_view key, std::int64_t delta, std::int64_t& result);
+  Status incr_by_float(std::string_view key, long double delta, std::string& result);
+  Status append(std::string_view key, std::string_view value, std::size_t& new_len);
+  Status strlen(std::string_view key, std::size_t& len);
+  Status getrange(std::string_view key, std::int64_t start, std::int64_t end, FnRef<void(std::string_view)> out);
+  Status setrange(std::string_view key, std::size_t offset, std::string_view value, std::size_t& new_len);
+  // getdel / getex: the value goes to `out`; getex changes the expiry (persist or expire_at).
+  bool getdel(std::string_view key, FnRef<void(std::string_view)> out);
+  bool getex(std::string_view key, std::optional<std::int64_t> expire_at_ms, bool persist, FnRef<void(std::string_view)> out);
+
+  // ---- keys
+  bool del(std::string_view key);
+  bool exists(std::string_view key);
+  bool touch(std::string_view key);
+  std::optional<Type> type(std::string_view key);
+  // expire_at_ms <= now deletes the key. Returns true when the expiry was set.
+  bool expire(std::string_view key, std::int64_t expire_at_ms, ExpireCond c = ExpireCond::always);
+  bool persist(std::string_view key);
+  // -2: no key, -1: no expiry, else remaining ms
+  std::int64_t pttl(std::string_view key);
+  // -2: no key, -1: no expiry, else absolute expiry (epoch ms)
+  std::int64_t expire_time(std::string_view key);
+  // Atomic multi-key writes (all shards involved are locked together).
+  Status mset(const std::vector<std::pair<std::string_view, std::string_view>>& kv, bool nx, bool& done);
+  std::optional<std::string> random_key();
+  // Iteration. cursor 0 starts; the returned cursor is 0 when done. Keys present for the
+  // whole iteration are returned at least once unless a table is resized meanwhile.
+  std::uint64_t scan(std::uint64_t cursor, std::string_view pattern, std::size_t count, FnRef<void(std::string_view)> out,
+                     std::optional<Type> type = std::nullopt);
+  // Allocator bytes used by one key (MEMORY USAGE), nullopt when missing.
+  std::optional<std::size_t> memory_usage(std::string_view key);
+  std::uint64_t dbsize() const;
+  void flush();
+
+  Stats stats() const;
+  std::uint64_t used_memory() const { return static_cast<std::uint64_t>(std::max<std::int64_t>(0, used_.load(std::memory_order_relaxed))); }
+  unsigned shard_count() const { return static_cast<unsigned>(shards_.size()); }
+  // One active-expiry pass over every shard (the background thread calls this).
+  void active_expire_cycle();
+
+  static std::uint64_t hash(std::string_view s);
+  static bool glob(std::string_view pattern, std::string_view s, bool nocase = false);
+
+  struct Shard;  // opaque (src/cache/cache.cpp)
+
+ private:
+  friend struct CacheAccess;
+  Shard& shard_of(std::uint64_t h);
+  bool over_limit() const;
+  void evict_until_ok(std::size_t from_shard);
+  bool evict_one(Shard& s);
+  void account(Shard& s, std::int64_t delta);
+  std::uint32_t lru_now() const { return clock_s_.load(std::memory_order_relaxed); }
+
+  std::vector<std::unique_ptr<Shard>> shards_;
+  unsigned shard_bits_ = 0;
+  std::atomic<std::int64_t> used_{0};
+  std::atomic<std::uint32_t> clock_s_{0};
+  std::atomic<std::uint64_t> evict_rr_{0};
+  mutable std::mutex cfg_mu_;
+  Settings cfg_;
+  std::atomic<std::uint64_t> max_memory_{0};
+  std::atomic<std::uint8_t> policy_{static_cast<std::uint8_t>(Policy::allkeys_lru)};
+  std::atomic<std::uint64_t> max_value_{512ull << 20};
+  std::atomic<std::uint32_t> samples_{5}, lfu_log_factor_{10}, lfu_decay_min_{1};
+  std::atomic<std::uint64_t> oom_rejections_{0};
+  std::jthread worker_;
+  std::mutex wmu_;
+  std::condition_variable_any wcv_;
+};
+
+}  // namespace rstratix::cache

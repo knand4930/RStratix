@@ -23,6 +23,7 @@ std::string role_alias(std::string r) {
   if (r == "monitor" || r == "monitoring") return "monitoring_admin";
   if (r == "cluster-admin") return "cluster_admin";
   if (r == "node-admin") return "node_admin";
+  if (r == "cache" || r == "cache-client") return "cache_client";
   return r;
 }
 

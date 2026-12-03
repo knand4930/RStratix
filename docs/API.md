@@ -8,6 +8,13 @@ session cookie ([Browser sessions](#browser-sessions)). Errors are returned as
 401 unauthenticated, 403 forbidden, 404 not_found, 409 conflict/already_exists,
 413 limit_exceeded, 429 rejected, 503 unavailable/no_responders.
 
+## Cache
+
+The cache's keys are also served over HTTP: `GET /api/v1/cache` (statistics),
+`GET /api/v1/cache/keys?match=&cursor=&count=` (scan), `GET|PUT|DELETE
+/api/v1/cache/keys/<key>` and `POST /api/v1/cache/flush`. See
+[CACHE.md](CACHE.md#http-api) for bodies, TTLs and the capabilities each one needs.
+
 ## Browser sessions
 
 `POST /api/v1/session` with `{"token": "<access token>", "remember": false}` checks the

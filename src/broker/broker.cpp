@@ -44,6 +44,9 @@ std::string safe_dir(const std::string& n) {
 }  // namespace
 
 Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
+  cache_ = std::make_unique<cache::Cache>(cfg_.cache_shards);
+  apply_cache_settings();
+  if (cfg_.cache_enabled) cache_->start();
   register_builtin_strategies();
   register_builtin_processors();
   fs::create_directories(cfg_.data_dir);
@@ -76,6 +79,19 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
       out += std::format("rstratix_stream_bytes{{stream=\"{}\"}} {}\n", name, jsonu::num<std::uint64_t>(i, "bytes"));
     }
     out += std::format("# TYPE rstratix_subscriptions gauge\nrstratix_subscriptions {}\n", subs_.size());
+    auto cs = cache_->stats();
+    out += std::format(
+        "# TYPE rstratix_cache_keys gauge\nrstratix_cache_keys {}\n"
+        "# TYPE rstratix_cache_keys_with_ttl gauge\nrstratix_cache_keys_with_ttl {}\n"
+        "# TYPE rstratix_cache_memory_bytes gauge\nrstratix_cache_memory_bytes {}\n"
+        "# TYPE rstratix_cache_max_memory_bytes gauge\nrstratix_cache_max_memory_bytes {}\n"
+        "# TYPE rstratix_cache_hits_total counter\nrstratix_cache_hits_total {}\n"
+        "# TYPE rstratix_cache_misses_total counter\nrstratix_cache_misses_total {}\n"
+        "# TYPE rstratix_cache_writes_total counter\nrstratix_cache_writes_total {}\n"
+        "# TYPE rstratix_cache_expired_total counter\nrstratix_cache_expired_total {}\n"
+        "# TYPE rstratix_cache_evicted_total counter\nrstratix_cache_evicted_total {}\n"
+        "# TYPE rstratix_cache_oom_rejections_total counter\nrstratix_cache_oom_rejections_total {}\n",
+        cs.keys, cs.keys_with_ttl, cs.used_memory, cs.max_memory, cs.hits, cs.misses, cs.writes, cs.expired, cs.evicted, cs.oom_rejections);
   });
 }
 
@@ -225,6 +241,7 @@ void Broker::start() {
 
 void Broker::stop() {
   if (stopped_.exchange(true)) return;
+  if (cache_) cache_->stop();
   if (ticker_.joinable()) {
     ticker_.request_stop();
     ticker_.join();
@@ -1249,10 +1266,33 @@ Config Broker::config() const {
   return cfg_;
 }
 
+// The cache's settings from the node configuration. cache_max_memory 0: a quarter of the
+// node's memory budget (max_memory when set, else physical RAM).
+void Broker::apply_cache_settings() {
+  cache::Settings s;
+  std::uint64_t budget = cfg_.max_memory;
+  if (!budget) {
+    auto pages = ::sysconf(_SC_PHYS_PAGES), page = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) budget = static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page);
+  }
+  s.max_memory = cfg_.cache_max_memory ? cfg_.cache_max_memory : budget / 4;
+  if (auto p = cache::parse_policy(cfg_.cache_eviction_policy)) s.policy = *p;
+  else log::warn("cache_eviction_policy '{}' is not known; using allkeys-lru", cfg_.cache_eviction_policy);
+  s.max_value = cfg_.cache_max_value_bytes;
+  s.samples = cfg_.cache_eviction_samples;
+  s.lfu_log_factor = cfg_.cache_lfu_log_factor;
+  s.lfu_decay_minutes = cfg_.cache_lfu_decay_minutes;
+  s.expiry_interval_ms = cfg_.cache_expiry_interval_ms;
+  cache_->configure(s);
+}
+
 Result<void> Broker::set_config(const std::string& key, const std::string& value) {
   if (!Config::is_dynamic(key)) return err(Errc::invalid_argument, key + " is not a dynamic setting (restart required)");
+  if (key == "cache_eviction_policy" && !cache::parse_policy(value))
+    return err(Errc::invalid_argument, "cache_eviction_policy must be one of noeviction, allkeys-lru, allkeys-lfu, allkeys-random, volatile-lru, volatile-lfu, volatile-random, volatile-ttl");
   std::lock_guard lk(cfg_mu_);
   if (!cfg_.set(key, value)) return err(Errc::invalid_argument, "invalid value for " + key);
+  if (key.starts_with("cache_") || key == "max_memory") apply_cache_settings();
   if (key == "log_level") log::set_level(log::parse_level(value));
   if (key == "audit_log") log::set_audit(cfg_.audit_log);
   log::info("config {} changed to {}", key, value);

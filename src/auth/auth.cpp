@@ -43,7 +43,7 @@ const std::vector<std::string>& cap::all() {
   static const std::vector<std::string> v = {
       cluster_read, cluster_write, node_read, node_write, service_read, service_control, logs_read,
       metrics_read, config_read, config_write, token_read, token_manage, role_manage, alerts_read,
-      alerts_manage, diagnostics_run, audit_read, messaging_read, messaging_manage};
+      alerts_manage, diagnostics_run, audit_read, messaging_read, messaging_manage, cache_read, cache_write, cache_admin};
   return v;
 }
 
@@ -195,8 +195,12 @@ const std::map<std::string, Permissions>& builtin_roles() {
     Permissions ops;
     ops.capabilities = caps({cap::cluster_read, cap::node_read, cap::service_read, cap::service_control, cap::logs_read,
                              cap::metrics_read, cap::config_read, cap::alerts_read, cap::alerts_manage,
-                             cap::diagnostics_run, cap::audit_read, cap::messaging_read, cap::messaging_manage});
+                             cap::diagnostics_run, cap::audit_read, cap::messaging_read, cap::messaging_manage,
+                             cap::cache_read, cap::cache_write, cap::cache_admin});
     m["operations"] = ops;
+    Permissions cache_client;  // applications that only use the cache
+    cache_client.capabilities = caps({cap::cache_read, cap::cache_write});
+    m["cache_client"] = cache_client;
     Permissions mon;
     mon.capabilities = caps({cap::cluster_read, cap::node_read, cap::service_read, cap::logs_read, cap::metrics_read,
                              cap::config_read, cap::alerts_read, cap::alerts_manage, cap::diagnostics_run,
@@ -218,6 +222,7 @@ std::string role_description(const std::string& r) {
   if (r == "operations") return "Operate services, alerts, diagnostics and messaging resources";
   if (r == "monitoring_admin") return "Read everything and manage alerts";
   if (r == "read_only") return "Read-only access to cluster, metrics, logs and messaging state";
+  if (r == "cache_client") return "Read and write cache keys (Redis protocol and /api/v1/cache); nothing else";
   return "custom role";
 }
 

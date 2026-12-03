@@ -667,6 +667,130 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
             {"persistent", w.persistent}};
   }
 
+  // Cache over HTTP (docs/CACHE.md):
+  //   GET    /api/v1/cache                         statistics            (cache.read)
+  //   GET    /api/v1/cache/keys?match=&cursor=&count=   key scan         (cache.read)
+  //   GET    /api/v1/cache/keys/<key>[?raw=true]   value and TTL         (cache.read)
+  //   PUT    /api/v1/cache/keys/<key>              {"value","ttl_ms","nx","xx"} or raw body (?ttl_ms=)  (cache.write)
+  //   DELETE /api/v1/cache/keys/<key>                                    (cache.write)
+  //   POST   /api/v1/cache/flush                   delete every key      (cache.admin)
+  std::optional<Response> cache_route(const Request& req, const std::vector<std::string>& P, const Target& t) {
+    if (P.size() < 3 || P[0] != "api" || P[1] != "v1" || P[2] != "cache") return std::nullopt;
+    if (!b_.config().cache_enabled) return reply_err({Errc::unavailable, "the cache is disabled on this node (cache_enabled = false)"});
+    auto [p, authed] = principal_for(req, "http", "management");
+    if (!authed) {
+      auto res = reply_err({Errc::unauthenticated, "authentication required"});
+      res.set(bhttp::field::www_authenticate, "Bearer");
+      return res;
+    }
+    auto need = [&](const char* cap) -> std::optional<Response> {
+      bool ok = p.has(cap) || (std::string_view(cap) == "cache.read" && p.has("cache.write"));
+      if (ok) return std::nullopt;
+      return reply_err({Errc::forbidden, std::string("requires ") + cap});
+    };
+    auto& c = b_.cache();
+    auto method = req.method();
+    if (P.size() == 3 && method == bhttp::verb::get) {
+      if (auto e = need("cache.read")) return e;
+      auto st = c.stats();
+      double ratio = st.hits + st.misses ? static_cast<double>(st.hits) / static_cast<double>(st.hits + st.misses) : 0.0;
+      return reply_json(200, json::object{{"keys", st.keys},
+                                          {"keys_with_ttl", st.keys_with_ttl},
+                                          {"memory_bytes", st.used_memory},
+                                          {"max_memory_bytes", st.max_memory},
+                                          {"eviction_policy", std::string(cache::policy_name(st.policy))},
+                                          {"hits", st.hits},
+                                          {"misses", st.misses},
+                                          {"hit_ratio", ratio},
+                                          {"writes", st.writes},
+                                          {"deletes", st.deletes},
+                                          {"expired", st.expired},
+                                          {"evicted", st.evicted},
+                                          {"oom_rejections", st.oom_rejections},
+                                          {"shards", st.shards},
+                                          {"table_slots", st.table_slots},
+                                          {"commands", metrics::Registry::global().counter("rstratix_cache_commands_total").value()},
+                                          {"connections", metrics::Registry::global().gauge("rstratix_cache_connections").value()}});
+    }
+    if (P.size() == 4 && P[3] == "flush" && method == bhttp::verb::post) {
+      if (auto e = need("cache.admin")) return e;
+      c.flush();
+      log::audit(p.name, "cache.flush", "cache", true);
+      return reply_json(200, json::object{{"flushed", true}});
+    }
+    if (P.size() == 4 && P[3] == "keys" && method == bhttp::verb::get) {
+      if (auto e = need("cache.read")) return e;
+      std::uint64_t cur = t.qn("cursor", 0);
+      auto count = std::clamp<std::uint64_t>(t.qn("count", 100), 1, 10000);
+      auto match = t.q("match", "*");
+      json::array keys;
+      auto next = c.scan(cur, match, count, [&](std::string_view k) { keys.push_back(json::string(k)); });
+      return reply_json(200, json::object{{"cursor", std::to_string(next)}, {"keys", std::move(keys)}});
+    }
+    if (P.size() >= 5 && P[3] == "keys") {
+      std::string key = P[4];
+      for (std::size_t i = 5; i < P.size(); ++i) key += "/" + P[i];  // keys may contain '/'
+      if (method == bhttp::verb::get) {
+        if (auto e = need("cache.read")) return e;
+        std::string v;
+        if (!c.get(key, [&](std::string_view x) { v.assign(x); })) return reply_err({Errc::not_found, "no such key"});
+        auto ttl = c.pttl(key);
+        if (t.q("raw") == "true" || t.q("raw") == "1") {
+          auto res = reply(200, std::move(v), "application/octet-stream");
+          res.set("X-RStratix-TTL-Ms", std::to_string(ttl));
+          return res;
+        }
+        json::object o{{"key", key}, {"ttl_ms", ttl}};
+        if (valid_utf8(v)) o["value"] = v;
+        else o["value_base64"] = b64_encode(v);
+        return reply_json(200, o);
+      }
+      if (method == bhttp::verb::put) {
+        if (auto e = need("cache.write")) return e;
+        std::string value;
+        cache::SetOptions so;
+        std::int64_t ttl = static_cast<std::int64_t>(t.qn("ttl_ms", 0));
+        if (req[bhttp::field::content_type].starts_with("application/json")) {
+          boost::system::error_code ec;
+          auto v = json::parse(req.body(), ec);
+          if (ec || !v.is_object() || (!v.as_object().contains("value") && !v.as_object().contains("value_base64")))
+            return reply_err({Errc::invalid_argument, "body must be {\"value\": \"...\"} (or value_base64), optional ttl_ms, nx, xx"});
+          auto& o = v.as_object();
+          value = o.contains("value") ? jsonu::str(o, "value") : b64_decode(jsonu::str(o, "value_base64"));
+          if (auto* x = o.if_contains("ttl_ms"); x && x->is_number()) ttl = x->to_number<std::int64_t>();
+          if (auto* x = o.if_contains("nx"); x && x->is_bool()) so.nx = x->as_bool();
+          if (auto* x = o.if_contains("xx"); x && x->is_bool()) so.xx = x->as_bool();
+        } else {
+          value = req.body();
+        }
+        if (ttl < 0) return reply_err({Errc::invalid_argument, "ttl_ms must be positive"});
+        if (ttl) so.expire_at_ms = now_ms() + ttl;
+        auto r = c.set(key, value, so);
+        if (r == cache::Status::not_set) return reply_json(409, json::object{{"error", "conflict"}, {"message", so.nx ? "key exists (nx)" : "key does not exist (xx)"}});
+        if (r == cache::Status::oom) return reply_err({Errc::unavailable, std::string(cache::status_message(r))});
+        if (r != cache::Status::ok) return reply_err({Errc::invalid_argument, std::string(cache::status_message(r))});
+        return reply_json(200, json::object{{"key", key}, {"stored", true}, {"ttl_ms", ttl ? ttl : -1}});
+      }
+      if (method == bhttp::verb::delete_) {
+        if (auto e = need("cache.write")) return e;
+        return reply_json(200, json::object{{"key", key}, {"deleted", c.del(key)}});
+      }
+    }
+    return reply_err({Errc::not_found, "no such cache endpoint"});
+  }
+  static bool valid_utf8(std::string_view s) {
+    std::size_t i = 0;
+    while (i < s.size()) {
+      auto c = static_cast<unsigned char>(s[i]);
+      std::size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+      if (!n || i + n > s.size()) return false;
+      for (std::size_t k = 1; k < n; ++k)
+        if ((static_cast<unsigned char>(s[i + k]) >> 6) != 2) return false;
+      i += n;
+    }
+    return true;
+  }
+
   // Browser sessions:
   //   POST   /api/v1/session {"token": "...", "remember": bool}  sign in; sets the cookie
   //   GET    /api/v1/session                                     this browser's session
@@ -889,8 +1013,10 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       }
       return reply(200, metrics::Registry::global().render_prometheus(), "text/plain; version=0.0.4");
     }
-    if (surface == "management")
+    if (surface == "management") {
       if (auto r = session_route(req, P)) return std::move(*r);
+      if (auto r = cache_route(req, P, t)) return std::move(*r);
+    }
     if (auto& api = srv_.api_handler(); api && !P.empty() && (P[0] == "api" || P[0] == "internal")) {
       ApiRequest ar;
       ar.method = std::string(req.method_string());

@@ -452,7 +452,7 @@ document.addEventListener("mousemove",e=>{lastMM={clientX:e.clientX,clientY:e.cl
 /* ================================================================ session & shell */
 const VIEWS={};
 const NAV=[["overview","Overview",["metrics.read"]],["cluster","Cluster & Nodes",["cluster.read","node.read"]],["resources","Resources",["metrics.read","node.read"]],["services","Services",["service.read"]],
-  ["messaging","Messaging",["messaging.read","metrics.read"]],["logs","Logs",["logs.read"]],["alerts","Alerts",["alerts.read"]],
+  ["messaging","Messaging",["messaging.read","metrics.read"]],["cache","Cache",["cache.read","cache.write"]],["logs","Logs",["logs.read"]],["alerts","Alerts",["alerts.read"]],
   ["diagnostics","Diagnostics",["diagnostics.run"]],["access","Access",[]],["config","Configuration",["config.read"]]];
 let cur=null,pollT=null,lastUpd=0,navCnt=0;
 function showLogin(msg,err){
@@ -763,6 +763,47 @@ ACT.group=d=>openDrawer("Consumer group "+d.name,async()=>{const g=await get("/a
 const LG={f:{service:"",node:"",level:"",component:"",search:"",trace_id:"",request_id:"",range:"1h",since:"",until:"",limit:"500"},recs:[],keys:new Set(),lastSeq:0,tail:true,err:null,info:"",more:true,services:null};
 const LG_RANGES=[["15m","Last 15 minutes"],["1h","Last hour"],["6h","Last 6 hours"],["24h","Last 24 hours"],["7d","Last 7 days"],["all","All retained"],["custom","Custom range"]];
 const rangeMs={"15m":9e5,"1h":36e5,"6h":216e5,"24h":864e5,"7d":6048e5};
+/* ================================================================ Cache */
+let CA={prev:null,match:"*",cursor:"0",pages:["0"]};
+VIEWS.cache={
+  mount(el){CA={prev:null,match:"*",cursor:"0",pages:["0"]};
+    el.innerHTML=`<div id="ca-kpi"></div>
+    <div class="card"><h3>Keys<span class="sp"></span>${can("cache.admin")?btn("Flush all keys","caFlush",{},"danger"):""}</h3>
+     <p class="small muted" style="margin:0 0 8px">Redis clients connect to the broker port (RESP2/RESP3); HTTP clients use <code>/api/v1/cache</code>. Patterns use glob syntax (<code>user:*</code>, <code>sess?</code>, <code>[ab]*</code>).</p>
+     <form class="filters" id="ca-f"><label>Pattern<input id="ca-m" value="*" autocomplete="off"></label><button class="btn sm" type="submit">Search</button>
+      <span class="sp"></span><button class="btn sm" type="button" id="ca-prev">&larr; Previous</button><button class="btn sm" type="button" id="ca-next">Next &rarr;</button></form>
+     <div id="ca-keys"></div></div>
+    <div class="card"><h3>Engine</h3><div id="ca-eng"></div></div>`;
+    $("#ca-f").onsubmit=e=>{e.preventDefault();CA.match=$("#ca-m").value||"*";CA.pages=["0"];caKeys()};
+    $("#ca-next").onclick=()=>{if(CA.cursor!=="0"){CA.pages.push(CA.cursor);caKeys()}};
+    $("#ca-prev").onclick=()=>{if(CA.pages.length>1){CA.pages.pop();caKeys()}};
+    caKeys()},
+  async poll(){await settle(
+    fill("ca-kpi",async()=>{const s=await get("/api/v1/cache"),t=Date.now();let ops="&ndash;",hr="&ndash;";
+      if(CA.prev){const dt=(t-CA.prev.t)/1000;if(dt>0){ops=rate((s.commands-CA.prev.s.commands)/dt);
+        const h=s.hits-CA.prev.s.hits,mi=s.misses-CA.prev.s.misses;hr=h+mi?pct(100*h/(h+mi)):"&ndash;"}}
+      CA.prev={s,t};
+      const lim=s.max_memory_bytes?100*s.memory_bytes/s.max_memory_bytes:null;
+      $("#ca-eng")&&($("#ca-eng").innerHTML=kv(null,[["Eviction policy",`<code>${esc(s.eviction_policy)}</code>`],["Memory limit",s.max_memory_bytes?bytes(s.max_memory_bytes):"unlimited"],
+        ["Shards",num(s.shards)],["Table slots",num(s.table_slots)],["Keys with a TTL",num(s.keys_with_ttl)],["Writes",num(s.writes)],["Deletes",num(s.deletes)],
+        ["Expired",num(s.expired)],["Evicted",`<span class="${s.evicted?"vwarn":""}">${num(s.evicted)}</span>`],["Refused (out of memory)",`<span class="${s.oom_rejections?"vbad":""}">${num(s.oom_rejections)}</span>`]]));
+      return `<div class="kpis">${m("Keys",num(s.keys))}${m("Memory",bytes(s.memory_bytes)+(lim!=null?` <small>${pct(lim)}</small>`:""),lim>90?"vwarn":"")}
+        ${m("Hit ratio (all time)",pct(100*s.hit_ratio))}${m("Hit ratio (now)",hr)}${m("Commands/s",ops)}${m("RESP connections",num(s.connections))}</div>`}))}};
+async function caKeys(){
+  const c=CA.pages[CA.pages.length-1];
+  await fill("ca-keys",async()=>{const r=await get(`/api/v1/cache/keys?match=${enc(CA.match)}&count=200&cursor=${enc(c)}`);CA.cursor=r.cursor;
+    $("#ca-next").disabled=r.cursor==="0";$("#ca-prev").disabled=CA.pages.length<2;
+    return table([["Key",k=>`<code>${esc(k)}</code>`],["",k=>btn("View","caKey",{k})+(can("cache.write")?btn("Delete","caDel",{k},"danger"):""),"acts"]],r.keys.map(k=>k),
+      {empty:CA.pages.length>1?"No more keys.":"No keys match."})})}
+const caPath=k=>"/api/v1/cache/keys/"+k.split("/").map(enc).join("/");
+ACT.caKey=d=>openDrawer("Key "+d.k,async()=>{const v=await get(caPath(d.k));
+  const val=v.value!==undefined?v.value:v.value_base64;
+  return `<section>${kv(null,[["Key",`<code>${esc(v.key)}</code>`],["TTL",v.ttl_ms<0?"none":durMs(v.ttl_ms)],["Encoding",v.value!==undefined?"text":"binary (base64 below)"],["Size",bytes(val.length)]])}</section>
+   <section><h3>Value</h3><pre>${esc(val.length>65536?val.slice(0,65536)+"\n… (truncated)":val)}</pre></section>`});
+ACT.caDel=async d=>{if(!await confirmDo("Delete key",`Delete <code>${esc(d.k)}</code> from the cache?`,"Delete",true))return;act(()=>del(caPath(d.k)).then(caKeys),"Key deleted")};
+ACT.caFlush=async()=>{if(!await confirmDo("Flush the cache","Delete <b>every key</b> in this node's cache? This cannot be undone.","Flush",true))return;
+  act(()=>post("/api/v1/cache/flush").then(()=>{CA.pages=["0"];return caKeys()}),"Cache flushed")};
+
 VIEWS.logs={
   get interval(){return LG.tail?1000:2500},
   async mount(el){if(!LG.f.node)LG.f.node=me.node_id;await ensureNodes();
@@ -962,7 +1003,7 @@ function dgHtml(r){const order={fail:0,error:0,warn:1,ok:2};const ch=(r.checks||
 
 /* ================================================================ Access */
 const CAPS=["cluster.read","cluster.write","node.read","node.write","service.read","service.control","logs.read","metrics.read","config.read","config.write",
-  "token.read","token.manage","role.manage","alerts.read","alerts.manage","diagnostics.run","audit.read","messaging.read","messaging.manage"];
+  "token.read","token.manage","role.manage","alerts.read","alerts.manage","diagnostics.run","audit.read","messaging.read","messaging.manage","cache.read","cache.write","cache.admin"];
 let AC={tab:"tokens",roles:null,rolesErr:null,status:"",q:"",failures:false};
 const AC_TABS=[["tokens","Access tokens","token.read"],["roles","Roles","token.read"],["history","Authentication history","audit.read"],["sessions","Active sessions","audit.read"]];
 VIEWS.access={

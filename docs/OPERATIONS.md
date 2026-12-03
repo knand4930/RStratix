@@ -100,6 +100,8 @@ Main metrics (`/metrics`):
 | `rstratix_stream_messages{stream}`, `rstratix_stream_bytes{stream}` | gauge | retained data |
 | `rstratix_slow_consumers_total`, `rstratix_auth_failures_total`, `rstratix_dead_lettered_total`, `rstratix_unroutable_total` | counter | protection and error signals |
 | `rstratix_publish_backpressure_waits_total`, `rstratix_publish_backpressure_timeouts_total` | counter | publishes held back for a lagging subscriber; subscribers that did not catch up within `subscriber_backpressure_ms` |
+| `rstratix_cache_keys`, `rstratix_cache_memory_bytes`, `rstratix_cache_max_memory_bytes`, `rstratix_cache_connections` | gauge | cache size, memory against its limit, Redis-protocol connections |
+| `rstratix_cache_hits_total`, `rstratix_cache_misses_total`, `rstratix_cache_commands_total`, `rstratix_cache_evicted_total`, `rstratix_cache_expired_total`, `rstratix_cache_oom_rejections_total` | counter | cache hit ratio, load, evictions, writes refused at the memory limit ([CACHE.md](CACHE.md#metrics)) |
 
 Suggested alerts:
 - `rstratix_queue_depth` growing for more than 10 minutes;
@@ -107,7 +109,8 @@ Suggested alerts:
 - `rate(rstratix_slow_consumers_total[5m]) > 0`;
 - `rate(rstratix_auth_failures_total[5m])` spikes;
 - p99 of `rstratix_publish_latency_seconds` above your SLO;
-- the volume more than 80% full.
+- the volume more than 80% full;
+- `rate(rstratix_cache_oom_rejections_total[5m]) > 0` (cache full with `noeviction`), or a falling cache hit ratio.
 
 ## Log retention
 
@@ -158,4 +161,5 @@ example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
 | Very large queues | `lazy=true` (payloads stay on disk) |
 | Strict durability | `fsync=always` per stream or queue, on NVMe with power-loss protection. Group commit shares one disk flush among concurrent writers, so more producers or partitions raise throughput; tune `sync_threads` |
 | Keep event loops responsive | heavy management work (diagnostics, log search, backups, webhooks, forwarding) runs on the `blocking` pool: size it with `exec_blocking_threads`, bound it with `exec_queue_limit`, re-route with `exec_routes`; inspect with `rstratix metrics exec` |
+| Cache memory and eviction | `cache_max_memory` (default 0 = a quarter of `max_memory`): the cache's own limit, excluded from the broker's memory protection. `cache_eviction_policy` (default `allkeys-lru`; `noeviction` refuses writes instead). `cache_eviction_samples` (default 5): more samples evict closer to exact LRU for more CPU. All change at runtime, also by `CONFIG SET maxmemory` / `maxmemory-policy`. See [CACHE.md](CACHE.md#configuration) |
 | Kernel selection | `compute_engine` (auto/cpp/fortran) and `crc32c_impl` (auto/sw/hw1/hw3/asm3); `auto` is the fastest measured, see [ENGINEERING.md](ENGINEERING.md) |

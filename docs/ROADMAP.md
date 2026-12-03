@@ -101,6 +101,18 @@ Next:
 - Dashboard view of groups and lag.
 - More fault injection: network partitions between processes, disk failure.
 
+## Cache (v0.10, in progress)
+- Done: in-memory key-value engine with the Redis protocol (RESP2/RESP3) on the broker
+  port and an HTTP API; strings and counters, TTL with lazy and active expiry, a memory
+  limit with eight eviction policies, capabilities `cache.read` / `cache.write` /
+  `cache.admin`, tenant key prefixes, metrics and a dashboard view ([CACHE.md](CACHE.md)).
+- Next: hashes, lists, sets and sorted sets; `RENAME` / `COPY`; transactions
+  (`MULTI` / `EXEC`); optional snapshots for warm restarts.
+- Lower CPU per request on the network path (one event loop per thread for the broker
+  port) so a single core matches Redis.
+- Benchmarks against Redis and Dragonfly across value sizes, client counts, pipelining,
+  memory limits and key counts (`docs/benchmarks/cache.md`).
+
 ## Phase 5: transactions and exactly-once
 - Done (v0.5): atomic publish to several streams and queues (`publish_txn`), crash-safe
   through a transaction log; recovery re-applies the missing part of a committed

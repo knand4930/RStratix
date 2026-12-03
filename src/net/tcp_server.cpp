@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "rstratix/broker/admin.hpp"
+#include "rstratix/cache/resp.hpp"
 #include "rstratix/broker/subject.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/ids.hpp"
@@ -32,6 +33,8 @@ auto& m_conn_open = metrics::Registry::global().gauge("rstratix_connections", ""
 auto& m_bytes_in = metrics::Registry::global().counter("rstratix_net_bytes_in_total", "", "Bytes received");
 auto& m_bytes_out = metrics::Registry::global().counter("rstratix_net_bytes_out_total", "", "Bytes sent");
 auto& m_slow = metrics::Registry::global().counter("rstratix_slow_consumers_total", "", "Slow consumer events");
+auto& m_cache_cmds = metrics::Registry::global().counter("rstratix_cache_commands_total", "", "Cache commands executed (Redis protocol)");
+auto& m_cache_conns = metrics::Registry::global().gauge("rstratix_cache_connections", "", "Open Redis-protocol connections");
 auto& m_bp_waits = metrics::Registry::global().counter("rstratix_publish_backpressure_waits_total", "",
                                                         "Publishes held back until a congested subscriber drained");
 auto& m_bp_timeouts = metrics::Registry::global().counter("rstratix_publish_backpressure_timeouts_total", "",
@@ -144,7 +147,10 @@ class Session final : public SessionBase {
     asio::co_spawn(stream_.get_executor(), [self]() -> awaitable<void> { co_await self->run(); }, asio::detached);
   }
 
-  ~Session() override { m_conn_open.add(-1); }
+  ~Session() override {
+    m_conn_open.add(-1);
+    if (resp_) m_cache_conns.add(-1);
+  }
 
   void close() override { close_with("server closed connection"); }
 
@@ -458,7 +464,7 @@ class Session final : public SessionBase {
           // consume): read the rest (zero_copy_min_bytes or more) straight into `in`, at
           // most 16 MiB of growth per read.
           // Saves the staging copy and the repeated regrowth of `in` for large payloads.
-          if (in.size() >= 4) {
+          if (mode_ != Mode::resp && in.size() >= 4) {
             std::size_t need = 4 + static_cast<std::size_t>(proto::peek_length(in));
             auto direct = srv_.limits().zero_copy_min.load(std::memory_order_relaxed);
             if (direct && need > in.size() && need - in.size() >= direct) {
@@ -529,6 +535,29 @@ class Session final : public SessionBase {
   // Parses and handles every complete frame in `in`; keeps the incomplete tail.
   // Returns false when the connection must close.
   awaitable<bool> consume(std::string& in) {
+      if (mode_ != Mode::binary) {
+        if (mode_ == Mode::unknown) {
+          // Protocol detection on the first bytes. An RStratix connection starts with a CONNECT
+          // frame: a little-endian length of at most 64 KiB, so bytes 2 and 3 are zero. A Redis
+          // client starts with "*<n>\r\n" or an inline command ("PING\r\n"): never zero there.
+          auto b0 = static_cast<unsigned char>(in[0]);
+          bool maybe_resp = b0 == '*' || std::isalpha(b0);
+          if (maybe_resp && in.size() < 4) co_return true;  // wait for the 4th byte
+          if (maybe_resp && (in[2] != 0 || in[3] != 0)) {
+            if (!b_.config().cache_enabled) {
+              std::lock_guard lk(out_mu_);
+              cache::reply::error(out_buf_, "ERR the cache is disabled on this node (cache_enabled = false)");
+              if (!write_scheduled_) write_scheduled_ = true, signal_.cancel();
+              close_reason_ = "redis protocol: cache disabled";
+              co_return false;
+            }
+            start_resp();
+          } else {
+            mode_ = Mode::binary;
+          }
+        }
+        if (mode_ == Mode::resp) co_return co_await consume_resp(in);
+      }
       std::size_t off = 0;
       for (;;) {
         std::string_view view(in);
@@ -554,6 +583,146 @@ class Session final : public SessionBase {
       }
       in.erase(0, off);
       co_return true;
+  }
+
+  // ------------------------------------------------------------- Redis protocol (cache)
+  void start_resp() {
+    mode_ = Mode::resp;
+    const auto& pol = pols().policy("broker");
+    bool required = pol.mode == "required";
+    cache::RespSession::Hooks h;
+    h.client_id = owner_;
+    h.peer = peer_;
+    h.authenticate = [this](const std::string& user, const std::string& pass, std::string& error) -> std::optional<auth::Principal> {
+      auth::Credentials c;
+      if (user.empty()) c.token = pass;  // AUTH <token>
+      else c.user = user, c.password = pass;
+      c.tls_subject = tls_subject_;
+      c.peer_ip = peer_;
+      c.channel = "resp";
+      c.surface = "broker";
+      std::string method = !c.token.empty() ? "token" : "password";
+      if (!pols().policy("broker").allows(method) && pols().policy("broker").mode != "none") {
+        error = "method not allowed";
+        b_.connections().reject("authentication method not allowed");
+        return std::nullopt;
+      }
+      auto res = srv_.auth().authenticate(c);
+      if (!res) {
+        error = res.error().message;
+        b_.connections().reject("authentication failed");
+        log::audit(c.user.empty() ? peer_ : c.user, "connect", peer_, false, {{"protocol", "resp"}});
+        return std::nullopt;
+      }
+      res->confined = !res->tenant.empty() && b_.tenants().exists(res->tenant);
+      principal_ = *res;
+      if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
+      authed_ = true;
+      b_.connections().identify(conn_, principal_.name, "resp", principal_.token_id, principal_.tenant);
+      log::audit(principal_.name, "connect", peer_, true, {{"method", principal_.method}, {"protocol", "resp"}});
+      return *res;
+    };
+    h.config_set = [this](const std::string& k, const std::string& v, std::string& error) {
+      std::string key = k == "maxmemory" ? "cache_max_memory" : k == "maxmemory-policy" ? "cache_eviction_policy" : "cache_eviction_samples";
+      std::string val = v;
+      if (key == "cache_max_memory") {  // Redis units: 100mb, 2gb
+        std::string l;
+        for (char ch : v) l.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        std::uint64_t mul = 1;
+        for (auto [suf, m] : {std::pair<const char*, std::uint64_t>{"kb", 1024}, {"mb", 1ull << 20}, {"gb", 1ull << 30}, {"k", 1000}, {"m", 1000000}, {"g", 1000000000}})
+          if (l.ends_with(suf)) {
+            l.resize(l.size() - std::strlen(suf));
+            mul = m;
+            break;
+          }
+        std::uint64_t n = 0;
+        auto r = std::from_chars(l.data(), l.data() + l.size(), n);
+        if (r.ec != std::errc() || r.ptr != l.data() + l.size()) return error = "argument must be a memory value", false;
+        val = std::to_string(n * mul);
+      }
+      auto r = b_.set_config(key, val);
+      if (!r) return error = r.error().message, false;
+      log::audit(principal_.name, "config.set", key, true, {{"value", val}, {"protocol", "resp"}});
+      return true;
+    };
+    h.info_server = [this] {
+      return std::string("redis_version:7.2.0\r\nrstratix_version:") + RSTRATIX_VERSION + "\r\nnode_id:" + b_.node_id() +
+             "\r\nprocess_id:" + std::to_string(::getpid()) + "\r\ntcp_port:" + std::to_string(srv_.port()) + "\r\n";
+    };
+    h.info_clients = [this] { return "connected_clients:" + std::to_string(m_cache_conns.value()) + "\r\n"; };
+    resp_ = std::make_unique<cache::RespSession>(b_.cache(), std::move(h), required, auth::Principal::allow_all("anonymous"));
+    m_cache_conns.add(1);
+    if (!required) b_.connections().identify(conn_, "anonymous", "resp", "", "");
+  }
+
+  // Executes every complete Redis command in `in`, writing the replies straight into the
+  // outbound buffer (pipelined requests are answered with one write). While the client has
+  // more than half of max_pending_bytes of replies unread, reading pauses (TCP pushes back)
+  // instead of disconnecting it.
+  awaitable<bool> consume_resp(std::string& in) {
+    std::size_t off = 0, n = 0;
+    bool keep = true, schedule = false;
+    {
+      std::lock_guard lk(out_mu_);
+      if (closed_out_) co_return false;
+      bool idle = out_buf_.empty() && !writing_ && !write_scheduled_;  // nothing queued or being written
+      auto lim = resp_->authenticated() ? cache::ParseLimits{b_.cache().settings().max_value, 1u << 20, 64u << 10} : cache::kPreAuthLimits;
+      std::string_view all(in);
+      std::string err;
+      for (;;) {
+        std::size_t used = 0;
+        auto r = cache::parse_command(all.substr(off), resp_argv_, used, err, lim);
+        if (r == cache::Parse::incomplete) break;
+        if (r == cache::Parse::error) {
+          cache::reply::error(out_buf_, err);
+          close_reason_ = "redis protocol error";
+          keep = false;
+          break;
+        }
+        off += used;
+        ++n;
+        bool was = resp_->authenticated();
+        if (!resp_->execute(resp_argv_, out_buf_)) {
+          close_reason_ = "client quit";
+          keep = false;
+          break;
+        }
+        if (!was && resp_->authenticated())  // larger limits from now on
+          lim = cache::ParseLimits{b_.cache().settings().max_value, 1u << 20, 64u << 10};
+      }
+      // Writer idle: send the replies here with one non-blocking write (no writer wake-up);
+      // whatever the socket does not take is left to the writer.
+      if constexpr (std::is_same_v<Stream, tcp::socket>) {
+        if (idle && !out_buf_.empty()) {
+          boost::system::error_code ec;
+          auto w = stream_.write_some(asio::buffer(out_buf_), ec);
+          if (!ec && w) {
+            m_bytes_out.inc(w);
+            if (conn_) conn_->bytes_out.fetch_add(w, std::memory_order_relaxed);
+            if (w == out_buf_.size()) out_buf_.clear();
+            else out_buf_.erase(0, w);
+          }
+        }
+      }
+      if (!out_buf_.empty() && !write_scheduled_) schedule = write_scheduled_ = true;
+    }
+    if (n) {
+      m_cache_cmds.inc(n);
+      if (conn_) conn_->frames_in.fetch_add(n, std::memory_order_relaxed), conn_->frames_out.fetch_add(n, std::memory_order_relaxed);
+    }
+    if (schedule) signal_.cancel();  // on this session's strand
+    in.erase(0, off);
+    if (!keep) co_return false;
+    auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+    if (max && pending_bytes() > max / 2) {
+      asio::steady_timer t(stream_.get_executor());
+      while (!closed_ && pending_bytes() > max / 4) {
+        t.expires_after(std::chrono::milliseconds(1));
+        boost::system::error_code ec;
+        co_await t.async_wait(asio::redirect_error(use_awaitable, ec));
+      }
+    }
+    co_return !closed_;
   }
 
   // Subscriber backpressure: after a publish that left subscribers more than half full, read
@@ -1673,6 +1842,10 @@ class Session final : public SessionBase {
   std::size_t writing_bytes_ = 0;  // bytes of the write in progress (under out_mu_)
   bool write_scheduled_ = false, closed_out_ = false, writing_ = false;
   std::vector<std::weak_ptr<SessionBase>> congested_;  // subscribers to wait for (subscriber backpressure)
+  enum class Mode : std::uint8_t { unknown, binary, resp };
+  Mode mode_ = Mode::unknown;  // decided by the first bytes (consume)
+  std::unique_ptr<cache::RespSession> resp_;
+  std::vector<std::string_view> resp_argv_;
 
   bool authed_ = false;
   auth::Principal principal_;
