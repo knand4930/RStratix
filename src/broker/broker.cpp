@@ -1282,6 +1282,8 @@ void Broker::apply_cache_settings() {
   s.samples = cfg_.cache_eviction_samples;
   s.lfu_log_factor = cfg_.cache_lfu_log_factor;
   s.lfu_decay_minutes = cfg_.cache_lfu_decay_minutes;
+  s.compact_max_entries = cfg_.cache_compact_max_entries;
+  s.compact_max_value = cfg_.cache_compact_max_value_bytes;
   s.expiry_interval_ms = cfg_.cache_expiry_interval_ms;
   cache_->configure(s);
 }

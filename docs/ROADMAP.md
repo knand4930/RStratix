@@ -106,7 +106,9 @@ Next:
   port and an HTTP API; strings and counters, TTL with lazy and active expiry, a memory
   limit with eight eviction policies, capabilities `cache.read` / `cache.write` /
   `cache.admin`, tenant key prefixes, metrics and a dashboard view ([CACHE.md](CACHE.md)).
-- Next: hashes, lists, sets and sorted sets; `RENAME` / `COPY`; transactions
+- Done: hashes, lists, sets and sorted sets with compact encodings; `RENAME`, `COPY`,
+  `OBJECT ENCODING`.
+- Next: transactions
   (`MULTI` / `EXEC`); optional snapshots for warm restarts.
 - Lower CPU per request on the network path (one event loop per thread for the broker
   port) so a single core matches Redis.

@@ -13,7 +13,7 @@ The broker port tells the two protocols apart from the first bytes a client send
 
 ## Data model
 
-- Keys and values are binary-safe strings. Keys are up to 65,535 bytes; values are up to `cache_max_value_bytes` (512 MiB by default).
+- Values are strings, hashes, lists, sets or sorted sets. Keys and every element are binary-safe. Keys are up to 65,535 bytes; values are up to `cache_max_value_bytes` (512 MiB by default).
 - Each node has its own cache. Cache keys are not replicated between cluster members.
 - The cache lives in memory only. `SAVE`, `BGSAVE` and `BGREWRITEAOF` return an error. Durable data belongs in streams and queues.
 - There is one logical database: `SELECT 0` succeeds and any other index is refused.
@@ -25,7 +25,11 @@ The broker port tells the two protocols apart from the first bytes a client send
 | Connection | `PING` `ECHO` `QUIT` `AUTH` `HELLO` (2/3, with `AUTH` and `SETNAME`) `SELECT 0` `RESET` `CLIENT ID/GETNAME/SETNAME/INFO/LIST/SETINFO` `COMMAND` (`COUNT`) `TIME` |
 | Strings | `GET` `SET` (`NX` `XX` `GET` `EX` `PX` `EXAT` `PXAT` `KEEPTTL`) `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `GETRANGE` `SUBSTR` `SETRANGE` |
 | Counters | `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` |
-| Keys | `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` (`NX` `XX` `GT` `LT`) `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `PERSIST` `KEYS` `SCAN` (`MATCH` `COUNT` `TYPE`) `RANDOMKEY` |
+| Hashes | `HSET` `HMSET` `HSETNX` `HGET` `HMGET` `HDEL` `HLEN` `HSTRLEN` `HEXISTS` `HGETALL` `HKEYS` `HVALS` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
+| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` (with count) `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
+| Sets | `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SINTERCARD` `SSCAN` |
+| Sorted sets | `ZADD` (`NX` `XX` `GT` `LT` `CH` `INCR`) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` (`WITHSCORE`) `ZRANGE` (`BYSCORE` `REV` `LIMIT` `WITHSCORES`) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZRANDMEMBER` `ZSCAN` |
+| Keys | `RENAME` `RENAMENX` `COPY` `OBJECT ENCODING` `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` (`NX` `XX` `GT` `LT`) `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `PERSIST` `KEYS` `SCAN` (`MATCH` `COUNT` `TYPE`) `RANDOMKEY` |
 | Server | `INFO` `DBSIZE` `TIME` `FLUSHALL` `FLUSHDB` `MEMORY USAGE` `CONFIG GET/SET` (`maxmemory`, `maxmemory-policy`, `maxmemory-samples`) `CONFIG RESETSTAT` |
 
 Error replies use Redis's prefixes (`ERR`, `WRONGTYPE`, `NOAUTH`, `NOPERM`, `WRONGPASS`, `OOM`), so client libraries map them as usual. `MSET` and `MSETNX` are atomic, even when their keys fall in different shards.
@@ -99,6 +103,8 @@ Every setting has a default. Settings marked "runtime" also change with `rstrati
 | `cache_expiry_interval_ms` | `100` | yes | active expiry period |
 | `cache_lfu_log_factor` | `10` | yes | LFU counter growth (higher = slower) |
 | `cache_lfu_decay_minutes` | `1` | yes | LFU counter decay period |
+| `cache_compact_max_entries` | `128` | yes | collections up to this many elements stay in the packed encoding |
+| `cache_compact_max_value_bytes` | `64` | yes | ...and only while every element is at most this long |
 | `cache_shards` | `0` | no | lock shards (0 = auto: a power of two, at least 64 and eight per CPU) |
 
 The cache's memory is reported separately: the resource manager's `memory_pct` excludes it, and `cache_bytes` shows it. This keeps a full cache from looking like broker memory pressure.
@@ -117,11 +123,14 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 
 `INFO` returns the usual Redis sections (`server`, `clients`, `memory`, `stats`, `keyspace`), so Redis exporters and dashboards also read it.
 
+Not yet supported: blocking commands (`BLPOP` and similar), `MULTI`/`EXEC`, Lua scripting, Pub/Sub on the cache connection, and `ZRANGE BYLEX`. They return `ERR unknown command` (or an explicit error), never a wrong answer.
+
 ## Design
 
 - **Shards.** Keys are spread by a 64-bit hash over independent shards, each with its own spin lock and hash table. Shards are chosen from different hash bits than table slots.
 - **Hash tables.** Open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each slot is one 64-bit word: a 48-bit entry pointer plus a 16-bit hash tag, so most probes never touch the entry itself. Tables double at 80% load and shrink in the background when under 1/8 full.
 - **Entries.** One allocation per key: a 12-byte header, an 8-byte expiry only when the key has one, then the key and the value. An overwrite that fits the existing block is done in place; `APPEND` grows the block geometrically.
+- **Collections.** A key holding a hash, list, set or sorted set points to its own object, and that object's memory counts toward the limit and eviction like a string's. Small collections use one packed buffer of length-prefixed elements: at most `cache_compact_max_entries` elements (128), each at most `cache_compact_max_value_bytes` (64). Larger hashes and sets switch to an open-addressing table with one allocation per field. Lists are chains of packed 8 KiB chunks, so pushes and pops at either end are O(1). Large sorted sets keep a member table plus an ordered index of 256-item chunks. `OBJECT ENCODING` reports the encoding using Redis's names.
 - **Networking.** The RESP front end parses pipelined commands straight from the connection's read buffer and appends replies to the connection's reused output buffer. When the writer is idle, it sends with one direct non-blocking write. A client that stops reading makes the server stop reading from it (backpressure) rather than buffer without limit.
 
 ## Performance
@@ -134,5 +143,16 @@ Measured on a 16-CPU host. The server had 4 CPUs and redis-benchmark ran on sepa
 | GET, 50 clients, pipeline 32 | 2.48 M ops/s | 1.22 M ops/s |
 | SET, 100 clients, no pipeline | 400 k ops/s (p50 0.135 ms) | 222 k ops/s (p50 0.40 ms) |
 | GET, 100 clients, no pipeline | 363 k ops/s | 235 k ops/s |
+
+Collections, with 100 clients, no pipelining, 100k random keys, and redis-benchmark's own tests. Steady-state rates, in thousands of requests per second:
+
+| Command | RStratix | Redis |
+|---|---|---|
+| LPUSH / RPUSH | 490 / 496 | 231 / 235 |
+| LPOP / RPOP | 462 / 482 | 247 / 247 |
+| SADD / SPOP | 459 / 446 | 248 / 265 |
+| HSET | 408 | 235 |
+| ZADD / ZPOPMIN | 386 / 438 | 201 / 256 |
+| LRANGE (first 100) | 211 | 150 |
 
 RStratix uses all four cores where Redis executes commands on one. Per request, though, RStratix currently spends about twice the CPU of Redis (about 9 µs against 4.3 µs) in its shared network layer. A single-core deployment is therefore slower than Redis today; reducing that cost is on the [roadmap](ROADMAP.md).

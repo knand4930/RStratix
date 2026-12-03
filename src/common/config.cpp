@@ -170,6 +170,8 @@ const std::vector<Field>& fields() {
       num("cache_eviction_samples", &Config::cache_eviction_samples, true, "keys compared per eviction (more = closer to exact LRU / LFU, slower writes when full)"),
       num("cache_lfu_log_factor", &Config::cache_lfu_log_factor, true, "LFU counter growth: higher = more accesses needed to count as frequent"),
       num("cache_lfu_decay_minutes", &Config::cache_lfu_decay_minutes, true, "LFU counters decrease by one per this many idle minutes"),
+      num("cache_compact_max_entries", &Config::cache_compact_max_entries, true, "hashes, lists, sets and sorted sets up to this many elements use the packed encoding"),
+      num("cache_compact_max_value_bytes", &Config::cache_compact_max_value_bytes, true, "...and only while every element is at most this many bytes"),
       num("cache_expiry_interval_ms", &Config::cache_expiry_interval_ms, true, "how often expired cache keys are removed without being accessed"),
       num("subscriber_backpressure_ms", &Config::subscriber_backpressure_ms, true, "publishers wait up to this long for a subscriber over half of max_pending_bytes to drain before reading on (0 = off: slow subscribers never slow publishers)"),
       num("publish_rate", &Config::publish_rate, true, "per-connection msgs/sec (0 = unlimited)"),

@@ -117,6 +117,8 @@ struct Config {
   std::uint32_t cache_eviction_samples = 5;          // keys compared per eviction (more = closer to exact LRU/LFU)
   std::uint32_t cache_lfu_log_factor = 10;
   std::uint32_t cache_lfu_decay_minutes = 1;
+  std::uint32_t cache_compact_max_entries = 128;      // collections this small stay packed
+  std::uint32_t cache_compact_max_value_bytes = 64;   // ...while every element is this short
   std::uint32_t cache_expiry_interval_ms = 100;      // active expiry cycle
   std::uint64_t publish_rate = 0;                    // msgs/sec per connection
   std::uint64_t publish_burst = 0;                   // token bucket burst; 0 = publish_rate

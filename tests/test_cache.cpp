@@ -296,3 +296,277 @@ TEST("cache/randomized operations match a reference map (deletes exercise backwa
   }
   CHECK_EQ(c.dbsize(), ref.size());
 }
+
+// ---------------------------------------------------------------- collections
+#include <deque>
+#include <map>
+#include <set>
+
+#include "rstratix/cache/types.hpp"
+
+TEST("cache/hash and set objects match a reference map through both encodings") {
+  std::uint64_t rng = 88172645463325252ULL;
+  auto rnd = [&] {
+    rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+    return rng;
+  };
+  for (int round = 0; round < 3; ++round) {
+    cache::HashObj h;
+    std::map<std::string, std::string> ref;
+    std::size_t keyspace = round == 0 ? 50 : round == 1 ? 400 : 3000;  // compact, converted, large
+    for (int i = 0; i < 20000; ++i) {
+      auto k = "f" + std::to_string(rnd() % keyspace);
+      switch (rnd() % 4) {
+        case 0:
+        case 1: {
+          std::string v(rnd() % (round == 0 ? 40 : 120), static_cast<char>('a' + rnd() % 26));
+          bool added = h.map().put(k, v);
+          CHECK_EQ(added, !ref.contains(k));
+          ref[k] = v;
+          break;
+        }
+        case 2: CHECK_EQ(h.map().erase(k), ref.erase(k) == 1); break;
+        default: {
+          auto v = h.map().find(k);
+          CHECK_EQ(v.has_value(), ref.contains(k));
+          if (v) CHECK(*v == ref[k]);
+        }
+      }
+      CHECK_EQ(h.size(), ref.size());
+    }
+    std::map<std::string, std::string> all;
+    h.map().for_each([&](std::string_view k, std::string_view v) { all.emplace(k, v); });
+    CHECK(all == ref);
+    // cursor iteration visits every field once
+    std::set<std::string> seen;
+    std::uint64_t cur = 0;
+    do cur = h.map().scan(cur, 7, [&](std::string_view k, std::string_view) { CHECK(seen.emplace(k).second); });
+    while (cur);
+    CHECK_EQ(seen.size(), ref.size());
+    std::unique_ptr<cache::Obj> c(h.clone());
+    CHECK_EQ(c->size(), h.size());
+    CHECK(h.mem() > 0);
+  }
+  cache::SetObj s;
+  for (int i = 0; i < 1000; ++i) s.map().put(std::to_string(i), {});
+  CHECK(s.encoding() == "hashtable");
+  for (int i = 0; i < 1000; i += 2) CHECK(s.map().erase(std::to_string(i)));
+  CHECK_EQ(s.size(), 500u);
+  CHECK(s.map().find("1").has_value() && !s.map().find("2").has_value());
+}
+
+TEST("cache/list object matches a reference deque (pushes, pops, set, insert, remove, trim, positions)") {
+  std::uint64_t rng = 0x9E3779B97F4A7C15ULL;
+  auto rnd = [&] {
+    rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+    return rng;
+  };
+  cache::ListObj l;
+  std::deque<std::string> ref;
+  auto val = [&] {
+    auto n = rnd() % 10 == 0 ? rnd() % 20000 : rnd() % 12;  // some elements larger than a chunk
+    return std::string(n, static_cast<char>('a' + rnd() % 4));
+  };
+  for (int i = 0; i < 30000; ++i) {
+    switch (rnd() % 12) {
+      case 0:
+      case 1: {
+        auto v = val();
+        l.push_back(v);
+        ref.push_back(v);
+        break;
+      }
+      case 2:
+      case 3: {
+        auto v = val();
+        l.push_front(v);
+        ref.push_front(v);
+        break;
+      }
+      case 4: {
+        std::string got;
+        bool ok = l.pop_front([&](std::string_view v) { got = v; });
+        CHECK_EQ(ok, !ref.empty());
+        if (ok) {
+          CHECK(got == ref.front());
+          ref.pop_front();
+        }
+        break;
+      }
+      case 5: {
+        std::string got;
+        bool ok = l.pop_back([&](std::string_view v) { got = v; });
+        CHECK_EQ(ok, !ref.empty());
+        if (ok) {
+          CHECK(got == ref.back());
+          ref.pop_back();
+        }
+        break;
+      }
+      case 6:
+        if (!ref.empty()) {
+          auto idx = static_cast<std::int64_t>(rnd() % ref.size());
+          auto v = val();
+          CHECK(l.set(idx, v));
+          ref[static_cast<std::size_t>(idx)] = v;
+          CHECK(*l.index(-static_cast<std::int64_t>(ref.size()) + idx) == v);
+        }
+        break;
+      case 7: {
+        std::string pivot(rnd() % 3, 'a'), v = val();
+        bool after = rnd() & 1;
+        auto it = std::find(ref.begin(), ref.end(), pivot);
+        CHECK_EQ(l.insert(pivot, v, after), it != ref.end());
+        if (it != ref.end()) ref.insert(after ? it + 1 : it, v);
+        break;
+      }
+      case 8: {
+        std::string v(rnd() % 3, static_cast<char>('a' + rnd() % 2));
+        std::int64_t count = static_cast<std::int64_t>(rnd() % 5) - 2;
+        std::size_t want = 0;
+        if (count >= 0) {
+          std::size_t lim = count ? static_cast<std::size_t>(count) : SIZE_MAX;
+          for (auto it = ref.begin(); it != ref.end() && want < lim;)
+            if (*it == v) it = ref.erase(it), ++want;
+            else ++it;
+        } else {
+          for (std::size_t k = ref.size(); k-- > 0 && want < static_cast<std::size_t>(-count);)
+            if (ref[k] == v) ref.erase(ref.begin() + static_cast<std::ptrdiff_t>(k)), ++want;
+        }
+        CHECK_EQ(l.remove(v, count), want);
+        break;
+      }
+      case 9:
+        if (rnd() % 20 == 0 && ref.size() > 4) {
+          std::int64_t a = static_cast<std::int64_t>(rnd() % 3), b = -1 - static_cast<std::int64_t>(rnd() % 3);
+          l.trim(a, b);
+          auto n = static_cast<std::int64_t>(ref.size());
+          std::deque<std::string> t(ref.begin() + a, ref.begin() + std::max(a, n + b + 1));
+          ref = t;
+        }
+        break;
+      case 10: {
+        std::string v(rnd() % 3, 'a');
+        std::vector<std::int64_t> got, want;
+        l.positions(v, -1, 0, 0, [&](std::int64_t p) { got.push_back(p); });
+        for (std::size_t k = ref.size(); k-- > 0;)
+          if (ref[k] == v) want.push_back(static_cast<std::int64_t>(k));
+        CHECK(got == want);
+        break;
+      }
+      default: {
+        std::vector<std::string> got;
+        l.range(1, -2, [&](std::string_view v) { got.emplace_back(v); });
+        std::vector<std::string> want;
+        for (std::size_t k = 1; k + 1 < ref.size(); ++k) want.push_back(ref[k]);
+        CHECK(got == want);
+      }
+    }
+    CHECK_EQ(l.size(), ref.size());
+  }
+  std::unique_ptr<cache::Obj> c(l.clone());
+  CHECK_EQ(c->size(), ref.size());
+}
+
+TEST("cache/sorted set object matches a reference (ranks, score ranges, removal) through both encodings") {
+  std::uint64_t rng = 0xD1B54A32D192ED03ULL;
+  auto rnd = [&] {
+    rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+    return rng;
+  };
+  for (std::size_t keyspace : {60u, 5000u}) {
+    cache::ZSetObj z;
+    std::map<std::string, double> sc;
+    auto ordered = [&] {
+      std::vector<std::pair<double, std::string>> v;
+      for (auto& [m, s] : sc) v.emplace_back(s, m);
+      std::sort(v.begin(), v.end());
+      return v;
+    };
+    for (int i = 0; i < 20000; ++i) {
+      auto m = "m" + std::to_string(rnd() % keyspace);
+      auto op = rnd() % 10;
+      if (op < 5) {
+        double s = static_cast<double>(rnd() % 100);
+        auto r = z.add(m, s, {});
+        CHECK(r == (sc.contains(m) ? (sc[m] == s ? cache::ZSetObj::AddResult::unchanged : cache::ZSetObj::AddResult::updated)
+                                   : cache::ZSetObj::AddResult::added));
+        sc[m] = s;
+      } else if (op < 7) {
+        CHECK_EQ(z.remove(m), sc.erase(m) == 1);
+      } else if (op == 7 && !sc.empty()) {
+        auto o = ordered();
+        auto it = std::find_if(o.begin(), o.end(), [&](auto& p) { return p.second == m; });
+        auto r = z.rank(m, false);
+        CHECK_EQ(r.has_value(), it != o.end());
+        if (r) {
+          CHECK_EQ(*r, static_cast<std::size_t>(it - o.begin()));
+          CHECK_EQ(*z.rank(m, true), o.size() - 1 - *r);
+        }
+      } else if (op == 8 && !sc.empty()) {
+        auto o = ordered();
+        std::size_t a = rnd() % o.size(), b = a + rnd() % 300;
+        bool rev = rnd() & 1;
+        std::vector<std::pair<double, std::string>> got;
+        z.range_rank(a, b, rev, [&](std::string_view mm, double s) { got.emplace_back(s, std::string(mm)); });
+        std::vector<std::pair<double, std::string>> want;
+        for (std::size_t k = a; k <= std::min(b, o.size() - 1); ++k) want.push_back(rev ? o[o.size() - 1 - k] : o[k]);
+        CHECK(got == want);
+      } else if (!sc.empty()) {
+        cache::ScoreRange r{static_cast<double>(rnd() % 100), 0, (rnd() & 1) != 0, (rnd() & 1) != 0};
+        r.max = r.min + static_cast<double>(rnd() % 30);
+        std::size_t want = 0;
+        for (auto& [mm, s] : sc) want += r.above_min(s) && r.below_max(s);
+        CHECK_EQ(z.count(r), want);
+      }
+      CHECK_EQ(z.size(), sc.size());
+    }
+    CHECK(z.encoding() == (keyspace > 128 ? "skiplist" : "listpack"));
+    std::unique_ptr<cache::Obj> c(z.clone());
+    CHECK_EQ(c->size(), z.size());
+    auto n = z.size();
+    CHECK_EQ(z.remove_range(0, 9), std::min<std::size_t>(10, n));
+  }
+}
+
+TEST("cache/collections: keys, wrong types, emptied keys disappear, memory is returned, RENAME and COPY") {
+  cache::Cache c(4);
+  auto base = c.stats().used_memory;
+  CHECK(c.with("h", cache::Type::hash, cache::Access::create, [&](cache::Obj* o) {
+          for (int i = 0; i < 1000; ++i) static_cast<cache::HashObj*>(o)->map().put("f" + std::to_string(i), std::string(50, 'x'));
+        }) == cache::Status::ok);
+  CHECK(c.type("h") == cache::Type::hash);
+  CHECK(c.stats().used_memory > base + 50000);
+  CHECK(c.set("s", "v") == cache::Status::ok);
+  CHECK(c.with("s", cache::Type::list, cache::Access::create, [](cache::Obj*) {}) == cache::Status::wrong_type);
+  bool done = false;
+  CHECK(c.copy("h", "h2", false, done) == cache::Status::ok && done);
+  CHECK(c.rename("h2", "h3", false, done) == cache::Status::ok && done);
+  CHECK(!c.exists("h2"));
+  std::size_t n = 0;
+  c.with("h3", cache::Type::hash, cache::Access::read, [&](cache::Obj* o) { n = o ? o->size() : 0; });
+  CHECK_EQ(n, 1000u);
+  CHECK(c.set("h3", "now a string") == cache::Status::ok);  // a string replaces the hash
+  CHECK(c.type("h3") == cache::Type::string);
+  c.with("h", cache::Type::hash, cache::Access::read, [&](cache::Obj* o) {
+    std::vector<std::string> fs;
+    static_cast<cache::HashObj*>(o)->map().for_each([&](std::string_view k, std::string_view) { fs.emplace_back(k); });
+    for (auto& f : fs) static_cast<cache::HashObj*>(o)->map().erase(f);
+  });
+  CHECK(!c.exists("h"));  // emptied collections are deleted
+  CHECK(c.del("s") && c.del("h3"));
+  CHECK_EQ(c.stats().used_memory, base);
+  // eviction frees collections too
+  c.configure({.max_memory = base + 200000, .policy = cache::Policy::allkeys_lru});
+  for (int k = 0; k < 200; ++k)
+    c.with("z" + std::to_string(k), cache::Type::zset, cache::Access::create, [&](cache::Obj* o) {
+      for (int i = 0; i < 200; ++i) {
+        double s = i;
+        static_cast<cache::ZSetObj*>(o)->add("member-" + std::to_string(i), s, {});
+      }
+    });
+  CHECK(c.stats().evicted > 0);
+  CHECK(c.stats().used_memory <= base + 200000 + 64 * 1024);
+  c.flush();
+  CHECK_EQ(c.stats().used_memory, base);
+}

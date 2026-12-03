@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -59,7 +60,9 @@ enum class Policy : std::uint8_t {
 std::optional<Policy> parse_policy(std::string_view s);  // "allkeys-lru", "noeviction", ...
 std::string_view policy_name(Policy p);
 
-enum class Type : std::uint8_t { string = 0 };
+enum class Type : std::uint8_t { string = 0, hash = 1, list = 2, set = 3, zset = 4 };
+std::string_view type_name(Type t);  // "string", "hash", ...
+class Obj;                           // collection value (rstratix/cache/types.hpp)
 
 enum class Status : std::uint8_t {
   ok,
@@ -82,6 +85,8 @@ struct Settings {
   std::uint32_t lfu_decay_minutes = 1;  // LFU counter halves... decrements every N idle minutes
   std::uint64_t max_value = 512ull << 20;
   std::uint32_t expiry_interval_ms = 100;  // active expiry cycle
+  std::uint32_t compact_max_entries = 128;  // collections up to this many elements stay packed
+  std::uint32_t compact_max_value = 64;     // ...and elements up to this many bytes
 };
 
 struct Stats {
@@ -98,6 +103,23 @@ struct Stats {
 struct SetOptions {
   std::int64_t expire_at_ms = 0;  // absolute (epoch ms); 0 = none
   bool nx = false, xx = false, keep_ttl = false;
+};
+
+// Access to a collection key (Cache::with).
+enum class Access : std::uint8_t {
+  read,    // missing key: fn gets nullptr
+  write,   // as read, but may add memory (eviction runs first)
+  create,  // missing key: an empty collection is created
+};
+
+// One key of a multi-key collection operation (Cache::with_keys).
+struct KeyOp {
+  std::string_view key;
+  Type type = Type::string;
+  Access access = Access::read;
+  bool replace = false;  // destination of a *STORE command: a fresh object replaces any value
+  Obj* obj = nullptr;    // filled in: the collection (nullptr when missing)
+  bool wrong_type = false;
 };
 
 // Expiry conditions of EXPIRE (Redis 7): NX only without a TTL, XX only with one, GT / LT
@@ -149,6 +171,21 @@ class Cache {
   // Atomic multi-key writes (all shards involved are locked together).
   Status mset(const std::vector<std::pair<std::string_view, std::string_view>>& kv, bool nx, bool& done);
   std::optional<std::string> random_key();
+  // RENAME / RENAMENX: moves the value and its expiry. not_found when `from` is missing;
+  // with nx, `done` is false when `to` exists.
+  Status rename(std::string_view from, std::string_view to, bool nx, bool& done);
+  // COPY: duplicates the value and expiry; `done` false when `to` exists and !replace.
+  Status copy(std::string_view from, std::string_view to, bool replace, bool& done);
+
+  // ---- collections. fn runs with the key's shard locked; the object must not be kept.
+  // Afterwards an emptied collection is deleted and its memory change is accounted.
+  // Returns wrong_type when the key holds another type, oom when a write is refused.
+  Status with(std::string_view key, Type t, Access a, FnRef<void(Obj*)> fn);
+  // Several keys at once, all their shards locked (in a fixed order): ops[i].obj is set
+  // before fn runs. Any op with wrong_type makes the call return wrong_type without fn.
+  Status with_keys(std::span<KeyOp> ops, FnRef<void()> fn);
+  // Encoding of the value at key (OBJECT ENCODING), nullopt when missing.
+  std::optional<std::string> encoding(std::string_view key);
   // Iteration. cursor 0 starts; the returned cursor is 0 when done. Keys present for the
   // whole iteration are returned at least once unless a table is resized meanwhile.
   std::uint64_t scan(std::uint64_t cursor, std::string_view pattern, std::size_t count, FnRef<void(std::string_view)> out,

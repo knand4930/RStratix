@@ -103,6 +103,7 @@ add_library(rstratix_core
   src/broker/admin.cpp
   src/cache/cache.cpp
   src/cache/resp.cpp
+  src/cache/types.cpp
   src/auth/auth.cpp
   src/auth/token_store.cpp
   src/net/codec.cpp

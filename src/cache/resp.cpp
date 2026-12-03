@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
+#include "rstratix/cache/types.hpp"
 #include "rstratix/common/clock.hpp"
 
 namespace rstratix::cache {
@@ -640,7 +642,7 @@ struct RespImpl {
   }
   static void type(S& s, Args a, std::string& o) {
     auto t = s.c_.type(a[1]);
-    reply::simple(o, !t ? "none" : "string");
+    reply::simple(o, !t ? "none" : type_name(*t));
   }
   static void expire_common(S& s, Args a, std::string& o, std::int64_t mul, bool absolute) {
     std::int64_t v = 0;
@@ -704,7 +706,12 @@ struct RespImpl {
         if (!to_i64(a[++i], count)) return not_int(o);
         if (count < 1) return syntax(o);
       } else if (ieq(a[i], "type") && i + 1 < a.size()) {
-        if (ieq(a[++i], "string")) type = Type::string;
+        auto w = a[++i];
+        if (ieq(w, "string")) type = Type::string;
+        else if (ieq(w, "hash")) type = Type::hash;
+        else if (ieq(w, "list")) type = Type::list;
+        else if (ieq(w, "set")) type = Type::set;
+        else if (ieq(w, "zset")) type = Type::zset;
         else none = true;  // no keys of other types
       } else return syntax(o);
     }
@@ -721,6 +728,917 @@ struct RespImpl {
   static void randomkey(S& s, Args, std::string& o) {
     auto k = s.c_.random_key();
     k ? reply::bulk(o, *k) : reply::null(o, s.proto_);
+  }
+
+  // ---- collections: shared helpers
+  static std::uint64_t& rng() {
+    thread_local std::uint64_t r = static_cast<std::uint64_t>(now_ms()) * 0x9E3779B97F4A7C15ULL | 1;
+    return r;
+  }
+  static std::uint64_t rnd() {
+    auto& x = rng();
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    return x * 0x2545F4914F6CDD1DULL;
+  }
+  // LRANGE-style index normalization; false when the range is empty.
+  static bool norm_range(std::int64_t& start, std::int64_t& stop, std::int64_t n) {
+    if (start < 0) start += n;
+    if (stop < 0) stop += n;
+    if (start < 0) start = 0;
+    if (stop >= n) stop = n - 1;
+    return n > 0 && start <= stop && start < n;
+  }
+  static void score_reply(S& s, std::string& o, double v) {
+    if (s.proto_ >= 3) return reply::dbl(o, v, 3);
+    reply::bulk(o, format_score(v));
+  }
+  // Picks `count` distinct random indexes of [0, n) (count < n).
+  static std::vector<std::size_t> distinct_sample(std::size_t n, std::size_t count) {
+    std::vector<std::size_t> idx;
+    if (count * 4 <= n) {
+      std::unordered_set<std::size_t> seen;
+      while (idx.size() < count) {
+        auto r = static_cast<std::size_t>(rnd() % n);
+        if (seen.insert(r).second) idx.push_back(r);
+      }
+      return idx;
+    }
+    idx.resize(n);
+    for (std::size_t i = 0; i < n; ++i) idx[i] = i;
+    for (std::size_t i = 0; i < count; ++i) std::swap(idx[i], idx[i + static_cast<std::size_t>(rnd() % (n - i))]);
+    idx.resize(count);
+    return idx;
+  }
+  static bool parse_scan_opts(Args a, std::size_t from, std::string_view& pattern, std::int64_t& count, bool* novalues, std::string& o) {
+    for (std::size_t i = from; i < a.size(); ++i) {
+      if (ieq(a[i], "match") && i + 1 < a.size()) pattern = a[++i];
+      else if (ieq(a[i], "count") && i + 1 < a.size()) {
+        if (!to_i64(a[++i], count)) return not_int(o), false;
+        if (count < 1) return syntax(o), false;
+      } else if (novalues && ieq(a[i], "novalues")) *novalues = true;
+      else return syntax(o), false;
+    }
+    return true;
+  }
+  static bool parse_cursor(std::string_view c, std::uint64_t& cur, std::string& o) {
+    auto r = std::from_chars(c.data(), c.data() + c.size(), cur);
+    if (r.ec != std::errc() || r.ptr != c.data() + c.size()) return reply::error(o, "ERR invalid cursor"), false;
+    return true;
+  }
+  static void st_err(std::string& o, Status st) {
+    if (st != Status::ok) status_err(o, st);
+  }
+
+  // ---- hashes
+  static void hset_common(S& s, Args a, std::string& o, bool mset) {
+    if (a.size() < 4 || a.size() % 2) return wrong_args(o, a[0]);
+    std::int64_t added = 0;
+    auto st = s.c_.with(a[1], Type::hash, Access::create, [&](Obj* x) {
+      auto& m = static_cast<HashObj*>(x)->map();
+      for (std::size_t i = 2; i + 1 < a.size(); i += 2) added += m.put(a[i], a[i + 1]);
+    });
+    if (st != Status::ok) return status_err(o, st);
+    mset ? reply::simple(o, "OK") : reply::integer(o, added);
+  }
+  static void hset(S& s, Args a, std::string& o) { hset_common(s, a, o, false); }
+  static void hmset(S& s, Args a, std::string& o) { hset_common(s, a, o, true); }
+  static void hsetnx(S& s, Args a, std::string& o) {
+    bool added = false;
+    auto st = s.c_.with(a[1], Type::hash, Access::create, [&](Obj* x) { added = static_cast<HashObj*>(x)->map().put(a[2], a[3], true); });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, added);
+  }
+  static void hget(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+      std::optional<std::string_view> v;
+      if (x) v = static_cast<HashObj*>(x)->map().find(a[2]);
+      v ? reply::bulk(o, *v) : reply::null(o, s.proto_);
+    }));
+  }
+  static void hmget(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+      reply::array(o, a.size() - 2);
+      for (std::size_t i = 2; i < a.size(); ++i) {
+        std::optional<std::string_view> v;
+        if (x) v = static_cast<HashObj*>(x)->map().find(a[i]);
+        v ? reply::bulk(o, *v) : reply::null(o, s.proto_);
+      }
+    }));
+  }
+  static void hdel(S& s, Args a, std::string& o) {
+    std::int64_t n = 0;
+    auto st = s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+      if (x)
+        for (std::size_t i = 2; i < a.size(); ++i) n += static_cast<HashObj*>(x)->map().erase(a[i]);
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, n);
+  }
+  static void hlen(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) { reply::integer(o, x ? static_cast<std::int64_t>(x->size()) : 0); }));
+  }
+  static void hstrlen(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+      std::optional<std::string_view> v;
+      if (x) v = static_cast<HashObj*>(x)->map().find(a[2]);
+      reply::integer(o, v ? static_cast<std::int64_t>(v->size()) : 0);
+    }));
+  }
+  static void hexists(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) { reply::integer(o, x && static_cast<HashObj*>(x)->map().find(a[2]) ? 1 : 0); }));
+  }
+  static void hgetall_common(S& s, Args a, std::string& o, int what) {  // 0 all, 1 keys, 2 values
+    st_err(o, s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+      std::size_t n = x ? x->size() : 0;
+      if (what == 0) reply::map(o, n, s.proto_);
+      else reply::array(o, n);
+      if (!x) return;
+      static_cast<HashObj*>(x)->map().for_each([&](std::string_view k, std::string_view v) {
+        if (what != 2) reply::bulk(o, k);
+        if (what != 1) reply::bulk(o, v);
+      });
+    }));
+  }
+  static void hgetall(S& s, Args a, std::string& o) { hgetall_common(s, a, o, 0); }
+  static void hkeys(S& s, Args a, std::string& o) { hgetall_common(s, a, o, 1); }
+  static void hvals(S& s, Args a, std::string& o) { hgetall_common(s, a, o, 2); }
+  static void hincrby(S& s, Args a, std::string& o) {
+    std::int64_t d = 0, r = 0;
+    if (!to_i64(a[3], d)) return not_int(o);
+    std::string err;
+    auto st = s.c_.with(a[1], Type::hash, Access::create, [&](Obj* x) {
+      auto& m = static_cast<HashObj*>(x)->map();
+      std::int64_t cur = 0;
+      if (auto v = m.find(a[2]); v && !to_i64(*v, cur)) return void(err = "ERR hash value is not an integer");
+      if ((d > 0 && cur > std::numeric_limits<std::int64_t>::max() - d) || (d < 0 && cur < std::numeric_limits<std::int64_t>::min() - d))
+        return void(err = "ERR increment or decrement would overflow");
+      r = cur + d;
+      char b[24];
+      auto e = std::to_chars(b, b + sizeof b, r);
+      m.put(a[2], std::string_view(b, static_cast<std::size_t>(e.ptr - b)));
+    });
+    if (st != Status::ok) return status_err(o, st);
+    if (!err.empty()) return reply::error(o, err);
+    reply::integer(o, r);
+  }
+  static void hincrbyfloat(S& s, Args a, std::string& o) {
+    long double d = 0;
+    if (!to_ld(a[3], d) || std::isinf(d)) return reply::error(o, "ERR value is not a valid float");
+    std::string err, res;
+    auto st = s.c_.with(a[1], Type::hash, Access::create, [&](Obj* x) {
+      auto& m = static_cast<HashObj*>(x)->map();
+      long double cur = 0;
+      if (auto v = m.find(a[2]); v && !to_ld(*v, cur)) return void(err = "ERR hash value is not a float");
+      long double r = cur + d;
+      if (std::isnan(r) || std::isinf(r)) return void(err = "ERR increment would produce NaN or Infinity");
+      char b[64];
+      int n = std::snprintf(b, sizeof b, "%.17Lg", r);
+      res.assign(b, static_cast<std::size_t>(std::max(0, n)));
+      m.put(a[2], res);
+    });
+    if (st != Status::ok) return status_err(o, st);
+    if (!err.empty()) return reply::error(o, err);
+    reply::bulk(o, res);
+  }
+  static void hrandfield(S& s, Args a, std::string& o) {
+    std::int64_t count = 1;
+    bool with_count = a.size() >= 3, withvalues = false;
+    if (with_count && !to_i64(a[2], count)) return not_int(o);
+    if (a.size() == 4) {
+      if (!ieq(a[3], "withvalues")) return syntax(o);
+      withvalues = true;
+    } else if (a.size() > 4) return syntax(o);
+    st_err(o, s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+      if (!x) return with_count ? reply::array(o, 0) : reply::null(o, s.proto_);
+      auto& m = static_cast<HashObj*>(x)->map();
+      auto& r = rng();
+      if (!with_count) return reply::bulk(o, m.random(r).first);
+      auto emit = [&](std::string_view k, std::string_view v) {
+        if (withvalues && s.proto_ >= 3) reply::array(o, 2);
+        reply::bulk(o, k);
+        if (withvalues) reply::bulk(o, v);
+      };
+      std::size_t per = withvalues && s.proto_ < 3 ? 2 : 1;
+      if (count < 0) {
+        auto n = static_cast<std::size_t>(-count);
+        reply::array(o, n * per);
+        for (std::size_t i = 0; i < n; ++i) {
+          auto [k, v] = m.random(r);
+          emit(k, v);
+        }
+        return;
+      }
+      std::vector<std::pair<std::string_view, std::string_view>> all;
+      all.reserve(m.size());
+      m.for_each([&](std::string_view k, std::string_view v) { all.emplace_back(k, v); });
+      auto n = std::min(static_cast<std::size_t>(count), all.size());
+      auto idx = n == all.size() ? std::vector<std::size_t>() : distinct_sample(all.size(), n);
+      reply::array(o, n * per);
+      if (idx.empty())
+        for (auto& [k, v] : all) emit(k, v);
+      else
+        for (auto i : idx) emit(all[i].first, all[i].second);
+    }));
+  }
+  static void hscan(S& s, Args a, std::string& o) {
+    std::uint64_t cur = 0;
+    if (!parse_cursor(a[2], cur, o)) return;
+    std::string_view pattern = "*";
+    std::int64_t count = 10;
+    bool novalues = false;
+    if (!parse_scan_opts(a, 3, pattern, count, &novalues, o)) return;
+    std::vector<std::pair<std::string, std::string>> out;
+    std::uint64_t next = 0;
+    auto st = s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+      if (!x) return;
+      next = static_cast<HashObj*>(x)->map().scan(cur, static_cast<std::size_t>(count), [&](std::string_view k, std::string_view v) {
+        if (pattern == "*" || Cache::glob(pattern, k)) out.emplace_back(k, novalues ? std::string() : std::string(v));
+      });
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::array(o, 2);
+    reply::bulk(o, std::to_string(next));
+    reply::array(o, out.size() * (novalues ? 1 : 2));
+    for (auto& [k, v] : out) {
+      reply::bulk(o, k);
+      if (!novalues) reply::bulk(o, v);
+    }
+  }
+
+  // ---- lists
+  static void push_common(S& s, Args a, std::string& o, bool front, bool only_existing) {
+    std::int64_t len = 0;
+    auto st = s.c_.with(a[1], Type::list, only_existing ? Access::write : Access::create, [&](Obj* x) {
+      if (!x) return;
+      auto* l = static_cast<ListObj*>(x);
+      for (std::size_t i = 2; i < a.size(); ++i) front ? l->push_front(a[i]) : l->push_back(a[i]);
+      len = static_cast<std::int64_t>(l->size());
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, len);
+  }
+  static void lpush(S& s, Args a, std::string& o) { push_common(s, a, o, true, false); }
+  static void rpush(S& s, Args a, std::string& o) { push_common(s, a, o, false, false); }
+  static void lpushx(S& s, Args a, std::string& o) { push_common(s, a, o, true, true); }
+  static void rpushx(S& s, Args a, std::string& o) { push_common(s, a, o, false, true); }
+  static void pop_common(S& s, Args a, std::string& o, bool front) {
+    if (a.size() > 3) return wrong_args(o, a[0]);
+    std::int64_t count = -1;
+    if (a.size() == 3) {
+      if (!to_i64(a[2], count) || count < 0) return reply::error(o, "ERR value is out of range, must be positive");
+    }
+    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+      if (!x) return count < 0 ? reply::null(o, s.proto_) : (s.proto_ >= 3 ? reply::null(o, 3) : void(o.append("*-1\r\n")));
+      auto* l = static_cast<ListObj*>(x);
+      auto emit = [&](std::string_view v) { reply::bulk(o, v); };
+      if (count < 0) return void(front ? l->pop_front(emit) : l->pop_back(emit));
+      auto n = std::min(static_cast<std::size_t>(count), l->size());
+      reply::array(o, n);
+      for (std::size_t i = 0; i < n; ++i) front ? l->pop_front(emit) : l->pop_back(emit);
+    }));
+  }
+  static void lpop(S& s, Args a, std::string& o) { pop_common(s, a, o, true); }
+  static void rpop(S& s, Args a, std::string& o) { pop_common(s, a, o, false); }
+  static void llen(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) { reply::integer(o, x ? static_cast<std::int64_t>(x->size()) : 0); }));
+  }
+  static void lindex(S& s, Args a, std::string& o) {
+    std::int64_t i = 0;
+    if (!to_i64(a[2], i)) return not_int(o);
+    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+      std::optional<std::string_view> v;
+      if (x) v = static_cast<ListObj*>(x)->index(i);
+      v ? reply::bulk(o, *v) : reply::null(o, s.proto_);
+    }));
+  }
+  static void lset(S& s, Args a, std::string& o) {
+    std::int64_t i = 0;
+    if (!to_i64(a[2], i)) return not_int(o);
+    st_err(o, s.c_.with(a[1], Type::list, Access::write, [&](Obj* x) {
+      if (!x) return reply::error(o, "ERR no such key");
+      if (!static_cast<ListObj*>(x)->set(i, a[3])) return reply::error(o, "ERR index out of range");
+      reply::simple(o, "OK");
+    }));
+  }
+  static void lrange(S& s, Args a, std::string& o) {
+    std::int64_t b = 0, e = 0;
+    if (!to_i64(a[2], b) || !to_i64(a[3], e)) return not_int(o);
+    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+      if (!x) return reply::array(o, 0);
+      auto* l = static_cast<ListObj*>(x);
+      std::int64_t b2 = b, e2 = e;
+      if (!norm_range(b2, e2, static_cast<std::int64_t>(l->size()))) return reply::array(o, 0);
+      reply::array(o, static_cast<std::size_t>(e2 - b2 + 1));
+      l->range(b2, e2, [&](std::string_view v) { reply::bulk(o, v); });
+    }));
+  }
+  static void ltrim(S& s, Args a, std::string& o) {
+    std::int64_t b = 0, e = 0;
+    if (!to_i64(a[2], b) || !to_i64(a[3], e)) return not_int(o);
+    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+      if (x) static_cast<ListObj*>(x)->trim(b, e);
+      reply::simple(o, "OK");
+    }));
+  }
+  static void lrem(S& s, Args a, std::string& o) {
+    std::int64_t c = 0;
+    if (!to_i64(a[2], c)) return not_int(o);
+    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+      reply::integer(o, x ? static_cast<std::int64_t>(static_cast<ListObj*>(x)->remove(a[3], c)) : 0);
+    }));
+  }
+  static void linsert(S& s, Args a, std::string& o) {
+    bool after;
+    if (ieq(a[2], "after")) after = true;
+    else if (ieq(a[2], "before")) after = false;
+    else return syntax(o);
+    st_err(o, s.c_.with(a[1], Type::list, Access::write, [&](Obj* x) {
+      if (!x) return reply::integer(o, 0);
+      auto* l = static_cast<ListObj*>(x);
+      if (!l->insert(a[3], a[4], after)) return reply::integer(o, -1);
+      reply::integer(o, static_cast<std::int64_t>(l->size()));
+    }));
+  }
+  static void lpos(S& s, Args a, std::string& o) {
+    std::int64_t rank = 1, count = -1, maxlen = 0;
+    for (std::size_t i = 3; i < a.size(); ++i) {
+      std::int64_t v = 0;
+      if (i + 1 >= a.size()) return syntax(o);
+      if (!to_i64(a[i + 1], v)) return not_int(o);
+      if (ieq(a[i], "rank")) {
+        if (v == 0 || v == std::numeric_limits<std::int64_t>::min())
+          return reply::error(o, "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list");
+        rank = v;
+      } else if (ieq(a[i], "count")) {
+        if (v < 0) return reply::error(o, "ERR COUNT can't be negative");
+        count = v;
+      } else if (ieq(a[i], "maxlen")) {
+        if (v < 0) return reply::error(o, "ERR MAXLEN can't be negative");
+        maxlen = v;
+      } else return syntax(o);
+      ++i;
+    }
+    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+      std::vector<std::int64_t> hits;
+      if (x)
+        static_cast<ListObj*>(x)->positions(a[2], rank, count < 0 ? 1 : static_cast<std::size_t>(count), static_cast<std::size_t>(maxlen),
+                                            [&](std::int64_t p) { hits.push_back(p); });
+      if (count < 0) return hits.empty() ? reply::null(o, s.proto_) : reply::integer(o, hits[0]);
+      reply::array(o, hits.size());
+      for (auto h : hits) reply::integer(o, h);
+    }));
+  }
+  static void move_common(S& s, std::string_view src, std::string_view dst, bool from_left, bool to_left, std::string& o) {
+    KeyOp ops[2] = {{src, Type::list, Access::write}, {dst, Type::list, Access::create}};
+    bool moved = false;
+    auto st = s.c_.with_keys(ops, [&] {
+      auto* from = static_cast<ListObj*>(ops[0].obj);
+      if (!from || !from->size()) return reply::null(o, s.proto_);
+      auto* to = static_cast<ListObj*>(ops[1].obj);
+      std::string v;
+      auto take = [&](std::string_view x) { v.assign(x); };
+      from_left ? from->pop_front(take) : from->pop_back(take);
+      to_left ? to->push_front(v) : to->push_back(v);
+      moved = true;
+      reply::bulk(o, v);
+    });
+    if (st != Status::ok) status_err(o, st);
+    (void)moved;
+  }
+  static bool side(std::string_view w, bool& left) {
+    if (ieq(w, "left")) return left = true, true;
+    if (ieq(w, "right")) return left = false, true;
+    return false;
+  }
+  static void lmove(S& s, Args a, std::string& o) {
+    bool fl, tl;
+    if (!side(a[3], fl) || !side(a[4], tl)) return syntax(o);
+    move_common(s, a[1], a[2], fl, tl, o);
+  }
+  static void rpoplpush(S& s, Args a, std::string& o) { move_common(s, a[1], a[2], false, true, o); }
+
+  // ---- sets
+  static void sadd(S& s, Args a, std::string& o) {
+    std::int64_t n = 0;
+    auto st = s.c_.with(a[1], Type::set, Access::create, [&](Obj* x) {
+      auto& m = static_cast<SetObj*>(x)->map();
+      for (std::size_t i = 2; i < a.size(); ++i) n += m.put(a[i], {});
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, n);
+  }
+  static void srem(S& s, Args a, std::string& o) {
+    std::int64_t n = 0;
+    auto st = s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) {
+      if (x)
+        for (std::size_t i = 2; i < a.size(); ++i) n += static_cast<SetObj*>(x)->map().erase(a[i]);
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, n);
+  }
+  static void sismember(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) { reply::integer(o, x && static_cast<SetObj*>(x)->map().find(a[2]) ? 1 : 0); }));
+  }
+  static void smismember(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) {
+      reply::array(o, a.size() - 2);
+      for (std::size_t i = 2; i < a.size(); ++i) reply::integer(o, x && static_cast<SetObj*>(x)->map().find(a[i]) ? 1 : 0);
+    }));
+  }
+  static void smembers(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) {
+      std::size_t n = x ? x->size() : 0;
+      if (s.proto_ >= 3) o.append("~" + std::to_string(n) + "\r\n");
+      else reply::array(o, n);
+      if (x) static_cast<SetObj*>(x)->map().for_each([&](std::string_view k, std::string_view) { reply::bulk(o, k); });
+    }));
+  }
+  static void scard(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) { reply::integer(o, x ? static_cast<std::int64_t>(x->size()) : 0); }));
+  }
+  static void srand_common(S& s, Args a, std::string& o, bool pop) {
+    if (a.size() > 3) return wrong_args(o, a[0]);
+    std::int64_t count = 1;
+    bool with_count = a.size() == 3;
+    if (with_count && !to_i64(a[2], count)) return not_int(o);
+    if (pop && count < 0) return reply::error(o, "ERR value is out of range, must be positive");
+    st_err(o, s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) {
+      if (!x) return with_count ? reply::array(o, 0) : reply::null(o, s.proto_);
+      auto& m = static_cast<SetObj*>(x)->map();
+      auto& r = rng();
+      if (!with_count) {
+        std::string k(m.random(r).first);
+        reply::bulk(o, k);
+        if (pop) m.erase(k);
+        return;
+      }
+      if (count < 0) {
+        auto n = static_cast<std::size_t>(-count);
+        reply::array(o, n);
+        for (std::size_t i = 0; i < n; ++i) reply::bulk(o, m.random(r).first);
+        return;
+      }
+      std::vector<std::string> pick;
+      auto n = std::min(static_cast<std::size_t>(count), m.size());
+      if (n == m.size()) {
+        m.for_each([&](std::string_view k, std::string_view) { pick.emplace_back(k); });
+      } else {
+        std::vector<std::string_view> all;
+        all.reserve(m.size());
+        m.for_each([&](std::string_view k, std::string_view) { all.push_back(k); });
+        for (auto i : distinct_sample(all.size(), n)) pick.emplace_back(all[i]);
+      }
+      reply::array(o, pick.size());
+      for (auto& k : pick) reply::bulk(o, k);
+      if (pop)
+        for (auto& k : pick) m.erase(k);
+    }));
+  }
+  static void spop(S& s, Args a, std::string& o) { srand_common(s, a, o, true); }
+  static void srandmember(S& s, Args a, std::string& o) { srand_common(s, a, o, false); }
+  static void smove(S& s, Args a, std::string& o) {
+    KeyOp ops[2] = {{a[1], Type::set, Access::write}, {a[2], Type::set, Access::create}};
+    std::int64_t moved = 0;
+    auto st = s.c_.with_keys(ops, [&] {
+      auto* from = static_cast<SetObj*>(ops[0].obj);
+      if (!from || !from->map().find(a[3])) return;
+      moved = 1;
+      if (ops[0].obj == ops[1].obj) return;
+      from->map().erase(a[3]);
+      static_cast<SetObj*>(ops[1].obj)->map().put(a[3], {});
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, moved);
+  }
+  // SINTER / SUNION / SDIFF (op 0 / 1 / 2), optionally stored at dest.
+  static void setop(S& s, Args a, std::string& o, int op, bool store, std::size_t limit = 0, std::size_t first = 1, std::size_t nkeys = 0) {
+    std::vector<KeyOp> ops;
+    if (store) ops.push_back({a[1], Type::set, Access::write, true});
+    std::size_t from = store ? 2 : first, to = nkeys ? first + nkeys : a.size();
+    for (std::size_t i = from; i < to; ++i) ops.push_back({a[i], Type::set, Access::read});
+    std::vector<std::string_view> result;
+    std::size_t stored = 0;
+    auto st = s.c_.with_keys(ops, [&] {
+      std::size_t b = store ? 1 : 0;
+      std::vector<const FieldMap*> sets;
+      for (std::size_t i = b; i < ops.size(); ++i) sets.push_back(ops[i].obj ? &static_cast<SetObj*>(ops[i].obj)->map() : nullptr);
+      if (op == 0) {
+        if (std::any_of(sets.begin(), sets.end(), [](auto* p) { return !p; })) return;
+        auto small = *std::min_element(sets.begin(), sets.end(), [](auto* x, auto* y) { return x->size() < y->size(); });
+        small->for_each([&](std::string_view k, std::string_view) {
+          if (limit && result.size() >= limit) return;
+          for (auto* p : sets)
+            if (p != small && !p->find(k)) return;
+          result.push_back(k);
+        });
+      } else if (op == 1) {
+        std::unordered_set<std::string_view> seen;
+        for (auto* p : sets)
+          if (p) p->for_each([&](std::string_view k, std::string_view) {
+              if (seen.insert(k).second) result.push_back(k);
+            });
+      } else {
+        if (!sets[0]) return;
+        sets[0]->for_each([&](std::string_view k, std::string_view) {
+          for (std::size_t i = 1; i < sets.size(); ++i)
+            if (sets[i] && sets[i]->find(k)) return;
+          result.push_back(k);
+        });
+      }
+      if (store) {
+        auto& d = static_cast<SetObj*>(ops[0].obj)->map();
+        for (auto k : result) d.put(k, {});
+        stored = d.size();
+      } else if (nkeys) {
+        reply::integer(o, static_cast<std::int64_t>(result.size()));
+      } else {
+        if (s.proto_ >= 3) o.append("~" + std::to_string(result.size()) + "\r\n");
+        else reply::array(o, result.size());
+        for (auto k : result) reply::bulk(o, k);
+      }
+    });
+    if (st != Status::ok) return status_err(o, st);
+    if (store) reply::integer(o, static_cast<std::int64_t>(stored));
+  }
+  static void sinter(S& s, Args a, std::string& o) {
+    auto before = o.size();
+    setop(s, a, o, 0, false);
+    if (o.size() == before) s.proto_ >= 3 ? void(o.append("~0\r\n")) : reply::array(o, 0);  // a source was missing
+  }
+  static void sunion(S& s, Args a, std::string& o) { setop(s, a, o, 1, false); }
+  static void sdiff(S& s, Args a, std::string& o) {
+    auto before = o.size();
+    setop(s, a, o, 2, false);
+    if (o.size() == before) s.proto_ >= 3 ? void(o.append("~0\r\n")) : reply::array(o, 0);
+  }
+  static void sinterstore(S& s, Args a, std::string& o) { setop(s, a, o, 0, true); }
+  static void sunionstore(S& s, Args a, std::string& o) { setop(s, a, o, 1, true); }
+  static void sdiffstore(S& s, Args a, std::string& o) { setop(s, a, o, 2, true); }
+  static void sintercard(S& s, Args a, std::string& o) {
+    std::int64_t nk = 0, limit = 0;
+    if (!to_i64(a[1], nk) || nk <= 0) return reply::error(o, "ERR numkeys should be greater than 0");
+    if (static_cast<std::size_t>(nk) + 2 > a.size()) return reply::error(o, "ERR Number of keys can't be greater than number of args");
+    std::size_t rest = 2 + static_cast<std::size_t>(nk);
+    if (rest < a.size()) {
+      if (rest + 2 != a.size() || !ieq(a[rest], "limit") || !to_i64(a[rest + 1], limit) || limit < 0)
+        return reply::error(o, "ERR LIMIT can't be negative");
+    }
+    auto before = o.size();
+    setop(s, a, o, 0, false, static_cast<std::size_t>(limit), 2, static_cast<std::size_t>(nk));
+    if (o.size() == before) reply::integer(o, 0);
+  }
+  static void sscan(S& s, Args a, std::string& o) {
+    std::uint64_t cur = 0;
+    if (!parse_cursor(a[2], cur, o)) return;
+    std::string_view pattern = "*";
+    std::int64_t count = 10;
+    if (!parse_scan_opts(a, 3, pattern, count, nullptr, o)) return;
+    std::vector<std::string> out;
+    std::uint64_t next = 0;
+    auto st = s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) {
+      if (!x) return;
+      next = static_cast<SetObj*>(x)->map().scan(cur, static_cast<std::size_t>(count), [&](std::string_view k, std::string_view) {
+        if (pattern == "*" || Cache::glob(pattern, k)) out.emplace_back(k);
+      });
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::array(o, 2);
+    reply::bulk(o, std::to_string(next));
+    reply::array(o, out.size());
+    for (auto& k : out) reply::bulk(o, k);
+  }
+
+  // ---- sorted sets
+  static void zadd_common(S& s, Args a, std::string& o, bool zincrby) {
+    ZSetObj::AddFlags f;
+    bool ch = false;
+    std::size_t i = 2;
+    if (zincrby) f.incr = true;
+    else
+      for (; i < a.size(); ++i) {
+        if (ieq(a[i], "nx")) f.nx = true;
+        else if (ieq(a[i], "xx")) f.xx = true;
+        else if (ieq(a[i], "gt")) f.gt = true;
+        else if (ieq(a[i], "lt")) f.lt = true;
+        else if (ieq(a[i], "ch")) ch = true;
+        else if (ieq(a[i], "incr")) f.incr = true;
+        else break;
+      }
+    if (i >= a.size() || (a.size() - i) % 2) return syntax(o);
+    if (f.nx && f.xx) return reply::error(o, "ERR XX and NX options at the same time are not compatible");
+    if ((f.gt && f.lt) || (f.nx && (f.gt || f.lt))) return reply::error(o, "ERR GT, LT, and/or NX options at the same time are not compatible");
+    if (f.incr && a.size() - i != 2) return reply::error(o, "ERR INCR option supports a single increment-element pair");
+    std::vector<double> scores;
+    for (std::size_t k = i; k < a.size(); k += 2) {
+      double d;
+      if (!parse_score(a[k], d)) return reply::error(o, "ERR value is not a valid float");
+      scores.push_back(d);
+    }
+    std::int64_t added = 0, changed = 0;
+    bool nan = false, skipped = false;
+    double last = 0;
+    auto st = s.c_.with(a[1], Type::zset, f.xx ? Access::write : Access::create, [&](Obj* x) {
+      if (!x) return void(skipped = true);
+      auto* z = static_cast<ZSetObj*>(x);
+      for (std::size_t k = i, j = 0; k < a.size(); k += 2, ++j) {
+        double sc = scores[j];
+        auto r = z->add(a[k + 1], sc, f);
+        if (r == ZSetObj::AddResult::nan) return void(nan = true);
+        if (r == ZSetObj::AddResult::added) ++added, ++changed;
+        else if (r == ZSetObj::AddResult::updated) ++changed;
+        else if (f.incr) skipped = !z->score(a[k + 1]) || (f.nx || f.gt || f.lt);
+        last = sc;
+      }
+    });
+    if (st != Status::ok) return status_err(o, st);
+    if (nan) return reply::error(o, "ERR resulting score is not a number (NaN)");
+    if (f.incr) return (skipped && !changed) ? reply::null(o, s.proto_) : score_reply(s, o, last);
+    reply::integer(o, ch ? changed : added);
+  }
+  static void zadd(S& s, Args a, std::string& o) { zadd_common(s, a, o, false); }
+  static void zincrby(S& s, Args a, std::string& o) { zadd_common(s, a, o, true); }
+  static void zscore(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      std::optional<double> v;
+      if (x) v = static_cast<ZSetObj*>(x)->score(a[2]);
+      v ? score_reply(s, o, *v) : reply::null(o, s.proto_);
+    }));
+  }
+  static void zmscore(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      reply::array(o, a.size() - 2);
+      for (std::size_t i = 2; i < a.size(); ++i) {
+        std::optional<double> v;
+        if (x) v = static_cast<ZSetObj*>(x)->score(a[i]);
+        v ? score_reply(s, o, *v) : reply::null(o, s.proto_);
+      }
+    }));
+  }
+  static void zrem(S& s, Args a, std::string& o) {
+    std::int64_t n = 0;
+    auto st = s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      if (x)
+        for (std::size_t i = 2; i < a.size(); ++i) n += static_cast<ZSetObj*>(x)->remove(a[i]);
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, n);
+  }
+  static void zcard(S& s, Args a, std::string& o) {
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) { reply::integer(o, x ? static_cast<std::int64_t>(x->size()) : 0); }));
+  }
+  static bool parse_bound(std::string_view w, double& v, bool& ex) {
+    ex = !w.empty() && w[0] == '(';
+    if (ex) w.remove_prefix(1);
+    return parse_score(w, v);
+  }
+  static bool parse_srange(std::string_view mn, std::string_view mx, ScoreRange& r, std::string& o) {
+    if (!parse_bound(mn, r.min, r.min_ex) || !parse_bound(mx, r.max, r.max_ex)) return reply::error(o, "ERR min or max is not a float"), false;
+    return true;
+  }
+  static void zcount(S& s, Args a, std::string& o) {
+    ScoreRange r;
+    if (!parse_srange(a[2], a[3], r, o)) return;
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) { reply::integer(o, x ? static_cast<std::int64_t>(static_cast<ZSetObj*>(x)->count(r)) : 0); }));
+  }
+  static void zrank_common(S& s, Args a, std::string& o, bool rev) {
+    bool withscore = false;
+    if (a.size() == 4) {
+      if (!ieq(a[3], "withscore")) return syntax(o);
+      withscore = true;
+    } else if (a.size() > 4) return wrong_args(o, a[0]);
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      std::optional<std::size_t> r;
+      if (x) r = static_cast<ZSetObj*>(x)->rank(a[2], rev);
+      if (!r) return reply::null(o, s.proto_);
+      if (!withscore) return reply::integer(o, static_cast<std::int64_t>(*r));
+      reply::array(o, 2);
+      reply::integer(o, static_cast<std::int64_t>(*r));
+      score_reply(s, o, *static_cast<ZSetObj*>(x)->score(a[2]));
+    }));
+  }
+  static void zrank(S& s, Args a, std::string& o) { zrank_common(s, a, o, false); }
+  static void zrevrank(S& s, Args a, std::string& o) { zrank_common(s, a, o, true); }
+  // Emits member / score pairs; RESP3 nests [member, score].
+  struct ZEmit {
+    S& s;
+    std::string& o;
+    bool withscores;
+    std::vector<std::pair<std::string_view, double>> items;
+    void add(std::string_view m, double v) { items.emplace_back(m, v); }
+    void flush() {
+      bool nest = withscores && s.proto_ >= 3;
+      reply::array(o, items.size() * (withscores && !nest ? 2 : 1));
+      for (auto& [m, v] : items) {
+        if (nest) reply::array(o, 2);
+        reply::bulk(o, m);
+        if (withscores) score_reply(s, o, v);
+      }
+    }
+  };
+  // ZRANGE family. by_score: start/stop are score bounds (max first with rev).
+  static void zrange_impl(S& s, std::string_view key, std::string_view start, std::string_view stop, bool by_score, bool rev, bool withscores,
+                          std::int64_t off, std::int64_t cnt, std::string& o) {
+    std::int64_t b = 0, e = 0;
+    ScoreRange r;
+    if (by_score) {
+      if (!parse_srange(rev ? stop : start, rev ? start : stop, r, o)) return;
+    } else if (!to_i64(start, b) || !to_i64(stop, e)) {
+      return not_int(o);
+    }
+    st_err(o, s.c_.with(key, Type::zset, Access::read, [&](Obj* x) {
+      ZEmit em{s, o, withscores, {}};
+      if (!x) return em.flush();
+      auto* z = static_cast<ZSetObj*>(x);
+      auto n = static_cast<std::int64_t>(z->size());
+      auto add = [&](std::string_view m, double v) { em.add(m, v); };
+      if (!by_score) {
+        if (norm_range(b, e, n)) z->range_rank(static_cast<std::size_t>(b), static_cast<std::size_t>(e), rev, add);
+        return em.flush();
+      }
+      auto lo = static_cast<std::int64_t>(z->lower_rank(r.min, r.min_ex));
+      auto hi = static_cast<std::int64_t>(z->lower_rank(r.max, !r.max_ex)) - 1;  // forward ranks [lo, hi]
+      if (lo > hi || off < 0) return em.flush();
+      std::int64_t from, to;
+      if (!rev) from = lo + off, to = hi;
+      else from = (n - 1 - hi) + off, to = n - 1 - lo;  // reversed ranks
+      if (cnt >= 0) to = std::min(to, from + cnt - 1);
+      if (from <= to) z->range_rank(static_cast<std::size_t>(from), static_cast<std::size_t>(to), rev, add);
+      em.flush();
+    }));
+  }
+  static void zrange(S& s, Args a, std::string& o) {
+    bool by_score = false, rev = false, withscores = false;
+    std::int64_t off = 0, cnt = -1;
+    bool limit = false;
+    for (std::size_t i = 4; i < a.size(); ++i) {
+      if (ieq(a[i], "byscore")) by_score = true;
+      else if (ieq(a[i], "rev")) rev = true;
+      else if (ieq(a[i], "withscores")) withscores = true;
+      else if (ieq(a[i], "limit") && i + 2 < a.size()) {
+        if (!to_i64(a[i + 1], off) || !to_i64(a[i + 2], cnt)) return not_int(o);
+        limit = true;
+        i += 2;
+      } else if (ieq(a[i], "bylex")) return reply::error(o, "ERR BYLEX is not supported by the RStratix cache");
+      else return syntax(o);
+    }
+    if (limit && !by_score) return reply::error(o, "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX");
+    zrange_impl(s, a[1], a[2], a[3], by_score, rev, withscores, off, cnt, o);
+  }
+  static void zrevrange(S& s, Args a, std::string& o) {
+    bool ws = a.size() == 5 && ieq(a[4], "withscores");
+    if (a.size() > 5 || (a.size() == 5 && !ws)) return syntax(o);
+    zrange_impl(s, a[1], a[2], a[3], false, true, ws, 0, -1, o);
+  }
+  static void zrangebyscore_common(S& s, Args a, std::string& o, bool rev) {
+    bool ws = false;
+    std::int64_t off = 0, cnt = -1;
+    for (std::size_t i = 4; i < a.size(); ++i) {
+      if (ieq(a[i], "withscores")) ws = true;
+      else if (ieq(a[i], "limit") && i + 2 < a.size()) {
+        if (!to_i64(a[i + 1], off) || !to_i64(a[i + 2], cnt)) return not_int(o);
+        i += 2;
+      } else return syntax(o);
+    }
+    zrange_impl(s, a[1], a[2], a[3], true, rev, ws, off, cnt, o);
+  }
+  static void zrangebyscore(S& s, Args a, std::string& o) { zrangebyscore_common(s, a, o, false); }
+  static void zrevrangebyscore(S& s, Args a, std::string& o) { zrangebyscore_common(s, a, o, true); }
+  static void zpop_common(S& s, Args a, std::string& o, bool max) {
+    if (a.size() > 3) return wrong_args(o, a[0]);
+    std::int64_t count = 1;
+    bool with_count = a.size() == 3;
+    if (with_count && (!to_i64(a[2], count) || count < 0)) return reply::error(o, "ERR value is out of range, must be positive");
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      std::vector<std::pair<std::string, double>> got;
+      if (x && count > 0) {
+        auto* z = static_cast<ZSetObj*>(x);
+        z->range_rank(0, static_cast<std::size_t>(count - 1), max, [&](std::string_view m, double v) { got.emplace_back(m, v); });
+        for (auto& g : got) z->remove(g.first);
+      }
+      bool nest = with_count && s.proto_ >= 3;
+      reply::array(o, nest ? got.size() : got.size() * 2);
+      for (auto& [m, v] : got) {
+        if (nest) reply::array(o, 2);
+        reply::bulk(o, m);
+        score_reply(s, o, v);
+      }
+    }));
+  }
+  static void zpopmin(S& s, Args a, std::string& o) { zpop_common(s, a, o, false); }
+  static void zpopmax(S& s, Args a, std::string& o) { zpop_common(s, a, o, true); }
+  static void zremrangebyrank(S& s, Args a, std::string& o) {
+    std::int64_t b = 0, e = 0;
+    if (!to_i64(a[2], b) || !to_i64(a[3], e)) return not_int(o);
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      std::size_t n = 0;
+      if (x) {
+        auto* z = static_cast<ZSetObj*>(x);
+        if (norm_range(b, e, static_cast<std::int64_t>(z->size()))) n = z->remove_range(static_cast<std::size_t>(b), static_cast<std::size_t>(e));
+      }
+      reply::integer(o, static_cast<std::int64_t>(n));
+    }));
+  }
+  static void zremrangebyscore(S& s, Args a, std::string& o) {
+    ScoreRange r;
+    if (!parse_srange(a[2], a[3], r, o)) return;
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      std::size_t n = 0;
+      if (x) {
+        auto* z = static_cast<ZSetObj*>(x);
+        auto lo = z->lower_rank(r.min, r.min_ex), hi = z->lower_rank(r.max, !r.max_ex);
+        if (hi > lo) n = z->remove_range(lo, hi - 1);
+      }
+      reply::integer(o, static_cast<std::int64_t>(n));
+    }));
+  }
+  static void zrandmember(S& s, Args a, std::string& o) {
+    std::int64_t count = 1;
+    bool with_count = a.size() >= 3, ws = false;
+    if (with_count && !to_i64(a[2], count)) return not_int(o);
+    if (a.size() == 4) {
+      if (!ieq(a[3], "withscores")) return syntax(o);
+      ws = true;
+    } else if (a.size() > 4) return syntax(o);
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      if (!x) return with_count ? reply::array(o, 0) : reply::null(o, s.proto_);
+      auto* z = static_cast<ZSetObj*>(x);
+      auto& r = rng();
+      if (!with_count) return reply::bulk(o, z->random(r).first);
+      ZEmit em{s, o, ws, {}};
+      if (count < 0) {
+        for (std::int64_t i = 0; i < -count; ++i) {
+          auto [m, v] = z->random(r);
+          em.add(m, v);
+        }
+        return em.flush();
+      }
+      std::vector<std::pair<std::string_view, double>> all;
+      z->range_rank(0, z->size() - 1, false, [&](std::string_view m, double v) { all.emplace_back(m, v); });
+      auto n = std::min(static_cast<std::size_t>(count), all.size());
+      if (n == all.size())
+        for (auto& [m, v] : all) em.add(m, v);
+      else
+        for (auto i : distinct_sample(all.size(), n)) em.add(all[i].first, all[i].second);
+      em.flush();
+    }));
+  }
+  static void zscan(S& s, Args a, std::string& o) {
+    std::uint64_t cur = 0;
+    if (!parse_cursor(a[2], cur, o)) return;
+    std::string_view pattern = "*";
+    std::int64_t count = 10;
+    if (!parse_scan_opts(a, 3, pattern, count, nullptr, o)) return;
+    std::vector<std::pair<std::string, double>> out;
+    std::uint64_t next = 0;
+    auto st = s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      if (!x) return;
+      next = static_cast<ZSetObj*>(x)->scan(cur, static_cast<std::size_t>(count), [&](std::string_view k, double v) {
+        if (pattern == "*" || Cache::glob(pattern, k)) out.emplace_back(k, v);
+      });
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::array(o, 2);
+    reply::bulk(o, std::to_string(next));
+    reply::array(o, out.size() * 2);
+    for (auto& [k, v] : out) reply::bulk(o, k), reply::bulk(o, format_score(v));
+  }
+
+  // ---- keys (multi-type)
+  static void rename_common(S& s, Args a, std::string& o, bool nx) {
+    bool done = false;
+    auto st = s.c_.rename(a[1], a[2], nx, done);
+    if (st == Status::not_found) return reply::error(o, "ERR no such key");
+    if (st != Status::ok) return status_err(o, st);
+    nx ? reply::integer(o, done ? 1 : 0) : reply::simple(o, "OK");
+  }
+  static void rename(S& s, Args a, std::string& o) { rename_common(s, a, o, false); }
+  static void renamenx(S& s, Args a, std::string& o) { rename_common(s, a, o, true); }
+  static void copy(S& s, Args a, std::string& o) {
+    bool replace = false;
+    for (std::size_t i = 3; i < a.size(); ++i) {
+      if (ieq(a[i], "replace")) replace = true;
+      else if (ieq(a[i], "db") && i + 1 < a.size()) {
+        if (a[++i] != "0") return reply::error(o, "ERR DB index is out of range (the RStratix cache has one database, 0)");
+      } else return syntax(o);
+    }
+    if (a[1] == a[2]) return reply::error(o, "ERR source and destination objects are the same");
+    bool done = false;
+    auto st = s.c_.copy(a[1], a[2], replace, done);
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, done ? 1 : 0);
+  }
+  static void object(S& s, Args a, std::string& o) {
+    if (a.size() == 3 && ieq(a[1], "encoding")) {
+      auto e = s.c_.encoding(a[2]);
+      return e ? reply::bulk(o, *e) : reply::null(o, s.proto_);
+    }
+    if (a.size() == 2 && ieq(a[1], "help")) {
+      reply::array(o, 1);
+      return reply::simple(o, "OBJECT ENCODING <key>");
+    }
+    reply::error(o, "ERR unknown subcommand '" + std::string(a.size() > 1 ? a[1] : "") + "'. Try OBJECT HELP.");
   }
 
   // ---- table
@@ -784,6 +1702,82 @@ struct RespImpl {
         {"keys", {2, F_READ | F_KEYLESS, 0, 0, 0, &keys}},
         {"scan", {-2, F_READ | F_KEYLESS, 0, 0, 0, &scan}},
         {"randomkey", {1, F_READ | F_KEYLESS, 0, 0, 0, &randomkey}},
+        {"rename", {3, F_WRITE, 1, 2, 1, &rename}},
+        {"renamenx", {3, F_WRITE, 1, 2, 1, &renamenx}},
+        {"copy", {-3, F_WRITE, 1, 2, 1, &copy}},
+        {"object", {-2, F_READ, 2, 2, 1, &object}},
+        // hashes
+        {"hset", {-4, F_WRITE, 1, 1, 1, &hset}},
+        {"hmset", {-4, F_WRITE, 1, 1, 1, &hmset}},
+        {"hsetnx", {4, F_WRITE, 1, 1, 1, &hsetnx}},
+        {"hget", {3, F_READ, 1, 1, 1, &hget}},
+        {"hmget", {-3, F_READ, 1, 1, 1, &hmget}},
+        {"hdel", {-3, F_WRITE, 1, 1, 1, &hdel}},
+        {"hlen", {2, F_READ, 1, 1, 1, &hlen}},
+        {"hstrlen", {3, F_READ, 1, 1, 1, &hstrlen}},
+        {"hexists", {3, F_READ, 1, 1, 1, &hexists}},
+        {"hgetall", {2, F_READ, 1, 1, 1, &hgetall}},
+        {"hkeys", {2, F_READ, 1, 1, 1, &hkeys}},
+        {"hvals", {2, F_READ, 1, 1, 1, &hvals}},
+        {"hincrby", {4, F_WRITE, 1, 1, 1, &hincrby}},
+        {"hincrbyfloat", {4, F_WRITE, 1, 1, 1, &hincrbyfloat}},
+        {"hrandfield", {-2, F_READ, 1, 1, 1, &hrandfield}},
+        {"hscan", {-3, F_READ, 1, 1, 1, &hscan}},
+        // lists
+        {"lpush", {-3, F_WRITE, 1, 1, 1, &lpush}},
+        {"rpush", {-3, F_WRITE, 1, 1, 1, &rpush}},
+        {"lpushx", {-3, F_WRITE, 1, 1, 1, &lpushx}},
+        {"rpushx", {-3, F_WRITE, 1, 1, 1, &rpushx}},
+        {"lpop", {-2, F_WRITE, 1, 1, 1, &lpop}},
+        {"rpop", {-2, F_WRITE, 1, 1, 1, &rpop}},
+        {"llen", {2, F_READ, 1, 1, 1, &llen}},
+        {"lindex", {3, F_READ, 1, 1, 1, &lindex}},
+        {"lset", {4, F_WRITE, 1, 1, 1, &lset}},
+        {"lrange", {4, F_READ, 1, 1, 1, &lrange}},
+        {"ltrim", {4, F_WRITE, 1, 1, 1, &ltrim}},
+        {"lrem", {4, F_WRITE, 1, 1, 1, &lrem}},
+        {"linsert", {5, F_WRITE, 1, 1, 1, &linsert}},
+        {"lpos", {-3, F_READ, 1, 1, 1, &lpos}},
+        {"lmove", {5, F_WRITE, 1, 2, 1, &lmove}},
+        {"rpoplpush", {3, F_WRITE, 1, 2, 1, &rpoplpush}},
+        // sets
+        {"sadd", {-3, F_WRITE, 1, 1, 1, &sadd}},
+        {"srem", {-3, F_WRITE, 1, 1, 1, &srem}},
+        {"sismember", {3, F_READ, 1, 1, 1, &sismember}},
+        {"smismember", {-3, F_READ, 1, 1, 1, &smismember}},
+        {"smembers", {2, F_READ, 1, 1, 1, &smembers}},
+        {"scard", {2, F_READ, 1, 1, 1, &scard}},
+        {"spop", {-2, F_WRITE, 1, 1, 1, &spop}},
+        {"srandmember", {-2, F_READ, 1, 1, 1, &srandmember}},
+        {"smove", {4, F_WRITE, 1, 2, 1, &smove}},
+        {"sinter", {-2, F_READ, 1, -1, 1, &sinter}},
+        {"sunion", {-2, F_READ, 1, -1, 1, &sunion}},
+        {"sdiff", {-2, F_READ, 1, -1, 1, &sdiff}},
+        {"sinterstore", {-3, F_WRITE, 1, -1, 1, &sinterstore}},
+        {"sunionstore", {-3, F_WRITE, 1, -1, 1, &sunionstore}},
+        {"sdiffstore", {-3, F_WRITE, 1, -1, 1, &sdiffstore}},
+        {"sintercard", {-3, F_READ, 0, 0, 0, &sintercard}},
+        {"sscan", {-3, F_READ, 1, 1, 1, &sscan}},
+        // sorted sets
+        {"zadd", {-4, F_WRITE, 1, 1, 1, &zadd}},
+        {"zincrby", {4, F_WRITE, 1, 1, 1, &zincrby}},
+        {"zscore", {3, F_READ, 1, 1, 1, &zscore}},
+        {"zmscore", {-3, F_READ, 1, 1, 1, &zmscore}},
+        {"zrem", {-3, F_WRITE, 1, 1, 1, &zrem}},
+        {"zcard", {2, F_READ, 1, 1, 1, &zcard}},
+        {"zcount", {4, F_READ, 1, 1, 1, &zcount}},
+        {"zrank", {-3, F_READ, 1, 1, 1, &zrank}},
+        {"zrevrank", {-3, F_READ, 1, 1, 1, &zrevrank}},
+        {"zrange", {-4, F_READ, 1, 1, 1, &zrange}},
+        {"zrevrange", {-4, F_READ, 1, 1, 1, &zrevrange}},
+        {"zrangebyscore", {-4, F_READ, 1, 1, 1, &zrangebyscore}},
+        {"zrevrangebyscore", {-4, F_READ, 1, 1, 1, &zrevrangebyscore}},
+        {"zpopmin", {-2, F_WRITE, 1, 1, 1, &zpopmin}},
+        {"zpopmax", {-2, F_WRITE, 1, 1, 1, &zpopmax}},
+        {"zremrangebyrank", {4, F_WRITE, 1, 1, 1, &zremrangebyrank}},
+        {"zremrangebyscore", {4, F_WRITE, 1, 1, 1, &zremrangebyscore}},
+        {"zrandmember", {-2, F_READ, 1, 1, 1, &zrandmember}},
+        {"zscan", {-3, F_READ, 1, 1, 1, &zscan}},
     };
     return t;
   }

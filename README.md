@@ -12,7 +12,7 @@ built-in web dashboard.
 | **Queues** (RabbitMQ, task queues) | individual ack/nack/term/in-progress, redelivery with backoff, DLQ, priorities, delays, TTL, max-length, competing consumers with prefetch |
 | **Exchanges** (RabbitMQ) | direct, topic, fanout, headers, consistent-hash, alternate exchanges, exchange-to-exchange bindings |
 | **Pipelines** | continuous stream processing (filter / map / route / mirror), effectively-once output |
-| **Cache** (Redis protocol) | in-memory key-value cache on the broker port: Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([docs/CACHE.md](docs/CACHE.md)) |
+| **Cache** (Redis protocol) | in-memory cache on the broker port: strings, hashes, lists, sets and sorted sets; Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([docs/CACHE.md](docs/CACHE.md)) |
 
 One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,

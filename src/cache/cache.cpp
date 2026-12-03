@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 
+#include "rstratix/cache/types.hpp"
 #include "rstratix/common/clock.hpp"
 
 namespace rstratix::cache {
@@ -56,6 +57,29 @@ inline std::size_t usable(char* e) { return ::malloc_usable_size(e); }
 inline char* ptr_of(std::uint64_t slot) { return reinterpret_cast<char*>(static_cast<std::uintptr_t>(slot & kPtrMask)); }
 inline std::uint64_t make_slot(char* e, std::uint64_t h) { return (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(e)) & kPtrMask) | (h & ~kPtrMask); }
 inline bool is_dead(char* e, std::int64_t now) { return (hdr(e)->flags & kTTL) && exp_of(e) <= now; }
+// Collections: the value is a pointer to the object.
+inline bool is_coll(char* e) { return hdr(e)->type != static_cast<std::uint8_t>(Type::string); }
+inline Obj* obj_of(char* e) {
+  Obj* o;
+  std::memcpy(&o, val_ptr(e), sizeof o);
+  return o;
+}
+inline std::size_t obj_mem(char* e) { return is_coll(e) ? obj_of(e)->mem() : 0; }
+inline void free_entry(char* e) {
+  if (is_coll(e)) delete obj_of(e);
+  std::free(e);
+}
+Obj* new_obj(Type t) {
+  switch (t) {
+    case Type::hash: return new HashObj;
+    case Type::list: return new ListObj;
+    case Type::set: return new SetObj;
+    case Type::zset: return new ZSetObj;
+    case Type::string: break;
+  }
+  return nullptr;
+}
+inline std::string_view ptr_bytes(Obj* const& o) { return {reinterpret_cast<const char*>(&o), sizeof o}; }
 
 // New entry holding key and the concatenation of the value parts.
 char* make_entry(std::string_view key, std::string_view v1, std::string_view v2, std::int64_t exp, Type t, std::uint32_t access) {
@@ -168,7 +192,7 @@ struct Cache::Shard {
   ~Shard() {
     if (!slots) return;
     for (std::size_t i = 0; i <= mask; ++i)
-      if (slots[i]) std::free(ptr_of(slots[i]));
+      if (slots[i]) free_entry(ptr_of(slots[i]));
     std::free(slots);
   }
 };
@@ -309,6 +333,17 @@ std::string_view status_message(Status s) {
   return "ERR";
 }
 
+std::string_view type_name(Type t) {
+  switch (t) {
+    case Type::string: return "string";
+    case Type::hash: return "hash";
+    case Type::list: return "list";
+    case Type::set: return "set";
+    case Type::zset: return "zset";
+  }
+  return "none";
+}
+
 Cache::Cache(unsigned shards) {
   if (shards == 0) {
     unsigned hw = std::max(1u, std::thread::hardware_concurrency());
@@ -343,6 +378,8 @@ void Cache::configure(const Settings& s) {
   samples_ = std::max(1u, s.samples);
   lfu_log_factor_ = s.lfu_log_factor;
   lfu_decay_min_ = s.lfu_decay_minutes;
+  CompactLimits::max_entries = std::max(1u, s.compact_max_entries);
+  CompactLimits::max_value = s.compact_max_value;
 }
 Settings Cache::settings() const {
   std::lock_guard lk(cfg_mu_);
@@ -427,11 +464,13 @@ void rehash(Cache::Shard& s, std::size_t cap) {
 }  // namespace
 
 // Removes slot i (frees the entry, keeps probe chains intact by backward shifting).
-static void remove_at(Cache& c, Cache::Shard& s, std::size_t i, void (*acct)(Cache&, Cache::Shard&, std::int64_t)) {
+// keep_obj: the collection object moves to another entry (RENAME) and is not destroyed.
+static void remove_at(Cache& c, Cache::Shard& s, std::size_t i, void (*acct)(Cache&, Cache::Shard&, std::int64_t), bool keep_obj = false) {
   char* e = ptr_of(s.slots[i]);
   if (hdr(e)->flags & kTTL) --s.ttl;
-  acct(c, s, -static_cast<std::int64_t>(usable(e)));
-  std::free(e);
+  acct(c, s, -static_cast<std::int64_t>(usable(e) + obj_mem(e)));
+  if (keep_obj) std::free(e);
+  else free_entry(e);
   --s.size;
   s.slots[i] = 0;
   std::size_t j = i;
@@ -457,7 +496,7 @@ struct CacheAccess {
 
 namespace {
 
-void insert_new(Cache& c, Cache::Shard& s, char* e, std::uint64_t h) {
+std::size_t insert_new(Cache& c, Cache::Shard& s, char* e, std::uint64_t h) {
   if ((s.size + 1) * 5 > s.cap() * 4) {
     std::size_t old = s.cap();
     rehash(s, old * 2);
@@ -469,6 +508,7 @@ void insert_new(Cache& c, Cache::Shard& s, char* e, std::uint64_t h) {
   ++s.size;
   if (hdr(e)->flags & kTTL) ++s.ttl;
   RSX_ACCT(c, s, static_cast<std::int64_t>(usable(e)));
+  return i;
 }
 
 // Replaces the entry in slot i by `e` (same key), freeing the old one.
@@ -649,6 +689,10 @@ static void store(Cache& c, Cache::Shard& s, std::size_t i, std::string_view key
                   std::int64_t exp, std::uint32_t new_access) {
   bool ttl = exp != 0;
   std::size_t need = entry_size(key.size(), v1.size() + v2.size(), ttl);
+  if (i != npos && is_coll(ptr_of(s.slots[i]))) {  // a string replaces a collection
+    remove_at(c, s, i, RSX_ACCT);
+    i = npos;
+  }
   if (i != npos) {
     char* e = ptr_of(s.slots[i]);
     std::size_t have = usable(e);
@@ -1081,7 +1125,8 @@ std::optional<std::size_t> Cache::memory_usage(std::string_view key) {
   std::lock_guard lk(s.mu);
   auto i = RSX_LOOKUP(s, key, h, now_ms());
   if (i == npos) return std::nullopt;
-  return usable(ptr_of(s.slots[i])) + sizeof(std::uint64_t) * 5 / 4;
+  char* e = ptr_of(s.slots[i]);
+  return usable(e) + obj_mem(e) + sizeof(std::uint64_t) * 5 / 4;
 }
 
 std::uint64_t Cache::dbsize() const {
@@ -1101,8 +1146,8 @@ void Cache::flush() {
     for (std::size_t i = 0; i <= s.mask; ++i)
       if (s.slots[i]) {
         char* e = ptr_of(s.slots[i]);
-        freed += static_cast<std::int64_t>(usable(e));
-        std::free(e);
+        freed += static_cast<std::int64_t>(usable(e) + obj_mem(e));
+        free_entry(e);
       }
     std::size_t old = s.cap();
     std::free(s.slots);
@@ -1114,6 +1159,229 @@ void Cache::flush() {
     used_.fetch_add(s.bytes - s.published, std::memory_order_relaxed);
     s.published = s.bytes;
   }
+}
+
+// ---------------------------------------------------------------- collections
+Status Cache::with(std::string_view key, Type t, Access a, FnRef<void(Obj*)> fn) {
+  if (key.size() > kMaxKey) return Status::too_large;
+  auto h = hash(key);
+  if (a != Access::read) RSX_MAKE_ROOM(h);
+  auto& s = shard_of(h);
+  std::lock_guard lk(s.mu);
+  auto i = RSX_LOOKUP(s, key, h, now_ms());
+  Obj* o = nullptr;
+  if (i != npos) {
+    char* e = ptr_of(s.slots[i]);
+    if (hdr(e)->type != static_cast<std::uint8_t>(t)) return Status::wrong_type;
+    o = obj_of(e);
+    RSX_TOUCH(e);
+    if (a == Access::read) ++s.hits;
+  } else if (a == Access::create) {
+    o = new_obj(t);
+    i = insert_new(*this, s, make_entry(key, ptr_bytes(o), {}, 0, t, RSX_NEW_ACCESS), h);
+    account(s, static_cast<std::int64_t>(o->mem()));
+  } else if (a == Access::read) {
+    ++s.misses;
+  }
+  if (!o) {
+    fn(nullptr);
+    return Status::ok;
+  }
+  auto before = o->mem();
+  fn(o);
+  if (a != Access::read) ++s.writes;
+  account(s, static_cast<std::int64_t>(o->mem()) - static_cast<std::int64_t>(before));
+  if (o->size() == 0) {
+    remove_at(*this, s, i, RSX_ACCT);
+    ++s.deletes;
+  }
+  return Status::ok;
+}
+
+Status Cache::with_keys(std::span<KeyOp> ops, FnRef<void()> fn) {
+  std::vector<std::uint64_t> hs;
+  std::vector<std::size_t> sh;
+  hs.reserve(ops.size());
+  bool writes = false;
+  for (auto& op : ops) {
+    if (op.key.size() > kMaxKey) return Status::too_large;
+    hs.push_back(hash(op.key));
+    sh.push_back((hs.back() >> 32) & (shards_.size() - 1));
+    writes |= op.access != Access::read || op.replace;
+    op.obj = nullptr;
+    op.wrong_type = false;
+  }
+  if (writes && !ops.empty()) RSX_MAKE_ROOM(hs[0]);
+  auto order = sh;
+  std::sort(order.begin(), order.end());
+  order.erase(std::unique(order.begin(), order.end()), order.end());
+  std::vector<std::unique_lock<SpinLock>> locks;
+  locks.reserve(order.size());
+  for (auto x : order) locks.emplace_back(shards_[x]->mu);
+  auto now = now_ms();
+  // 1. types (nothing is created before every key checked out)
+  bool bad = false;
+  for (std::size_t k = 0; k < ops.size(); ++k) {
+    if (ops[k].replace) continue;
+    auto& s = *shards_[sh[k]];
+    auto i = RSX_LOOKUP(s, ops[k].key, hs[k], now);
+    if (i == npos) continue;
+    char* e = ptr_of(s.slots[i]);
+    if (hdr(e)->type != static_cast<std::uint8_t>(ops[k].type)) ops[k].wrong_type = bad = true;
+    else ops[k].obj = obj_of(e), RSX_TOUCH(e);
+  }
+  if (bad) return Status::wrong_type;
+  // 2. create missing keys, detached objects for destinations
+  struct Live {
+    Obj* o;
+    std::size_t k;
+    std::size_t before;
+  };
+  std::vector<Live> live;
+  for (std::size_t k = 0; k < ops.size(); ++k) {
+    auto& s = *shards_[sh[k]];
+    if (ops[k].replace) {
+      ops[k].obj = new_obj(ops[k].type);
+      continue;
+    }
+    if (!ops[k].obj && ops[k].access == Access::create) {
+      // the same key may appear twice
+      for (std::size_t j = 0; j < k && !ops[k].obj; ++j)
+        if (!ops[j].replace && ops[j].key == ops[k].key && ops[j].obj) ops[k].obj = ops[j].obj;
+      if (!ops[k].obj) {
+        auto* o = new_obj(ops[k].type);
+        insert_new(*this, s, make_entry(ops[k].key, ptr_bytes(o), {}, 0, ops[k].type, RSX_NEW_ACCESS), hs[k]);
+        account(s, static_cast<std::int64_t>(o->mem()));
+        ops[k].obj = o;
+      }
+    }
+    if (ops[k].obj && std::none_of(live.begin(), live.end(), [&](const Live& l) { return l.o == ops[k].obj; }))
+      live.push_back({ops[k].obj, k, ops[k].obj->mem()});
+  }
+  fn();
+  // 3. account changes, drop emptied keys, install destinations
+  for (auto& l : live) {
+    auto& s = *shards_[sh[l.k]];
+    account(s, static_cast<std::int64_t>(l.o->mem()) - static_cast<std::int64_t>(l.before));
+    if (writes) ++s.writes;
+    if (l.o->size() == 0) {
+      auto i = find_slot(s, ops[l.k].key, hs[l.k]);
+      if (i != npos) remove_at(*this, s, i, RSX_ACCT), ++s.deletes;
+    }
+  }
+  for (std::size_t k = 0; k < ops.size(); ++k) {
+    if (!ops[k].replace) continue;
+    auto& s = *shards_[sh[k]];
+    auto i = find_slot(s, ops[k].key, hs[k]);
+    if (i != npos) remove_at(*this, s, i, RSX_ACCT);
+    Obj* o = ops[k].obj;
+    ++s.writes;
+    if (o->size() == 0) {
+      delete o;
+      ops[k].obj = nullptr;
+      continue;
+    }
+    insert_new(*this, s, make_entry(ops[k].key, ptr_bytes(o), {}, 0, ops[k].type, RSX_NEW_ACCESS), hs[k]);
+    account(s, static_cast<std::int64_t>(o->mem()));
+  }
+  return Status::ok;
+}
+
+namespace {
+// Locks one or two shards in index order.
+struct TwoLocks {
+  std::unique_lock<SpinLock> a, b;
+  TwoLocks(SpinLock& x, std::size_t xi, SpinLock& y, std::size_t yi) {
+    if (xi == yi) a = std::unique_lock(x);
+    else if (xi < yi) a = std::unique_lock(x), b = std::unique_lock(y);
+    else a = std::unique_lock(y), b = std::unique_lock(x);
+  }
+};
+}  // namespace
+
+Status Cache::rename(std::string_view from, std::string_view to, bool nx, bool& done) {
+  done = false;
+  if (to.size() > kMaxKey) return Status::too_large;
+  auto hf = hash(from), ht = hash(to);
+  std::size_t fi = (hf >> 32) & (shards_.size() - 1), ti = (ht >> 32) & (shards_.size() - 1);
+  auto& sf = *shards_[fi];
+  auto& st = *shards_[ti];
+  TwoLocks lk(sf.mu, fi, st.mu, ti);
+  auto now = now_ms();
+  auto& s = sf;  // RSX_LOOKUP / RSX_NEW_ACCESS use `s`
+  auto i = RSX_LOOKUP(sf, from, hf, now);
+  if (i == npos) return Status::not_found;
+  if (from == to) {
+    done = !nx;
+    return Status::ok;
+  }
+  auto j = RSX_LOOKUP(st, to, ht, now);
+  if (j != npos) {
+    if (nx) return Status::ok;
+    remove_at(*this, st, j, RSX_ACCT);
+    i = find_slot(sf, from, hf);  // the removal may have shifted `from` (same shard)
+  }
+  char* e = ptr_of(sf.slots[i]);
+  bool coll = is_coll(e);
+  std::size_t om = obj_mem(e);
+  char* n = make_entry(to, val_of(e), {}, exp_of(e), static_cast<Type>(hdr(e)->type), hdr(e)->access);
+  remove_at(*this, sf, i, RSX_ACCT, /*keep_obj=*/true);
+  insert_new(*this, st, n, ht);
+  if (coll) account(st, static_cast<std::int64_t>(om));
+  ++st.writes;
+  (void)s;
+  done = true;
+  return Status::ok;
+}
+
+Status Cache::copy(std::string_view from, std::string_view to, bool replace, bool& done) {
+  done = false;
+  if (to.size() > kMaxKey) return Status::too_large;
+  auto hf = hash(from), ht = hash(to);
+  RSX_MAKE_ROOM(ht);
+  std::size_t fi = (hf >> 32) & (shards_.size() - 1), ti = (ht >> 32) & (shards_.size() - 1);
+  auto& sf = *shards_[fi];
+  auto& st = *shards_[ti];
+  TwoLocks lk(sf.mu, fi, st.mu, ti);
+  auto now = now_ms();
+  auto& s = st;
+  auto i = RSX_LOOKUP(sf, from, hf, now);
+  if (i == npos || from == to) return Status::ok;
+  auto j = RSX_LOOKUP(st, to, ht, now);
+  if (j != npos) {
+    if (!replace) return Status::ok;
+    remove_at(*this, st, j, RSX_ACCT);
+    i = find_slot(sf, from, hf);
+  }
+  char* e = ptr_of(sf.slots[i]);
+  auto t = static_cast<Type>(hdr(e)->type);
+  char* n;
+  Obj* o = nullptr;
+  if (is_coll(e)) {
+    o = obj_of(e)->clone();
+    n = make_entry(to, ptr_bytes(o), {}, exp_of(e), t, RSX_NEW_ACCESS);
+  } else {
+    n = make_entry(to, val_of(e), {}, exp_of(e), t, RSX_NEW_ACCESS);
+  }
+  insert_new(*this, st, n, ht);
+  if (o) account(st, static_cast<std::int64_t>(o->mem()));
+  ++st.writes;
+  done = true;
+  return Status::ok;
+}
+
+std::optional<std::string> Cache::encoding(std::string_view key) {
+  auto h = hash(key);
+  auto& s = shard_of(h);
+  std::lock_guard lk(s.mu);
+  auto i = RSX_LOOKUP(s, key, h, now_ms());
+  if (i == npos) return std::nullopt;
+  char* e = ptr_of(s.slots[i]);
+  if (is_coll(e)) return std::string(obj_of(e)->encoding());
+  std::int64_t v;
+  auto val = val_of(e);
+  if (val.size() <= 20 && parse_i64(val, v)) return "int";
+  return val.size() <= 44 ? "embstr" : "raw";
 }
 
 Stats Cache::stats() const {
