@@ -31,6 +31,7 @@ struct ServerLimits {
   std::atomic<std::size_t> max_payload{0}, max_pending{0}, max_connections{0}, max_subscriptions{0};
   std::atomic<std::uint64_t> publish_rate{0}, publish_burst{0};
   std::atomic<std::size_t> zero_copy_min{64 * 1024};
+  std::atomic<std::uint64_t> subscriber_backpressure_ms{2000};
   std::atomic<bool> drop_slow{false}, nodelay{true};
   std::atomic<std::size_t> sndbuf{0}, rcvbuf{0}, read_buffer{64 * 1024};
   void refresh(const Config& c);

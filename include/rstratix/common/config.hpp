@@ -101,6 +101,11 @@ struct Config {
   // Payloads of at least this size are read straight into their frame and shared with
   // subscribers and workers instead of copied per connection (0 = always copy).
   std::size_t zero_copy_min_bytes = 64 * 1024;
+  // A subscriber whose outbound buffer passes half of max_pending_bytes slows the publishers
+  // feeding it: they wait up to this long for it to drain to a quarter before reading on.
+  // A subscriber that does not drain in time is no longer waited for (it overflows and the
+  // slow_consumer_policy applies). 0 = off: publishers are never slowed by subscribers.
+  std::uint64_t subscriber_backpressure_ms = 2000;
   std::string slow_consumer_policy = "disconnect";   // disconnect | drop
   std::uint64_t publish_rate = 0;                    // msgs/sec per connection
   std::uint64_t publish_burst = 0;                   // token bucket burst; 0 = publish_rate

@@ -32,12 +32,17 @@ auto& m_conn_open = metrics::Registry::global().gauge("rstratix_connections", ""
 auto& m_bytes_in = metrics::Registry::global().counter("rstratix_net_bytes_in_total", "", "Bytes received");
 auto& m_bytes_out = metrics::Registry::global().counter("rstratix_net_bytes_out_total", "", "Bytes sent");
 auto& m_slow = metrics::Registry::global().counter("rstratix_slow_consumers_total", "", "Slow consumer events");
+auto& m_bp_waits = metrics::Registry::global().counter("rstratix_publish_backpressure_waits_total", "",
+                                                        "Publishes held back until a congested subscriber drained");
+auto& m_bp_timeouts = metrics::Registry::global().counter("rstratix_publish_backpressure_timeouts_total", "",
+                                                           "Subscribers that did not drain within subscriber_backpressure_ms");
 }  // namespace
 
 void ServerLimits::refresh(const Config& c) {
   max_payload = c.max_payload;
   max_pending = c.max_pending_bytes;
   zero_copy_min = c.zero_copy_min_bytes;
+  subscriber_backpressure_ms = c.subscriber_backpressure_ms;
   max_connections = c.max_connections;
   max_subscriptions = c.max_subscriptions;
   publish_rate = c.publish_rate;
@@ -96,7 +101,27 @@ class SessionBase : public std::enable_shared_from_this<SessionBase> {
   virtual void close_with(std::string reason) = 0;
   virtual void revalidate() = 0;
   virtual std::int64_t expires_at() const = 0;  // credential expiry (0 = none)
+  // Outbound bytes not yet written to the socket (queued and in the current write); 0 once
+  // the connection's output is closed.
+  virtual std::size_t pending_bytes() = 0;
+  // Set when this subscriber did not drain within subscriber_backpressure_ms: publishers no
+  // longer wait for it (it overflows and slow_consumer_policy applies). Cleared once drained.
+  std::atomic<bool> bp_ignored{false};
 };
+
+namespace {
+// Subscriber backpressure: the subscribers that crossed half of max_pending_bytes during one
+// synchronous publish call. A publishing session points it at its own list around the
+// broker call (deliveries run inline on that thread, and nothing suspends in between).
+thread_local std::vector<std::weak_ptr<SessionBase>>* t_congested = nullptr;
+struct CongestionScope {
+  std::vector<std::weak_ptr<SessionBase>>* prev;
+  explicit CongestionScope(std::vector<std::weak_ptr<SessionBase>>& v) : prev(t_congested) { t_congested = &v; }
+  ~CongestionScope() { t_congested = prev; }
+  CongestionScope(const CongestionScope&) = delete;
+  CongestionScope& operator=(const CongestionScope&) = delete;
+};
+}  // namespace
 
 template <class Stream>
 class Session final : public SessionBase {
@@ -132,6 +157,11 @@ class Session final : public SessionBase {
   }
 
   std::int64_t expires_at() const override { return authed_ ? principal_.expires_at_ms : 0; }
+
+  std::size_t pending_bytes() override {
+    std::lock_guard lk(out_mu_);
+    return closed_out_ ? 0 : out_buf_.size() + out_ref_bytes_ + writing_bytes_;
+  }
 
   // Closes the session if its credentials were revoked or expired (token sessions).
   void revalidate() override {
@@ -207,6 +237,17 @@ class Session final : public SessionBase {
     out_refs_.push_back({out_buf_.size(), std::move(keep), bytes});
     out_ref_bytes_ += bytes.size();
   }
+  // A subscriber delivery left more than half of max_pending_bytes waiting to be written:
+  // tell the publishing session (if any) to wait for this subscriber before reading on.
+  void note_congestion_locked(std::size_t max) {
+    if (!t_congested || !max || bp_ignored.load(std::memory_order_relaxed)) return;
+    if (out_buf_.size() + out_ref_bytes_ + writing_bytes_ <= max / 2) return;
+    if (!srv_.limits().subscriber_backpressure_ms.load(std::memory_order_relaxed)) return;
+    std::weak_ptr<SessionBase> me = weak_from_this();
+    auto& v = *t_congested;
+    if (!v.empty() && !v.back().owner_before(me) && !me.owner_before(v.back())) return;
+    v.push_back(std::move(me));
+  }
   // encode_message, with a large payload of a shared message queued by reference.
   void encode_message_locked(Writer& w, const Message& m, const std::shared_ptr<const Message>& shared) {
     // zero_copy_min_bytes: written from the shared message instead of being copied into
@@ -257,6 +298,7 @@ class Session final : public SessionBase {
         }
       }
       if (conn_) conn_->frames_out.fetch_add(sent, std::memory_order_relaxed);
+      if (!overflow && op == Op::MSG) note_congestion_locked(max);
       if (!overflow && !write_scheduled_ && !out_buf_.empty()) schedule = write_scheduled_ = true;
     }
     if (!overflow && !schedule) return;
@@ -299,8 +341,9 @@ class Session final : public SessionBase {
         if (droppable && srv_.limits().drop_slow.load(std::memory_order_relaxed)) return;
         overflow = true;
         closed_out_ = true;
-      } else if (!write_scheduled_) {
-        schedule = write_scheduled_ = true;
+      } else {
+        if (op == Op::MSG) note_congestion_locked(max);
+        if (!write_scheduled_) schedule = write_scheduled_ = true;
       }
     }
     if (!overflow && !schedule) return;  // the writer is already scheduled: nothing else to do
@@ -324,13 +367,31 @@ class Session final : public SessionBase {
     while (!closed_) {
       {
         std::lock_guard lk(out_mu_);
+        // Swapping hands the emptied previous buffer (capacity kept) back to out_buf_, so a busy
+        // session reuses two buffers instead of growing a new one for every write.
         if (out_buf_.empty()) write_scheduled_ = false;
-        else local.swap(out_buf_), refs.swap(out_refs_), out_ref_bytes_ = 0;
+        else writing_bytes_ = out_buf_.size() + out_ref_bytes_, local.swap(out_buf_), refs.swap(out_refs_), out_ref_bytes_ = 0;
         writing_ = !local.empty();
       }
       if (local.empty()) {
+        // Nothing to write. Buffers grown by a burst are kept while the session stays busy and
+        // released after one idle second, so idle sessions keep no write buffer.
+        bool held = local.capacity() > 4096;
+        if (!held) {
+          std::lock_guard lk(out_mu_);
+          held = out_buf_.capacity() > 4096;
+        }
+        if (held) signal_.expires_after(std::chrono::seconds(1));
         boost::system::error_code ec;
         co_await signal_.async_wait(asio::redirect_error(use_awaitable, ec));
+        if (held) {
+          if (!ec) {  // the second passed without a new frame
+            std::string().swap(local);
+            std::lock_guard lk(out_mu_);
+            if (out_buf_.empty()) std::string().swap(out_buf_);
+          }
+          signal_.expires_at(asio::steady_timer::time_point::max());
+        }
         continue;
       }
       boost::system::error_code ec;
@@ -355,12 +416,16 @@ class Session final : public SessionBase {
       }
       m_bytes_out.inc(n);
       if (conn_) conn_->bytes_out.fetch_add(n, std::memory_order_relaxed);
-      if (local.capacity() > 4096) std::string().swap(local);  // idle sessions keep no write buffer
-      else local.clear();
+      local.clear();  // capacity kept while busy (released above once the session goes idle)
       if (refs.capacity() > 64) std::vector<OutRef>().swap(refs);
       {
         std::lock_guard lk(out_mu_);
         writing_ = false;
+        writing_bytes_ = 0;
+        if (bp_ignored.load(std::memory_order_relaxed)) {  // drained again: publishers wait for it again
+          auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+          if (!max || out_buf_.size() + out_ref_bytes_ <= max / 4) bp_ignored.store(false, std::memory_order_relaxed);
+        }
       }
     }
   }
@@ -483,11 +548,52 @@ class Session final : public SessionBase {
         if (!used) break;
         if (conn_) conn_->frames_in.fetch_add(1, std::memory_order_relaxed);
         if (!co_await handle(f)) co_return false;
+        if (!congested_.empty()) co_await wait_for_subscribers();
         off += used;
         if (closed_) co_return false;
       }
       in.erase(0, off);
       co_return true;
+  }
+
+  // Subscriber backpressure: after a publish that left subscribers more than half full, read
+  // nothing more from this publisher until each has drained to a quarter of max_pending_bytes
+  // (TCP flow control and the client's in-flight limit then slow the producer to the
+  // subscribers' pace). A subscriber that does not drain within subscriber_backpressure_ms is
+  // no longer waited for: it overflows and slow_consumer_policy applies, as without
+  // backpressure. Polled every millisecond, only while a subscriber is congested.
+  awaitable<void> wait_for_subscribers() {
+    auto list = std::move(congested_);
+    congested_.clear();
+    auto limit = srv_.limits().subscriber_backpressure_ms.load(std::memory_order_relaxed);
+    auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+    if (!limit || !max) co_return;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit);
+    asio::steady_timer t(stream_.get_executor());
+    bool counted = false;
+    for (auto& w : list) {
+      for (;;) {
+        auto s = w.lock();
+        if (!s || s.get() == static_cast<SessionBase*>(this) || s->bp_ignored.load(std::memory_order_relaxed) ||
+            s->pending_bytes() <= max / 4)
+          break;
+        if (!counted) m_bp_waits.inc(), counted = true;
+        if (std::chrono::steady_clock::now() >= deadline) {
+          if (!s->bp_ignored.exchange(true)) {
+            m_bp_timeouts.inc();
+            log::emit(log::Level::warn, "flow-control",
+                      "subscriber did not drain within subscriber_backpressure_ms: publishers no longer wait for it",
+                      {{"publisher_connection", std::to_string(owner_)}, {"wait_ms", std::to_string(limit)}});
+          }
+          break;
+        }
+        s.reset();
+        t.expires_after(std::chrono::milliseconds(1));
+        boost::system::error_code ec;
+        co_await t.async_wait(asio::redirect_error(use_awaitable, ec));
+        if (closed_) co_return;
+      }
+    }
   }
 
   // Resource-pressure backpressure (gate set by the resource manager). While delayed,
@@ -626,6 +732,7 @@ class Session final : public SessionBase {
         }
         auto reply_to = m.reply_to;
         storage::DeferScope ds;
+        CongestionScope cg(congested_);
         auto res = b_.publish(std::move(m));
         if (!res) {
           if (f.corr) reply_err(f.corr, res.error());
@@ -652,6 +759,7 @@ class Session final : public SessionBase {
           break;
         }
         storage::DeferScope ds;
+        CongestionScope cg(congested_);
         auto res = b_.publish_exchange(ex, std::move(m));
         if (!res) reply_err(f.corr, res.error());
         else after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(*res)] { send_puback(corr, pr); });
@@ -669,6 +777,7 @@ class Session final : public SessionBase {
           break;
         }
         storage::DeferScope ds;
+        CongestionScope cg(congested_);
         auto res = b_.publish_stream(st, std::move(m),
                                      part < 0 ? std::nullopt : std::optional<std::uint32_t>(static_cast<std::uint32_t>(part)));
         if (!res) {
@@ -827,6 +936,7 @@ class Session final : public SessionBase {
         std::vector<Result<std::uint32_t>> res;
         if (denied.empty()) {
           storage::DeferScope ds;
+          CongestionScope cg(congested_);
           res = b_.publish_batch(std::move(msgs));
           after_durable(ds.take(), f.corr, [this, corr = f.corr, res = std::move(res)] {
             if (!corr) return;
@@ -853,6 +963,7 @@ class Session final : public SessionBase {
         }
         for (auto i : denied) log::audit(principal_.name, "publish", msgs[i].subject, false);
         res.assign(msgs.size(), err(Errc::forbidden, "publish not permitted"));
+        CongestionScope cg(congested_);
         auto part = b_.publish_batch(std::move(ok));
         for (std::size_t k = 0; k < pos.size(); ++k) res[pos[k]] = std::move(part[k]);
         if (f.corr)
@@ -893,6 +1004,7 @@ class Session final : public SessionBase {
           for (auto& it : items) total += it.msg.approx_bytes(), largest = std::max<std::uint64_t>(largest, it.msg.payload.size());
           if (!tenant_ok(f.corr, total, largest)) break;
         }
+        CongestionScope cg(congested_);
         auto res = b_.publish_txn(std::move(items));
         if (!res) {
           reply_err(f.corr, res.error());
@@ -935,6 +1047,7 @@ class Session final : public SessionBase {
           if (!tenant_ok(f.corr, total, largest)) break;
         }
         storage::DeferScope ds;
+        CongestionScope cg(congested_);
         auto res = s->publish_batch(std::move(msgs));
         if (!res) {
           reply_err(f.corr, res.error());
@@ -1557,7 +1670,9 @@ class Session final : public SessionBase {
   };
   std::vector<OutRef> out_refs_;
   std::size_t out_ref_bytes_ = 0;
+  std::size_t writing_bytes_ = 0;  // bytes of the write in progress (under out_mu_)
   bool write_scheduled_ = false, closed_out_ = false, writing_ = false;
+  std::vector<std::weak_ptr<SessionBase>> congested_;  // subscribers to wait for (subscriber backpressure)
 
   bool authed_ = false;
   auth::Principal principal_;

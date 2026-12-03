@@ -1,0 +1,12 @@
+# Workloads of the v0.9.0 comparison (docs/benchmarks/improvements.md), run with 2 runs each;
+# the small-message rows there used events 1 2 256 300000 interval and events 1 8 256 300000 interval, 3 runs:
+# <workload> <P> <C> <size> <N> <fsync>
+events 1 2 1024 1000000 interval
+events 1 2 4096 500000 interval
+events 1 2 1048576 2000 interval
+events 4 4 1024 1000000 interval
+jobs 4 4 1024 1000000 interval
+jobs 1 1 1024 1000000 interval
+jobs 4 4 4096 500000 interval
+events 1 2 1024 200000 always
+jobs 4 4 1024 200000 always

@@ -76,9 +76,12 @@ once the cluster RPC exists (§6).
   a DLQ that dead-letters back.
 - **Outbound path.** Frames for a connection are appended to one per-connection buffer.
   A single writer coroutine swaps that buffer and writes it with one syscall per wake-up,
-  so bursts are coalesced. The buffer is bounded by `max_pending_bytes`. When a slow
-  consumer hits that bound, the connection is disconnected, or its core messages are
-  dropped (`slow_consumer_policy`).
+  so bursts are coalesced. The buffer is bounded by `max_pending_bytes`. A subscriber
+  more than half full makes the publishing connection stop reading until it has drained
+  to a quarter (`subscriber_backpressure_ms`, default 2 s); one that has not drained by
+  then is no longer waited for. When a slow consumer hits the bound, the connection is
+  disconnected, or its core messages are dropped (`slow_consumer_policy`). Busy
+  connections keep their buffers; idle ones release them after one second.
 - **Hot-path limits are atomics.** Runtime limits are cached in atomics and refreshed
   every second, so dynamic configuration changes apply without restarting and without
   taking the config mutex on the hot path.

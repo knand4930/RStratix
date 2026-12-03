@@ -80,6 +80,9 @@ Done (v0.5):
 - **v0.8 (installation):** package upgrades restart a running node; the tarball installer
   replaces running binaries safely and installs its bundled jemalloc. Next: rerun the
   24-hour soaks on 0.8.
+- **v0.9 (flow control):** slow subscribers hold publishers back for up to
+  `subscriber_backpressure_ms` instead of being disconnected during bursts; outbound buffers
+  are reused while a connection is busy. Next: rerun the 24-hour soaks on 0.9.
 - **Multi-process tests** (`rstratix-repltest`): leader SIGKILL under load, rejoin and
   convergence, loss of quorum (writes refused), majority restored.
   See [REPLICATION.md](REPLICATION.md).

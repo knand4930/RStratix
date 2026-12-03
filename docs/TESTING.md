@@ -18,7 +18,7 @@ for debug and audit output.
 | broker | `tests/test_broker.cpp` | unified routing, exchanges with alternate and cyclic e2e bindings, DLQ wiring, restart persistence, pipelines (filter / map / headers, loop guard), interest retention, admin RBAC |
 | auth | `tests/test_auth.cpp` | globs, PBKDF2 hashing, file provider roles / deny / tokens / TLS subject |
 | integration | `tests/test_integration.cpp` | real TCP / HTTP / WS listeners: pub/sub, queue groups, request/reply, no responders, streams and long-poll, queues end to end, two-member consumer group (zero duplicates), auth over TCP and HTTP, REST, metrics, dashboard, WebSocket, rate limiting |
-| fault | `tests/test_fault.cpp` | SIGKILL of a writer process with `fsync=always` (every acked message recovered), garbage / oversized / undecodable frames, slow-consumer disconnect, consumer death returning in-flight work, on-disk corruption repair |
+| fault | `tests/test_fault.cpp` | SIGKILL of a writer process with `fsync=always` (every acked message recovered), garbage / oversized / undecodable frames, slow-consumer disconnect, a stalled subscriber holding publishers back without losing messages, consumer death returning in-flight work, on-disk corruption repair |
 | tls | `tests/test_tls.cpp` | TLS with CA verification, mandatory client certificates, cert subject → RBAC principal, wrong-CA rejection |
 | tokens | `tests/test_tokens.cpp` | create/verify/expire/revoke, secrets never on disk, rotation with grace, IP and cluster scope, custom roles, LWW replication |
 | logging | `tests/test_logging.cpp` | structured records, filters, trace scope, async rotating files, history beyond the ring, live subscription |

@@ -99,6 +99,7 @@ Main metrics (`/metrics`):
 | `rstratix_queue_depth{queue}`, `rstratix_queue_unacked{queue}` | gauge | backlog / in-flight |
 | `rstratix_stream_messages{stream}`, `rstratix_stream_bytes{stream}` | gauge | retained data |
 | `rstratix_slow_consumers_total`, `rstratix_auth_failures_total`, `rstratix_dead_lettered_total`, `rstratix_unroutable_total` | counter | protection and error signals |
+| `rstratix_publish_backpressure_waits_total`, `rstratix_publish_backpressure_timeouts_total` | counter | publishes held back for a lagging subscriber; subscribers that did not catch up within `subscriber_backpressure_ms` |
 
 Suggested alerts:
 - `rstratix_queue_depth` growing for more than 10 minutes;
@@ -148,6 +149,7 @@ example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
 |---|---|
 | Lowest latency | `tcp_nodelay=true` (default), `io_threads` ≈ physical cores, `cpu_affinity` to isolated cores, small batches |
 | Many producers and subscribers | `io_threads = 0` (default: min(cores, 4), a quarter of the cores above 16); one fast producer on a small machine can be faster with `io_threads = 2`. Needs a restart |
+| Bursts faster than subscribers read | `subscriber_backpressure_ms` (default 2000): a subscriber more than half of `max_pending_bytes` behind makes publishers wait for it to catch up, so short bursts are delivered instead of the subscriber being disconnected; after this long `slow_consumer_policy` applies. `0` never slows publishers. Metrics: `rstratix_publish_backpressure_waits_total`, `rstratix_publish_backpressure_timeouts_total` |
 | Large messages (64 KiB and up) | `zero_copy_min_bytes` (default 65536): messages at least this large are read in place and shared by all subscribers and workers instead of copied per connection; `0` always copies |
 | `fsync=always` throughput | `fsync_write_ahead_bytes` (default 4 MiB): logs keep zeros written ahead so each disk sync avoids a file-size journal commit; `0` turns it off. Applies to logs opened after a change |
 | Shared hosts (other programs use memory) | `host_memory_low_pct` (default 5): below this share of available host memory producers are slowed, not refused; `0` ignores host memory. `host_memory_critical_own_pct` (default 40): refusals start only once the broker holds this share of its own budget |

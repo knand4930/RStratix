@@ -153,6 +153,44 @@ TEST("fault/slow consumer is disconnected, publishers unaffected") {
   REQUIRE_OK(pub->publish(msg("other", "fine")));
 }
 
+TEST("fault/slow subscriber holds publishers back instead of being dropped") {
+  TestServer srv([](Config& c) {
+    c.max_pending_bytes = 256 * 1024;
+    c.subscriber_backpressure_ms = 15000;
+  });
+  RawConn slow(srv.tcp_port());
+  slow.send(proto::Op::CONNECT, 1, "{}");
+  std::string sub;
+  Writer w(sub);
+  w.str("firehose");
+  w.str("");
+  w.varint(0);
+  w.varint(1);
+  slow.send(proto::Op::SUB, 2, sub);
+  std::this_thread::sleep_for(50ms);
+  constexpr int kMsgs = 1000;
+  constexpr std::size_t kSize = 16 * 1024;
+  std::atomic<std::size_t> got{0};
+  std::thread reader([&] {
+    std::this_thread::sleep_for(500ms);  // stalls long enough to pass max_pending_bytes
+    char buf[65536];
+    auto end = std::chrono::steady_clock::now() + 30s;
+    while (got < kMsgs * kSize && std::chrono::steady_clock::now() < end) {
+      boost::system::error_code ec;
+      auto n = slow.s.read_some(asio::buffer(buf), ec);
+      if (ec) break;
+      got += n;
+    }
+  });
+  auto pub = srv.client();
+  std::string payload(kSize, 'x');
+  for (int i = 0; i < kMsgs; ++i) REQUIRE_OK(pub->publish_async(msg("firehose", payload)));
+  REQUIRE_OK(pub->flush());
+  reader.join();
+  CHECK(got >= kMsgs * kSize);              // every message reached the slow subscriber
+  CHECK(srv.tcp->connections() == 2);       // and it was not disconnected
+}
+
 TEST("fault/consumer death returns in-flight work to other consumers") {
   TestServer srv;
   auto admin = srv.client();

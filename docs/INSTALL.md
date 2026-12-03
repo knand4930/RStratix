@@ -13,16 +13,16 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.8.0** (files in [`dist/v0.8.0/`](../dist/v0.8.0/)). Download the
+Current release: **0.9.0** (files in [`dist/v0.9.0/`](../dist/v0.9.0/)). Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
 prints a harmless `_apt ... Permission denied` notice.
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.8.0/rstratix_0.8.0_amd64.deb
-sudo apt install ./rstratix_0.8.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.9.0/rstratix_0.9.0_amd64.deb
+sudo apt install ./rstratix_0.9.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.8.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.9.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -222,6 +222,15 @@ Check the installed version with `rstratix version`.
   implicitly.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.9
+
+- No data migration: data directories from 0.5 and later open unchanged.
+- One new setting, with a working default: `subscriber_backpressure_ms` (2000). A subscriber
+  more than half of `max_pending_bytes` behind now makes publishers wait for it, for up to
+  this long, before `slow_consumer_policy` applies. Set it to `0` to keep the 0.8 behaviour
+  (slow subscribers never slow publishers). See [OPERATIONS.md](OPERATIONS.md#tuning).
+- From 0.7 or older, the notes below also apply.
 
 ### Upgrading to 0.8
 

@@ -1,0 +1,58 @@
+# bench/matrix/ab_versions.sh format: build workload P C size fsync run msgs_per_s lost duplicates
+# old = dist/v0.8.0 rstratixd, new = v0.9.0; 4 broker CPUs, data on ext4/NVMe, 2026-12-03
+new events 1 2 1024 always 1 105731 0 0
+new events 1 2 1024 always 2 106266 0 0
+old events 1 2 1024 always 1 106125 0 0
+old events 1 2 1024 always 2 107519 0 0
+new events 1 2 1024 interval 1 697841 0 0
+new events 1 2 1024 interval 2 651470 0 0
+old events 1 2 1024 interval 1 620403 0 0
+old events 1 2 1024 interval 2 615533 0 0
+new events 1 2 1048576 interval 1 760 0 0
+new events 1 2 1048576 interval 2 827 0 0
+old events 1 2 1048576 interval 1 805 0 0
+old events 1 2 1048576 interval 2 803 0 0
+new events 1 2 4096 interval 1 191776 0 0
+new events 1 2 4096 interval 2 193729 0 0
+old events 1 2 4096 interval 1 173590 0 0
+old events 1 2 4096 interval 2 177584 0 0
+new events 4 4 1024 interval 1 173735 0 0
+new events 4 4 1024 interval 2 162334 0 0
+old events 4 4 1024 interval 1 8250 3612711 0
+old events 4 4 1024 interval 2 7903 3605122 0
+new jobs 1 1 1024 interval 1 673659 0 0
+new jobs 1 1 1024 interval 2 689504 0 0
+old jobs 1 1 1024 interval 1 331908 0 0
+old jobs 1 1 1024 interval 2 674968 0 0
+new jobs 4 4 1024 always 1 205322 0 0
+new jobs 4 4 1024 always 2 201710 0 0
+old jobs 4 4 1024 always 1 207912 0 0
+old jobs 4 4 1024 always 2 199236 0 0
+new jobs 4 4 4096 interval 1 233293 0 0
+new jobs 4 4 4096 interval 2 222582 0 0
+old jobs 4 4 4096 interval 1 223840 0 0
+old jobs 4 4 4096 interval 2 228022 0 0
+# jobs 4 4 1024 interval, rerun in isolation (the matrix run came right after the v0.8.0 events 4 4 runs,
+# whose disconnected subscribers left gigabytes of writeback; both builds measured ~160k there):
+old jobs 4 4 1024 interval 1 670581 0 0
+new jobs 4 4 1024 interval 1 664153 0 0
+old jobs 4 4 1024 interval 2 674671 0 0
+new jobs 4 4 1024 interval 2 688682 0 0
+# matrix run, for reference:
+old jobs 4 4 1024 interval 1 165885 0 0
+new jobs 4 4 1024 interval 1 153966 0 0
+old jobs 4 4 1024 interval 2 164777 0 0
+new jobs 4 4 1024 interval 2 154102 0 0
+# small messages, 3 runs:
+old events 1 2 256 interval 1 1273552 0 0
+new events 1 2 256 interval 1 1186931 0 0
+old events 1 2 256 interval 2 1138655 0 0
+new events 1 2 256 interval 2 1042316 0 0
+old events 1 2 256 interval 3 1110571 0 0
+new events 1 2 256 interval 3 1239646 0 0
+old events 1 8 256 interval 1 568365 0 0
+new events 1 8 256 interval 1 564212 0 0
+old events 1 8 256 interval 2 555357 0 0
+new events 1 8 256 interval 2 592678 0 0
+old events 1 8 256 interval 3 563095 0 0
+new events 1 8 256 interval 3 581909 0 0

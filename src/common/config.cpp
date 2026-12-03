@@ -162,6 +162,7 @@ const std::vector<Field>& fields() {
       num("max_pending_bytes", &Config::max_pending_bytes, true, "per-connection outbound buffer (0 = unlimited)"),
       num("zero_copy_min_bytes", &Config::zero_copy_min_bytes, true, "payloads this large are read in place and shared with subscribers/workers, not copied (0 = always copy)"),
       str("slow_consumer_policy", &Config::slow_consumer_policy, true, "disconnect | drop when max_pending_bytes is hit"),
+      num("subscriber_backpressure_ms", &Config::subscriber_backpressure_ms, true, "publishers wait up to this long for a subscriber over half of max_pending_bytes to drain before reading on (0 = off: slow subscribers never slow publishers)"),
       num("publish_rate", &Config::publish_rate, true, "per-connection msgs/sec (0 = unlimited)"),
       num("publish_burst", &Config::publish_burst, true, "rate limiter burst (0 = publish_rate)"),
       num("max_streams", &Config::max_streams, true, "0 = unlimited"),
