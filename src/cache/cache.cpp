@@ -55,6 +55,7 @@ inline void set_exp(char* e, std::int64_t x) { std::memcpy(e + kHdr, &x, 8); }
 inline std::size_t entry_size(std::size_t klen, std::size_t vlen, bool ttl) { return kHdr + (ttl ? 8 : 0) + klen + vlen; }
 inline std::size_t usable(char* e) { return ::malloc_usable_size(e); }
 inline char* ptr_of(std::uint64_t slot) { return reinterpret_cast<char*>(static_cast<std::uintptr_t>(slot & kPtrMask)); }
+inline std::size_t ver_stripe(std::uint64_t h) { return (h >> 20) & 63; }
 inline std::uint64_t make_slot(char* e, std::uint64_t h) { return (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(e)) & kPtrMask) | (h & ~kPtrMask); }
 inline bool is_dead(char* e, std::int64_t now) { return (hdr(e)->flags & kTTL) && exp_of(e) <= now; }
 // Collections: the value is a pointer to the object.
@@ -159,9 +160,39 @@ inline void cpu_relax() noexcept {
   asm volatile("yield" ::: "memory");
 #endif
 }
+// MULTI/EXEC: while a thread runs a transaction it holds its shards' locks for the whole
+// EXEC (Cache::txn_begin) and its own nested lock()/unlock() calls on them are no-ops.
+// tl_txn is that thread's token (null outside a transaction: one TLS load per lock).
+thread_local const void* tl_txn = nullptr;
+thread_local char tl_txn_token;
+
 class SpinLock {
  public:
   void lock() noexcept {
+    if (tl_txn && owner_.load(std::memory_order_relaxed) == tl_txn) return;
+    raw_lock();
+  }
+  bool try_lock() noexcept {
+    if (tl_txn && owner_.load(std::memory_order_relaxed) == tl_txn) return true;
+    return !f_.load(std::memory_order_relaxed) && !f_.exchange(true, std::memory_order_acquire);
+  }
+  void unlock() noexcept {
+    if (tl_txn && owner_.load(std::memory_order_relaxed) == tl_txn) return;
+    f_.store(false, std::memory_order_release);
+  }
+  void txn_acquire(const void* tok) noexcept {
+    raw_lock();
+    owner_.store(tok, std::memory_order_relaxed);
+  }
+  void txn_release() noexcept {
+    owner_.store(nullptr, std::memory_order_relaxed);
+    f_.store(false, std::memory_order_release);
+  }
+
+ private:
+  std::atomic<bool> f_{false};
+  std::atomic<const void*> owner_{nullptr};
+  void raw_lock() noexcept {
     for (unsigned spins = 0;; ++spins) {
       if (!f_.exchange(true, std::memory_order_acquire)) return;
       while (f_.load(std::memory_order_relaxed)) {
@@ -170,12 +201,8 @@ class SpinLock {
       }
     }
   }
-  bool try_lock() noexcept { return !f_.load(std::memory_order_relaxed) && !f_.exchange(true, std::memory_order_acquire); }
-  void unlock() noexcept { f_.store(false, std::memory_order_release); }
-
- private:
-  std::atomic<bool> f_{false};
 };
+thread_local std::vector<std::size_t> tl_txn_shards;
 
 struct Cache::Shard {
   alignas(64) SpinLock mu;
@@ -188,6 +215,7 @@ struct Cache::Shard {
   std::size_t index = 0;
   std::uint32_t tick = 0;  // LRU: logical clock of this shard (one step per access)
   std::size_t types[5] = {};  // keys per Type
+  std::uint64_t ver[64] = {};  // WATCH: write counters striped by key hash
 
   std::size_t cap() const { return mask + 1; }
   ~Shard() {
@@ -470,6 +498,7 @@ static void remove_at(Cache& c, Cache::Shard& s, std::size_t i, void (*acct)(Cac
   char* e = ptr_of(s.slots[i]);
   if (hdr(e)->flags & kTTL) --s.ttl;
   --s.types[hdr(e)->type];
+  ++s.ver[ver_stripe(Cache::hash(key_of(e)))];
   acct(c, s, -static_cast<std::int64_t>(usable(e) + obj_mem(e)));
   if (keep_obj) std::free(e);
   else free_entry(e);
@@ -510,6 +539,7 @@ std::size_t insert_new(Cache& c, Cache::Shard& s, char* e, std::uint64_t h) {
   ++s.size;
   if (hdr(e)->flags & kTTL) ++s.ttl;
   ++s.types[hdr(e)->type];
+  ++s.ver[ver_stripe(h)];
   RSX_ACCT(c, s, static_cast<std::int64_t>(usable(e)));
   return i;
 }
@@ -520,6 +550,7 @@ void replace_at(Cache& c, Cache::Shard& s, std::size_t i, char* e) {
   if (hdr(old)->flags & kTTL) --s.ttl;
   if (hdr(e)->flags & kTTL) ++s.ttl;
   RSX_ACCT(c, s, static_cast<std::int64_t>(usable(e)) - static_cast<std::int64_t>(usable(old)));
+  ++s.ver[ver_stripe(Cache::hash(key_of(e)))];
   s.slots[i] = (s.slots[i] & ~kPtrMask) | (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(e)) & kPtrMask);
   std::free(old);
 }
@@ -617,7 +648,17 @@ void Cache::evict_until_ok(std::size_t from) {
   std::size_t idle = 0;  // consecutive shards with nothing to evict
   for (std::size_t k = 0; over_limit() && idle < n; ++k) {
     auto& s = *shards_[(start + k) % n];
-    std::lock_guard lk(s.mu);
+    // inside a transaction this thread already holds some shards: never wait for another
+    // (lock order), just skip a busy one
+    std::unique_lock lk(s.mu, std::defer_lock);
+    if (tl_txn) {
+      if (!lk.try_lock()) {
+        ++idle;
+        continue;
+      }
+    } else {
+      lk.lock();
+    }
     bool any = false;
     for (int j = 0; j < 16 && over_limit(); ++j) {
       if (!evict_one(s)) break;
@@ -709,6 +750,7 @@ static void store(Cache& c, Cache::Shard& s, std::size_t i, std::string_view key
         else --s.ttl;
       }
       if (ttl) set_exp(e, exp);
+      ++s.ver[ver_stripe(h)];
       hd->type = static_cast<std::uint8_t>(Type::string);
       hd->vlen = static_cast<std::uint32_t>(v1.size() + v2.size());
       char* p = val_ptr(e);
@@ -821,6 +863,7 @@ Status Cache::append(std::string_view key, std::string_view value, std::size_t& 
   std::size_t need = entry_size(key.size(), new_len, hdr(e)->flags & kTTL);
   if (usable(e) >= need) {  // room in the block: append in place
     std::memcpy(val_ptr(e) + hdr(e)->vlen, value.data(), value.size());
+    ++s.ver[ver_stripe(h)];
     hdr(e)->vlen = static_cast<std::uint32_t>(new_len);
   } else {
     // grow geometrically so repeated APPENDs stay amortized O(1)
@@ -939,6 +982,7 @@ bool Cache::getex(std::string_view key, std::optional<std::int64_t> expire_at_ms
       ++s.expired;
     } else if (hdr(e)->flags & kTTL) {
       set_exp(e, *expire_at_ms);
+      ++s.ver[ver_stripe(h)];
     } else {
       replace_at(*this, s, i, make_entry(key_of(e), val_of(e), {}, *expire_at_ms, Type::string, hdr(e)->access));
     }
@@ -1007,7 +1051,7 @@ bool Cache::expire(std::string_view key, std::int64_t at, ExpireCond c) {
     ++s.deletes;
     return true;
   }
-  if (cur) set_exp(e, at);
+  if (cur) set_exp(e, at), ++s.ver[ver_stripe(h)];
   else replace_at(*this, s, i, make_entry(key_of(e), val_of(e), {}, at, static_cast<Type>(hdr(e)->type), hdr(e)->access));
   return true;
 }
@@ -1193,7 +1237,11 @@ Status Cache::with(std::string_view key, Type t, Access a, FnRef<void(Obj*)> fn)
   }
   auto before = o->mem();
   fn(o);
-  if (a != Access::read) ++s.writes;
+  if (a != Access::read) {
+    ++s.writes;
+    ++s.ver[ver_stripe(h)];
+    if ((t == Type::list || t == Type::zset) && o->size() && waiters_.load(std::memory_order_relaxed)) wake(key);
+  }
   account(s, static_cast<std::int64_t>(o->mem()) - static_cast<std::int64_t>(before));
   if (o->size() == 0) {
     remove_at(*this, s, i, RSX_ACCT);
@@ -1267,7 +1315,12 @@ Status Cache::with_keys(std::span<KeyOp> ops, FnRef<void()> fn) {
   for (auto& l : live) {
     auto& s = *shards_[sh[l.k]];
     account(s, static_cast<std::int64_t>(l.o->mem()) - static_cast<std::int64_t>(l.before));
-    if (writes) ++s.writes;
+    if (writes) {
+      ++s.writes;
+      ++s.ver[ver_stripe(hs[l.k])];
+      auto ty = ops[l.k].type;
+      if ((ty == Type::list || ty == Type::zset) && l.o->size() && waiters_.load(std::memory_order_relaxed)) wake(ops[l.k].key);
+    }
     if (l.o->size() == 0) {
       auto i = find_slot(s, ops[l.k].key, hs[l.k]);
       if (i != npos) remove_at(*this, s, i, RSX_ACCT), ++s.deletes;
@@ -1386,6 +1439,71 @@ std::optional<std::string> Cache::encoding(std::string_view key) {
   auto val = val_of(e);
   if (val.size() <= 20 && parse_i64(val, v)) return "int";
   return val.size() <= 44 ? "embstr" : "raw";
+}
+
+void Cache::txn_begin(std::span<const std::string_view> keys, bool all) {
+  auto& held = tl_txn_shards;
+  held.clear();
+  if (all) {
+    for (std::size_t i = 0; i < shards_.size(); ++i) held.push_back(i);
+  } else {
+    for (auto k : keys) held.push_back((hash(k) >> 32) & (shards_.size() - 1));
+    std::sort(held.begin(), held.end());
+    held.erase(std::unique(held.begin(), held.end()), held.end());
+  }
+  for (auto i : held) shards_[i]->mu.txn_acquire(&tl_txn_token);  // ascending: the global lock order
+  tl_txn = &tl_txn_token;
+}
+
+void Cache::atomically(std::span<const std::string_view> keys, FnRef<void()> fn) {
+  if (tl_txn) return fn();  // inside EXEC: the transaction already holds this command's keys
+  txn_begin(keys, false);
+  struct End {
+    Cache& c;
+    ~End() { c.txn_end(); }
+  } end{*this};
+  fn();
+}
+
+void Cache::txn_end() {
+  tl_txn = nullptr;
+  for (auto it = tl_txn_shards.rbegin(); it != tl_txn_shards.rend(); ++it) shards_[*it]->mu.txn_release();
+  tl_txn_shards.clear();
+}
+
+std::uint64_t Cache::key_version(std::string_view key) {
+  auto h = hash(key);
+  auto& s = shard_of(h);
+  std::lock_guard lk(s.mu);
+  return s.ver[ver_stripe(h)];
+}
+
+std::uint64_t Cache::add_waiter(std::span<const std::string> keys, std::function<void()> wake_fn) {
+  auto fn = std::make_shared<std::function<void()>>(std::move(wake_fn));
+  std::lock_guard lk(wait_mu_);
+  auto id = ++wait_seq_;
+  for (auto& k : keys) wait_map_.emplace(k, std::make_pair(id, fn));
+  waiters_.fetch_add(1, std::memory_order_relaxed);
+  return id;
+}
+
+void Cache::remove_waiter(std::uint64_t id) {
+  std::lock_guard lk(wait_mu_);
+  bool any = false;
+  for (auto it = wait_map_.begin(); it != wait_map_.end();)
+    if (it->second.first == id) it = wait_map_.erase(it), any = true;
+    else ++it;
+  if (any) waiters_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void Cache::wake(std::string_view key) {
+  std::vector<std::shared_ptr<std::function<void()>>> fns;
+  {
+    std::lock_guard lk(wait_mu_);
+    auto [a, b] = wait_map_.equal_range(std::string(key));
+    for (auto it = a; it != b; ++it) fns.push_back(it->second.second);
+  }
+  for (auto& f : fns) (*f)();  // wakers only post to their session
 }
 
 Stats Cache::stats() const {

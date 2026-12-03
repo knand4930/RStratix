@@ -12,7 +12,7 @@ built-in web dashboard.
 | **Queues** (RabbitMQ, task queues) | individual ack/nack/term/in-progress, redelivery with backoff, DLQ, priorities, delays, TTL, max-length, competing consumers with prefetch |
 | **Exchanges** (RabbitMQ) | direct, topic, fanout, headers, consistent-hash, alternate exchanges, exchange-to-exchange bindings |
 | **Pipelines** | continuous stream processing (filter / map / route / mirror), effectively-once output |
-| **Cache** (Redis protocol) | in-memory cache on the broker port: strings, hashes, lists, sets and sorted sets; Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([docs/CACHE.md](docs/CACHE.md)) |
+| **Cache** (Redis protocol) | in-memory cache on the broker port: strings, bitmaps, hashes, lists, sets and sorted sets, transactions (`MULTI` / `EXEC` / `WATCH`) and blocking pops; Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([guide](docs/CACHE-GUIDE.md), [reference](docs/CACHE.md)) |
 
 One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
@@ -340,6 +340,10 @@ redis-cli -p 7420 -a "$RSTRATIX_TOKEN" GET session:42
 curl -H "Authorization: Bearer $RSTRATIX_TOKEN" localhost:7480/api/v1/cache   # statistics
 ```
 
+The [cache guide](docs/CACHE-GUIDE.md) has examples for Python, Node.js and Go, common
+patterns (caching, sessions, rate limits, leaderboards, job queues, transactions), sizing
+and troubleshooting.
+
 ## 4. Ports
 
 | Port | Protocol | Used for | Default bind |
@@ -510,7 +514,8 @@ cmake --build build-pkg --target binary-tarball
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | configuration, security, deployment (Docker/Kubernetes), monitoring, backup, tuning |
 | [docs/API.md](docs/API.md) | HTTP REST API, WebSocket gateway, admin operations |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | binary wire protocol specification (port 7420) |
-| [docs/CACHE.md](docs/CACHE.md) | the cache: Redis commands, expiry, eviction policies, memory limit, permissions, HTTP API, metrics, design, performance |
+| [docs/CACHE-GUIDE.md](docs/CACHE-GUIDE.md) | using the cache: connecting from applications, common patterns, transactions, sizing, monitoring, troubleshooting, what is not supported |
+| [docs/CACHE.md](docs/CACHE.md) | the cache reference: Redis commands, expiry, eviction policies, memory limit, permissions, HTTP API, metrics, design, performance |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | system design, threading, storage, networking, clustering and replication design |
 | [docs/FEATURES.md](docs/FEATURES.md) | feature comparison with the five reference platforms, feature-to-module map, status |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | extending RStratix: strategies, storage backends, auth providers, processors |

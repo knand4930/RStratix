@@ -108,8 +108,13 @@ Next:
   `cache.admin`, tenant key prefixes, metrics and a dashboard view ([CACHE.md](CACHE.md)).
 - Done: hashes, lists, sets and sorted sets with compact encodings; `RENAME`, `COPY`,
   `OBJECT ENCODING`.
-- Next: transactions
-  (`MULTI` / `EXEC`); optional snapshots for warm restarts.
+- Done: atomic transactions (`MULTI` / `EXEC` / `DISCARD` / `WATCH`), blocking pops
+  (`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`,
+  `BZMPOP`), sorted-set algebra (`ZUNION` / `ZINTER` / `ZDIFF` and `*STORE`,
+  `ZINTERCARD`), lexicographic ranges, `ZRANGESTORE`, `LMPOP` / `ZMPOP`, bitmaps
+  (`SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`); a user guide ([CACHE-GUIDE.md](CACHE-GUIDE.md)).
+- Next: optional snapshots for warm restarts; Pub/Sub on the cache connection, bridged
+  to subjects; HyperLogLog, `BITOP` / `BITFIELD`, `SORT`.
 - Lower CPU per request on the network path (one event loop per thread for the broker
   port) so a single core matches Redis.
 - Benchmarks against Redis and Dragonfly across value sizes, client counts, pipelining,

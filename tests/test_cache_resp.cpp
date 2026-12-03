@@ -226,6 +226,146 @@ TEST("cache-resp/pipelining, large values, slow readers and QUIT") {
   CHECK(bad.closed_by_peer());
 }
 
+TEST("cache-resp/transactions (MULTI, EXEC, DISCARD, WATCH) and blocking pops") {
+  TestServer srv;
+  RespConn a(srv.tcp_port()), b(srv.tcp_port());
+  // MULTI queues, EXEC runs everything in order
+  CHECK_EQ(a.cmd({"MULTI"}).str, std::string("OK"));
+  CHECK_EQ(a.cmd({"SET", "t", "1"}).str, std::string("QUEUED"));
+  CHECK_EQ(a.cmd({"INCR", "t"}).str, std::string("QUEUED"));
+  auto ex = a.cmd({"EXEC"});
+  CHECK(ex.type == '*' && ex.elems.size() == 2 && ex.elems[1].num == 2);
+  // DISCARD drops the queue
+  a.cmd({"MULTI"});
+  a.cmd({"SET", "t", "99"});
+  CHECK_EQ(a.cmd({"DISCARD"}).str, std::string("OK"));
+  CHECK_EQ(a.cmd({"GET", "t"}).str, std::string("2"));
+  // an error before EXEC aborts the transaction
+  a.cmd({"MULTI"});
+  CHECK(a.cmd({"SET", "t"}).type == '-');
+  a.cmd({"SET", "t", "5"});
+  CHECK(a.cmd({"EXEC"}).str.starts_with("EXECABORT"));
+  CHECK_EQ(a.cmd({"GET", "t"}).str, std::string("2"));
+  CHECK(a.cmd({"EXEC"}).type == '-');  // EXEC without MULTI
+  // WATCH: another client's write aborts EXEC (null reply), an untouched key lets it run
+  a.cmd({"WATCH", "t"});
+  b.cmd({"SET", "t", "7"});
+  a.cmd({"MULTI"});
+  a.cmd({"SET", "t", "8"});
+  CHECK(a.cmd({"EXEC"}).is_null());
+  CHECK_EQ(a.cmd({"GET", "t"}).str, std::string("7"));
+  a.cmd({"WATCH", "t"});
+  a.cmd({"MULTI"});
+  a.cmd({"SET", "t", "8"});
+  CHECK(a.cmd({"EXEC"}).elems.size() == 1);
+  CHECK_EQ(a.cmd({"GET", "t"}).str, std::string("8"));
+
+  // BLPOP with data returns at once; on an empty key it times out with a null array
+  b.cmd({"RPUSH", "q", "x"});
+  auto r = a.cmd({"BLPOP", "q", "1"});
+  CHECK(r.elems.size() == 2 && r.elems[0].str == "q" && r.elems[1].str == "x");
+  auto t0 = std::chrono::steady_clock::now();
+  CHECK(a.cmd({"BLPOP", "q", "0.2"}).is_null());
+  CHECK(std::chrono::steady_clock::now() - t0 >= 180ms);
+  // a push from another client wakes the waiter; pipelined commands behind it wait their turn
+  a.send_raw(RespConn::encode({"BRPOP", "none", "q", "5"}) + RespConn::encode({"PING"}));
+  std::this_thread::sleep_for(100ms);
+  CHECK_EQ(b.cmd({"LPUSH", "q", "y"}).num, 1);
+  r = a.read();
+  CHECK(r.elems.size() == 2 && r.elems[1].str == "y");
+  CHECK_EQ(a.read().str, std::string("PONG"));
+  CHECK_EQ(b.cmd({"LLEN", "q"}).num, 0);
+  // BLMOVE and BZPOPMIN
+  a.send({"BLMOVE", "src", "dst", "LEFT", "RIGHT", "5"});
+  std::this_thread::sleep_for(50ms);
+  b.cmd({"RPUSH", "src", "v"});
+  CHECK_EQ(a.read().str, std::string("v"));
+  CHECK_EQ(b.cmd({"LINDEX", "dst", "0"}).str, std::string("v"));
+  a.send({"BZPOPMIN", "z", "5"});
+  std::this_thread::sleep_for(50ms);
+  b.cmd({"ZADD", "z", "3", "m"});
+  r = a.read();
+  CHECK(r.elems.size() == 3 && r.elems[1].str == "m");
+  // a client that hangs up while blocked leaves later pushes alone
+  {
+    RespConn c(srv.tcp_port());
+    c.send({"BLPOP", "q2", "0"});
+    std::this_thread::sleep_for(50ms);
+  }
+  std::this_thread::sleep_for(150ms);
+  b.cmd({"RPUSH", "q2", "keep"});
+  CHECK_EQ(b.cmd({"LLEN", "q2"}).num, 1);
+  // blocking commands never block inside a transaction
+  a.cmd({"MULTI"});
+  a.cmd({"BLPOP", "empty", "0"});
+  ex = a.cmd({"EXEC"});
+  CHECK(ex.elems.size() == 1 && ex.elems[0].is_null());
+  // bad timeouts
+  CHECK(a.cmd({"BLPOP", "q", "-1"}).type == '-');
+  CHECK(a.cmd({"BLPOP", "q", "abc"}).type == '-');
+  // unsupported commands say so
+  CHECK(a.cmd({"EVAL", "return 1", "0"}).str.find("not supported") != std::string::npos);
+}
+
+TEST("cache-resp/EXEC is atomic: no lost WATCH updates, no half-applied transaction seen") {
+  TestServer srv;
+  // optimistic increments from 4 clients: every successful EXEC counts exactly once
+  constexpr int kClients = 4, kEach = 150;
+  std::atomic<int> retries{0};
+  std::vector<std::thread> ts;
+  for (int c = 0; c < kClients; ++c)
+    ts.emplace_back([&] {
+      RespConn r(srv.tcp_port());
+      for (int i = 0; i < kEach;) {
+        r.cmd({"WATCH", "ctr"});
+        auto v = r.cmd({"GET", "ctr"});
+        auto next = std::to_string((v.is_null() ? 0 : std::stoll(v.str)) + 1);
+        r.cmd({"MULTI"});
+        r.cmd({"SET", "ctr", next});
+        if (r.cmd({"EXEC"}).is_null()) ++retries;
+        else ++i;
+      }
+    });
+  // meanwhile a transaction moves 1 between two keys 300 times; a reader must always see
+  // a + b == 100
+  RespConn init(srv.tcp_port());
+  init.cmd({"MSET", "a", "100", "b", "0"});
+  std::atomic<bool> stop{false};
+  std::atomic<int> torn{0}, reads{0};
+  std::thread reader([&] {
+    RespConn r(srv.tcp_port());
+    while (!stop) {
+      auto m = r.cmd({"MGET", "a", "b"});
+      if (std::stoll(m.elems[0].str) + std::stoll(m.elems[1].str) != 100) ++torn;
+      ++reads;
+    }
+  });
+  {
+    RespConn w(srv.tcp_port());
+    for (int i = 0; i < 300; ++i) {
+      bool back = (i / 50) % 2;
+      w.cmd({"MULTI"});
+      w.cmd({back ? "INCR" : "DECR", "a"});
+      w.cmd({"PING"});
+      w.cmd({back ? "DECR" : "INCR", "b"});
+      CHECK(w.cmd({"EXEC"}).elems.size() == 3);
+    }
+  }
+  for (auto& t : ts) t.join();
+  stop = true;
+  reader.join();
+  CHECK_EQ(init.cmd({"GET", "ctr"}).str, std::to_string(kClients * kEach));
+  CHECK_EQ(torn.load(), 0);
+  CHECK(reads.load() > 0);
+  // a whole-keyspace command inside a transaction (locks every shard) still works
+  init.cmd({"MULTI"});
+  init.cmd({"SET", "x", "1"});
+  init.cmd({"DBSIZE"});
+  init.cmd({"INFO", "keyspace"});
+  auto ex = init.cmd({"EXEC"});
+  CHECK(ex.elems.size() == 3 && ex.elems[1].num >= 4);
+}
+
 TEST("cache-resp/cache_enabled = false answers RESP with an error and closes") {
   TestServer srv([](Config& c) { c.cache_enabled = false; });
   RespConn r(srv.tcp_port());
@@ -267,6 +407,88 @@ TEST("cache-resp/authentication: NOAUTH, AUTH tokens, capabilities and roles") {
   CHECK_EQ(n.rt->broker().config().cache_max_memory, 64ull << 20);
   CHECK_EQ(a.cmd({"FLUSHALL"}).str, std::string("OK"));
   CHECK_EQ(a.cmd({"DBSIZE"}).num, 0);
+
+  // a tenant-confined token only reaches "<tenant>." keys, also through numkeys commands
+  CHECK(n.rt->broker().tenants().create("acme", {}).has_value());
+  auto ten = tok_of(n.api("POST", "/api/v1/tokens", boot, {{"name", "acme-cache"}, {"roles", {"cache_client"}}, {"tenant", "acme"}}).second);
+  RespConn t(n.rt->tcp_port());
+  CHECK_EQ(t.cmd({"AUTH", ten}).str, std::string("OK"));
+  a.cmd({"SADD", "other.s", "x"});
+  a.cmd({"ZADD", "other.z", "1", "x"});
+  CHECK_EQ(t.cmd({"SADD", "acme.s", "x"}).num, 1);
+  CHECK_EQ(t.cmd({"SINTERCARD", "1", "acme.s"}).num, 1);
+  CHECK(t.cmd({"SINTERCARD", "2", "acme.s", "other.s"}).str.starts_with("NOPERM"));
+  CHECK(t.cmd({"ZUNIONSTORE", "acme.d", "1", "other.z"}).str.starts_with("NOPERM"));
+  CHECK(t.cmd({"ZUNIONSTORE", "other.d", "1", "acme.s"}).str.starts_with("NOPERM"));
+  CHECK(t.cmd({"LMPOP", "1", "other.l", "LEFT"}).str.starts_with("NOPERM"));
+  CHECK(t.cmd({"MGET", "acme.k", "other.k"}).str.starts_with("NOPERM"));
+}
+
+TEST("cache-resp/sorted-set algebra, lex ranges, multi-key pops and bitmaps") {
+  TestServer srv;
+  RespConn r(srv.tcp_port()), b(srv.tcp_port());
+  r.cmd({"ZADD", "z1", "1", "a", "2", "b", "3", "c"});
+  r.cmd({"ZADD", "z2", "10", "b", "20", "c", "30", "d"});
+  r.cmd({"SADD", "s", "c", "d"});
+  auto u = r.cmd({"ZUNION", "3", "z1", "z2", "s", "WEIGHTS", "1", "2", "100", "WITHSCORES"});
+  CHECK(u.elems.size() == 8 && u.elems[0].str == "a" && u.elems[6].str == "d" && u.elems[7].str == "160");
+  CHECK_EQ(r.cmd({"ZINTERSTORE", "dst", "2", "z1", "z2", "AGGREGATE", "MAX"}).num, 2);
+  CHECK_EQ(r.cmd({"ZSCORE", "dst", "c"}).str, std::string("20"));
+  CHECK_EQ(r.cmd({"ZDIFFSTORE", "dst", "2", "z1", "z2"}).num, 1);  // replaces dst
+  CHECK_EQ(r.cmd({"ZCARD", "dst"}).num, 1);
+  CHECK_EQ(r.cmd({"ZINTERCARD", "2", "z1", "s"}).num, 1);
+  CHECK(r.cmd({"ZUNION", "2", "z1", "k-str"}).type == '*');  // a missing key is empty
+  r.cmd({"SET", "k-str", "x"});
+  CHECK(r.cmd({"ZUNION", "2", "z1", "k-str"}).str.starts_with("WRONGTYPE"));
+  // lexicographic ranges
+  r.cmd({"ZADD", "lex", "0", "a", "0", "b", "0", "c", "0", "d"});
+  auto lx = r.cmd({"ZRANGEBYLEX", "lex", "(a", "[c"});
+  CHECK(lx.elems.size() == 2 && lx.elems[0].str == "b");
+  CHECK_EQ(r.cmd({"ZLEXCOUNT", "lex", "-", "+"}).num, 4);
+  CHECK(r.cmd({"ZRANGE", "lex", "+", "-", "BYLEX", "REV", "LIMIT", "0", "1"}).elems.at(0).str == "d");
+  CHECK_EQ(r.cmd({"ZRANGESTORE", "lx2", "lex", "[b", "+", "BYLEX"}).num, 3);
+  CHECK_EQ(r.cmd({"ZREMRANGEBYLEX", "lex", "-", "[b"}).num, 2);
+  CHECK(r.cmd({"ZRANGEBYLEX", "lex", "a", "+"}).type == '-');
+  // LMPOP / ZMPOP and their blocking forms
+  r.cmd({"RPUSH", "l", "1", "2", "3"});
+  auto lm = r.cmd({"LMPOP", "2", "none", "l", "RIGHT", "COUNT", "2"});
+  CHECK(lm.elems.size() == 2 && lm.elems[0].str == "l" && lm.elems[1].elems.size() == 2 && lm.elems[1].elems[0].str == "3");
+  CHECK(r.cmd({"LMPOP", "1", "none", "LEFT"}).is_null());
+  auto zm = r.cmd({"ZMPOP", "1", "z1", "MAX"});
+  CHECK(zm.elems.size() == 2 && zm.elems[1].elems.at(0).elems.at(0).str == "c");
+  r.send({"BLMPOP", "5", "2", "q1", "q2", "LEFT"});
+  std::this_thread::sleep_for(50ms);
+  b.cmd({"RPUSH", "q2", "job"});
+  auto bm = r.read();
+  CHECK(bm.elems.size() == 2 && bm.elems[0].str == "q2" && bm.elems[1].elems.at(0).str == "job");
+  CHECK(r.cmd({"BZMPOP", "0.05", "1", "zq", "MIN"}).is_null());
+  // bitmaps
+  CHECK_EQ(r.cmd({"SETBIT", "bits", "7", "1"}).num, 0);
+  CHECK_EQ(r.cmd({"SETBIT", "bits", "7", "1"}).num, 1);
+  r.cmd({"SETBIT", "bits", "20", "1"});
+  CHECK_EQ(r.cmd({"GETBIT", "bits", "7"}).num, 1);
+  CHECK_EQ(r.cmd({"GETBIT", "bits", "6"}).num, 0);
+  CHECK_EQ(r.cmd({"STRLEN", "bits"}).num, 3);
+  CHECK_EQ(r.cmd({"BITCOUNT", "bits"}).num, 2);
+  CHECK_EQ(r.cmd({"BITCOUNT", "bits", "8", "23", "BIT"}).num, 1);
+  CHECK_EQ(r.cmd({"BITPOS", "bits", "1"}).num, 7);
+  CHECK_EQ(r.cmd({"BITPOS", "bits", "1", "1"}).num, 20);
+  CHECK(r.cmd({"SETBIT", "z2", "1", "1"}).str.starts_with("WRONGTYPE"));
+  // SETBIT is atomic: 4 clients setting distinct bits of one key lose none
+  std::vector<std::thread> ts;
+  for (int c = 0; c < 4; ++c)
+    ts.emplace_back([&, c] {
+      RespConn w(srv.tcp_port());
+      for (int i = c; i < 2000; i += 4) w.cmd({"SETBIT", "many", std::to_string(i), "1"});
+    });
+  for (auto& t : ts) t.join();
+  CHECK_EQ(r.cmd({"BITCOUNT", "many"}).num, 2000);
+  // numkeys commands inside a transaction lock their keys too
+  r.cmd({"MULTI"});
+  r.cmd({"ZUNIONSTORE", "u", "2", "z1", "z2"});
+  r.cmd({"ZCARD", "u"});
+  auto ex = r.cmd({"EXEC"});
+  CHECK(ex.elems.size() == 2 && ex.elems[0].num == ex.elems[1].num && ex.elems[1].num == 4);
 }
 
 TEST("cache-resp/HTTP cache API: keys, TTL, scan, stats, flush and capabilities") {

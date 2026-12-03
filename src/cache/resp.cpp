@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -193,7 +194,7 @@ std::string_view lower_name(std::string_view s, char (&buf)[32]) {
 
 // ---------------------------------------------------------------- commands
 namespace {
-enum Flag : std::uint8_t { F_READ = 1, F_WRITE = 2, F_ADMIN = 4, F_NOAUTH = 8, F_KEYLESS = 16 };
+enum Flag : std::uint8_t { F_READ = 1, F_WRITE = 2, F_ADMIN = 4, F_NOAUTH = 8, F_KEYLESS = 16, F_TXN = 32 /* runs inside MULTI */ };
 using Args = std::span<const std::string_view>;
 }  // namespace
 
@@ -360,6 +361,9 @@ struct RespImpl {
     reply::simple(o, "OK");
   }
   static void reset(S& s, Args, std::string& o) {
+    s.in_multi_ = s.multi_error_ = false;
+    s.queued_.clear();
+    s.watched_.clear();
     s.proto_ = 2;
     s.name_.clear();
     if (s.auth_required_) s.authed_ = false;
@@ -553,8 +557,13 @@ struct RespImpl {
   }
   static void mget(S& s, Args a, std::string& o) {
     reply::array(o, a.size() - 1);
-    for (std::size_t i = 1; i < a.size(); ++i)
-      if (!s.c_.get(a[i], [&](std::string_view v) { reply::bulk(o, v); })) reply::null(o, s.proto_);
+    auto one = [&](std::string_view k) {
+      if (!s.c_.get(k, [&](std::string_view v) { reply::bulk(o, v); })) reply::null(o, s.proto_);
+    };
+    if (a.size() == 2) return one(a[1]);
+    s.c_.atomically(a.subspan(1), [&] {  // one consistent snapshot of all the keys, as in Redis
+      for (std::size_t i = 1; i < a.size(); ++i) one(a[i]);
+    });
   }
   static void mset_common(S& s, Args a, std::string& o, bool nx) {
     if (a.size() < 3 || a.size() % 2 == 0) return wrong_args(o, a[0]);
@@ -829,7 +838,7 @@ struct RespImpl {
   }
   static void hdel(S& s, Args a, std::string& o) {
     std::int64_t n = 0;
-    auto st = s.c_.with(a[1], Type::hash, Access::read, [&](Obj* x) {
+    auto st = s.c_.with(a[1], Type::hash, Access::write, [&](Obj* x) {
       if (x)
         for (std::size_t i = 2; i < a.size(); ++i) n += static_cast<HashObj*>(x)->map().erase(a[i]);
     });
@@ -989,7 +998,7 @@ struct RespImpl {
     if (a.size() == 3) {
       if (!to_i64(a[2], count) || count < 0) return reply::error(o, "ERR value is out of range, must be positive");
     }
-    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+    st_err(o, s.c_.with(a[1], Type::list, Access::write, [&](Obj* x) {
       if (!x) return count < 0 ? reply::null(o, s.proto_) : (s.proto_ >= 3 ? reply::null(o, 3) : void(o.append("*-1\r\n")));
       auto* l = static_cast<ListObj*>(x);
       auto emit = [&](std::string_view v) { reply::bulk(o, v); };
@@ -1037,7 +1046,7 @@ struct RespImpl {
   static void ltrim(S& s, Args a, std::string& o) {
     std::int64_t b = 0, e = 0;
     if (!to_i64(a[2], b) || !to_i64(a[3], e)) return not_int(o);
-    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+    st_err(o, s.c_.with(a[1], Type::list, Access::write, [&](Obj* x) {
       if (x) static_cast<ListObj*>(x)->trim(b, e);
       reply::simple(o, "OK");
     }));
@@ -1045,7 +1054,7 @@ struct RespImpl {
   static void lrem(S& s, Args a, std::string& o) {
     std::int64_t c = 0;
     if (!to_i64(a[2], c)) return not_int(o);
-    st_err(o, s.c_.with(a[1], Type::list, Access::read, [&](Obj* x) {
+    st_err(o, s.c_.with(a[1], Type::list, Access::write, [&](Obj* x) {
       reply::integer(o, x ? static_cast<std::int64_t>(static_cast<ListObj*>(x)->remove(a[3], c)) : 0);
     }));
   }
@@ -1131,7 +1140,7 @@ struct RespImpl {
   }
   static void srem(S& s, Args a, std::string& o) {
     std::int64_t n = 0;
-    auto st = s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) {
+    auto st = s.c_.with(a[1], Type::set, Access::write, [&](Obj* x) {
       if (x)
         for (std::size_t i = 2; i < a.size(); ++i) n += static_cast<SetObj*>(x)->map().erase(a[i]);
     });
@@ -1164,7 +1173,7 @@ struct RespImpl {
     bool with_count = a.size() == 3;
     if (with_count && !to_i64(a[2], count)) return not_int(o);
     if (pop && count < 0) return reply::error(o, "ERR value is out of range, must be positive");
-    st_err(o, s.c_.with(a[1], Type::set, Access::read, [&](Obj* x) {
+    st_err(o, s.c_.with(a[1], Type::set, pop ? Access::write : Access::read, [&](Obj* x) {
       if (!x) return with_count ? reply::array(o, 0) : reply::null(o, s.proto_);
       auto& m = static_cast<SetObj*>(x)->map();
       auto& r = rng();
@@ -1378,7 +1387,7 @@ struct RespImpl {
   }
   static void zrem(S& s, Args a, std::string& o) {
     std::int64_t n = 0;
-    auto st = s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+    auto st = s.c_.with(a[1], Type::zset, Access::write, [&](Obj* x) {
       if (x)
         for (std::size_t i = 2; i < a.size(); ++i) n += static_cast<ZSetObj*>(x)->remove(a[i]);
     });
@@ -1438,54 +1447,287 @@ struct RespImpl {
     }
   };
   // ZRANGE family. by_score: start/stop are score bounds (max first with rev).
-  static void zrange_impl(S& s, std::string_view key, std::string_view start, std::string_view stop, bool by_score, bool rev, bool withscores,
-                          std::int64_t off, std::int64_t cnt, std::string& o) {
+  // Lexicographic bounds of ZRANGEBYLEX & co.: "-", "+", "[member" (inclusive), "(member".
+  struct LexBound {
+    int kind = 0;  // -1: -inf, 1: +inf, 0: value
+    bool ex = false;
+    std::string_view v;
+  };
+  static bool parse_lex(std::string_view w, LexBound& b) {
+    if (w == "-") return b.kind = -1, true;
+    if (w == "+") return b.kind = 1, true;
+    if (w.empty() || (w[0] != '[' && w[0] != '(')) return false;
+    b.kind = 0, b.ex = w[0] == '(', b.v = w.substr(1);
+    return true;
+  }
+  struct LexRange {
+    LexBound min, max;
+    bool in(std::string_view m) const {
+      bool lo = min.kind == -1 || (min.kind == 0 && (min.ex ? m > min.v : m >= min.v));
+      bool hi = max.kind == 1 || (max.kind == 0 && (max.ex ? m < max.v : m <= max.v));
+      return lo && hi;
+    }
+  };
+  static bool parse_lrange(std::string_view mn, std::string_view mx, LexRange& r, std::string& o) {
+    if (!parse_lex(mn, r.min) || !parse_lex(mx, r.max)) return reply::error(o, "ERR min or max not valid string range item"), false;
+    return true;
+  }
+  using ZItems = std::vector<std::pair<std::string, double>>;
+  // ZRANGE family. mode 0: start/stop are ranks; 1: score bounds; 2: lexicographic bounds
+  // (max first with rev). With `collect` the result goes there instead of a reply.
+  static void zrange_impl(S& s, std::string_view key, std::string_view start, std::string_view stop, int mode, bool rev, bool withscores,
+                          std::int64_t off, std::int64_t cnt, std::string& o, ZItems* collect = nullptr) {
     std::int64_t b = 0, e = 0;
     ScoreRange r;
-    if (by_score) {
+    LexRange lr;
+    if (mode == 1) {
       if (!parse_srange(rev ? stop : start, rev ? start : stop, r, o)) return;
+    } else if (mode == 2) {
+      if (!parse_lrange(rev ? stop : start, rev ? start : stop, lr, o)) return;
     } else if (!to_i64(start, b) || !to_i64(stop, e)) {
       return not_int(o);
     }
     st_err(o, s.c_.with(key, Type::zset, Access::read, [&](Obj* x) {
       ZEmit em{s, o, withscores, {}};
-      if (!x) return em.flush();
+      auto done = [&] {
+        if (!collect) return em.flush();
+        for (auto& [m, v] : em.items) collect->emplace_back(std::string(m), v);
+      };
+      if (!x) return done();
       auto* z = static_cast<ZSetObj*>(x);
       auto n = static_cast<std::int64_t>(z->size());
       auto add = [&](std::string_view m, double v) { em.add(m, v); };
-      if (!by_score) {
+      if (mode == 0) {
         if (norm_range(b, e, n)) z->range_rank(static_cast<std::size_t>(b), static_cast<std::size_t>(e), rev, add);
-        return em.flush();
+        return done();
+      }
+      if (off < 0) return done();
+      if (mode == 2) {  // members in rank order (lexicographic when the scores are equal)
+        std::int64_t skip = off;
+        z->range_rank(0, static_cast<std::size_t>(n - 1), rev, [&](std::string_view m, double v) {
+          if (!lr.in(m) || (cnt >= 0 && static_cast<std::int64_t>(em.items.size()) >= cnt)) return;
+          if (skip > 0) return void(--skip);
+          em.add(m, v);
+        });
+        return done();
       }
       auto lo = static_cast<std::int64_t>(z->lower_rank(r.min, r.min_ex));
       auto hi = static_cast<std::int64_t>(z->lower_rank(r.max, !r.max_ex)) - 1;  // forward ranks [lo, hi]
-      if (lo > hi || off < 0) return em.flush();
+      if (lo > hi) return done();
       std::int64_t from, to;
       if (!rev) from = lo + off, to = hi;
       else from = (n - 1 - hi) + off, to = n - 1 - lo;  // reversed ranks
       if (cnt >= 0) to = std::min(to, from + cnt - 1);
       if (from <= to) z->range_rank(static_cast<std::size_t>(from), static_cast<std::size_t>(to), rev, add);
-      em.flush();
+      done();
     }));
   }
-  static void zrange(S& s, Args a, std::string& o) {
-    bool by_score = false, rev = false, withscores = false;
+  // ZRANGE / ZRANGESTORE options after the bounds (from index i).
+  struct ZRangeOpts {
+    int mode = 0;
+    bool rev = false, withscores = false, limit = false;
     std::int64_t off = 0, cnt = -1;
-    bool limit = false;
-    for (std::size_t i = 4; i < a.size(); ++i) {
-      if (ieq(a[i], "byscore")) by_score = true;
-      else if (ieq(a[i], "rev")) rev = true;
-      else if (ieq(a[i], "withscores")) withscores = true;
+  };
+  static bool parse_zrange_opts(Args a, std::size_t i, ZRangeOpts& z, bool allow_withscores, std::string& o) {
+    for (; i < a.size(); ++i) {
+      if (ieq(a[i], "byscore")) z.mode = 1;
+      else if (ieq(a[i], "bylex")) z.mode = 2;
+      else if (ieq(a[i], "rev")) z.rev = true;
+      else if (allow_withscores && ieq(a[i], "withscores")) z.withscores = true;
       else if (ieq(a[i], "limit") && i + 2 < a.size()) {
-        if (!to_i64(a[i + 1], off) || !to_i64(a[i + 2], cnt)) return not_int(o);
-        limit = true;
+        if (!to_i64(a[i + 1], z.off) || !to_i64(a[i + 2], z.cnt)) return not_int(o), false;
+        z.limit = true;
         i += 2;
-      } else if (ieq(a[i], "bylex")) return reply::error(o, "ERR BYLEX is not supported by the RStratix cache");
-      else return syntax(o);
+      } else return syntax(o), false;
     }
-    if (limit && !by_score) return reply::error(o, "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX");
-    zrange_impl(s, a[1], a[2], a[3], by_score, rev, withscores, off, cnt, o);
+    if (z.limit && z.mode == 0)
+      return reply::error(o, "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX"), false;
+    if (z.withscores && z.mode == 2) return reply::error(o, "ERR syntax error, WITHSCORES not supported in combination with BYLEX"), false;
+    return true;
   }
+  static void zrange(S& s, Args a, std::string& o) {
+    ZRangeOpts z;
+    if (!parse_zrange_opts(a, 4, z, true, o)) return;
+    zrange_impl(s, a[1], a[2], a[3], z.mode, z.rev, z.withscores, z.off, z.cnt, o);
+  }
+  // Replaces dst with a sorted set of `items` (deletes it when there are none).
+  static Status store_zset(S& s, std::string_view dst, const ZItems& items) {
+    s.c_.del(dst);
+    if (items.empty()) return Status::ok;
+    return s.c_.with(dst, Type::zset, Access::create, [&](Obj* x) {
+      auto* z = static_cast<ZSetObj*>(x);
+      for (auto& [m, v] : items) {
+        double sc = v;
+        z->add(m, sc, {});
+      }
+    });
+  }
+  static void zrangestore(S& s, Args a, std::string& o) {
+    ZRangeOpts z;
+    if (!parse_zrange_opts(a, 5, z, false, o)) return;
+    std::string_view keys[] = {a[1], a[2]};
+    s.c_.atomically(keys, [&] {
+      ZItems items;
+      auto before = o.size();
+      zrange_impl(s, a[2], a[3], a[4], z.mode, z.rev, false, z.off, z.cnt, o, &items);
+      if (o.size() != before) return;  // error reply
+      if (auto st = store_zset(s, a[1], items); st != Status::ok) return status_err(o, st);
+      reply::integer(o, static_cast<std::int64_t>(items.size()));
+    });
+  }
+  static void zrangebylex_common(S& s, Args a, std::string& o, bool rev) {
+    std::int64_t off = 0, cnt = -1;
+    if (a.size() == 7 && ieq(a[4], "limit")) {
+      if (!to_i64(a[5], off) || !to_i64(a[6], cnt)) return not_int(o);
+    } else if (a.size() != 4) {
+      return syntax(o);
+    }
+    zrange_impl(s, a[1], a[2], a[3], 2, rev, false, off, cnt, o);
+  }
+  static void zrangebylex(S& s, Args a, std::string& o) { zrangebylex_common(s, a, o, false); }
+  static void zrevrangebylex(S& s, Args a, std::string& o) { zrangebylex_common(s, a, o, true); }
+  static void zlexcount(S& s, Args a, std::string& o) {
+    LexRange r;
+    if (!parse_lrange(a[2], a[3], r, o)) return;
+    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+      std::int64_t n = 0;
+      if (x && x->size())
+        static_cast<ZSetObj*>(x)->range_rank(0, x->size() - 1, false, [&](std::string_view m, double) { n += r.in(m); });
+      reply::integer(o, n);
+    }));
+  }
+  static void zremrangebylex(S& s, Args a, std::string& o) {
+    LexRange r;
+    if (!parse_lrange(a[2], a[3], r, o)) return;
+    st_err(o, s.c_.with(a[1], Type::zset, Access::write, [&](Obj* x) {
+      std::vector<std::string> gone;
+      if (x && x->size()) {
+        auto* z = static_cast<ZSetObj*>(x);
+        z->range_rank(0, x->size() - 1, false, [&](std::string_view m, double) {
+          if (r.in(m)) gone.emplace_back(m);
+        });
+        for (auto& m : gone) z->remove(m);
+      }
+      reply::integer(o, static_cast<std::int64_t>(gone.size()));
+    }));
+  }
+
+  // ---- ZUNION / ZINTER / ZDIFF (and *STORE), ZINTERCARD. Sources may be sets (score 1).
+  // Reads one source into `out`; false (reply written) on a wrong type.
+  static bool zsource(S& s, std::string_view k, double w, std::unordered_map<std::string, double>& out, bool& exists, std::string& o) {
+    exists = false;
+    auto t = s.c_.type(k);
+    if (!t) return true;
+    if (*t == Type::set) {
+      exists = true;
+      s.c_.with(k, Type::set, Access::read, [&](Obj* x) {
+        if (x) static_cast<SetObj*>(x)->map().for_each([&](std::string_view m, std::string_view) { out.emplace(std::string(m), w); });
+      });
+      return true;
+    }
+    if (*t != Type::zset) return status_err(o, Status::wrong_type), false;
+    exists = true;
+    s.c_.with(k, Type::zset, Access::read, [&](Obj* x) {
+      if (x && x->size())
+        static_cast<ZSetObj*>(x)->range_rank(0, x->size() - 1, false, [&](std::string_view m, double v) {
+          double sc = v * w;
+          out.emplace(std::string(m), std::isnan(sc) ? 0.0 : sc);
+        });
+    });
+    return true;
+  }
+  // op 0 union, 1 inter, 2 diff, 3 intercard. `at` is the index of numkeys.
+  static void zsetop(S& s, Args a, std::string& o, int op, bool store) {
+    std::size_t at = store ? 2 : 1;
+    std::int64_t nk = 0;
+    if (!to_i64(a[at], nk)) return not_int(o);
+    if (nk <= 0) {
+      std::string n(a[0]);
+      for (auto& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      return reply::error(o, "ERR at least 1 input key is needed for '" + n + "' command");
+    }
+    if (at + 1 + static_cast<std::size_t>(nk) > a.size()) return syntax(o);
+    auto keys = a.subspan(at + 1, static_cast<std::size_t>(nk));
+    std::vector<double> weights(keys.size(), 1.0);
+    int agg = 0;  // sum, min, max
+    bool withscores = false;
+    std::int64_t limit = 0;
+    for (std::size_t i = at + 1 + keys.size(); i < a.size(); ++i) {
+      if (op < 2 && ieq(a[i], "weights") && i + keys.size() < a.size()) {
+        for (std::size_t j = 0; j < keys.size(); ++j)
+          if (!parse_score(a[i + 1 + j], weights[j])) return reply::error(o, "ERR weight value is not a float");
+        i += keys.size();
+      } else if (op < 2 && ieq(a[i], "aggregate") && i + 1 < a.size()) {
+        ++i;
+        if (ieq(a[i], "sum")) agg = 0;
+        else if (ieq(a[i], "min")) agg = 1;
+        else if (ieq(a[i], "max")) agg = 2;
+        else return syntax(o);
+      } else if (!store && op != 3 && ieq(a[i], "withscores")) {
+        withscores = true;
+      } else if (op == 3 && ieq(a[i], "limit") && i + 1 < a.size()) {
+        if (!to_i64(a[++i], limit) || limit < 0) return reply::error(o, "ERR LIMIT can't be negative");
+      } else {
+        return syntax(o);
+      }
+    }
+    std::vector<std::string_view> lock(keys.begin(), keys.end());
+    if (store) lock.push_back(a[1]);
+    s.c_.atomically(lock, [&] {
+      std::unordered_map<std::string, double> acc;
+      auto combine = [&](double& cur, double v) {
+        if (agg == 1) cur = std::min(cur, v);
+        else if (agg == 2) cur = std::max(cur, v);
+        else {
+          cur += v;
+          if (std::isnan(cur)) cur = 0;  // inf + -inf
+        }
+      };
+      for (std::size_t j = 0; j < keys.size(); ++j) {
+        std::unordered_map<std::string, double> src;
+        bool exists = false;
+        if (!zsource(s, keys[j], op >= 2 ? 1.0 : weights[j], src, exists, o)) return;
+        if (j == 0) {
+          acc = std::move(src);  // ZDIFF: weight 1, so the first set keeps its own scores
+          continue;
+        }
+        if (op == 0) {
+          for (auto& [m, v] : src) {
+            auto [it, fresh] = acc.emplace(m, v);
+            if (!fresh) combine(it->second, v);
+          }
+        } else if (op == 1 || op == 3) {
+          for (auto it = acc.begin(); it != acc.end();) {
+            auto f = src.find(it->first);
+            if (f == src.end()) it = acc.erase(it);
+            else combine(it->second, f->second), ++it;
+          }
+        } else {
+          for (auto& [m, v] : src) acc.erase(m);
+        }
+      }
+      if (op == 3) {
+        auto n = static_cast<std::int64_t>(acc.size());
+        return reply::integer(o, limit ? std::min(n, limit) : n);
+      }
+      ZItems items(acc.begin(), acc.end());
+      std::sort(items.begin(), items.end(), [](auto& x, auto& y) { return x.second < y.second || (x.second == y.second && x.first < y.first); });
+      if (store) {
+        if (auto st = store_zset(s, a[1], items); st != Status::ok) return status_err(o, st);
+        return reply::integer(o, static_cast<std::int64_t>(items.size()));
+      }
+      ZEmit em{s, o, withscores, {}};
+      for (auto& [m, v] : items) em.add(m, v);
+      em.flush();
+    });
+  }
+  static void zunion(S& s, Args a, std::string& o) { zsetop(s, a, o, 0, false); }
+  static void zinter(S& s, Args a, std::string& o) { zsetop(s, a, o, 1, false); }
+  static void zdiff(S& s, Args a, std::string& o) { zsetop(s, a, o, 2, false); }
+  static void zunionstore(S& s, Args a, std::string& o) { zsetop(s, a, o, 0, true); }
+  static void zinterstore(S& s, Args a, std::string& o) { zsetop(s, a, o, 1, true); }
+  static void zdiffstore(S& s, Args a, std::string& o) { zsetop(s, a, o, 2, true); }
+  static void zintercard(S& s, Args a, std::string& o) { zsetop(s, a, o, 3, false); }
   static void zrevrange(S& s, Args a, std::string& o) {
     bool ws = a.size() == 5 && ieq(a[4], "withscores");
     if (a.size() > 5 || (a.size() == 5 && !ws)) return syntax(o);
@@ -1510,7 +1752,7 @@ struct RespImpl {
     std::int64_t count = 1;
     bool with_count = a.size() == 3;
     if (with_count && (!to_i64(a[2], count) || count < 0)) return reply::error(o, "ERR value is out of range, must be positive");
-    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+    st_err(o, s.c_.with(a[1], Type::zset, Access::write, [&](Obj* x) {
       std::vector<std::pair<std::string, double>> got;
       if (x && count > 0) {
         auto* z = static_cast<ZSetObj*>(x);
@@ -1531,7 +1773,7 @@ struct RespImpl {
   static void zremrangebyrank(S& s, Args a, std::string& o) {
     std::int64_t b = 0, e = 0;
     if (!to_i64(a[2], b) || !to_i64(a[3], e)) return not_int(o);
-    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+    st_err(o, s.c_.with(a[1], Type::zset, Access::write, [&](Obj* x) {
       std::size_t n = 0;
       if (x) {
         auto* z = static_cast<ZSetObj*>(x);
@@ -1543,7 +1785,7 @@ struct RespImpl {
   static void zremrangebyscore(S& s, Args a, std::string& o) {
     ScoreRange r;
     if (!parse_srange(a[2], a[3], r, o)) return;
-    st_err(o, s.c_.with(a[1], Type::zset, Access::read, [&](Obj* x) {
+    st_err(o, s.c_.with(a[1], Type::zset, Access::write, [&](Obj* x) {
       std::size_t n = 0;
       if (x) {
         auto* z = static_cast<ZSetObj*>(x);
@@ -1639,6 +1881,378 @@ struct RespImpl {
       return reply::simple(o, "OBJECT ENCODING <key>");
     }
     reply::error(o, "ERR unknown subcommand '" + std::string(a.size() > 1 ? a[1] : "") + "'. Try OBJECT HELP.");
+  }
+
+
+  // ---- transactions. Queued commands run back to back on EXEC; WATCH makes EXEC fail
+  // (null reply) when a watched key was written after WATCH.
+  static void multi(S& s, Args, std::string& o) {
+    if (s.in_multi_) return reply::error(o, "ERR MULTI calls can not be nested");
+    s.in_multi_ = true;
+    s.multi_error_ = false;
+    s.queued_.clear();
+    reply::simple(o, "OK");
+  }
+  static void discard(S& s, Args, std::string& o) {
+    if (!s.in_multi_) return reply::error(o, "ERR DISCARD without MULTI");
+    s.in_multi_ = s.multi_error_ = false;
+    s.queued_.clear();
+    s.watched_.clear();
+    reply::simple(o, "OK");
+  }
+  static void exec(S& s, Args, std::string& o) {
+    if (!s.in_multi_) return reply::error(o, "ERR EXEC without MULTI");
+    auto q = std::move(s.queued_);
+    bool aborted = s.multi_error_;
+    auto watched = std::move(s.watched_);
+    s.queued_.clear();
+    s.watched_.clear();
+    s.in_multi_ = s.multi_error_ = false;
+    if (aborted) return reply::error(o, "EXECABORT Transaction discarded because of previous errors.");
+    // Atomic, as in Redis: hold the shards of every key the transaction (and WATCH) names
+    // while checking the watched keys and running the commands, so no other client's
+    // command lands in between. A command touching the whole keyspace locks every shard.
+    std::vector<std::string_view> keys, argv;
+    bool all = false;
+    for (auto& [k, v] : watched) keys.push_back(k);
+    for (auto& cmd : q) {
+      argv.assign(cmd.begin(), cmd.end());
+      char buf[32];
+      auto it = table().find(lower_name(argv[0], buf));
+      if (it == table().end()) continue;
+      if (!command_keys(it->second, it->first, argv, keys) && touches_keyspace(it->second, it->first)) all = true;
+    }
+    struct Txn {
+      Cache& c;
+      bool& in_exec;
+      Txn(Cache& cc, bool& ie, std::span<const std::string_view> k, bool a) : c(cc), in_exec(ie) { c.txn_begin(k, a), in_exec = true; }
+      ~Txn() { in_exec = false, c.txn_end(); }
+    } txn(s.c_, s.in_exec_, keys, all);
+    for (auto& [k, v] : watched)
+      if (s.c_.key_version(k) != v) return s.proto_ >= 3 ? reply::null(o, 3) : void(o.append("*-1\r\n"));
+    reply::array(o, q.size());
+    for (auto& cmd : q) {
+      argv.assign(cmd.begin(), cmd.end());
+      s.execute(argv, o);
+    }
+  }
+  static void watch(S& s, Args a, std::string& o) {
+    if (s.in_multi_) return reply::error(o, "ERR WATCH inside MULTI is not allowed");
+    for (std::size_t i = 1; i < a.size(); ++i) s.watched_.emplace_back(std::string(a[i]), s.c_.key_version(a[i]));
+    reply::simple(o, "OK");
+  }
+  static void unwatch(S& s, Args, std::string& o) {
+    s.watched_.clear();
+    reply::simple(o, "OK");
+  }
+
+  // ---- blocking pops. Nothing available: no reply, the session waits (see blocked()).
+  static bool parse_timeout(std::string_view w, std::int64_t& deadline, std::string& o) {
+    double t = 0;
+    if (!parse_score(w, t) || std::isinf(t)) return reply::error(o, "ERR timeout is not a float or out of range"), false;
+    if (t < 0) return reply::error(o, "ERR timeout is negative"), false;
+    deadline = t == 0 ? 0 : now_ms() + static_cast<std::int64_t>(t * 1000.0 + 0.5);
+    return true;
+  }
+  static void block_on(S& s, std::vector<std::string> keys, std::int64_t deadline, std::string& o) {
+    if (s.in_exec_ || s.in_multi_) return s.proto_ >= 3 ? reply::null(o, 3) : void(o.append("*-1\r\n"));  // never blocks in a transaction
+    if (deadline && now_ms() >= deadline) return s.proto_ >= 3 ? reply::null(o, 3) : void(o.append("*-1\r\n"));
+    s.blocked_ = true;
+    s.blocked_keys_ = std::move(keys);
+    s.block_deadline_ = deadline;
+  }
+  static void bpop_common(S& s, Args a, std::string& o, bool left) {
+    std::int64_t deadline = 0;
+    if (!s.block_retry_ && !parse_timeout(a.back(), deadline, o)) return;
+    if (s.block_retry_) deadline = s.block_deadline_;
+    for (std::size_t i = 1; i + 1 < a.size(); ++i) {
+      bool done = false;
+      auto st = s.c_.with(a[i], Type::list, Access::write, [&](Obj* x) {
+        if (!x) return;
+        auto* l = static_cast<ListObj*>(x);
+        auto emit = [&](std::string_view v) {
+          reply::array(o, 2);
+          reply::bulk(o, a[i]);
+          reply::bulk(o, v);
+        };
+        done = left ? l->pop_front(emit) : l->pop_back(emit);
+      });
+      if (st != Status::ok) return status_err(o, st);
+      if (done) return void(s.blocked_ = false);
+    }
+    block_on(s, std::vector<std::string>(a.begin() + 1, a.end() - 1), deadline, o);
+  }
+  static void blpop(S& s, Args a, std::string& o) { bpop_common(s, a, o, true); }
+  static void brpop(S& s, Args a, std::string& o) { bpop_common(s, a, o, false); }
+  static void bmove_common(S& s, std::string_view src, std::string_view dst, bool fl, bool tl, std::string_view timeout, std::string& o) {
+    std::int64_t deadline = 0;
+    if (!s.block_retry_ && !parse_timeout(timeout, deadline, o)) return;
+    if (s.block_retry_) deadline = s.block_deadline_;
+    auto before = o.size();
+    move_common(s, src, dst, fl, tl, o);
+    bool empty = o.size() > before && (o.compare(before, std::string::npos, "$-1\r\n") == 0 || o.compare(before, std::string::npos, "_\r\n") == 0);
+    if (!empty) return void(s.blocked_ = false);
+    o.resize(before);
+    block_on(s, {std::string(src)}, deadline, o);
+  }
+  static void blmove(S& s, Args a, std::string& o) {
+    bool fl, tl;
+    if (!side(a[3], fl) || !side(a[4], tl)) return syntax(o);
+    bmove_common(s, a[1], a[2], fl, tl, a[5], o);
+  }
+  static void brpoplpush(S& s, Args a, std::string& o) { bmove_common(s, a[1], a[2], false, true, a[3], o); }
+  static void bzpop_common(S& s, Args a, std::string& o, bool max) {
+    std::int64_t deadline = 0;
+    if (!s.block_retry_ && !parse_timeout(a.back(), deadline, o)) return;
+    if (s.block_retry_) deadline = s.block_deadline_;
+    for (std::size_t i = 1; i + 1 < a.size(); ++i) {
+      bool done = false;
+      auto st = s.c_.with(a[i], Type::zset, Access::write, [&](Obj* x) {
+        if (!x || !x->size()) return;
+        auto* z = static_cast<ZSetObj*>(x);
+        std::string m;
+        double sc = 0;
+        z->range_rank(0, 0, max, [&](std::string_view mm, double v) { m.assign(mm), sc = v; });
+        z->remove(m);
+        reply::array(o, 3);
+        reply::bulk(o, a[i]);
+        reply::bulk(o, m);
+        score_reply(s, o, sc);
+        done = true;
+      });
+      if (st != Status::ok) return status_err(o, st);
+      if (done) return void(s.blocked_ = false);
+    }
+    block_on(s, std::vector<std::string>(a.begin() + 1, a.end() - 1), deadline, o);
+  }
+  static void bzpopmin(S& s, Args a, std::string& o) { bzpop_common(s, a, o, false); }
+  static void bzpopmax(S& s, Args a, std::string& o) { bzpop_common(s, a, o, true); }
+  // ---- LMPOP / ZMPOP: numkeys at a[at], then keys, LEFT|RIGHT (MIN|MAX), [COUNT n].
+  struct MPop {
+    std::vector<std::string_view> keys;
+    bool first = true;  // LEFT / MIN
+    std::int64_t count = 1;
+  };
+  static bool parse_mpop(Args a, std::size_t at, bool zset, MPop& m, std::string& o) {
+    std::int64_t nk = 0;
+    if (!to_i64(a[at], nk) || nk <= 0) return reply::error(o, "ERR numkeys should be greater than 0"), false;
+    std::size_t i = at + 1 + static_cast<std::size_t>(nk);
+    if (i >= a.size()) return syntax(o), false;
+    m.keys.assign(a.begin() + static_cast<std::ptrdiff_t>(at + 1), a.begin() + static_cast<std::ptrdiff_t>(i));
+    if (ieq(a[i], zset ? "min" : "left")) m.first = true;
+    else if (ieq(a[i], zset ? "max" : "right")) m.first = false;
+    else return syntax(o), false;
+    ++i;
+    if (i + 2 == a.size() && ieq(a[i], "count")) {
+      if (!to_i64(a[i + 1], m.count) || m.count <= 0) return reply::error(o, "ERR count should be greater than 0"), false;
+    } else if (i != a.size()) {
+      return syntax(o), false;
+    }
+    return true;
+  }
+  // Pops from the first non-empty key; false when all are empty (nothing written).
+  static bool mpop_run(S& s, const MPop& m, bool zset, std::string& o) {
+    for (auto k : m.keys) {
+      bool done = false;
+      auto st = s.c_.with(k, zset ? Type::zset : Type::list, Access::write, [&](Obj* x) {
+        if (!x || !x->size()) return;
+        done = true;
+        reply::array(o, 2);
+        reply::bulk(o, k);
+        if (!zset) {
+          auto* l = static_cast<ListObj*>(x);
+          auto n = std::min<std::size_t>(static_cast<std::size_t>(m.count), l->size());
+          reply::array(o, n);
+          for (std::size_t j = 0; j < n; ++j) {
+            auto emit = [&](std::string_view v) { reply::bulk(o, v); };
+            m.first ? l->pop_front(emit) : l->pop_back(emit);
+          }
+          return;
+        }
+        auto* z = static_cast<ZSetObj*>(x);
+        ZItems got;
+        z->range_rank(0, std::min<std::size_t>(static_cast<std::size_t>(m.count), z->size()) - 1, !m.first,
+                      [&](std::string_view mm, double v) { got.emplace_back(std::string(mm), v); });
+        for (auto& g : got) z->remove(g.first);
+        reply::array(o, got.size());
+        for (auto& [mm, v] : got) {
+          reply::array(o, 2);
+          reply::bulk(o, mm);
+          score_reply(s, o, v);
+        }
+      });
+      if (st != Status::ok) return status_err(o, st), true;
+      if (done) return true;
+    }
+    return false;
+  }
+  static void mpop_null(S& s, std::string& o) { s.proto_ >= 3 ? reply::null(o, 3) : void(o.append("*-1\r\n")); }
+  static void lmpop(S& s, Args a, std::string& o) {
+    MPop m;
+    if (parse_mpop(a, 1, false, m, o) && !mpop_run(s, m, false, o)) mpop_null(s, o);
+  }
+  static void zmpop(S& s, Args a, std::string& o) {
+    MPop m;
+    if (parse_mpop(a, 1, true, m, o) && !mpop_run(s, m, true, o)) mpop_null(s, o);
+  }
+  static void bmpop_common(S& s, Args a, std::string& o, bool zset) {
+    std::int64_t deadline = 0;
+    if (!s.block_retry_ && !parse_timeout(a[1], deadline, o)) return;
+    if (s.block_retry_) deadline = s.block_deadline_;
+    MPop m;
+    if (!parse_mpop(a, 2, zset, m, o)) return;
+    if (mpop_run(s, m, zset, o)) return void(s.blocked_ = false);
+    block_on(s, std::vector<std::string>(m.keys.begin(), m.keys.end()), deadline, o);
+  }
+  static void blmpop(S& s, Args a, std::string& o) { bmpop_common(s, a, o, false); }
+  static void bzmpop(S& s, Args a, std::string& o) { bmpop_common(s, a, o, true); }
+
+  // ---- bitmaps (strings addressed bit by bit; bit 0 is the most significant of byte 0)
+  static bool parse_bit_offset(std::string_view w, std::uint64_t& off, std::string& o) {
+    std::int64_t v = 0;
+    if (!to_i64(w, v) || v < 0 || v >= (std::int64_t{1} << 32))
+      return reply::error(o, "ERR bit offset is not an integer or out of range"), false;
+    off = static_cast<std::uint64_t>(v);
+    return true;
+  }
+  static void setbit(S& s, Args a, std::string& o) {
+    std::uint64_t off = 0;
+    if (!parse_bit_offset(a[2], off, o)) return;
+    if (a[3] != "0" && a[3] != "1") return reply::error(o, "ERR bit is not an integer or out of range");
+    bool on = a[3] == "1";
+    auto byte_at = static_cast<std::int64_t>(off >> 3);
+    unsigned mask = 0x80u >> (off & 7);
+    std::string_view key = a[1];
+    s.c_.atomically({&key, 1}, [&] {  // read-modify-write of one byte
+      unsigned char cur = 0;
+      auto st = s.c_.getrange(key, byte_at, byte_at, [&](std::string_view v) {
+        if (!v.empty()) cur = static_cast<unsigned char>(v[0]);
+      });
+      if (st != Status::ok) return status_err(o, st);
+      bool old = cur & mask;
+      char nb = static_cast<char>(on ? (cur | mask) : (cur & ~mask));
+      std::size_t n = 0;
+      st = s.c_.setrange(key, static_cast<std::size_t>(byte_at), {&nb, 1}, n);
+      if (st != Status::ok) return status_err(o, st);
+      reply::integer(o, old);
+    });
+  }
+  static void getbit(S& s, Args a, std::string& o) {
+    std::uint64_t off = 0;
+    if (!parse_bit_offset(a[2], off, o)) return;
+    auto byte_at = static_cast<std::int64_t>(off >> 3);
+    unsigned char cur = 0;
+    auto st = s.c_.getrange(a[1], byte_at, byte_at, [&](std::string_view v) {
+      if (!v.empty()) cur = static_cast<unsigned char>(v[0]);
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, (cur & (0x80u >> (off & 7))) ? 1 : 0);
+  }
+  static bool bit_at(std::string_view v, std::int64_t i) { return static_cast<unsigned char>(v[static_cast<std::size_t>(i >> 3)]) & (0x80u >> (i & 7)); }
+  // [start, end] range options of BITCOUNT / BITPOS from a[i] on, as bit indexes of v.
+  static bool bit_range(Args a, std::size_t i, std::string_view v, std::int64_t& sb, std::int64_t& eb, bool& end_given, std::string& o) {
+    auto len = static_cast<std::int64_t>(v.size());
+    std::int64_t st = 0, en = -1;
+    bool bits = false;
+    end_given = false;
+    if (i < a.size() && !to_i64(a[i], st)) return not_int(o), false;
+    if (i + 1 < a.size()) {
+      if (!to_i64(a[i + 1], en)) return not_int(o), false;
+      end_given = true;
+    }
+    if (i + 2 < a.size()) {
+      if (ieq(a[i + 2], "bit")) bits = true;
+      else if (!ieq(a[i + 2], "byte")) return syntax(o), false;
+    }
+    if (i + 3 < a.size()) return syntax(o), false;
+    auto total = bits ? len * 8 : len;
+    if (st < 0) st = std::max<std::int64_t>(0, st + total);
+    if (en < 0) en = std::max<std::int64_t>(-1, en + total);
+    if (en >= total) en = total - 1;
+    sb = bits ? st : st * 8;
+    eb = bits ? en : en * 8 + 7;
+    return true;
+  }
+  static void bitcount(S& s, Args a, std::string& o) {
+    if (a.size() == 3) return syntax(o);
+    std::string v;
+    auto st = s.c_.getrange(a[1], 0, -1, [&](std::string_view x) { v.assign(x); });
+    if (st != Status::ok) return status_err(o, st);
+    std::int64_t sb = 0, eb = 0;
+    bool eg = false;
+    if (!bit_range(a, 2, v, sb, eb, eg, o)) return;
+    std::int64_t n = 0;
+    for (std::int64_t i = sb; i <= eb;) {
+      if ((i & 7) == 0 && i + 7 <= eb) {
+        n += std::popcount(static_cast<unsigned char>(v[static_cast<std::size_t>(i >> 3)]));
+        i += 8;
+      } else {
+        n += bit_at(v, i), ++i;
+      }
+    }
+    reply::integer(o, n);
+  }
+  static void bitpos(S& s, Args a, std::string& o) {
+    if (a[2] != "0" && a[2] != "1") return reply::error(o, "ERR The bit argument must be 1 or 0.");
+    bool want = a[2] == "1";
+    std::string v;
+    auto st = s.c_.getrange(a[1], 0, -1, [&](std::string_view x) { v.assign(x); });
+    if (st != Status::ok) return status_err(o, st);
+    std::int64_t sb = 0, eb = 0;
+    bool end_given = false;
+    if (!bit_range(a, 3, v, sb, eb, end_given, o)) return;
+    if (v.empty()) return reply::integer(o, want ? -1 : 0);
+    if (sb > eb) return reply::integer(o, -1);
+    for (std::int64_t i = sb; i <= eb;) {
+      if ((i & 7) == 0 && i + 7 <= eb && static_cast<unsigned char>(v[static_cast<std::size_t>(i >> 3)]) == (want ? 0x00 : 0xFF)) {
+        i += 8;
+        continue;
+      }
+      if (bit_at(v, i) == want) return reply::integer(o, i);
+      ++i;
+    }
+    // looking for a clear bit with no explicit end: the first bit past the string is clear
+    reply::integer(o, !want && !end_given ? eb + 1 : -1);
+  }
+
+  static void unsupported(S&, Args a, std::string& o) {
+    std::string n(a[0]);
+    for (auto& ch : n) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    reply::error(o, "ERR " + n + " is not supported by the RStratix cache (see docs/CACHE-GUIDE.md, \"What is not supported\")");
+  }
+
+  // Key arguments of a command, appended to `keys`; false when the table cannot tell
+  // (keyless commands).
+  static bool command_keys(const RespSession::Command& cmd, std::string_view name, Args a, std::vector<std::string_view>& keys) {
+    auto n = static_cast<int>(a.size());
+    // commands whose keys follow a numkeys argument (at index `at`; some also have a
+    // destination key at index 1)
+    struct NumKeys {
+      std::string_view name;
+      int at;
+      bool dest;
+    };
+    static constexpr NumKeys kNumKeys[] = {
+        {"sintercard", 1, false}, {"zunion", 1, false},     {"zinter", 1, false},      {"zdiff", 1, false},
+        {"zintercard", 1, false}, {"lmpop", 1, false},      {"zmpop", 1, false},       {"blmpop", 2, false},
+        {"bzmpop", 2, false},     {"zunionstore", 2, true}, {"zinterstore", 2, true}, {"zdiffstore", 2, true},
+    };
+    for (auto& e : kNumKeys) {
+      if (name != e.name) continue;
+      if (e.dest && n > 1) keys.push_back(a[1]);
+      std::int64_t nk = 0;
+      if (n <= e.at || !to_i64(a[static_cast<std::size_t>(e.at)], nk) || nk <= 0) return true;  // refused by the command itself
+      for (std::int64_t i = e.at + 1; i < n && i <= e.at + nk; ++i) keys.push_back(a[static_cast<std::size_t>(i)]);
+      return true;
+    }
+    if (cmd.first_key <= 0) return false;
+    int last = cmd.last_key < 0 ? n + cmd.last_key : std::min(cmd.last_key, n - 1);  // -1 = last argument, -2 = all but the last
+    for (int i = cmd.first_key; i <= last; i += cmd.step) keys.push_back(a[static_cast<std::size_t>(i)]);
+    return true;
+  }
+  // Keyless commands that read or change the keyspace or the cache as a whole.
+  static bool touches_keyspace(const RespSession::Command& cmd, std::string_view name) {
+    return (cmd.flags & (F_READ | F_WRITE | F_ADMIN)) || name == "info" || name == "config" || name == "memory" || name == "object";
   }
 
   // ---- table
@@ -1778,6 +2392,54 @@ struct RespImpl {
         {"zremrangebyscore", {4, F_WRITE, 1, 1, 1, &zremrangebyscore}},
         {"zrandmember", {-2, F_READ, 1, 1, 1, &zrandmember}},
         {"zscan", {-3, F_READ, 1, 1, 1, &zscan}},
+        // transactions
+        {"multi", {1, F_KEYLESS | F_TXN, 0, 0, 0, &multi}},
+        {"exec", {1, F_KEYLESS | F_TXN, 0, 0, 0, &exec}},
+        {"discard", {1, F_KEYLESS | F_TXN, 0, 0, 0, &discard}},
+        {"watch", {-2, F_READ | F_TXN, 1, -1, 1, &watch}},
+        {"unwatch", {1, F_KEYLESS | F_TXN, 0, 0, 0, &unwatch}},
+        // blocking pops
+        {"blpop", {-3, F_WRITE, 1, -2, 1, &blpop}},
+        {"brpop", {-3, F_WRITE, 1, -2, 1, &brpop}},
+        {"blmove", {6, F_WRITE, 1, 2, 1, &blmove}},
+        {"brpoplpush", {4, F_WRITE, 1, 2, 1, &brpoplpush}},
+        {"bzpopmin", {-3, F_WRITE, 1, -2, 1, &bzpopmin}},
+        {"bzpopmax", {-3, F_WRITE, 1, -2, 1, &bzpopmax}},
+        {"blmpop", {-5, F_WRITE, 0, 0, 0, &blmpop}},
+        {"bzmpop", {-5, F_WRITE, 0, 0, 0, &bzmpop}},
+        // multi-key pops, sorted-set algebra, lexicographic ranges
+        {"lmpop", {-4, F_WRITE, 0, 0, 0, &lmpop}},
+        {"zmpop", {-4, F_WRITE, 0, 0, 0, &zmpop}},
+        {"zunion", {-3, F_READ, 0, 0, 0, &zunion}},
+        {"zinter", {-3, F_READ, 0, 0, 0, &zinter}},
+        {"zdiff", {-3, F_READ, 0, 0, 0, &zdiff}},
+        {"zintercard", {-3, F_READ, 0, 0, 0, &zintercard}},
+        {"zunionstore", {-4, F_WRITE, 0, 0, 0, &zunionstore}},
+        {"zinterstore", {-4, F_WRITE, 0, 0, 0, &zinterstore}},
+        {"zdiffstore", {-4, F_WRITE, 0, 0, 0, &zdiffstore}},
+        {"zrangestore", {-5, F_WRITE, 1, 2, 1, &zrangestore}},
+        {"zrangebylex", {-4, F_READ, 1, 1, 1, &zrangebylex}},
+        {"zrevrangebylex", {-4, F_READ, 1, 1, 1, &zrevrangebylex}},
+        {"zlexcount", {4, F_READ, 1, 1, 1, &zlexcount}},
+        {"zremrangebylex", {4, F_WRITE, 1, 1, 1, &zremrangebylex}},
+        // bitmaps
+        {"setbit", {4, F_WRITE, 1, 1, 1, &setbit}},
+        {"getbit", {3, F_READ, 1, 1, 1, &getbit}},
+        {"bitcount", {-2, F_READ, 1, 1, 1, &bitcount}},
+        {"bitpos", {-3, F_READ, 1, 1, 1, &bitpos}},
+        // explicit errors for commands that are not implemented
+        {"eval", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"evalsha", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"script", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"function", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"fcall", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"publish", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"subscribe", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"psubscribe", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"dump", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"restore", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"move", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
+        {"swapdb", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
     };
     return t;
   }
@@ -1789,6 +2451,27 @@ RespSession::RespSession(Cache& cache, Hooks hooks, bool auth_required, auth::Pr
 
 bool RespSession::execute(std::span<const std::string_view> argv, std::string& out) {
   if (argv.empty()) return true;
+  block_retry_ = blocked_;  // the transport re-runs a blocked command: keep its deadline
+  blocked_ = false;
+  bool queued = false;
+  auto before = out.size();
+  bool keep = dispatch(argv, out, queued);
+  // inside MULTI, a command refused before it could be queued aborts the transaction
+  if (in_multi_ && !queued && out.size() > before && out[before] == '-') {
+    char buf[32];
+    auto n = lower_name(argv[0], buf);
+    if (n != "multi" && n != "watch") multi_error_ = true;
+  }
+  return keep;
+}
+
+void RespSession::block_timeout(std::string& out) {
+  blocked_ = false;
+  if (proto_ >= 3) out.append("_\r\n");
+  else out.append("*-1\r\n");
+}
+
+bool RespSession::dispatch(std::span<const std::string_view> argv, std::string& out, bool& queued) {
   ++commands_;
   char buf[32];
   auto name = lower_name(argv[0], buf);
@@ -1819,10 +2502,11 @@ bool RespSession::execute(std::span<const std::string_view> argv, std::string& o
       if (p.confined) {
         // tenants: their own namespace "<tenant>." only; no administrative commands
         ok = !(cmd.flags & F_ADMIN) && !(name == "dbsize" || name == "randomkey");
-        if (ok && cmd.first_key > 0) {
+        if (ok) {
           auto pre = p.tenant + ".";
-          int last = cmd.last_key < 0 ? n - 1 : std::min(cmd.last_key, n - 1);
-          for (int i = cmd.first_key; i <= last && ok; i += cmd.step) ok = argv[static_cast<std::size_t>(i)].starts_with(pre);
+          std::vector<std::string_view> keys;
+          RespImpl::command_keys(cmd, name, argv, keys);
+          for (auto k : keys) ok = ok && k.starts_with(pre);
         }
       } else {
         ok = p.has(need) || ((cmd.flags & F_READ) && p.has("cache.write") && !(cmd.flags & F_ADMIN));
@@ -1833,6 +2517,12 @@ bool RespSession::execute(std::span<const std::string_view> argv, std::string& o
         return true;
       }
     }
+  }
+  if (in_multi_ && !(cmd.flags & F_TXN)) {  // queued until EXEC
+    queued_.emplace_back(argv.begin(), argv.end());
+    queued = true;
+    reply::simple(out, "QUEUED");
+    return true;
   }
   cmd.fn(*this, argv, out);
   return name != "quit";

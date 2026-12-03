@@ -23,7 +23,9 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <functional>
 #include <thread>
+#include <unordered_map>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -185,6 +187,22 @@ class Cache {
   // Several keys at once, all their shards locked (in a fixed order): ops[i].obj is set
   // before fn runs. Any op with wrong_type makes the call return wrong_type without fn.
   Status with_keys(std::span<KeyOp> ops, FnRef<void()> fn);
+  // MULTI/EXEC: holds the locks of the shards of `keys` (of every shard when `all`) for
+  // the calling thread until txn_end(), so the transaction's commands run with nothing
+  // interleaved. Cache calls this thread makes meanwhile must only touch those keys.
+  void txn_begin(std::span<const std::string_view> keys, bool all);
+  void txn_end();
+  // Runs fn with the shards of `keys` held, so the cache calls fn makes on those keys form
+  // one atomic step (MGET, multi-key commands that read then write).
+  void atomically(std::span<const std::string_view> keys, FnRef<void()> fn);
+  // WATCH: a counter that changes whenever `key` is written (striped: an unrelated key
+  // sharing the stripe may also change it, which only makes EXEC abort conservatively).
+  std::uint64_t key_version(std::string_view key);
+  // Blocking pops: `wake` is called (from the writer's thread, so it must only post work)
+  // when a list or sorted set at one of `keys` receives elements. Returns an id for
+  // remove_waiter.
+  std::uint64_t add_waiter(std::span<const std::string> keys, std::function<void()> wake);
+  void remove_waiter(std::uint64_t id);
   // Encoding of the value at key (OBJECT ENCODING), nullopt when missing.
   std::optional<std::string> encoding(std::string_view key);
   // Iteration. cursor 0 starts; the returned cursor is 0 when done. Keys present for the
@@ -228,6 +246,11 @@ class Cache {
   std::atomic<std::uint64_t> max_value_{512ull << 20};
   std::atomic<std::uint32_t> samples_{5}, lfu_log_factor_{10}, lfu_decay_min_{1};
   std::atomic<std::uint64_t> oom_rejections_{0};
+  void wake(std::string_view key);
+  std::atomic<std::uint32_t> waiters_{0};
+  std::mutex wait_mu_;
+  std::uint64_t wait_seq_ = 0;
+  std::unordered_multimap<std::string, std::pair<std::uint64_t, std::shared_ptr<std::function<void()>>>> wait_map_;
   std::jthread worker_;
   std::mutex wmu_;
   std::condition_variable_any wcv_;

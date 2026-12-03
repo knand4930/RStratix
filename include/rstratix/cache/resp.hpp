@@ -55,6 +55,16 @@ class RespSession {
   // connection must close after the reply (QUIT).
   bool execute(std::span<const std::string_view> argv, std::string& out);
 
+  // Blocking commands (BLPOP, ...): when nothing could be served, execute() writes no
+  // reply and blocked() is true. The transport then waits (Cache::add_waiter on
+  // blocked_keys(), until block_deadline_ms(); 0 = forever) and calls execute() again
+  // with the same command, or block_timeout() to answer that the wait timed out.
+  bool blocked() const { return blocked_; }
+  const std::vector<std::string>& blocked_keys() const { return blocked_keys_; }
+  std::int64_t block_deadline_ms() const { return block_deadline_; }
+  void block_timeout(std::string& out);
+  bool in_transaction() const { return in_multi_; }
+
   bool authenticated() const { return authed_; }
   int protocol() const { return proto_; }
   const auth::Principal& principal() const { return principal_; }
@@ -74,6 +84,15 @@ class RespSession {
   std::string name_;
   std::uint64_t commands_ = 0;
   std::int64_t created_ms_ = 0;
+  // MULTI / EXEC / WATCH
+  bool in_multi_ = false, multi_error_ = false, in_exec_ = false;
+  std::vector<std::vector<std::string>> queued_;
+  std::vector<std::pair<std::string, std::uint64_t>> watched_;
+  // blocking commands
+  bool blocked_ = false, block_retry_ = false;
+  std::vector<std::string> blocked_keys_;
+  std::int64_t block_deadline_ = 0;
+  bool dispatch(std::span<const std::string_view> argv, std::string& out, bool& queued);
 };
 
 // Reply encoders (RESP2 / RESP3).

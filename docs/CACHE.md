@@ -9,6 +9,8 @@ It needs no new port:
 | Redis protocol | the broker port (`tcp_port`, default 7420) | `redis-cli -p 7420 set user:1 alice` |
 | HTTP | the management API (`http_port`, default 7480) | `curl -X PUT localhost:7480/api/v1/cache/keys/user:1 -d alice` |
 
+New to the cache? Start with the [cache guide](CACHE-GUIDE.md): connecting from Python, Node.js and Go, common patterns, sizing, monitoring and troubleshooting. This page is the reference.
+
 The broker port tells the two protocols apart from the first bytes a client sends. A binary-protocol frame starts with a 4-byte length whose two high bytes are zero, because no first frame exceeds 64 KiB. A RESP command starts with `*` or a letter. The binary protocol, streams, queues, workers and every existing API behave exactly as before.
 
 ## Data model
@@ -24,15 +26,25 @@ The broker port tells the two protocols apart from the first bytes a client send
 |---|---|
 | Connection | `PING` `ECHO` `QUIT` `AUTH` `HELLO` (2/3, with `AUTH` and `SETNAME`) `SELECT 0` `RESET` `CLIENT ID/GETNAME/SETNAME/INFO/LIST/SETINFO` `COMMAND` (`COUNT`) `TIME` |
 | Strings | `GET` `SET` (`NX` `XX` `GET` `EX` `PX` `EXAT` `PXAT` `KEEPTTL`) `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `GETRANGE` `SUBSTR` `SETRANGE` |
+| Bitmaps | `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` (`BYTE` / `BIT` ranges) |
 | Counters | `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` |
 | Hashes | `HSET` `HMSET` `HSETNX` `HGET` `HMGET` `HDEL` `HLEN` `HSTRLEN` `HEXISTS` `HGETALL` `HKEYS` `HVALS` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
-| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` (with count) `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
+| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` (with count) `LMPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
 | Sets | `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SINTERCARD` `SSCAN` |
-| Sorted sets | `ZADD` (`NX` `XX` `GT` `LT` `CH` `INCR`) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` (`WITHSCORE`) `ZRANGE` (`BYSCORE` `REV` `LIMIT` `WITHSCORES`) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZRANDMEMBER` `ZSCAN` |
+| Sorted sets | `ZADD` (`NX` `XX` `GT` `LT` `CH` `INCR`) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZRANK` `ZREVRANK` (`WITHSCORE`) `ZRANGE` (`BYSCORE` `BYLEX` `REV` `LIMIT` `WITHSCORES`) `ZRANGESTORE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZMPOP` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZRANDMEMBER` `ZSCAN` |
+| Sorted-set algebra | `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` (`WEIGHTS`, `AGGREGATE SUM/MIN/MAX`, `WITHSCORES`; sets count as score 1) `ZINTERCARD` |
+| Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
+| Blocking | `BLPOP` `BRPOP` `BLMOVE` `BRPOPLPUSH` `BLMPOP` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | Keys | `RENAME` `RENAMENX` `COPY` `OBJECT ENCODING` `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` (`NX` `XX` `GT` `LT`) `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `PERSIST` `KEYS` `SCAN` (`MATCH` `COUNT` `TYPE`) `RANDOMKEY` |
 | Server | `INFO` `DBSIZE` `TIME` `FLUSHALL` `FLUSHDB` `MEMORY USAGE` `CONFIG GET/SET` (`maxmemory`, `maxmemory-policy`, `maxmemory-samples`) `CONFIG RESETSTAT` |
 
-Error replies use Redis's prefixes (`ERR`, `WRONGTYPE`, `NOAUTH`, `NOPERM`, `WRONGPASS`, `OOM`), so client libraries map them as usual. `MSET` and `MSETNX` are atomic, even when their keys fall in different shards.
+Error replies use Redis's prefixes (`ERR`, `WRONGTYPE`, `NOAUTH`, `NOPERM`, `WRONGPASS`, `OOM`, `EXECABORT`), so client libraries map them as usual. `MGET`, `MSET`, `MSETNX`, `SETBIT`, the `*STORE` commands and `EXEC` are atomic, even when their keys fall in different shards.
+
+**Transactions.** `EXEC` runs the queued commands with the shards of every key they name (and of the watched keys) locked, so no other client's command lands in between, as in Redis. A command that addresses the whole keyspace (`KEYS`, `SCAN`, `DBSIZE`, `FLUSHALL`, `INFO`, `CONFIG`) makes the transaction lock every shard. `WATCH` compares per-shard version counters striped over 64 groups of keys: a write to another key of the same group also aborts the `EXEC`. That is safe, but less precise than Redis.
+
+**Blocking commands** wait without a thread: a write to one of the keys wakes the waiting connection, which checks again at least every 100 ms until its timeout. The connection reads no further commands while it waits. Inside `MULTI` they never block.
+
+Commands that are not implemented answer `ERR unknown command` or, for scripting, Pub/Sub, `DUMP` / `RESTORE`, `MOVE` and `SWAPDB`, an explicit error naming the guide. They never give a wrong answer. See [What is not supported](CACHE-GUIDE.md#10-what-is-not-supported).
 
 ## Expiry and eviction
 
@@ -123,7 +135,6 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 
 `INFO` returns the usual Redis sections (`server`, `clients`, `memory`, `stats`, `keyspace`), so Redis exporters and dashboards also read it.
 
-Not yet supported: blocking commands (`BLPOP` and similar), `MULTI`/`EXEC`, Lua scripting, Pub/Sub on the cache connection, and `ZRANGE BYLEX`. They return `ERR unknown command` (or an explicit error), never a wrong answer.
 
 ## Design
 

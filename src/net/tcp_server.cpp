@@ -661,7 +661,7 @@ class Session final : public SessionBase {
   // instead of disconnecting it.
   awaitable<bool> consume_resp(std::string& in) {
     std::size_t off = 0, n = 0;
-    bool keep = true, schedule = false;
+    bool keep = true, schedule = false, blocked = false;
     {
       std::lock_guard lk(out_mu_);
       if (closed_out_) co_return false;
@@ -685,6 +685,11 @@ class Session final : public SessionBase {
         if (!resp_->execute(resp_argv_, out_buf_)) {
           close_reason_ = "client quit";
           keep = false;
+          break;
+        }
+        if (resp_->blocked()) {  // BLPOP & co. with nothing to pop: wait below, command stays in `in`
+          off -= used;
+          blocked = true;
           break;
         }
         if (!was && resp_->authenticated())  // larger limits from now on
@@ -713,6 +718,10 @@ class Session final : public SessionBase {
     if (schedule) signal_.cancel();  // on this session's strand
     in.erase(0, off);
     if (!keep) co_return false;
+    if (blocked) {
+      if (!co_await resp_block_wait(in)) co_return false;
+      co_return co_await consume_resp(in);  // the rest of the pipeline
+    }
     auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
     if (max && pending_bytes() > max / 2) {
       asio::steady_timer t(stream_.get_executor());
@@ -723,6 +732,65 @@ class Session final : public SessionBase {
       }
     }
     co_return !closed_;
+  }
+
+  // A blocking command at the front of `in` found nothing: wait until a write to one of its
+  // keys wakes us (Cache::add_waiter), re-checking every 100 ms, until its deadline. No more
+  // commands are read from this client meanwhile (as in Redis). False when the connection
+  // closed.
+  awaitable<bool> resp_block_wait(std::string& in) {
+    auto ex = stream_.get_executor();
+    auto timer = std::make_shared<asio::steady_timer>(ex);
+    std::weak_ptr<asio::steady_timer> wt = timer;
+    auto id = b_.cache().add_waiter(resp_->blocked_keys(), [ex, wt] {
+      asio::post(ex, [wt] {
+        if (auto t = wt.lock()) t->cancel();
+      });
+    });
+    struct Unreg {
+      cache::Cache& c;
+      std::uint64_t id;
+      ~Unreg() { c.remove_waiter(id); }
+    } unreg{b_.cache(), id};
+    auto lim = cache::ParseLimits{b_.cache().settings().max_value, 1u << 20, 64u << 10};
+    for (;;) {
+      bool served = false, schedule = false;
+      {
+        std::lock_guard lk(out_mu_);
+        if (closed_out_) co_return false;
+        std::size_t used = 0;
+        std::string err;
+        if (cache::parse_command(in, resp_argv_, used, err, lim) != cache::Parse::ok) co_return false;
+        resp_->execute(resp_argv_, out_buf_);
+        if (!resp_->blocked()) {
+          served = true;
+        } else if (auto dl = resp_->block_deadline_ms(); dl && now_ms() >= dl) {
+          resp_->block_timeout(out_buf_);
+          served = true;
+        }
+        if (served) {
+          in.erase(0, used);
+          if (!out_buf_.empty() && !write_scheduled_) schedule = write_scheduled_ = true;
+        }
+      }
+      if (served) {
+        m_cache_cmds.inc(1);
+        if (schedule) signal_.cancel();
+        co_return true;
+      }
+      auto wait = std::chrono::milliseconds(100);
+      if (auto dl = resp_->block_deadline_ms()) wait = std::min(wait, std::chrono::milliseconds(std::max<std::int64_t>(0, dl - now_ms())));
+      timer->expires_after(wait);
+      boost::system::error_code ec;
+      co_await timer->async_wait(asio::redirect_error(use_awaitable, ec));
+      if (closed_) co_return false;
+      char c;  // the client hung up while blocked?
+      auto r = ::recv(stream_.lowest_layer().native_handle(), &c, 1, MSG_PEEK | MSG_DONTWAIT);
+      if (r == 0) {
+        close_reason_ = "client closed while blocked";
+        co_return false;
+      }
+    }
   }
 
   // Subscriber backpressure: after a publish that left subscribers more than half full, read
