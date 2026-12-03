@@ -82,7 +82,9 @@ Done (v0.5):
   24-hour soaks on 0.8.
 - **v0.9 (flow control):** slow subscribers hold publishers back for up to
   `subscriber_backpressure_ms` instead of being disconnected during bursts; outbound buffers
-  are reused while a connection is busy. Next: rerun the 24-hour soaks on 0.9.
+  are reused while a connection is busy; the dashboard signs in with an HttpOnly session
+  cookie (idle and absolute expiry, ended by token revocation, listed and ended by
+  administrators). Next: rerun the 24-hour soaks on 0.9.
 - **Multi-process tests** (`rstratix-repltest`): leader SIGKILL under load, rejoin and
   convergence, loss of quorum (writes refused), majority restored.
   See [REPLICATION.md](REPLICATION.md).

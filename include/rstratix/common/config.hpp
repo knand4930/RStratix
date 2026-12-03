@@ -158,6 +158,11 @@ struct Config {
   bool alerts_enabled = true;
   bool pipelines_enabled = true;                   // false: stderr / journald only (no file sink, no duplicate logs)
   std::string dashboard_file;              // serve the dashboard from this file (installed by the core package)
+  // Browser sessions (dashboard sign-in): an HttpOnly cookie names a session kept in memory.
+  std::int64_t session_ttl_ms = 24ll * 3600 * 1000;  // a session ends this long after sign-in
+  std::int64_t session_idle_ms = 2ll * 3600 * 1000;  // ... or after this long without a request
+  std::size_t session_max = 10'000;                  // sessions kept per node (oldest unused ended first)
+  bool session_cookie_secure = false;                // Secure cookie also without TLS (TLS proxy in front)
   std::string config_file, config_dir;     // where this configuration was loaded from (for reload)
 
   // authentication bootstrap

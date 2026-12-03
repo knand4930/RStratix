@@ -123,7 +123,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 72 | Audit logging | ✅ every admin mutation, denial and authentication | `log`, `control_plane` |
 | 73 | Dynamic configuration | ✅ `PUT /api/v1/config/<key>` (keys marked dynamic) | `config`, `broker` |
 | 74 | Plugin architecture | ✅ dlopen plugins, 7 registries | `plugin.hpp` |
-| 75 | Dashboard | ✅ nine views: overview, cluster, services, messaging, logs, alerts, diagnostics, access, config | `dashboard` |
+| 75 | Dashboard | ✅ nine views: overview, cluster, services, messaging, logs, alerts, diagnostics, access, config; sign-in with an HttpOnly session cookie (idle and absolute expiry, ended on token revocation, listed and ended by administrators) | `dashboard` |
 | 76 | CLI | ✅ `rsxctl` | `cli` |
 | 77 | Client SDKs | 🟡 C++ SDK; any language via HTTP / WebSocket; others ⏳ | `client` |
 | 78 | Kubernetes | ✅ optional package: manifests + Helm chart (single replica) | `deploy/k8s`, `deploy/helm` |

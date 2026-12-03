@@ -37,6 +37,12 @@ persisted for replay and queued for workers.
 >   ([docs/benchmarks/improvements.md](docs/benchmarks/improvements.md)).
 > - The setting is in `/etc/rstratix/rstratix.conf`, in [docs/OPERATIONS.md](docs/OPERATIONS.md#tuning),
 >   and editable at runtime in the dashboard (*Resources → Performance and memory protection*).
+> - **Dashboard sessions.** Sign in once per browser instead of once per tab: the dashboard
+>   now holds an HttpOnly, `SameSite=Strict` session cookie and never the token itself.
+>   *Keep me signed in* keeps it after the browser closes. Sessions end on log out, after
+>   2 h idle or 24 h, and at once when the token is revoked; *Access → Active sessions*
+>   lists and ends them. Settings: `session_idle_ms`, `session_ttl_ms`, `session_max`,
+>   `session_cookie_secure` ([docs/API.md](docs/API.md#browser-sessions)).
 >
 > **New in v0.8:** installation and upgrade fixes (no change to the broker itself).
 > - **Upgrades restart a running node.** Package upgrades (`.deb`, `.rpm`, Arch) restart

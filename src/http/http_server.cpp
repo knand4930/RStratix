@@ -10,6 +10,7 @@
 #include <boost/beast/websocket/ssl.hpp>
 #include <charconv>
 #include <deque>
+#include <openssl/rand.h>
 #include <unordered_map>
 
 #include "rstratix/broker/admin.hpp"
@@ -19,6 +20,7 @@
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
+#include "rstratix/auth/token_store.hpp"
 #include "rstratix/net/tcp_server.hpp"
 
 namespace rstratix::http {
@@ -48,6 +50,103 @@ std::string b64_decode(std::string_view s) {
   auto r = beast::detail::base64::decode(out.data(), s.data(), s.size());
   out.resize(r.first);
   return out;
+}
+
+// ---------------------------------------------------------------- browser sessions
+// Dashboard sign-in: the token is checked once and kept here, in memory only; the browser
+// receives an HttpOnly cookie with a random 256-bit secret instead. Every request re-checks
+// the token exactly as a Bearer request would (revocation, expiry, roles, IP rules), so a
+// session never outlives what its token allows. Only the SHA-256 of a secret is stored.
+// Process-wide: one store for every listener of the node.
+struct WebSession {
+  std::string handle;  // public id (listing / ending sessions); not a credential
+  std::string token, name, token_id, ip, user_agent;
+  std::int64_t created_ms = 0, last_ms = 0, expires_ms = 0;
+  bool persistent = false;
+};
+class WebSessions {
+ public:
+  static WebSessions& instance() {
+    static WebSessions s;
+    return s;
+  }
+  // Returns the cookie secret.
+  std::string create(WebSession w, std::size_t max) {
+    unsigned char raw[32];
+    RAND_bytes(raw, sizeof raw);
+    static const char* k = "0123456789abcdef";
+    std::string secret;
+    for (auto b : raw) secret.push_back(k[b >> 4]), secret.push_back(k[b & 15]);
+    w.handle = random_hex(8);
+    std::lock_guard lk(mu_);
+    while (max && m_.size() >= max) {  // end the least recently used session
+      auto lru = std::min_element(m_.begin(), m_.end(), [](auto& a, auto& b) { return a.second.last_ms < b.second.last_ms; });
+      m_.erase(lru);
+    }
+    m_[auth::TokenStore::sha256_hex(secret)] = std::move(w);
+    return secret;
+  }
+  // The live session for a cookie secret (its last use updated), or nullopt when unknown or
+  // expired (an expired session is removed).
+  std::optional<WebSession> touch(const std::string& secret, std::int64_t now, std::int64_t idle_ms) {
+    std::lock_guard lk(mu_);
+    auto it = m_.find(auth::TokenStore::sha256_hex(secret));
+    if (it == m_.end()) return std::nullopt;
+    if (expired(it->second, now, idle_ms)) {
+      m_.erase(it);
+      return std::nullopt;
+    }
+    it->second.last_ms = now;
+    return it->second;
+  }
+  bool erase(const std::string& secret) {
+    std::lock_guard lk(mu_);
+    return m_.erase(auth::TokenStore::sha256_hex(secret)) > 0;
+  }
+  bool erase_handle(const std::string& handle) {
+    std::lock_guard lk(mu_);
+    return std::erase_if(m_, [&](auto& e) { return e.second.handle == handle; }) > 0;
+  }
+  std::vector<WebSession> list(std::int64_t now, std::int64_t idle_ms, const std::function<bool(const WebSession&)>& valid) {
+    std::lock_guard lk(mu_);
+    std::erase_if(m_, [&](auto& e) { return expired(e.second, now, idle_ms) || !valid(e.second); });
+    std::vector<WebSession> out;
+    for (auto& [_, w] : m_) out.push_back(w);
+    std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.last_ms > b.last_ms; });
+    return out;
+  }
+
+ private:
+  static bool expired(const WebSession& w, std::int64_t now, std::int64_t idle_ms) {
+    return now >= w.expires_ms || (idle_ms > 0 && now - w.last_ms >= idle_ms);
+  }
+  std::mutex mu_;
+  std::unordered_map<std::string, WebSession> m_;
+};
+
+// The session cookie of the listener on `port` ("rstratix_session_<port>": browsers do not
+// separate cookies by port, so nodes on one host need distinct names).
+std::string session_cookie_name(std::uint16_t port) { return "rstratix_session_" + std::to_string(port); }
+std::string cookie_value(const Request& req, const std::string& name) {
+  for (auto it = req.find(bhttp::field::cookie); it != req.end() && it->name() == bhttp::field::cookie; ++it) {
+    std::string_view v = it->value();
+    while (!v.empty()) {
+      auto semi = v.find(';');
+      auto part = v.substr(0, semi);
+      while (!part.empty() && part.front() == ' ') part.remove_prefix(1);
+      auto eq = part.find('=');
+      if (eq != std::string_view::npos && part.substr(0, eq) == name) return std::string(part.substr(eq + 1));
+      if (semi == std::string_view::npos) break;
+      v.remove_prefix(semi + 1);
+    }
+  }
+  return {};
+}
+// "host[:port]" of an Origin header ("" when absent or "null").
+std::string origin_host(std::string_view origin) {
+  auto p = origin.find("://");
+  if (p == std::string_view::npos) return {};
+  return std::string(origin.substr(p + 3));
 }
 
 std::string url_decode(std::string_view s, bool plus_is_space = true) {
@@ -537,6 +636,142 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     return ec ? std::string("?") : ep.address().to_string();
   }
 
+  // A session cookie counts only on requests a page of this node made itself: fetches carry
+  // the X-RStratix-Session header (other sites cannot add it without a CORS grant, which this
+  // server never gives), WebSocket upgrades an Origin equal to the Host. This blocks
+  // cross-site request forgery and cross-site WebSocket hijacking.
+  static bool session_request(const Request& req, std::string_view channel) {
+    if (channel == "ws") {
+      auto host = std::string(req[bhttp::field::host]);
+      return !host.empty() && origin_host(req[bhttp::field::origin]) == host;
+    }
+    return req.find("X-RStratix-Session") != req.end();
+  }
+  bool tls() const { return !std::is_same_v<Stream, beast::tcp_stream>; }
+  std::string session_cookie(const std::string& value, std::int64_t max_age_s, bool persistent) {
+    auto c = session_cookie_name(srv_.port()) + "=" + value + "; Path=/; HttpOnly; SameSite=Strict";
+    if (tls() || b_.config().session_cookie_secure) c += "; Secure";
+    if (persistent || max_age_s == 0) c += "; Max-Age=" + std::to_string(max_age_s);
+    return c;
+  }
+  json::object session_json(const WebSession& w) {
+    auto idle = b_.config().session_idle_ms;
+    return {{"id", w.handle},
+            {"principal", w.name},
+            {"token_id", w.token_id},
+            {"ip", w.ip},
+            {"user_agent", w.user_agent},
+            {"created_ms", w.created_ms},
+            {"last_used_ms", w.last_ms},
+            {"expires_ms", idle > 0 ? std::min(w.expires_ms, w.last_ms + idle) : w.expires_ms},
+            {"persistent", w.persistent}};
+  }
+
+  // Browser sessions:
+  //   POST   /api/v1/session {"token": "...", "remember": bool}  sign in; sets the cookie
+  //   GET    /api/v1/session                                     this browser's session
+  //   DELETE /api/v1/session                                     sign out; clears the cookie
+  //   GET    /api/v1/auth/web-sessions                           all sessions (audit.read)
+  //   DELETE /api/v1/auth/web-sessions/<id>                      end one (token.manage)
+  std::optional<Response> session_route(const Request& req, const std::vector<std::string>& P) {
+    if (P.size() < 3 || P[0] != "api" || P[1] != "v1") return std::nullopt;
+    auto method = req.method();
+    auto name = session_cookie_name(srv_.port());
+    if (P.size() == 3 && P[2] == "session") {
+      if (method == bhttp::verb::post) {
+        auto pol = srv_.policy("management");
+        if (pol.mode == "none")
+          return reply_err({Errc::invalid_argument, "authentication is disabled on this node: no sign-in is needed"});
+        if (!pol.allows("token")) return reply_err({Errc::forbidden, "token sign-in is not allowed on this listener"});
+        boost::system::error_code ec;
+        auto v = json::parse(req.body(), ec);
+        if (ec || !v.is_object()) return reply_err({Errc::invalid_argument, "body must be a JSON object with \"token\""});
+        auto token = jsonu::str(v.as_object(), "token", "");
+        if (token.empty()) return reply_err({Errc::invalid_argument, "\"token\" is required"});
+        bool remember = false;
+        if (auto* r = v.as_object().if_contains("remember"); r && r->is_bool()) remember = r->as_bool();
+        auth::Credentials c;
+        c.peer_ip = peer_ip();
+        c.channel = "http";
+        c.surface = "management";
+        c.token = token;
+        auto r = srv_.auth().authenticate(c);
+        if (!r) {
+          b_.connections().reject("http authentication failed");
+          log::audit("token", "http.session", "management", false);
+          auto res = reply_err({Errc::unauthenticated, "the access token is not valid"});
+          res.set(bhttp::field::www_authenticate, "Bearer");
+          return res;
+        }
+        auto cfg = b_.config();
+        auto now = now_ms();
+        WebSession w;
+        w.token = token;
+        w.name = r->name;
+        w.token_id = r->token_id;
+        w.ip = c.peer_ip;
+        w.user_agent = std::string(req[bhttp::field::user_agent]).substr(0, 200);
+        w.created_ms = w.last_ms = now;
+        w.expires_ms = now + (cfg.session_ttl_ms > 0 ? cfg.session_ttl_ms : 24ll * 3600 * 1000);
+        if (r->expires_at_ms > 0) w.expires_ms = std::min(w.expires_ms, r->expires_at_ms);
+        w.persistent = remember;
+        auto info = session_json(w);
+        auto secret = WebSessions::instance().create(std::move(w), cfg.session_max);
+        log::audit(r->name, "http.session", "management", true, {{"action", "sign-in"}, {"session", std::string(info["id"].as_string())}});
+        auto res = reply_json(200, json::object{{"name", r->name}, {"token_id", r->token_id}, {"session", info}});
+        res.set(bhttp::field::set_cookie, session_cookie(secret, std::max<std::int64_t>(1, (info["expires_ms"].as_int64() - now) / 1000), remember));
+        return res;
+      }
+      if (method == bhttp::verb::get) {
+        auto sid = cookie_value(req, name);
+        auto w = sid.empty() || !session_request(req, "http") ? std::nullopt
+                                                               : WebSessions::instance().touch(sid, now_ms(), b_.config().session_idle_ms);
+        if (!w) return reply_err({Errc::unauthenticated, "no active session in this browser"});
+        if (!principal_for(req, "http", "management").second) return reply_err({Errc::unauthenticated, "the session's access token is no longer valid"});
+        return reply_json(200, json::object{{"session", session_json(*w)}});
+      }
+      if (method == bhttp::verb::delete_) {
+        auto sid = cookie_value(req, name);
+        bool ended = !sid.empty() && session_request(req, "http") && WebSessions::instance().erase(sid);
+        if (ended) log::audit("session", "http.session", "management", true, {{"action", "sign-out"}});
+        auto res = reply_json(200, json::object{{"signed_out", ended}});
+        res.set(bhttp::field::set_cookie, session_cookie("", 0, false));
+        return res;
+      }
+      return reply_err({Errc::invalid_argument, "use POST, GET or DELETE"});
+    }
+    if (P.size() >= 4 && P[2] == "auth" && P[3] == "web-sessions") {
+      auto [p, authed] = principal_for(req, "http", "management");
+      if (!authed) return reply_err({Errc::unauthenticated, "authentication required"});
+      if (P.size() == 4 && method == bhttp::verb::get) {
+        if (!p.has("audit.read")) return reply_err({Errc::forbidden, "requires audit.read"});
+        auto mine = cookie_value(req, name);
+        std::string mine_handle;
+        if (!mine.empty())
+          if (auto w = WebSessions::instance().touch(mine, now_ms(), b_.config().session_idle_ms)) mine_handle = w->handle;
+        json::array out;
+        auto valid = [this](const WebSession& w) {
+          auth::Principal q;
+          q.token_id = w.token_id;
+          return srv_.principal_still_valid(q);
+        };
+        for (auto& w : WebSessions::instance().list(now_ms(), b_.config().session_idle_ms, valid)) {
+          auto o = session_json(w);
+          o["current"] = w.handle == mine_handle;
+          out.push_back(std::move(o));
+        }
+        return reply_json(200, out);
+      }
+      if (P.size() == 5 && method == bhttp::verb::delete_) {
+        if (!p.has("token.manage")) return reply_err({Errc::forbidden, "requires token.manage"});
+        if (!WebSessions::instance().erase_handle(P[4])) return reply_err({Errc::not_found, "no such session"});
+        log::audit(p.name, "http.session", "management", true, {{"action", "end"}, {"session", P[4]}});
+        return reply_json(200, json::object{{"ended", P[4]}});
+      }
+    }
+    return std::nullopt;
+  }
+
   // Credentials, when presented, are always verified (even on an open node), so a bad or
   // revoked token is reported instead of silently treated as anonymous.
   // Applies the surface's authentication policy. Credentials, when presented on a
@@ -549,6 +784,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     c.peer_ip = peer_ip();
     c.channel = channel;
     c.surface = surface;
+    std::string from_session;  // cookie secret, when the credentials come from a browser session
     auto h = req[bhttp::field::authorization];
     if (h.starts_with("Bearer ")) c.token = std::string(h.substr(7));
     else if (h.starts_with("Basic ")) {
@@ -558,6 +794,14 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       if (colon != std::string::npos) c.password = dec.substr(colon + 1);
     } else if (auto t = parse_target(req.target()).q("token"); !t.empty()) {
       c.token = t;  // for browsers' WebSocket API which cannot set headers
+    } else if (auto sid = cookie_value(req, session_cookie_name(srv_.port())); !sid.empty() && session_request(req, channel)) {
+      auto w = WebSessions::instance().touch(sid, now_ms(), b_.config().session_idle_ms);
+      if (!w) {
+        log::audit("session", "http.auth", surface, false, {{"reason", "session ended or unknown"}});
+        return {auth::Principal{}, false};
+      }
+      c.token = w->token;
+      from_session = sid;
     }
     if constexpr (!std::is_same_v<Stream, beast::tcp_stream>) {
       if (pol.allows("mtls")) c.tls_subject = net::peer_subject(stream_.native_handle());
@@ -578,6 +822,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       return {auth::Principal{}, false};
     }
     auto r = srv_.auth().authenticate(c);
+    if (!r && !from_session.empty()) WebSessions::instance().erase(from_session);  // its token no longer works
     if (!r) {
       b_.connections().reject("http authentication failed");
       // never log the target: it may carry ?token=
@@ -644,6 +889,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       }
       return reply(200, metrics::Registry::global().render_prometheus(), "text/plain; version=0.0.4");
     }
+    if (surface == "management")
+      if (auto r = session_route(req, P)) return std::move(*r);
     if (auto& api = srv_.api_handler(); api && !P.empty() && (P[0] == "api" || P[0] == "internal")) {
       ApiRequest ar;
       ar.method = std::string(req.method_string());

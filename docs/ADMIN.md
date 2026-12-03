@@ -33,6 +33,15 @@ rstratix auth token list|inspect|revoke|rotate ID [--grace 1h]   (also: rstratix
 rstratix logout [--revoke]
 ```
 
+### Dashboard sessions
+
+The dashboard signs in with a token once and then holds only an HttpOnly session cookie;
+the token never stays in the browser. *Access → Active sessions* lists the sign-ins on the
+node and can end them. Sessions follow their token: revoking or expiring it ends them at
+the next request. Settings (dynamic): `session_idle_ms` (2 h), `session_ttl_ms` (24 h),
+`session_max` (10000), `session_cookie_secure` (false; set it behind a TLS proxy). Details:
+[API.md](API.md#browser-sessions).
+
 ## 2. Roles and capabilities
 
 | Role | Capabilities |

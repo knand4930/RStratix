@@ -2,10 +2,36 @@
 
 Base URL `http://<host>:7480` (HTTPS when `tls_cert` is set). When authentication is
 enabled, send `Authorization: Bearer <token>` or HTTP Basic credentials. Browsers'
-WebSocket clients can pass `?token=` instead. Errors are returned as
+WebSocket clients can pass `?token=` instead. The dashboard signs in once and then uses a
+session cookie ([Browser sessions](#browser-sessions)). Errors are returned as
 `{"error": "<code>", "message": "..."}` with these HTTP statuses: 400 invalid_argument,
 401 unauthenticated, 403 forbidden, 404 not_found, 409 conflict/already_exists,
 413 limit_exceeded, 429 rejected, 503 unavailable/no_responders.
+
+## Browser sessions
+
+`POST /api/v1/session` with `{"token": "<access token>", "remember": false}` checks the
+token and sets an HttpOnly, `SameSite=Strict` cookie `rstratix_session_<http port>`
+(`Secure` on TLS listeners, or always with `session_cookie_secure = true`). The cookie
+holds a random 256-bit session id; the token stays on the node, in memory, and only the
+SHA-256 of the id is stored. With `"remember": true` the cookie outlives the browser
+session (`Max-Age`).
+
+A cookie authenticates a request only together with the header `X-RStratix-Session: 1`
+(other sites cannot send it), and a WebSocket upgrade only when its `Origin` equals its
+`Host`. Each request re-checks the session's token like a Bearer request, so revocation,
+expiry, role changes and IP rules apply at once. A session ends on sign-out, after
+`session_idle_ms` (default 2 h) without a request, `session_ttl_ms` (default 24 h) after
+sign-in, at the token's expiry, or when the node restarts (sessions are not persisted).
+At most `session_max` (default 10000) are kept; the least recently used ends first.
+
+| Method | Path | Capability | |
+|---|---|---|---|
+| POST | `/session` | a valid token | sign in; sets the cookie |
+| GET | `/session` | the cookie | this browser's session (401 when none) |
+| DELETE | `/session` | the cookie | sign out; clears the cookie |
+| GET | `/auth/web-sessions` | `audit.read` | sessions on this node (`current` marks the caller's) |
+| DELETE | `/auth/web-sessions/<id>` | `token.manage` | end a session |
 
 ## Probes and metrics (no authentication)
 

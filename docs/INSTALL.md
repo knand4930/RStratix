@@ -230,6 +230,9 @@ Check the installed version with `rstratix version`.
   more than half of `max_pending_bytes` behind now makes publishers wait for it, for up to
   this long, before `slow_consumer_policy` applies. Set it to `0` to keep the 0.8 behaviour
   (slow subscribers never slow publishers). See [OPERATIONS.md](OPERATIONS.md#tuning).
+- The dashboard signs in with a session cookie instead of keeping the token in the tab:
+  sign in once after the upgrade. New settings `session_idle_ms` (2 h), `session_ttl_ms`
+  (24 h), `session_max`, `session_cookie_secure` ([API.md](API.md#browser-sessions)).
 - From 0.7 or older, the notes below also apply.
 
 ### Upgrading to 0.8

@@ -148,6 +148,100 @@ TEST("control-plane/revocation closes live sessions within seconds") {
   CHECK_EQ(n.api("GET", "/api/v1/whoami", app).first, 401u);
 }
 
+namespace {
+// One request with optional cookie / session header; returns (status, body, set-cookie).
+struct Web {
+  unsigned status;
+  json::value body;
+  std::string set_cookie;
+};
+Web web(const TestNode& n, const std::string& method, const std::string& path, const std::string& cookie, bool session_header = true,
+        const json::object& body = {}) {
+  net::HttpClientRequest req{n.url() + path, method, body.empty() ? std::string() : json::serialize(body), {}};
+  if (!body.empty()) req.headers.emplace_back("Content-Type", "application/json");
+  if (!cookie.empty()) req.headers.emplace_back("Cookie", cookie);
+  if (session_header) req.headers.emplace_back("X-RStratix-Session", "1");
+  auto r = net::http_fetch(req);
+  if (!r) throw rtest::Failure("http " + path + ": " + r.error().message);
+  boost::system::error_code ec;
+  auto v = json::parse(r->body, ec);
+  return {r->status, ec ? json::value(r->body) : v, r->headers["set-cookie"]};
+}
+std::string cookie_of(const std::string& set_cookie) { return set_cookie.substr(0, set_cookie.find(';')); }
+}  // namespace
+
+TEST("control-plane/dashboard sign-in sessions: cookie, revocation, sign-out, CSRF") {
+  TestNode n([](Config& c) { c.auth_required = true; });
+  auto boot = n.bootstrap_token();
+  CHECK_EQ(web(n, "POST", "/api/v1/session", "", true, {{"token", "rsx_0000000000000000_nope"}}).status, 401u);
+
+  auto in = web(n, "POST", "/api/v1/session", "", true, {{"token", boot}});
+  CHECK_EQ(in.status, 200u);
+  auto name = "rstratix_session_" + std::to_string(n.rt->http_port()) + "=";
+  CHECK(in.set_cookie.starts_with(name));
+  CHECK(in.set_cookie.find("HttpOnly") != std::string::npos);
+  CHECK(in.set_cookie.find("SameSite=Strict") != std::string::npos);
+  CHECK(in.set_cookie.find("Max-Age") == std::string::npos);  // not "remember": ends with the browser
+  CHECK(in.set_cookie.find(boot) == std::string::npos);       // the token never goes to the browser
+  auto cookie = cookie_of(in.set_cookie);
+
+  auto who = web(n, "GET", "/api/v1/whoami", cookie);
+  CHECK_EQ(who.status, 200u);
+  CHECK_EQ(who.body.as_object().at("name").as_string(), "bootstrap");
+  CHECK_EQ(web(n, "GET", "/api/v1/session", cookie).status, 200u);
+  // a cookie alone (as on a request forged by another site) is not a credential
+  CHECK_EQ(web(n, "GET", "/api/v1/whoami", cookie, false).status, 401u);
+  CHECK_EQ(web(n, "POST", "/api/v1/tokens", cookie, false, {{"name", "csrf"}, {"roles", {"super_admin"}}}).status, 401u);
+  // an unknown session id is refused
+  CHECK_EQ(web(n, "GET", "/api/v1/whoami", name + std::string(64, 'a')).status, 401u);
+
+  auto list = web(n, "GET", "/api/v1/auth/web-sessions", cookie);
+  CHECK_EQ(list.status, 200u);
+  CHECK_EQ(list.body.as_array().size(), 1u);
+  CHECK(list.body.as_array()[0].as_object().at("current").as_bool());
+
+  // a session of a token that is revoked ends at once
+  auto issued = n.api("POST", "/api/v1/tokens", boot, {{"name", "ops"}, {"roles", {"read_only"}}}).second;
+  auto ops = web(n, "POST", "/api/v1/session", "", true, {{"token", tok(issued)}, {"remember", true}});
+  CHECK_EQ(ops.status, 200u);
+  CHECK(ops.set_cookie.find("Max-Age=") != std::string::npos);
+  auto ops_cookie = cookie_of(ops.set_cookie);
+  CHECK_EQ(web(n, "GET", "/api/v1/whoami", ops_cookie).status, 200u);
+  CHECK_EQ(web(n, "GET", "/api/v1/auth/web-sessions", cookie).body.as_array().size(), 2u);
+  CHECK_EQ(n.api("POST", "/api/v1/tokens/" + std::string(issued.as_object().at("id").as_string()) + "/revoke", boot).first, 200u);
+  CHECK_EQ(web(n, "GET", "/api/v1/whoami", ops_cookie).status, 401u);
+  CHECK_EQ(web(n, "GET", "/api/v1/auth/web-sessions", cookie).body.as_array().size(), 1u);
+
+  // an administrator ends another session
+  auto other = cookie_of(web(n, "POST", "/api/v1/session", "", true, {{"token", boot}}).set_cookie);
+  std::string other_id;
+  for (auto& w : web(n, "GET", "/api/v1/auth/web-sessions", cookie).body.as_array())
+    if (!w.as_object().at("current").as_bool()) other_id = std::string(w.as_object().at("id").as_string());
+  CHECK(!other_id.empty());
+  CHECK_EQ(web(n, "DELETE", "/api/v1/auth/web-sessions/" + other_id, cookie).status, 200u);
+  CHECK_EQ(web(n, "GET", "/api/v1/whoami", other).status, 401u);
+
+  // sign-out clears the cookie and ends the session
+  auto out = web(n, "DELETE", "/api/v1/session", cookie);
+  CHECK_EQ(out.status, 200u);
+  CHECK(out.set_cookie.find("Max-Age=0") != std::string::npos);
+  CHECK_EQ(web(n, "GET", "/api/v1/whoami", cookie).status, 401u);
+}
+
+TEST("control-plane/dashboard sessions end after session_idle_ms without a request") {
+  TestNode n([](Config& c) {
+    c.auth_required = true;
+    c.session_idle_ms = 400;
+  });
+  auto cookie = cookie_of(web(n, "POST", "/api/v1/session", "", true, {{"token", n.bootstrap_token()}}).set_cookie);
+  for (int i = 0; i < 4; ++i) {  // in use: stays signed in past the idle limit
+    std::this_thread::sleep_for(150ms);
+    CHECK_EQ(web(n, "GET", "/api/v1/whoami", cookie).status, 200u);
+  }
+  std::this_thread::sleep_for(600ms);
+  CHECK_EQ(web(n, "GET", "/api/v1/whoami", cookie).status, 401u);
+}
+
 TEST("control-plane/services, logs by request id, metrics, diagnostics, config") {
   TestNode n;
   // real service states and control

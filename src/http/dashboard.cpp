@@ -189,8 +189,9 @@ tr.wl td{background:var(--warn-bg)}
 <h1>RStratix Console</h1><p>Sign in with an access token to administer this cluster.</p>
 <div id="loginMsg"></div>
 <label for="tokIn">Access token<input id="tokIn" type="password" placeholder="rsx_0123456789abcdef_..." spellcheck="false" autocomplete="off" required></label>
+<label class="chk" style="flex-direction:row;align-items:center;gap:8px"><input id="remIn" type="checkbox"> Keep me signed in on this browser</label>
 <button class="btn primary" type="submit">Sign in</button>
-<p class="small faint" style="margin:14px 0 0">The token is kept only in this browser tab's session storage and is sent as an <code>Authorization: Bearer</code> header. New nodes write a one-time bootstrap token to <code>&lt;data_dir&gt;/bootstrap.token</code>.</p>
+<p class="small faint" style="margin:14px 0 0">Signing in starts a session on this node. The browser keeps only a session cookie that page scripts cannot read; the token stays on the node. The session ends when you log out, after a period without activity, or when the token is revoked or expires. Without <i>Keep me signed in</i> it also ends when the browser closes. New nodes write a one-time bootstrap token to <code>&lt;data_dir&gt;/bootstrap.token</code>.</p>
 <p id="noAuthLink" class="small" style="margin:10px 0 0;display:none"><button type="button" class="linkbtn" id="noAuthBtn">Continue without a token (authentication is disabled on this node)</button></p>
 </form></div>
 <div id="app">
@@ -210,17 +211,18 @@ tr.wl td{background:var(--warn-bg)}
 /* ================================================================ core */
 const $=s=>document.querySelector(s);
 const TK="rstratix.token";
-let token=null;try{token=sessionStorage.getItem(TK)}catch(e){}
+/* signed in through a session cookie (HttpOnly: the token itself is never held by this page) */
+let token=false;
+let legacyTok=null;try{legacyTok=sessionStorage.getItem(TK);sessionStorage.removeItem(TK)}catch(e){}/* pre-0.9 tabs kept the token here */
 let me=null,anonOk=false,NODES=[],ACTIVE_INC=[],INC_ERR=null,MON=null;/* MON: monitoring surface served on this port (null = unknown) */
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const enc=encodeURIComponent;
 class ApiError extends Error{constructor(status,code,msg,rid){super(msg);this.status=status;this.code=code;this.rid=rid}}
 async function api(method,path,body,o={}){
-  const h={"Accept":"application/json"};
-  if(token)h.Authorization="Bearer "+token;
+  const h={"Accept":"application/json","X-RStratix-Session":"1"};
   if(body!==undefined)h["Content-Type"]="application/json";
   let r;
-  try{r=await fetch(path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body),cache:"no-store",credentials:"omit"})}
+  try{r=await fetch(path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body),cache:"no-store",credentials:"same-origin"})}
   catch(e){throw new ApiError(0,"network","Cannot reach the node: "+e.message,"")}
   const rid=r.headers.get("X-Request-Id")||"";
   if(o.raw&&r.ok)return r;
@@ -460,26 +462,27 @@ function showLogin(msg,err){
   $("#noAuthLink").style.display=anonOk?"":"none";
   $("#tokIn").value="";$("#tokIn").focus();
 }
-function setToken(t){token=t;try{if(t)sessionStorage.setItem(TK,t);else sessionStorage.removeItem(TK)}catch(e){}}
-function sessionLost(m){if(!me)return;setToken(null);me=null;showLogin("You were signed out: "+m+". Sign in again with a valid token.")}
+function setToken(t){token=!!t}
+function sessionLost(m){if(!me)return;setToken(false);me=null;showLogin("You were signed out: "+m+". Sign in again with a valid token.")}
 $("#loginForm").onsubmit=async e=>{
   e.preventDefault();const v=$("#tokIn").value.trim();
   if(!/^rsx_[0-9a-f]{16}_\S+$/.test(v)){$("#loginMsg").innerHTML=`<div class="errbox" role="alert">That does not look like an RStratix access token. Tokens have the form <code>rsx_&lt;16 hex&gt;_&lt;secret&gt;</code>.</div>`;return}
-  const prev=token;token=v;
-  try{const w=await get("/api/v1/whoami",{noRedirect:true});$("#tokIn").value="";setToken(v);me=w;enter()}
-  catch(err){token=prev;$("#loginMsg").innerHTML=errHtml(err)}
+  try{await api("POST","/api/v1/session",{token:v,remember:$("#remIn").checked},{noRedirect:true});$("#tokIn").value="";
+    setToken(true);me=await get("/api/v1/whoami",{noRedirect:true});enter()}
+  catch(err){$("#tokIn").value="";$("#loginMsg").innerHTML=errHtml(err)}
 };
-$("#noAuthBtn").onclick=async()=>{setToken(null);try{me=await get("/api/v1/whoami",{noRedirect:true});enter()}catch(e){$("#loginMsg").innerHTML=errHtml(e)}};
-$("#logoutBtn").onclick=()=>{const had=!!token;setToken(null);me=null;NODES=[];ACTIVE_INC=[];showLogin(had?"You have been logged out.":null)};
+$("#noAuthBtn").onclick=async()=>{setToken(false);try{me=await get("/api/v1/whoami",{noRedirect:true});enter()}catch(e){$("#loginMsg").innerHTML=errHtml(e)}};
+$("#logoutBtn").onclick=async()=>{const had=token;if(had)try{await api("DELETE","/api/v1/session",undefined,{noRedirect:true})}catch(e){}
+  setToken(false);me=null;NODES=[];ACTIVE_INC=[];showLogin(had?"You have been logged out.":null)};
 async function boot(){
-  if(token){try{me=await get("/api/v1/whoami",{noRedirect:true});return enter()}
-    catch(e){if(e.status===401){setToken(null)}else return showLogin(null,e)}}
+  if(legacyTok){try{await api("POST","/api/v1/session",{token:legacyTok},{noRedirect:true})}catch(e){}legacyTok=null}
+  try{await get("/api/v1/session",{noRedirect:true});setToken(true);me=await get("/api/v1/whoami",{noRedirect:true});return enter()}
+  catch(e){setToken(false);if(e.status&&e.status!==401&&e.status!==403&&e.status!==400)return showLogin(null,e)}
   try{const w=await get("/api/v1/whoami",{noRedirect:true});anonOk=true;
     if(w.auth_required===false){me=w;return enter()}
   }catch(e){if(e.status&&e.status!==401&&e.status!==403)return showLogin(null,e)}
-  showLogin(token===null&&sessionStorageHad?"Your previous session token is no longer valid.":null);
+  showLogin(null);
 }
-let sessionStorageHad=!!token;
 function enter(){
   $("#login").classList.remove("on");$("#app").classList.add("on");
   const b=$("#banner");
@@ -490,7 +493,7 @@ function enter(){
   $("#who").innerHTML=`<span>Signed in as <b>${esc(me.name||"anonymous")}</b></span><span>${tags(me.roles)}</span>${me.token_id?`<span class="mono faint" title="token id">${esc(me.token_id)}</span>`:""}`;
   $("#logoutBtn").textContent=token?"Log out":"Sign in";
   renderNav();
-  if(MON===null)fetch("/metrics",{headers:token?{Authorization:"Bearer "+token}:{},cache:"no-store",credentials:"omit"})
+  if(MON===null)fetch("/metrics",{headers:{"X-RStratix-Session":"1"},cache:"no-store",credentials:"same-origin"})
     .then(r=>{MON=r.status!==404;renderNav()}).catch(()=>{});
   if(canAny("node.read"))get("/api/v1/nodes").then(n=>{NODES=n}).catch(()=>{});
   route();
@@ -970,7 +973,14 @@ VIEWS.access={
     if(t==="tokens")await fill("ac-tok",async()=>tokTable(await op("token.list",{all:true})));
     if(t==="roles")await fill("ac-roles",async()=>{await acRoles(true);if(AC.rolesErr)throw AC.rolesErr;return rolesTable(AC.roles)});
     if(t==="history")await fill("ac-hist",async()=>histHtml(await get("/api/v1/auth/history?limit=200"+(AC.failures?"&failures=true":""))));
-    if(t==="sessions")await fill("ac-sess",async()=>{const s=await get("/api/v1/auth/sessions");return `<p class="small muted" style="margin:0 0 8px">Authenticated client connections currently open on node ${esc(me.node_id)} (binary protocol and WebSocket). HTTP requests are stateless and appear in the authentication history.</p>`+connTable(s,true)})}};
+    if(t==="sessions"){await fill("ac-web",async()=>webSessTable(await get("/api/v1/auth/web-sessions")));
+      await fill("ac-sess",async()=>{const s=await get("/api/v1/auth/sessions");return `<p class="small muted" style="margin:0 0 8px">Authenticated client connections currently open on node ${esc(me.node_id)} (binary protocol and WebSocket). Requests with a token header are stateless and appear in the authentication history.</p>`+connTable(s,true)})}}};
+function webSessTable(L){const M=can("token.manage");
+  return `<p class="small muted" style="margin:0 0 8px">Dashboard sign-ins on node ${esc(me.node_id)}. Each ends when its user logs out, after <code>session_idle_ms</code> without activity, after <code>session_ttl_ms</code>, or as soon as its token is revoked or expires.</p>`+
+  (L.length?table([["Principal",w=>`<b>${esc(w.principal)}</b>${w.current?' <span class="tag">this browser</span>':""}`],["Token id",w=>w.token_id?`<code>${esc(w.token_id)}</code>`:"&ndash;"],["From",w=>esc(w.ip)],["Browser",w=>`<span class="small" title="${esc(w.user_agent)}">${esc((w.user_agent||"").slice(0,48))}</span>`],["Signed in",w=>ago(w.created_ms)],["Last used",w=>ago(w.last_used_ms)],["Ends",w=>ago(w.expires_ms)],["Kept",w=>w.persistent?"after browser closes":"until browser closes"],
+    ...(M?[["",w=>`<button class="btn sm danger" type="button" data-act="endWeb" data-id="${esc(w.id)}">End</button>`]]:[])],L):`<div class="empty">No dashboard sessions.</div>`)}
+ACT.endWeb=async d=>{if(!await confirmDo("End dashboard session","The browser using this session is signed out at its next request.","End session"))return;
+  try{await api("DELETE","/api/v1/auth/web-sessions/"+enc(d.id));toast("Session ended");refreshNow()}catch(e){toast(e.message,"bad")}};
 async function acRoles(force){if(AC.roles&&!force)return;try{AC.roles=await get("/api/v1/roles");AC.rolesErr=null}catch(e){AC.rolesErr=e;if(!AC.roles)AC.roles=[]}}
 function whoHtml(){return `<div class="grid g3"><div>${kv(null,[["Principal",`<b>${esc(me.name)}</b>`],["Method",esc(me.method)],["Token id",me.token_id?`<code>${esc(me.token_id)}</code>`:"&ndash;"],["Roles",tags(me.roles)],["Tenant",esc(me.tenant)||"&ndash;"]])}</div>
   <div>${kv(null,[["Capabilities",me.capabilities.includes("*")?`<span class="tag">* (super admin: everything)</span>`:tags(me.capabilities)],["Node scope",me.nodes&&me.nodes.length?tags(me.nodes):"all nodes"],["Cluster scope",me.clusters&&me.clusters.length?tags(me.clusters):"all clusters"]])}</div>
@@ -985,7 +995,7 @@ function acBody(){const b=$("#ac-body");if(!b)return;const t=AC.tab,need=AC_TABS
   if(t==="roles"){b.innerHTML=`<div class="card"><h3>Roles</h3><div id="ac-roles"></div></div>`+(can("role.manage")?`<div class="card"><h3>Create a custom role</h3><form id="role-form" autocomplete="off">${roleForm()}</form></div>`:"");
     const f=$("#role-form");if(f)f.onsubmit=roleCreate}
   if(t==="history"){b.innerHTML=`<div class="filters"><label class="chk"><input type="checkbox" id="ah-f"${AC.failures?" checked":""}> Failures only</label></div><div id="ac-hist"></div>`;$("#ah-f").onchange=e=>{AC.failures=e.target.checked;refreshNow()}}
-  if(t==="sessions")b.innerHTML=`<div class="card"><h3>Active sessions</h3><div id="ac-sess"></div></div>`}
+  if(t==="sessions")b.innerHTML=`<div class="card"><h3>Dashboard sessions</h3><div id="ac-web"></div></div><div class="card"><h3>Client connections</h3><div id="ac-sess"></div></div>`}
 function grantable(r){const p=r.permissions||{};if(me.capabilities.includes("*"))return true;if(p.admin)return false;return (p.capabilities||[]).every(c=>c!=="*"&&can(c))}
 function tokForm(){const roles=AC.roles||[];
   return `${AC.rolesErr?errHtml(AC.rolesErr):""}<div class="form">
