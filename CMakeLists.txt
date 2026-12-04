@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(rstratix VERSION 0.11.0 LANGUAGES CXX)
+project(rstratix VERSION 0.12.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -174,7 +174,7 @@ target_link_libraries(rstratix-loadtest PRIVATE rstratix_client rstratix_options
 enable_language(C)
 add_library(rstratix_faultfs SHARED tools/faultfs.c)  # LD_PRELOAD storage fault injection for rstratix-loadtest io-faults
 target_link_libraries(rstratix_faultfs PRIVATE dl)
-add_executable(rstratix-cachebench tools/cachebench.cpp)  # Redis-protocol load generator (RStratix, Redis, Dragonfly)
+add_executable(rstratix-cachebench tools/cachebench.cpp)  # load generator for the RStratix cache (Redis protocol)
 target_link_libraries(rstratix-cachebench PRIVATE rstratix_options Threads::Threads)
 add_executable(rstratix-chaostest tools/chaostest.cpp)  # 3/5-node partitions, ack-time leader kill, cluster soak
 target_link_libraries(rstratix-chaostest PRIVATE rstratix_client rstratix_options)

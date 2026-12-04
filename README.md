@@ -26,6 +26,19 @@ persisted for replay and queued for workers.
 > and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
+> **New in v0.12:** a faster cache, measured against 0.11.0
+> ([benchmarks](docs/benchmarks/cache.md)).
+> - **Event loops for cache connections.** Redis-protocol connections run on their own
+>   event loops, one per core (`cache_io_threads`). Requests run without a coroutine
+>   switch: 990k against 514k requests/s with 400 clients, and 7.7M against 4.6M with
+>   pipelining. The four collection types gain the same 1.6–1.9×.
+> - **Memory under eviction.** Each cache shard has its own allocator for small entries,
+>   so with many threads evicting, memory stays near `cache_max_memory`.
+> - **Authentication at full speed.** A token's cache permissions are resolved once, at
+>   `AUTH`.
+> - **`rstratix-cachebench`** in the cluster-tools package: a cache load generator with
+>   string and collection workloads, a memory limit and authentication.
+>
 > **New in v0.11:** cache transactions, blocking commands and a user guide.
 > - **Transactions.** `MULTI` / `EXEC` / `DISCARD` / `WATCH`; `EXEC` is atomic, so other
 >   clients never see a half-applied transaction, and `WATCH` retry loops lose no updates.
@@ -251,32 +264,32 @@ service's own code, 5 runs on one host, with shipped defaults.
 
 ## 1. Download
 
-Release files are in [`dist/v0.11.0/`](dist/v0.11.0/). Most users need **one file**:
+Release files are in [`dist/v0.12.0/`](dist/v0.12.0/). Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.11.0_amd64.deb`](dist/v0.11.0/rstratix_0.11.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.11.0-linux-x86_64.tar.gz`](dist/v0.11.0/rstratix-0.11.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.11.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.12.0_amd64.deb`](dist/v0.12.0/rstratix_0.12.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.12.0-linux-x86_64.tar.gz`](dist/v0.12.0/rstratix-0.12.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.12.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.11.0_all.deb`](dist/v0.11.0/rstratix-monitoring_0.11.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.11.0_all.deb`](dist/v0.11.0/rstratix-logging_0.11.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.11.0_amd64.deb`](dist/v0.11.0/rstratix-cluster-tools_0.11.0_amd64.deb) | `rstratix-bench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
-| [`rstratix-docker_0.11.0_all.deb`](dist/v0.11.0/rstratix-docker_0.11.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.11.0_all.deb`](dist/v0.11.0/rstratix-kubernetes_0.11.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.12.0_all.deb`](dist/v0.12.0/rstratix-monitoring_0.12.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.12.0_all.deb`](dist/v0.12.0/rstratix-logging_0.12.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.12.0_amd64.deb`](dist/v0.12.0/rstratix-cluster-tools_0.12.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
+| [`rstratix-docker_0.12.0_all.deb`](dist/v0.12.0/rstratix-docker_0.12.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.12.0_all.deb`](dist/v0.12.0/rstratix-kubernetes_0.12.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
 cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.11.0
-curl -LO $BASE/rstratix_0.11.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.12.0
+curl -LO $BASE/rstratix_0.12.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.11.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.12.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -288,7 +301,7 @@ macOS are not supported (use Docker there).
 ### Debian / Ubuntu (recommended)
 
 ```bash
-sudo apt install ./rstratix_0.11.0_amd64.deb
+sudo apt install ./rstratix_0.12.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -297,8 +310,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.11.0-linux-x86_64.tar.gz
-cd rstratix-0.11.0
+tar xzf rstratix-0.12.0-linux-x86_64.tar.gz
+cd rstratix-0.12.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start
@@ -553,7 +566,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/TESTING.md](docs/TESTING.md) | test suites, fault injection, benchmarks |
 | [docs/SCALING.md](docs/SCALING.md) | automatic resource limits, overload protection, autoscaling, consumer-scaling advice, sizing |
 | [docs/benchmarks/comparison.md](docs/benchmarks/comparison.md) | every broker comparison, durability classes, limits, and which RStratix version each benchmark measured |
-| [docs/benchmarks/cache.md](docs/benchmarks/cache.md) | the cache against Redis 8.12: 64–2,000 clients, pipelining, 1 KiB values, skewed keys, one core vs eight |
+| [docs/benchmarks/cache.md](docs/benchmarks/cache.md) | (0.12.0) the cache against 0.11.0: strings, collections, eviction under a memory limit, authenticated clients; Redis 8.12 as a reference |
 | [docs/benchmarks/application.md](docs/benchmarks/application.md) | (0.11.0) a web-crawling service on RStratix vs its old Kafka + NATS + Redis stack: events, jobs, cache, CPU, memory |
 | [docs/benchmarks/improvements.md](docs/benchmarks/improvements.md) | release-to-release throughput changes (0.6 → 0.7, 0.8 → 0.9) and what 0.10 / 0.11 change |
 | [docs/benchmarks/reliability.md](docs/benchmarks/reliability.md) | (0.6.0) crash, disk-full, fault injection, cluster partitions, soaks |

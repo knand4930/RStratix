@@ -13,16 +13,16 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.11.0** (files in [`dist/v0.11.0/`](../dist/v0.11.0/)). Download the
+Current release: **0.12.0** (files in [`dist/v0.12.0/`](../dist/v0.12.0/)). Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
 prints a harmless `_apt ... Permission denied` notice.
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.11.0/rstratix_0.11.0_amd64.deb
-sudo apt install ./rstratix_0.11.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.12.0/rstratix_0.12.0_amd64.deb
+sudo apt install ./rstratix_0.12.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.11.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.12.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -222,6 +222,18 @@ Check the installed version with `rstratix version`.
   implicitly.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.12
+
+- No data migration: data directories and configuration files from 0.11 work unchanged.
+- New setting `cache_io_threads` (default 0: one cache event loop per core of the node's
+  budget). Redis-protocol connections move onto these loops after their first bytes.
+  Broker connections stay on `io_threads`.
+- The process uses about 8–10 MiB more memory at rest for the cache loops, which start with
+  the first cache connection.
+- The cache is 1.6–2.0× faster than 0.11.0 and stays closer to `cache_max_memory` under
+  eviction. See [benchmarks/cache.md](benchmarks/cache.md).
+- From 0.10 or older, the notes below also apply.
 
 ### Upgrading to 0.11
 

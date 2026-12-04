@@ -1,7 +1,7 @@
 # Optional Kubernetes deployment. Native packages + systemd are the primary install method.
 image:
   repository: rstratix
-  tag: "0.11.0"
+  tag: "0.12.0"
   pullPolicy: IfNotPresent
 
 # Data replication is not implemented yet: each replica is an independent node.

@@ -92,7 +92,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: rstratix
-          image: rstratix:0.11.0
+          image: rstratix:0.12.0
           args: ["--config=/etc/rstratix/rstratix.conf"]
           env:
             - name: RSTRATIX_NODE_ID
