@@ -1,8 +1,10 @@
 // Cache engine: strings, expiry, eviction, memory accounting, concurrency.
+#include <cmath>
 #include <map>
 #include <random>
 #include <thread>
 
+#include "rstratix/cache/algo.hpp"
 #include "rstratix/cache/cache.hpp"
 #include "rstratix/common/clock.hpp"
 #include "test.hpp"
@@ -574,7 +576,7 @@ TEST("cache/collections: keys, wrong types, emptied keys disappear, memory is re
 TEST("cache/entry blocks: every size class, growth past the slab limit, moves between shards") {
   Cache c(8);
   auto base = c.used_memory();
-  // every size from 1 byte to past the 1 KiB slab limit, with and without expiry
+  // every size from 1 byte to past the slab limit (224), with and without expiry
   for (std::size_t n = 1; n <= 1300; n += 7) {
     auto k = "k" + std::to_string(n);
     CHECK(c.set(k, std::string(n, static_cast<char>('a' + n % 26))) == Status::ok);
@@ -618,4 +620,138 @@ TEST("cache/entry blocks: every size class, growth past the slab limit, moves be
   c.flush();
   CHECK_EQ(c.dbsize(), 0u);
   CHECK_EQ(c.used_memory(), base);
+}
+
+TEST("cache/large collections: fields of every size, rewrites, sorted-set ranks, RENAME and COPY") {
+  Cache c(8);
+  auto base = c.used_memory();
+  auto val = [](int i, int round) { return std::string(static_cast<std::size_t>((i * 37 + round * 101) % 1400 + 1), static_cast<char>('a' + (i + round) % 26)); };
+  // fields from 1 byte to past 1 KiB
+  for (int round = 0; round < 3; ++round)
+    CHECK(c.with("h", Type::hash, Access::create, [&](Obj* o) {
+            auto& m = static_cast<HashObj*>(o)->map();
+            for (int i = 0; i < 600; ++i) m.put("field-" + std::to_string(i), val(i, round));
+          }) == Status::ok);
+  c.with("h", Type::hash, Access::read, [&](Obj* o) {
+    auto& m = static_cast<HashObj*>(o)->map();
+    CHECK_EQ(m.size(), 600u);
+    for (int i = 0; i < 600; ++i) CHECK(m.find("field-" + std::to_string(i)) == std::optional<std::string_view>(val(i, 2)));
+  });
+  c.with("h", Type::hash, Access::write, [&](Obj* o) {
+    auto& m = static_cast<HashObj*>(o)->map();
+    for (int i = 0; i < 600; i += 2) CHECK(m.erase("field-" + std::to_string(i)));
+  });
+  bool done = false;
+  CHECK(c.rename("h", "moved-hash", false, done) == Status::ok && done);
+  CHECK(c.with("moved-hash", Type::hash, Access::write, [&](Obj* o) {
+          auto& m = static_cast<HashObj*>(o)->map();
+          CHECK_EQ(m.size(), 300u);
+          for (int i = 1; i < 600; i += 2) CHECK(m.find("field-" + std::to_string(i)) == std::optional<std::string_view>(val(i, 2)));
+          for (int i = 0; i < 600; i += 2) m.put("field-" + std::to_string(i), "back");
+        }) == Status::ok);
+  // a sorted set indexes its members by entry address: rewrites must keep ranks right
+  CHECK(c.with("z", Type::zset, Access::create, [&](Obj* o) {
+          auto* z = static_cast<ZSetObj*>(o);
+          for (int i = 0; i < 1000; ++i) {
+            double s = 1000 - i;
+            z->add("m" + std::to_string(i), s, {});
+          }
+          for (int i = 0; i < 1000; i += 3) CHECK(z->remove("m" + std::to_string(i)));
+          for (int i = 1; i < 1000; i += 3) {
+            double s = i;
+            z->add("m" + std::to_string(i), s, {});
+          }
+        }) == Status::ok);
+  c.with("z", Type::zset, Access::read, [&](Obj* o) {
+    auto* z = static_cast<ZSetObj*>(o);
+    CHECK_EQ(z->size(), 666u);
+    double prev = -1;
+    std::size_t seen = 0;
+    z->range_rank(0, z->size() - 1, false, [&](std::string_view, double s) {
+      CHECK(s >= prev);
+      prev = s;
+      ++seen;
+    });
+    CHECK_EQ(seen, 666u);
+    CHECK(z->score("m1") == std::optional<double>(1.0));
+    CHECK(z->score("m2") == std::optional<double>(998.0));
+  });
+  CHECK(c.copy("z", "z2", false, done) == Status::ok && done);
+  CHECK(c.with("s", Type::set, Access::create, [&](Obj* o) {
+          for (int i = 0; i < 5000; ++i) static_cast<SetObj*>(o)->map().put("member-" + std::to_string(i), {});
+        }) == Status::ok);
+  CHECK(c.used_memory() > base + 5000 * 16);
+  CHECK(c.del("moved-hash") && c.del("z") && c.del("z2") && c.del("s"));
+  CHECK_EQ(c.used_memory(), base);
+}
+
+TEST("cache/algorithms: HyperLogLog error, geohash round trip and distances, bit-field overflow") {
+  using namespace rstratix::cache::algo;
+  // HyperLogLog: standard error 0.81%; allow 3% at each size, and merging two halves gives
+  // the same registers as adding everything to one value
+  std::string all = hll_empty(), a = hll_empty(), b = hll_empty();
+  CHECK_EQ(all.size(), kHllDenseBytes);
+  CHECK(hll_valid(all));
+  CHECK(!hll_valid("HYLLnot a value"));
+  std::vector<std::uint8_t> regs(kHllRegisters);
+  std::size_t lo = 0, hi = 0;
+  for (int i = 1; i <= 200000; ++i) {
+    auto el = "el:" + std::to_string(i);
+    hll_add(all, el, lo, hi);
+    hll_add(i % 2 ? a : b, el, lo, hi);
+    if (i == 10 || i == 1000 || i == 50000 || i == 200000) {
+      CHECK(hll_registers(all, regs.data(), false));
+      auto est = static_cast<double>(hll_count(regs.data()));
+      CHECK(std::abs(est - i) <= 0.03 * i + 1);
+    }
+  }
+  CHECK(!hll_add(all, "el:5", lo, hi));  // already counted: no register changes
+  std::vector<std::uint8_t> m(kHllRegisters);
+  CHECK(hll_registers(a, m.data(), false) && hll_registers(b, m.data(), true));
+  CHECK(hll_registers(all, regs.data(), false));
+  CHECK(m == regs);
+  CHECK(hll_dense(m.data()).substr(kHllHeader) == all.substr(kHllHeader));
+
+  // geohash: the cell centre is within a cell's size of the point; known distances
+  for (auto [lon, lat] : {std::pair{13.361389, 38.115556}, {-122.4194, 37.7749}, {179.9, -85.0}, {-180.0, 85.05}, {0.0, 0.0}}) {
+    CHECK(geo_valid(lon, lat));
+    auto p = geo_decode(geo_encode(lon, lat));
+    CHECK(std::abs(p.lon - lon) < 1e-5 && std::abs(p.lat - lat) < 1e-5);
+  }
+  CHECK(!geo_valid(10, 86) && !geo_valid(181, 0));
+  auto d = geo_distance({13.361389, 38.115556}, {15.087269, 37.502669});
+  CHECK(std::abs(d - 166274.15) < 1);
+  CHECK_EQ(geo_hash_string(geo_encode(13.361389, 38.115556)), std::string("sqc8b49rny0"));
+  CHECK_EQ(geo_unit("KM"), 1000.0);
+  CHECK_EQ(geo_unit("parsec"), 0.0);
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+  CHECK(geo_ranges({15, 37}, 200000, 200000, ranges));
+  CHECK(!ranges.empty());
+  for (auto [x, y] : {std::pair{13.361389, 38.115556}, {15.087269, 37.502669}}) {  // both inside 200 km boxes' cells
+    auto s = geo_encode(x, y);
+    bool in = false;
+    for (auto [f, t] : ranges) in |= s >= f && s < t;
+    CHECK(in || geo_distance({15, 37}, {x, y}) > 200000);
+  }
+
+  // bit fields
+  BitType u8, i5, u63, i64;
+  CHECK(parse_bit_type("u8", u8) && parse_bit_type("i5", i5) && parse_bit_type("u63", u63) && parse_bit_type("i64", i64));
+  CHECK(!parse_bit_type("u64", u8) && !parse_bit_type("i0", u8) && !parse_bit_type("x8", u8));
+  std::int64_t out = 0;
+  CHECK(bf_fit(300, u8, Overflow::wrap, out) && out == 44);
+  CHECK(bf_fit(300, u8, Overflow::sat, out) && out == 255);
+  CHECK(!bf_fit(300, u8, Overflow::fail, out));
+  CHECK(bf_fit(-17, i5, Overflow::wrap, out) && out == 15);
+  CHECK(bf_fit(-17, i5, Overflow::sat, out) && out == -16);
+  CHECK(bf_fit(i128(INT64_MAX) + 1, i64, Overflow::wrap, out) && out == INT64_MIN);
+  CHECK(bf_fit(i128(INT64_MAX) + 1, i64, Overflow::sat, out) && out == INT64_MAX);
+  std::string buf;
+  bf_set(buf, 3, i5, -7);
+  CHECK_EQ(buf.size(), 1u);
+  CHECK_EQ(bf_get(buf, 3, i5), -7);
+  CHECK_EQ(bf_get(buf, 100, u8), 0);  // past the end reads 0
+  bf_set(buf, 70, u63, (std::int64_t(1) << 62) + 5);
+  CHECK_EQ(bf_get(buf, 70, u63), (std::int64_t(1) << 62) + 5);
+  CHECK_EQ(bf_get(buf, 3, i5), -7);
 }

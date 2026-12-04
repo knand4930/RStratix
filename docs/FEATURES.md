@@ -28,7 +28,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Subject mapping / transforms | ● | – | ○ WASM | ○ Functions | – | ✅ `subject_map` processor | `pipeline` |
 | – | Subscription types exclusive / shared / failover / key_shared | – | – | – | ● | ○ | ✅ `exclusive`, queues, `failover` assignor, `key_shared` dispatch | `consumer_group`, `strategies` |
 | – | Single active consumer | – | – | – | ● | ● | ✅ | `strategies` |
-| – | In-memory cache, Redis protocol (strings, bitmaps, hashes, lists, sets, sorted sets, MULTI/EXEC/WATCH, blocking pops, TTL, LRU/LFU/TTL eviction, memory limit) | ○ KV bucket | – | – | – | – | ✅ on the broker port and `/api/v1/cache` ([CACHE.md](CACHE.md)) | `cache/cache`, `cache/types`, `cache/resp` |
+| – | In-memory cache, Redis protocol (strings, bitmaps and bit fields, hashes, lists, sets, sorted sets, HyperLogLog, geospatial, SORT, Pub/Sub, MULTI/EXEC/WATCH, blocking pops, TTL, LRU/LFU/TTL eviction, memory limit) | ○ KV bucket | – | – | – | – | ✅ on the broker port and `/api/v1/cache` ([CACHE.md](CACHE.md)) | `cache/cache`, `cache/types`, `cache/resp`, `cache/algo`, `cache/pubsub` |
 
 ## 2. Delivery semantics and reliability
 

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 
+#include "rstratix/cache/slab.hpp"
 #include "rstratix/cache/types.hpp"
 #include "rstratix/common/clock.hpp"
 
@@ -55,120 +56,13 @@ inline void set_exp(char* e, std::int64_t x) { std::memcpy(e + kHdr, &x, 8); }
 inline std::size_t entry_size(std::size_t klen, std::size_t vlen, bool ttl) { return kHdr + (ttl ? 8 : 0) + klen + vlen; }
 constexpr std::uint8_t kSlab = 2;  // the entry lives in its shard's slab (else malloc)
 
-// ---------------------------------------------------------------- per-shard slab
-// Entries up to kSlabMax bytes are carved from 16 KiB pages owned by one shard. Entries
-// are created and freed only under their shard's lock, so a freed slot is reused by the
-// shard's next insert whatever thread makes it. Memory then stays near the cache's own
-// byte count under eviction churn from many threads, instead of spreading partially used
-// blocks over every thread's allocator arena.
-constexpr std::size_t kPage = 16384;
-constexpr std::size_t kPageHdr = 64;
-constexpr std::size_t kSlabMax = 1024;
-constexpr std::size_t kClasses = 24;
-constexpr std::uint16_t kClassSize[kClasses] = {16,  32,  48,  64,  80,  96,  112, 128, 144, 160, 176, 192,
-                                                208, 224, 240, 256, 320, 384, 448, 512, 640, 768, 896, 1024};
-inline unsigned class_of(std::size_t n) {
-  if (n <= 256) return n ? static_cast<unsigned>((n - 1) / 16) : 0;
-  if (n <= 512) return 16 + static_cast<unsigned>((n - 257) / 64);
-  return 20 + static_cast<unsigned>((n - 513) / 128);
-}
-
-class Slab;
-struct SlabPage {
-  Slab* owner;
-  SlabPage* prev;
-  SlabPage* next;
-  char* free;  // freed slots, linked through their first 8 bytes
-  std::uint32_t live, bump, cap;
-  std::uint16_t size, cls;
-};
-static_assert(sizeof(SlabPage) <= kPageHdr);
-inline SlabPage* page_of(char* e) { return reinterpret_cast<SlabPage*>(reinterpret_cast<std::uintptr_t>(e) & ~(kPage - 1)); }
-
-class Slab {
- public:
-  Slab() = default;
-  Slab(const Slab&) = delete;
-  Slab& operator=(const Slab&) = delete;
-  ~Slab() {
-    for (auto*& head : partial_)
-      while (head) {
-        auto* p = head;
-        head = p->next;
-        std::free(p);
-      }
-  }
-
-  char* alloc(std::size_t n) {
-    unsigned c = class_of(n);
-    SlabPage* p = partial_[c];
-    if (!p) p = fresh(c);
-    char* r;
-    if (p->free) {
-      r = p->free;
-      std::memcpy(&p->free, r, sizeof(char*));
-    } else {
-      r = reinterpret_cast<char*>(p) + p->bump;
-      p->bump += p->size;
-    }
-    if (++p->live == p->cap) unlink(p);  // full: off the partial list
-    return r;
-  }
-
-  void release(char* e) {
-    auto* p = page_of(e);
-    bool was_full = p->live == p->cap;
-    std::memcpy(e, &p->free, sizeof(char*));
-    p->free = e;
-    --p->live;
-    if (was_full) {
-      link(p);
-    } else if (p->live == 0 && (p->prev || p->next)) {  // empty, and not the class's last page
-      unlink(p);
-      std::free(p);
-      --pages_;
-    }
-  }
-
-  std::size_t pages() const { return pages_; }
-
- private:
-  SlabPage* fresh(unsigned c) {
-    auto* p = static_cast<SlabPage*>(std::aligned_alloc(kPage, kPage));
-    if (!p) throw std::bad_alloc();
-    p->owner = this;
-    p->prev = p->next = nullptr;
-    p->free = nullptr;
-    p->live = 0;
-    p->bump = kPageHdr;
-    p->size = kClassSize[c];
-    p->cls = static_cast<std::uint16_t>(c);
-    p->cap = static_cast<std::uint32_t>((kPage - kPageHdr) / p->size);
-    link(p);
-    ++pages_;
-    return p;
-  }
-  void link(SlabPage* p) {
-    auto& head = partial_[p->cls];
-    p->prev = nullptr;
-    p->next = head;
-    if (head) head->prev = p;
-    head = p;
-  }
-  void unlink(SlabPage* p) {
-    if (p->prev) p->prev->next = p->next;
-    else partial_[p->cls] = p->next;
-    if (p->next) p->next->prev = p->prev;
-    p->prev = p->next = nullptr;
-  }
-
-  SlabPage* partial_[kClasses] = {};
-  std::size_t pages_ = 0;
-};
+// Entries up to 224 bytes come from their shard's slab (rstratix/cache/slab.hpp), so a slot
+// freed by an eviction on one loop is reused by the shard's next insert from any loop.
+using ShardSlab = Slab<4096, 224>;
 
 // Allocates an entry block of at least n bytes; *slab says where it came from.
-inline char* entry_alloc(Slab& sl, std::size_t n, bool* slab) {
-  if (n <= kSlabMax) {
+inline char* entry_alloc(ShardSlab& sl, std::size_t n, bool* slab) {
+  if (n <= ShardSlab::kMax) {
     *slab = true;
     return sl.alloc(n);
   }
@@ -178,12 +72,18 @@ inline char* entry_alloc(Slab& sl, std::size_t n, bool* slab) {
   return e;
 }
 inline void entry_release(char* e) {
-  if (reinterpret_cast<Hdr*>(e)->flags & kSlab) page_of(e)->owner->release(e);
+  if (reinterpret_cast<Hdr*>(e)->flags & kSlab) ShardSlab::page_of(e)->owner->release(e);
   else std::free(e);
 }
-// Bytes the entry's block holds (what the cache accounts for it).
+// What the cache counts for an entry: a slab block's share of its page, or the allocator's
+// block size.
 inline std::size_t usable(char* e) {
-  if (reinterpret_cast<Hdr*>(e)->flags & kSlab) return page_of(e)->size;
+  if (reinterpret_cast<Hdr*>(e)->flags & kSlab) return ShardSlab::block_cost(e);
+  return ::malloc_usable_size(e);
+}
+// Bytes the entry's block can hold (for rewriting or appending in place).
+inline std::size_t capacity(char* e) {
+  if (reinterpret_cast<Hdr*>(e)->flags & kSlab) return ShardSlab::block_size(e);
   return ::malloc_usable_size(e);
 }
 inline char* ptr_of(std::uint64_t slot) { return reinterpret_cast<char*>(static_cast<std::uintptr_t>(slot & kPtrMask)); }
@@ -215,7 +115,7 @@ Obj* new_obj(Type t) {
 inline std::string_view ptr_bytes(Obj* const& o) { return {reinterpret_cast<const char*>(&o), sizeof o}; }
 
 // New entry holding key and the concatenation of the value parts.
-char* make_entry(Slab& sl, std::string_view key, std::string_view v1, std::string_view v2, std::int64_t exp, Type t, std::uint32_t access) {
+char* make_entry(ShardSlab& sl, std::string_view key, std::string_view v1, std::string_view v2, std::int64_t exp, Type t, std::uint32_t access) {
   bool ttl = exp != 0;
   bool slab;
   char* e = entry_alloc(sl, entry_size(key.size(), v1.size() + v2.size(), ttl), &slab);
@@ -348,7 +248,7 @@ struct Cache::Shard {
   std::uint32_t tick = 0;  // LRU: logical clock of this shard (one step per access)
   std::size_t types[5] = {};  // keys per Type
   std::uint64_t ver[64] = {};  // WATCH: write counters striped by key hash
-  Slab slab;  // this shard's entry blocks (destroyed after ~Shard frees the entries)
+  ShardSlab slab;  // this shard's entry blocks (destroyed after ~Shard frees the entries)
 
   std::size_t cap() const { return mask + 1; }
   ~Shard() {
@@ -774,13 +674,20 @@ done:
   return true;
 }
 
-void Cache::evict_until_ok(std::size_t from) {
-  if (static_cast<Policy>(policy_.load(std::memory_order_relaxed)) == Policy::noeviction) return;
+// Evicts until under the limit. Returns false only when a full pass over the shards found
+// nothing to evict (or the policy is noeviction): writes are then refused. Other loops keep
+// writing meanwhile, so the cache can be back over the limit by the time this returns; that
+// is not a reason to refuse a write while eviction is still making progress.
+bool Cache::evict_until_ok(std::size_t from) {
+  if (static_cast<Policy>(policy_.load(std::memory_order_relaxed)) == Policy::noeviction) return false;
   std::size_t n = shards_.size();
+  // The writer's own shard first: the block freed there is reused by this very write (same
+  // shard, usually the same size class), so freed slots do not pile up in other shards'
+  // pages. Then the others, from a rotating start.
   std::size_t start = (from + evict_rr_.fetch_add(1, std::memory_order_relaxed)) % n;
   std::size_t idle = 0;  // consecutive shards with nothing to evict
-  for (std::size_t k = 0; over_limit() && idle < n; ++k) {
-    auto& s = *shards_[(start + k) % n];
+  for (std::size_t k = 0; over_limit() && idle < n + 1; ++k) {
+    auto& s = *shards_[k == 0 ? from : (start + k) % n];
     // inside a transaction this thread already holds some shards: never wait for another
     // (lock order), just skip a busy one
     std::unique_lock lk(s.mu, std::defer_lock);
@@ -802,15 +709,15 @@ void Cache::evict_until_ok(std::size_t from) {
     }
     idle = any ? 0 : idle + 1;
   }
+  return idle < n + 1;
 }
 
 // Writes that may add memory call this first (as Redis does before a command): evicts
-// when over the limit; false (OOM) when still over it.
+// when over the limit; OOM when nothing more can be evicted and it is still over.
 #define RSX_MAKE_ROOM(h)                                    \
   do {                                                      \
     if (over_limit()) {                                     \
-      evict_until_ok(((h) >> 32) & (shards_.size() - 1));   \
-      if (over_limit()) {                                   \
+      if (!evict_until_ok(((h) >> 32) & (shards_.size() - 1)) && over_limit()) { \
         oom_rejections_.fetch_add(1, std::memory_order_relaxed); \
         return Status::oom;                                 \
       }                                                     \
@@ -872,7 +779,7 @@ static void store(Cache& c, Cache::Shard& s, std::size_t i, std::string_view key
   }
   if (i != npos) {
     char* e = ptr_of(s.slots[i]);
-    std::size_t have = usable(e);
+    std::size_t have = capacity(e);
     if (have >= need && have <= need * 2 + 64) {  // rewrite in place
       auto* hd = hdr(e);
       bool had = hd->flags & kTTL;
@@ -994,13 +901,13 @@ Status Cache::append(std::string_view key, std::string_view value, std::size_t& 
   if (hdr(e)->vlen + value.size() > max_value_.load(std::memory_order_relaxed)) return Status::too_large;
   new_len = hdr(e)->vlen + value.size();
   std::size_t need = entry_size(key.size(), new_len, hdr(e)->flags & kTTL);
-  if (usable(e) >= need) {  // room in the block: append in place
+  if (capacity(e) >= need) {  // room in the block: append in place
     std::memcpy(val_ptr(e) + hdr(e)->vlen, value.data(), value.size());
     ++s.ver[ver_stripe(h)];
     hdr(e)->vlen = static_cast<std::uint32_t>(new_len);
   } else {
     // grow geometrically so repeated APPENDs stay amortized O(1)
-    std::size_t cap = std::max(need, usable(e) + usable(e) / 2);
+    std::size_t cap = std::max(need, capacity(e) + capacity(e) / 2);
     bool slab;
     char* n = entry_alloc(s.slab, cap, &slab);
     std::size_t old_size = entry_size(key.size(), hdr(e)->vlen, hdr(e)->flags & kTTL);

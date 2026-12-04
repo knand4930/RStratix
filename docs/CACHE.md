@@ -15,7 +15,7 @@ The broker port tells the two protocols apart from the first bytes a client send
 
 ## Data model
 
-- Values are strings, hashes, lists, sets or sorted sets. Keys and every element are binary-safe. Keys are up to 65,535 bytes; values are up to `cache_max_value_bytes` (512 MiB by default).
+- Values are strings, hashes, lists, sets or sorted sets. HyperLogLogs and bit fields are strings, and geo indexes are sorted sets, as in Redis. Keys and every element are binary-safe. Keys are up to 65,535 bytes; values are up to `cache_max_value_bytes` (512 MiB by default).
 - Each node has its own cache. Cache keys are not replicated between cluster members.
 - The cache lives in memory only. `SAVE`, `BGSAVE` and `BGREWRITEAOF` return an error. Durable data belongs in streams and queues.
 - There is one logical database: `SELECT 0` succeeds and any other index is refused.
@@ -26,7 +26,12 @@ The broker port tells the two protocols apart from the first bytes a client send
 |---|---|
 | Connection | `PING` `ECHO` `QUIT` `AUTH` `HELLO` (2/3, with `AUTH` and `SETNAME`) `SELECT 0` `RESET` `CLIENT ID/GETNAME/SETNAME/INFO/LIST/SETINFO` `COMMAND` (`COUNT`) `TIME` |
 | Strings | `GET` `SET` (`NX` `XX` `GET` `EX` `PX` `EXAT` `PXAT` `KEEPTTL`) `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `GETRANGE` `SUBSTR` `SETRANGE` |
-| Bitmaps | `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` (`BYTE` / `BIT` ranges) |
+| Strings (comparison) | `LCS` (`LEN` `IDX` `MINMATCHLEN` `WITHMATCHLEN`) |
+| Bitmaps and bit fields | `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` (`BYTE` / `BIT` ranges) `BITOP` (`AND` `OR` `XOR` `NOT` `DIFF` `DIFF1` `ANDOR` `ONE`) `BITFIELD` (`GET` `SET` `INCRBY`, `OVERFLOW WRAP/SAT/FAIL`, `#` offsets) `BITFIELD_RO` |
+| HyperLogLog | `PFADD` `PFCOUNT` (one key, or the union of several) `PFMERGE` |
+| Geospatial | `GEOADD` (`NX` `XX` `CH`) `GEOPOS` `GEOHASH` `GEODIST` `GEOSEARCH` (`FROMMEMBER` / `FROMLONLAT`, `BYRADIUS` / `BYBOX`, `ASC` `DESC` `COUNT [ANY]` `WITHCOORD` `WITHDIST` `WITHHASH`) `GEOSEARCHSTORE` (`STOREDIST`) `GEORADIUS` `GEORADIUSBYMEMBER` (with `STORE` / `STOREDIST`) `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
+| Sorting | `SORT` `SORT_RO` (`BY` pattern or `nosort`, `LIMIT`, `GET` patterns with `#` and `->field`, `ASC` `DESC` `ALPHA`, `STORE`) on lists, sets and sorted sets |
+| Pub/Sub | `PUBLISH` `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `SPUBLISH` `SSUBSCRIBE` `SUNSUBSCRIBE` `PUBSUB CHANNELS/NUMSUB/NUMPAT/SHARDCHANNELS/SHARDNUMSUB` |
 | Counters | `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` |
 | Hashes | `HSET` `HMSET` `HSETNX` `HGET` `HMGET` `HDEL` `HLEN` `HSTRLEN` `HEXISTS` `HGETALL` `HKEYS` `HVALS` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
 | Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` (with count) `LMPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
@@ -44,7 +49,30 @@ Error replies use Redis's prefixes (`ERR`, `WRONGTYPE`, `NOAUTH`, `NOPERM`, `WRO
 
 **Blocking commands** wait without a thread: a write to one of the keys wakes the waiting connection, which checks again at least every 100 ms until its timeout. The connection reads no further commands while it waits. Inside `MULTI` they never block.
 
-Commands that are not implemented answer `ERR unknown command` or, for scripting, Pub/Sub, `DUMP` / `RESTORE`, `MOVE` and `SWAPDB`, an explicit error naming the guide. They never give a wrong answer. See [What is not supported](CACHE-GUIDE.md#10-what-is-not-supported).
+Commands that are not implemented answer `ERR unknown command` or, for scripting, `DUMP` / `RESTORE`, `MOVE` and `SWAPDB`, an explicit error naming the guide. They never give a wrong answer. See [What is not supported](CACHE-GUIDE.md#10-what-is-not-supported).
+
+## Pub/Sub
+
+Clients publish messages to named channels; every client subscribed to the channel at that moment receives them. As in Redis, nothing is stored: a message published while nobody listens is gone, and a subscriber that reconnects does not see what it missed. For messages that must survive restarts or be replayed, use RStratix streams and subjects.
+
+- **Channels, patterns, shard channels.** `SUBSCRIBE news` receives messages published to `news`. `PSUBSCRIBE news.*` receives those of every channel matching the glob pattern, as `pmessage` with the pattern. `SSUBSCRIBE` / `SPUBLISH` use a separate set of channels (Redis's sharded Pub/Sub); on RStratix they are delivered like plain channels, and patterns do not see them. `PUBLISH` replies with the number of clients that received the message.
+- **Scope.** Channels belong to the node: a message reaches the clients connected to that node only. Cluster members do not forward messages to each other.
+- **RESP2.** Once subscribed, a connection may only run `(P|S)SUBSCRIBE`, `(P|S)UNSUBSCRIBE`, `PING` (answered as `["pong", message]`), `QUIT` and `RESET`, as in Redis. Unsubscribing from everything returns it to normal mode.
+- **RESP3** (`HELLO 3`). Messages arrive as push replies (`>`), and the connection may run any command while subscribed.
+- **Transactions.** `SUBSCRIBE`, `PSUBSCRIBE` and `SSUBSCRIBE` are refused inside `MULTI`, which aborts the transaction. `PUBLISH` may be queued.
+- **Ordering.** Messages from one publisher to one channel arrive in the order they were published. Messages from different publishers may interleave.
+- **Slow subscribers.** Messages wait in the subscriber's outbound buffer. A subscriber more than `max_pending_bytes` behind is disconnected, with a `flow-control` warning in the log. A publisher never waits for a subscriber.
+- **Permissions.** `SUBSCRIBE` and `PSUBSCRIBE` need `cache.read`, `PUBLISH` needs `cache.write`. A tenant's token can only use channels (and patterns) that start with `<tenant>.`, and `PUBSUB CHANNELS` / `NUMSUB` only show those.
+- **Monitoring.** `INFO stats` reports `pubsub_channels`, `pubsub_patterns`, `pubsubshard_channels` and `pubsub_messages_published`.
+
+## HyperLogLog, geo, bit fields and SORT
+
+- **HyperLogLog** values use Redis's dense format: 16,384 six-bit registers, standard error 0.81%. A value is 12,304 bytes from the first element, also for small sets; Redis starts with a smaller sparse form. Values written by Redis, including sparse ones, can be stored with `SET` and are read correctly. `PFCOUNT` caches the estimate in the value, as Redis does. With several keys it counts their union without changing them.
+- **Geo** positions are stored in sorted sets with the 52-bit geohash score Redis uses, so `ZRANGE`, `ZREM` and the other sorted-set commands work on geo keys. Longitudes are -180..180 and latitudes -85.05112878..85.05112878. Distances use the haversine formula with Redis's earth radius, so results match Redis to the printed precision. A search looks only at the geohash cells around the area. An area that reaches a pole or the 180th meridian scans the whole key instead.
+- **`BITFIELD`** treats a string as an array of integers of 1 to 64 bits (`i1`..`i64`, `u1`..`u63`) at any bit offset. `#n` offsets count in units of the type's width. `OVERFLOW WRAP` (default), `SAT` and `FAIL` apply to the `SET` and `INCRBY` operations after them. A write grows the string with zero bytes as needed; `BITFIELD_RO` only reads.
+- **`BITOP`** combines strings byte by byte. Shorter strings count as zero-padded. A result that would be empty deletes the destination key, as in Redis.
+- **`SORT`** sorts the elements of a list, set or sorted set as numbers (or as strings with `ALPHA`). `BY weight_*` sorts by other keys' values, `BY nosort` skips sorting, `GET` returns other keys' values (`#` is the element itself, `key->field` reads a hash field), and `STORE` writes the result to a list. Inside `MULTI`, a `SORT` with `BY` or `GET` patterns locks every shard, because the keys it reads are only known while it runs. A tenant's patterns and `STORE` key must also start with `<tenant>.`. `SORT_RO` refuses `STORE`.
+- **`LCS`** finds the longest common subsequence of two strings. Its cost is the product of their lengths: the command is refused when that table would exceed `cache_max_value_bytes`.
 
 ## Expiry and eviction
 
@@ -133,6 +161,8 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 | `rstratix_cache_oom_rejections_total` | counter |
 | `rstratix_cache_commands_total` | counter |
 | `rstratix_cache_connections` | gauge |
+| `rstratix_cache_pubsub_channels`, `rstratix_cache_pubsub_patterns` | gauge |
+| `rstratix_cache_pubsub_published_total` | counter |
 
 `INFO` returns the usual Redis sections (`server`, `clients`, `memory`, `stats`, `keyspace`), so Redis exporters and dashboards also read it.
 
@@ -141,7 +171,7 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 
 - **Shards.** Keys are spread by a 64-bit hash over independent shards, each with its own spin lock and hash table. Shards are chosen from different hash bits than table slots.
 - **Hash tables.** Open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each slot is one 64-bit word: a 48-bit entry pointer plus a 16-bit hash tag, so most probes never touch the entry itself. Tables double at 80% load and shrink in the background when under 1/8 full.
-- **Entries.** One allocation per key: a 12-byte header, an 8-byte expiry only when the key has one, then the key and the value. An overwrite that fits the existing block is done in place; `APPEND` grows the block geometrically. Entries up to 1 KiB are carved from 16 KiB pages owned by their shard, in 24 size classes. An entry is created and freed only under its shard's lock, so a slot freed by an eviction on one thread is reused by the shard's next insert from any thread, and memory stays near the limit under eviction churn. An empty page is returned to the allocator, except the last page of its size class. Larger entries use the general allocator.
+- **Entries.** One allocation per key: a 12-byte header, an 8-byte expiry only when the key has one, then the key and the value. An overwrite that fits the existing block is done in place; `APPEND` grows the block geometrically. Entries up to 224 bytes are carved from 4 KiB pages owned by their shard. An entry is created and freed only under its shard's lock, so a slot freed by an eviction on one thread is reused by the shard's next insert from any thread. Eviction starts in the writing key's own shard, so the slot it frees is usually the one the write takes. Such an entry counts as its share of the page, header and unused tail included. An empty page is returned to the allocator, except the last page of its size class. Larger entries use the general allocator, whose own size classes waste less for them.
 - **Collections.** A key holding a hash, list, set or sorted set points to its own object, and that object's memory counts toward the limit and eviction like a string's. Small collections use one packed buffer of length-prefixed elements: at most `cache_compact_max_entries` elements (128), each at most `cache_compact_max_value_bytes` (64). Larger hashes and sets switch to an open-addressing table with one allocation per field. Lists are chains of packed 8 KiB chunks, so pushes and pops at either end are O(1). Large sorted sets keep a member table plus an ordered index of 256-item chunks. `OBJECT ENCODING` reports the encoding using Redis's names.
 - **Networking.** Cache and broker connections share one port. The first bytes of a connection tell the two protocols apart. A Redis-protocol connection is then moved off the broker's I/O pool onto one of the cache's own event loops: one single-threaded event loop per thread, `cache_io_threads` of them (by default one per core of the node's budget), started with the first cache connection. Loops share no scheduler queue, so throughput grows with cores. The broker's connections and `io_threads` are unchanged. TLS connections stay on the broker pool.
 - **Request path.** The RESP front end parses pipelined commands straight from the connection's read buffer and appends replies to the connection's reused output buffer. When the writer is idle, it sends with one direct non-blocking write. A request costs one read and one write system call and no coroutine switch; only a blocking pop or a client that stops reading suspends the connection. A client that stops reading makes the server stop reading from it (backpressure) rather than buffer without limit. Counters updated per request are striped per thread, so cores do not contend on them.

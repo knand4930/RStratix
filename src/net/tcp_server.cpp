@@ -227,6 +227,7 @@ class Session final : public SessionBase {
   void do_close() {
     if (closed_) return;
     closed_ = true;
+    push_closed_.store(true, std::memory_order_relaxed);
     if (migrated_) {  // the connection lives on in its new session: only end this one's writer
       signal_.cancel();
       return;
@@ -710,9 +711,76 @@ class Session final : public SessionBase {
              "\r\nprocess_id:" + std::to_string(::getpid()) + "\r\ntcp_port:" + std::to_string(srv_.port()) + "\r\n";
     };
     h.info_clients = [this] { return "connected_clients:" + std::to_string(m_cache_conns.value()) + "\r\n"; };
+    // Called by the Pub/Sub hub on the publisher's thread while this session is subscribed;
+    // the session is alive then (RespSession unsubscribes before it is destroyed).
+    h.push = [this](std::string&& frame) { resp_push(std::move(frame)); };
     resp_ = std::make_unique<cache::RespSession>(b_.cache(), std::move(h), required, auth::Principal::allow_all("anonymous"));
     m_cache_conns.add(1);
     if (!required) b_.connections().identify(conn_, "anonymous", "resp", "", "");
+  }
+
+  void resp_push(std::string&& frame) {
+    if (push_closed_.load(std::memory_order_relaxed)) return;
+    bool post = false, overflow = false;
+    {
+      std::lock_guard lk(push_mu_);
+      auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+      if (max && push_buf_.size() + frame.size() > max) {
+        overflow = true;  // a subscriber that does not keep up: close it
+        push_buf_.clear();
+      } else {
+        post = push_buf_.empty();
+        push_buf_ += frame;
+      }
+    }
+    if (overflow) {
+      log::emit(log::Level::warn, "flow-control", "slow cache subscriber disconnected: pending messages exceeded max_pending_bytes",
+                {{"connection", std::to_string(owner_)}, {"remote", peer_}});
+      if (auto self = weak_from_this().lock()) {
+        auto s = std::static_pointer_cast<Session>(std::move(self));
+        asio::post(stream_.get_executor(), [s = std::move(s)] {
+          if (s->close_reason_.empty()) s->close_reason_ = "slow consumer (max_pending_bytes exceeded)";
+          s->do_close();
+        });
+      }
+      return;
+    }
+    if (!post) return;  // a drain is already on its way
+    // The reference moves into the handler, so this thread never drops the last one (that
+    // would destroy the session here, inside the hub's delivery).
+    if (auto self = weak_from_this().lock()) {
+      auto s = std::static_pointer_cast<Session>(std::move(self));
+      asio::post(stream_.get_executor(), [s = std::move(s)] { s->drain_push(); });
+    }
+  }
+
+  void drain_push() {
+    bool overflow = false, schedule = false;
+    {
+      std::lock_guard lk(out_mu_);
+      std::lock_guard pk(push_mu_);
+      if (closed_ || closed_out_ || push_buf_.empty()) {
+        push_buf_.clear();
+        return;
+      }
+      auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+      if (max && out_buf_.size() + out_ref_bytes_ + writing_bytes_ + push_buf_.size() > 2 * max) {
+        overflow = closed_out_ = true;
+        push_buf_.clear();
+      } else {
+        out_buf_ += push_buf_;
+        push_buf_.clear();
+        if (!write_scheduled_) schedule = write_scheduled_ = true;
+      }
+    }
+    if (overflow) {
+      log::emit(log::Level::warn, "flow-control", "slow cache subscriber disconnected: outbound buffer exceeded max_pending_bytes",
+                {{"connection", std::to_string(owner_)}, {"remote", peer_}});
+      if (close_reason_.empty()) close_reason_ = "slow consumer (max_pending_bytes exceeded)";
+      do_close();
+      return;
+    }
+    if (schedule) signal_.cancel();
   }
 
   // Executes every complete Redis command in `in`, writing the replies straight into the
@@ -1993,6 +2061,14 @@ class Session final : public SessionBase {
   std::size_t writing_bytes_ = 0;  // bytes of the write in progress (under out_mu_)
   bool write_scheduled_ = false, closed_out_ = false, writing_ = false;
   std::vector<std::weak_ptr<SessionBase>> congested_;  // subscribers to wait for (subscriber backpressure)
+  // Cache Pub/Sub messages for this session, queued by publishers on their own threads.
+  // A leaf lock: a publisher runs its command under its own out_mu_ and must not take
+  // ours (two sessions publishing to each other would deadlock). drain_push moves the
+  // bytes into out_buf_ on this session's executor. Declared before resp_ so it outlives
+  // the subscription (resp_'s destructor unsubscribes).
+  std::mutex push_mu_;
+  std::string push_buf_;
+  std::atomic<bool> push_closed_{false};  // set by do_close: drop further messages
   enum class Mode : std::uint8_t { unknown, binary, resp };
   Mode mode_ = Mode::unknown;  // decided by the first bytes (consume)
   std::unique_ptr<cache::RespSession> resp_;

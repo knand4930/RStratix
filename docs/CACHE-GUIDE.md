@@ -224,6 +224,75 @@ r.getbit(day, user_id)             # 1
 r.bitcount(day)                    # distinct users today
 ```
 
+### Counting unique items (HyperLogLog)
+
+A bitmap needs one bit per possible ID. A HyperLogLog counts distinct items of any kind
+(user IDs, IP addresses, search terms) in a fixed 12 KB per key, with about 0.8% error:
+
+```python
+r.pfadd("uniq:2026-12-03", "user:17", "user:42", "user:17")
+r.pfcount("uniq:2026-12-03")                          # 2
+r.pfcount("uniq:2026-12-02", "uniq:2026-12-03")       # distinct across both days
+r.pfmerge("uniq:week49", "uniq:2026-12-01", "uniq:2026-12-02", "uniq:2026-12-03")
+```
+
+Use a set instead when you need the exact count or the members themselves.
+
+### Nearby places (geo)
+
+```python
+r.geoadd("stores", (77.5946, 12.9716, "blr-1"), (77.6408, 12.9784, "blr-2"))
+r.geodist("stores", "blr-1", "blr-2", unit="km")     # 5.0647
+r.geosearch("stores", longitude=77.60, latitude=12.97,
+            radius=3, unit="km", withdist=True, sort="ASC")
+# [['blr-1', 0.6119]]
+```
+
+A geo key is a sorted set, so `ZREM stores blr-2` removes a place and `ZCARD stores`
+counts them.
+
+### Compact counters (bit fields)
+
+`BITFIELD` packs many small integers into one string, for example 8-bit counters
+per hour of the day in 24 bytes:
+
+```python
+r.bitfield("hits:page:7").incrby("u8", "#13", 1).execute()   # hour 13; [1]
+r.bitfield("hits:page:7", default_overflow="SAT").incrby("u8", "#13", 500).execute()  # [255]
+r.bitfield_ro("hits:page:7", "u8", "#13")                   # [255]
+```
+
+`OVERFLOW SAT` stops at the type's limit, `WRAP` (the default) wraps around, and `FAIL`
+leaves the value unchanged and returns nil.
+
+### Sorting by another key (SORT)
+
+```python
+r.rpush("cart:1", "sku:9", "sku:3", "sku:5")
+r.mset({"price:sku:9": 20, "price:sku:3": 5, "price:sku:5": 12})
+r.sort("cart:1", by="price:*", get=["#", "price:*"])
+# ['sku:3', '5', 'sku:5', '12', 'sku:9', '20']
+```
+
+`SORT` reads one key per element for every `BY` and `GET` pattern, so keep it to lists
+of thousands of elements. For rankings that change often, keep a sorted set instead.
+
+### Live notifications (Pub/Sub)
+
+```python
+p = r.pubsub()
+p.subscribe("orders.created")
+p.psubscribe("orders.*")                  # every channel starting with "orders."
+r.publish("orders.created", "order:981")  # returns 2: one channel and one pattern match
+
+for msg in p.listen():
+    if msg["type"] in ("message", "pmessage"):
+        print(msg["channel"], msg["data"])
+```
+
+Messages are not stored. A subscriber that is offline, or connected to another node,
+misses them. Use RStratix streams or subjects when every message must arrive.
+
 ### Tags and set algebra
 
 ```python
@@ -421,6 +490,8 @@ alerts to set:
   start with `acme.`, in every command, including multi-key commands such as `MGET`,
   `SINTERCARD` and `ZUNIONSTORE`. It cannot run administrative commands, `DBSIZE` or
   `RANDOMKEY`. Name your keys `acme.user:1`, `acme.session:abc`, and so on.
+  Pub/Sub channels and patterns follow the same rule (`acme.orders.*`), as do the `BY`,
+  `GET` and `STORE` keys of `SORT`.
 - Revoking a token (`rstratix token revoke`), or its expiry, also closes the cache
   connections already signed in with it.
 
@@ -436,6 +507,9 @@ alerts to set:
 | `WRONGTYPE Operation against a key holding the wrong kind of value` | The key holds another type, for example `HGET` on a string. Check with `TYPE <key>`. |
 | `ERR ... is not supported by the RStratix cache` | See [What is not supported](#10-what-is-not-supported). |
 | The connection closes right after connecting | `cache_enabled = false` on that node, or the client sent a request larger than 16 KiB before authenticating. |
+| `ERR Can't execute '...': only (P\|S)SUBSCRIBE / ... are allowed in this context` | A RESP2 connection that is subscribed can only manage subscriptions. Use a second connection for other commands, or `HELLO 3`. |
+| A subscriber is disconnected while messages are flowing | It fell more than `max_pending_bytes` behind (log: `slow cache subscriber disconnected`). Read faster, or raise `max_pending_bytes`. |
+| `WRONGTYPE Key is not a valid HyperLogLog string value.` | `PF*` on a string that is not a HyperLogLog. |
 | `EXEC` returns nil | A watched key changed. Retry the transaction; see section 4. |
 | `EXECABORT Transaction discarded` | A command queued after `MULTI` was invalid. Fix it; nothing ran. |
 | A `BLPOP` never returns | Nothing was pushed to those keys and the timeout is `0` (wait forever). Use a timeout. |
@@ -449,15 +523,14 @@ These commands return a clear error rather than a wrong answer:
 | Feature | Commands | Use instead |
 |---|---|---|
 | Lua scripting and functions | `EVAL`, `EVALSHA`, `SCRIPT`, `FUNCTION`, `FCALL` | `MULTI` / `EXEC` with `WATCH` (section 4) |
-| Pub/Sub on the cache connection | `PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE` | RStratix subjects and streams through the RStratix client SDKs or `rsxctl`, which add persistence, replay and consumer groups |
 | Persistence | `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `DUMP`, `RESTORE` | Keep durable data in RStratix streams and queues. Cache snapshots are on the [roadmap](ROADMAP.md). |
 | Multiple databases | `SELECT 1`, `MOVE`, `SWAPDB` | key prefixes, or tenants |
 | Replication between nodes | (each node has its own cache) | point clients that must share data at the same node |
 
 Other Redis commands not implemented yet answer `ERR unknown command`. These are
-HyperLogLog (`PF*`), geospatial (`GEO*`), Redis streams (`X*`; RStratix has its own
-streams), `SORT`, `BITOP`, `BITFIELD`, `LCS`, hash-field expiry (`HEXPIRE`), `WAIT`,
-`CLIENT TRACKING`, keyspace notifications and the `ACL` commands (use tokens and roles).
+Redis streams (`X*`; RStratix has its own streams), hash-field expiry (`HEXPIRE`),
+`WAIT`, `CLIENT TRACKING`, keyspace notifications, `PFDEBUG` / `PFSELFTEST` and the
+`ACL` commands (use tokens and roles).
 
 ## 11. Coming from Redis: differences to know
 
@@ -478,3 +551,11 @@ streams), `SORT`, `BITOP`, `BITFIELD`, `LCS`, hash-field expiry (`HEXPIRE`), `WA
   are fine for sets of thousands of members, but slow on millions.
 - **No persistence and no replication.** A node restart starts with an empty cache, and
   two nodes do not share keys.
+- **Pub/Sub stays on one node.** A message reaches the subscribers connected to the node
+  it was published on. `SPUBLISH` / `SSUBSCRIBE` work, but on RStratix they are plain
+  channels kept apart from the others, not tied to a cluster slot.
+- **A HyperLogLog is 12 KB from its first element.** Redis keeps small ones in a sparse
+  form of a few hundred bytes. RStratix reads that form but always writes the dense one,
+  so many tiny HyperLogLogs use more memory than in Redis.
+- **`SORT` with `BY` or `GET` inside `MULTI`** holds the entire cache while the
+  transaction runs, like a whole-keyspace command.

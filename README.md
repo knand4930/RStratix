@@ -26,6 +26,18 @@ persisted for replay and queued for workers.
 > and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
+> **New in v0.13:** more of the Redis command set in the cache, written for RStratix.
+> - **Pub/Sub.** `PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE`, sharded `SPUBLISH` / `SSUBSCRIBE`
+>   and `PUBSUB`, with RESP3 push messages. Tenant tokens are kept to their own channels.
+> - **HyperLogLog.** `PFADD`, `PFCOUNT`, `PFMERGE`: distinct counts in 12 KB per key,
+>   0.81% standard error. Values use Redis's format.
+> - **Geospatial.** `GEOADD`, `GEOPOS`, `GEOHASH`, `GEODIST`, `GEOSEARCH`,
+>   `GEOSEARCHSTORE` and the `GEORADIUS` family, with the same geohash scores as Redis.
+> - **Bits, sorting, strings.** `BITOP`, `BITFIELD` / `BITFIELD_RO`, `SORT` / `SORT_RO`
+>   (`BY`, `GET`, `STORE`) and `LCS`.
+> - See the [cache reference](docs/CACHE.md) and the patterns in the
+>   [cache guide](docs/CACHE-GUIDE.md).
+>
 > **New in v0.12:** a faster cache, measured against 0.11.0
 > ([benchmarks](docs/benchmarks/cache.md)).
 > - **Event loops for cache connections.** Redis-protocol connections run on their own

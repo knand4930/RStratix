@@ -223,6 +223,20 @@ Check the installed version with `rstratix version`.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
 
+### Upgrading to 0.13
+
+- No data migration and no new settings: data directories and configuration files from
+  0.12 work unchanged.
+- New cache commands: Pub/Sub, HyperLogLog, geospatial, `BITOP`, `BITFIELD`, `SORT` and
+  `LCS`. See the [cache guide](CACHE-GUIDE.md). Commands that answered
+  `ERR ... is not supported` (`PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE`) or
+  `ERR unknown command` now run.
+- A cache subscriber more than `max_pending_bytes` behind is disconnected, as broker
+  subscribers are.
+- New metrics: `rstratix_cache_pubsub_channels`, `rstratix_cache_pubsub_patterns`,
+  `rstratix_cache_pubsub_published_total`.
+- From 0.11 or older, the notes below also apply.
+
 ### Upgrading to 0.12
 
 - No data migration: data directories and configuration files from 0.11 work unchanged.

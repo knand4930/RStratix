@@ -113,8 +113,12 @@ Next:
   `BZMPOP`), sorted-set algebra (`ZUNION` / `ZINTER` / `ZDIFF` and `*STORE`,
   `ZINTERCARD`), lexicographic ranges, `ZRANGESTORE`, `LMPOP` / `ZMPOP`, bitmaps
   (`SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`); a user guide ([CACHE-GUIDE.md](CACHE-GUIDE.md)).
-- Next: optional snapshots for warm restarts; Pub/Sub on the cache connection, bridged
-  to subjects; HyperLogLog, `BITOP` / `BITFIELD`, `SORT`.
+- Done (v0.13): Pub/Sub on the cache connection (`PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE`,
+  `SPUBLISH` / `SSUBSCRIBE`, `PUBSUB`; RESP3 pushes), HyperLogLog (`PFADD` / `PFCOUNT` /
+  `PFMERGE`, Redis's value format), geospatial (`GEOADD`, `GEOSEARCH`, `GEORADIUS` and
+  the rest), `BITOP`, `BITFIELD` / `BITFIELD_RO`, `SORT` / `SORT_RO`, `LCS`.
+- Next: optional snapshots for warm restarts; cache Pub/Sub bridged to subjects and
+  forwarded between cluster members; sparse HyperLogLogs for small sets.
 - Done (v0.12): cache connections on their own event loops (one per core,
   `cache_io_threads`), with no coroutine switch per request and per-thread counters; a
   per-shard entry allocator that keeps memory near the limit under eviction; permission

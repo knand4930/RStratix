@@ -101,7 +101,9 @@ add_library(rstratix_core
   src/broker/broker.cpp
   src/broker/connections.cpp
   src/broker/admin.cpp
+  src/cache/algo.cpp
   src/cache/cache.cpp
+  src/cache/pubsub.cpp
   src/cache/resp.cpp
   src/cache/types.cpp
   src/auth/auth.cpp

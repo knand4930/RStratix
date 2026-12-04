@@ -5,9 +5,11 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "rstratix/cache/algo.hpp"
 #include "rstratix/cache/types.hpp"
 #include "rstratix/common/clock.hpp"
 
@@ -45,6 +47,11 @@ void bulk(std::string& o, std::string_view s) {
   o.append("\r\n");
 }
 void null(std::string& o, int proto) { o.append(proto >= 3 ? "_\r\n" : "$-1\r\n"); }
+void push(std::string& o, std::size_t n, int proto) {
+  o.push_back(proto >= 3 ? '>' : '*');
+  num(o, static_cast<std::int64_t>(n));
+  o.append("\r\n");
+}
 void array(std::string& o, std::size_t n) {
   o.push_back('*');
   num(o, static_cast<std::int64_t>(n));
@@ -281,12 +288,42 @@ bool parse_exp_opt(Args a, std::size_t& i, ExpOpt& x, bool allow_keepttl, bool a
 
 }  // namespace
 
+// A session's Pub/Sub subscriptions. deliver() runs on publishers' threads; the name sets
+// are only used on the session's own thread.
+struct RespSession::SubSink final : PubSub::Sink {
+  std::function<void(std::string&&)> push;
+  std::atomic<int> proto{2};
+  std::set<std::string, std::less<>> names[3];  // indexed by PubSub::Kind
+  void deliver(PubSub::Kind k, std::string_view pattern, std::string_view channel, std::string_view message) override {
+    std::string f;
+    f.reserve(channel.size() + message.size() + pattern.size() + 48);
+    int p = proto.load(std::memory_order_relaxed);
+    if (k == PubSub::Kind::pattern) {
+      reply::push(f, 4, p);
+      reply::bulk(f, "pmessage");
+      reply::bulk(f, pattern);
+    } else {
+      reply::push(f, 3, p);
+      reply::bulk(f, k == PubSub::Kind::shard ? "smessage" : "message");
+    }
+    reply::bulk(f, channel);
+    reply::bulk(f, message);
+    push(std::move(f));
+  }
+};
+
 struct RespImpl {
   using S = RespSession;
 
   // ---- connection
   static void ping(S& s, Args a, std::string& o) {
     if (a.size() > 2) return wrong_args(o, a[0]);
+    if (s.proto_ < 3 && (s.subscriptions(false) || s.subscriptions(true))) {  // subscribed: ["pong", message]
+      reply::array(o, 2);
+      reply::bulk(o, "pong");
+      reply::bulk(o, a.size() == 2 ? a[1] : std::string_view());
+      return;
+    }
     if (a.size() == 2) reply::bulk(o, a[1]);
     else reply::simple(o, "PONG");
     (void)s;
@@ -339,6 +376,7 @@ struct RespImpl {
     }
     if (s.auth_required_ && !s.authed_) return reply::error(o, "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time");
     s.proto_ = ver;
+    if (s.sink_) s.sink_->proto.store(ver, std::memory_order_relaxed);
     reply::map(o, 7, ver);
     reply::bulk(o, "server");
     reply::bulk(o, "rstratix");
@@ -362,6 +400,7 @@ struct RespImpl {
     reply::simple(o, "OK");
   }
   static void reset(S& s, Args, std::string& o) {
+    s.unsubscribe_all();
     s.in_multi_ = s.multi_error_ = false;
     s.queued_.clear();
     s.watched_.clear();
@@ -423,7 +462,11 @@ struct RespImpl {
     if (all || sec == "stats") {
       r += "# Stats\r\nkeyspace_hits:" + std::to_string(st.hits) + "\r\nkeyspace_misses:" + std::to_string(st.misses) +
            "\r\nexpired_keys:" + std::to_string(st.expired) + "\r\nevicted_keys:" + std::to_string(st.evicted) +
-           "\r\ntotal_writes:" + std::to_string(st.writes) + "\r\noom_rejections:" + std::to_string(st.oom_rejections) + "\r\n\r\n";
+           "\r\ntotal_writes:" + std::to_string(st.writes) + "\r\noom_rejections:" + std::to_string(st.oom_rejections) +
+           "\r\npubsub_channels:" + std::to_string(s.c_.pubsub().channel_count(false)) +
+           "\r\npubsub_patterns:" + std::to_string(s.c_.pubsub().patterns()) +
+           "\r\npubsubshard_channels:" + std::to_string(s.c_.pubsub().channel_count(true)) +
+           "\r\npubsub_messages_published:" + std::to_string(s.c_.pubsub().published()) + "\r\n\r\n";
     }
     if (all || sec == "keyspace") {
       r += "# Keyspace\r\n";
@@ -2224,8 +2267,838 @@ struct RespImpl {
 
   // Key arguments of a command, appended to `keys`; false when the table cannot tell
   // (keyless commands).
+  // ---- Pub/Sub
+  static bool allowed_subscribed(std::string_view n) {
+    return n == "subscribe" || n == "psubscribe" || n == "ssubscribe" || n == "unsubscribe" || n == "punsubscribe" ||
+           n == "sunsubscribe" || n == "ping" || n == "quit" || n == "reset";
+  }
+  static const char* sub_word(PubSub::Kind k, bool sub) {
+    switch (k) {
+      case PubSub::Kind::channel: return sub ? "subscribe" : "unsubscribe";
+      case PubSub::Kind::pattern: return sub ? "psubscribe" : "punsubscribe";
+      case PubSub::Kind::shard: return sub ? "ssubscribe" : "sunsubscribe";
+    }
+    return "";
+  }
+  static void sub_reply(S& s, std::string& o, PubSub::Kind k, bool sub, std::optional<std::string_view> name) {
+    reply::push(o, 3, s.proto_);
+    reply::bulk(o, sub_word(k, sub));
+    if (name) reply::bulk(o, *name);
+    else reply::null(o, s.proto_);
+    reply::integer(o, static_cast<std::int64_t>(s.subscriptions(k == PubSub::Kind::shard)));
+  }
+  static void do_subscribe(S& s, Args a, std::string& o, PubSub::Kind k) {
+    if (!s.h_.push) return reply::error(o, "ERR Pub/Sub is not available on this connection");
+    if (s.in_exec_) return reply::error(o, "ERR " + std::string(sub_word(k, true)) + " is not allowed inside a transaction");
+    if (!s.sink_) {
+      s.sink_ = std::make_unique<RespSession::SubSink>();
+      s.sink_->push = s.h_.push;
+    }
+    s.sink_->proto.store(s.proto_, std::memory_order_relaxed);
+    auto& names = s.sink_->names[static_cast<int>(k)];
+    for (std::size_t i = 1; i < a.size(); ++i) {
+      if (names.emplace(a[i]).second) s.c_.pubsub().subscribe(k, a[i], s.sink_.get());
+      sub_reply(s, o, k, true, a[i]);
+    }
+  }
+  static void do_unsubscribe(S& s, Args a, std::string& o, PubSub::Kind k) {
+    auto* names = s.sink_ ? &s.sink_->names[static_cast<int>(k)] : nullptr;
+    if (a.size() == 1) {  // all of this kind
+      if (!names || names->empty()) return sub_reply(s, o, k, false, std::nullopt);
+      std::vector<std::string> all(names->begin(), names->end());
+      for (auto& n : all) {
+        s.c_.pubsub().unsubscribe(k, n, s.sink_.get());
+        names->erase(n);
+        sub_reply(s, o, k, false, n);
+      }
+      return;
+    }
+    for (std::size_t i = 1; i < a.size(); ++i) {
+      if (names) {
+        if (auto it = names->find(a[i]); it != names->end()) {
+          s.c_.pubsub().unsubscribe(k, a[i], s.sink_.get());
+          names->erase(it);
+        }
+      }
+      sub_reply(s, o, k, false, a[i]);
+    }
+  }
+  static void subscribe(S& s, Args a, std::string& o) { do_subscribe(s, a, o, PubSub::Kind::channel); }
+  static void psubscribe(S& s, Args a, std::string& o) { do_subscribe(s, a, o, PubSub::Kind::pattern); }
+  static void ssubscribe(S& s, Args a, std::string& o) { do_subscribe(s, a, o, PubSub::Kind::shard); }
+  static void unsubscribe(S& s, Args a, std::string& o) { do_unsubscribe(s, a, o, PubSub::Kind::channel); }
+  static void punsubscribe(S& s, Args a, std::string& o) { do_unsubscribe(s, a, o, PubSub::Kind::pattern); }
+  static void sunsubscribe(S& s, Args a, std::string& o) { do_unsubscribe(s, a, o, PubSub::Kind::shard); }
+  static void publish(S& s, Args a, std::string& o) { reply::integer(o, static_cast<std::int64_t>(s.c_.pubsub().publish(false, a[1], a[2]))); }
+  static void spublish(S& s, Args a, std::string& o) { reply::integer(o, static_cast<std::int64_t>(s.c_.pubsub().publish(true, a[1], a[2]))); }
+  static void pubsub(S& s, Args a, std::string& o) {
+    auto& ps = s.c_.pubsub();
+    // a tenant sees only its own channels
+    std::string pre = s.principal_.confined ? s.principal_.tenant + "." : std::string();
+    auto sub = a[1];
+    bool shard = ieq(sub, "shardchannels") || ieq(sub, "shardnumsub");
+    if (ieq(sub, "channels") || ieq(sub, "shardchannels")) {
+      if (a.size() > 3) return wrong_args(o, "pubsub|" + std::string(sub));
+      std::vector<std::string> names;
+      ps.channels(shard, a.size() == 3 ? a[2] : std::string_view(), [&](std::string_view n) {
+        if (n.starts_with(pre)) names.emplace_back(n);
+      });
+      reply::array(o, names.size());
+      for (auto& n : names) reply::bulk(o, n);
+    } else if (ieq(sub, "numsub") || ieq(sub, "shardnumsub")) {
+      reply::map(o, a.size() - 2, s.proto_);
+      for (std::size_t i = 2; i < a.size(); ++i) {
+        reply::bulk(o, a[i]);
+        reply::integer(o, a[i].starts_with(pre) ? static_cast<std::int64_t>(ps.subscribers(shard, a[i])) : 0);
+      }
+    } else if (ieq(sub, "numpat")) {
+      reply::integer(o, pre.empty() ? static_cast<std::int64_t>(ps.patterns()) : 0);
+    } else {
+      reply::error(o, "ERR unknown subcommand '" + std::string(sub.substr(0, 64)) + "'. Try PUBSUB HELP.");
+    }
+  }
+
+  // ---- HyperLogLog
+  static constexpr std::string_view kNotHll = "WRONGTYPE Key is not a valid HyperLogLog string value.";
+  // Reads a string key: false and an error reply when it holds another type.
+  static bool read_string(S& s, std::string_view key, std::string& v, bool& exists, std::string& o) {
+    auto t = s.c_.type(key);
+    exists = t.has_value();
+    if (t && *t != Type::string) return status_err(o, Status::wrong_type), false;
+    v.clear();
+    if (exists) s.c_.get(key, [&](std::string_view x) { v.assign(x); });
+    return true;
+  }
+  static void pfadd(S& s, Args a, std::string& o) {
+    std::string_view key = a[1];
+    s.c_.atomically({&key, 1}, [&] {
+      std::string v;
+      bool exists = false;
+      if (!read_string(s, key, v, exists, o)) return;
+      bool rewrite = !exists;
+      if (!exists) v = algo::hll_empty();
+      else if (!algo::hll_valid(v)) return reply::error(o, kNotHll);
+      else if (v[4] != 0) rewrite = true, algo::hll_to_dense(v);  // sparse (written by Redis): store dense
+      std::size_t lo = v.size(), hi = 0;
+      bool changed = false;
+      for (std::size_t i = 2; i < a.size(); ++i) changed |= algo::hll_add(v, a[i], lo, hi);
+      Status st = Status::ok;
+      std::size_t n = 0;
+      if (rewrite) st = exists ? s.c_.setrange(key, 0, v, n) : s.c_.set(key, v);
+      else if (changed) st = s.c_.setrange(key, lo, std::string_view(v).substr(lo, hi - lo + 1), n);
+      if (st != Status::ok) return status_err(o, st);
+      reply::integer(o, changed || !exists ? 1 : 0);
+    });
+  }
+  static void pfcount(S& s, Args a, std::string& o) {
+    auto keys = a.subspan(1);
+    s.c_.atomically(keys, [&] {
+      std::vector<std::uint8_t> regs(algo::kHllRegisters);
+      for (auto key : keys) {
+        std::string v;
+        bool exists = false;
+        if (!read_string(s, key, v, exists, o)) return;
+        if (!exists) continue;
+        std::uint64_t card = 0;
+        if (keys.size() == 1 && algo::hll_valid(v) && algo::hll_cached(v, card)) return reply::integer(o, static_cast<std::int64_t>(card));
+        if (!algo::hll_registers(v, regs.data(), true)) return reply::error(o, kNotHll);
+        if (keys.size() == 1 && v.size() == algo::kHllDenseBytes && v[4] == 0) {
+          // one dense key: store the estimate in its header, so the next PFCOUNT before a
+          // change reads it instead of summing 16,384 registers (as Redis does)
+          auto card = algo::hll_count(regs.data());
+          std::string b(8, '\0');
+          for (int i = 0; i < 8; ++i) b[static_cast<std::size_t>(i)] = static_cast<char>((card >> (8 * i)) & 0xff);
+          std::size_t n = 0;
+          s.c_.setrange(key, 8, b, n);
+          return reply::integer(o, static_cast<std::int64_t>(card));
+        }
+      }
+      reply::integer(o, static_cast<std::int64_t>(algo::hll_count(regs.data())));
+    });
+  }
+  static void pfmerge(S& s, Args a, std::string& o) {
+    auto keys = a.subspan(1);
+    s.c_.atomically(keys, [&] {
+      std::vector<std::uint8_t> regs(algo::kHllRegisters);
+      bool dest_exists = false;
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        std::string v;
+        bool exists = false;
+        if (!read_string(s, keys[i], v, exists, o)) return;
+        if (i == 0) dest_exists = exists;
+        if (exists && !algo::hll_registers(v, regs.data(), true)) return reply::error(o, kNotHll);
+      }
+      auto d = algo::hll_dense(regs.data());
+      std::size_t n = 0;
+      // in place keeps the destination's expiry, as Redis does
+      auto st = dest_exists ? s.c_.setrange(keys[0], 0, d, n) : s.c_.set(keys[0], d);
+      if (st != Status::ok) return status_err(o, st);
+      reply::simple(o, "OK");
+    });
+  }
+
+  // ---- BITOP / BITFIELD
+  static void bitop(S& s, Args a, std::string& o) {
+    enum Op { AND, OR, XOR, NOT, DIFF, DIFF1, ANDOR, ONE } op;
+    auto w = a[1];
+    if (ieq(w, "and")) op = AND;
+    else if (ieq(w, "or")) op = OR;
+    else if (ieq(w, "xor")) op = XOR;
+    else if (ieq(w, "not")) op = NOT;
+    else if (ieq(w, "diff")) op = DIFF;
+    else if (ieq(w, "diff1")) op = DIFF1;
+    else if (ieq(w, "andor")) op = ANDOR;
+    else if (ieq(w, "one")) op = ONE;
+    else return syntax(o);
+    auto srcs = a.subspan(3);
+    if (op == NOT && srcs.size() != 1) return reply::error(o, "ERR BITOP NOT must be called with a single source key.");
+    if ((op == DIFF || op == DIFF1 || op == ANDOR) && srcs.size() < 2)
+      return reply::error(o, "ERR BITOP " + std::string(op == DIFF ? "DIFF" : op == DIFF1 ? "DIFF1" : "ANDOR") +
+                                 " must be called with at least two source keys.");
+    s.c_.atomically(a.subspan(2), [&] {
+      std::vector<std::string> v(srcs.size());
+      std::size_t len = 0;
+      for (std::size_t i = 0; i < srcs.size(); ++i) {
+        bool exists = false;
+        if (!read_string(s, srcs[i], v[i], exists, o)) return;
+        len = std::max(len, v[i].size());
+      }
+      std::string r(len, '\0');
+      auto at = [&](std::size_t k, std::size_t i) -> unsigned { return i < v[k].size() ? static_cast<unsigned char>(v[k][i]) : 0u; };
+      for (std::size_t i = 0; i < len; ++i) {
+        unsigned x = at(0, i), rest = 0, once = 0, twice = 0;
+        for (std::size_t k = 1; k < v.size(); ++k) rest |= at(k, i);
+        for (std::size_t k = 0; k < v.size(); ++k) twice |= once & at(k, i), once |= at(k, i);
+        unsigned res = 0;
+        switch (op) {
+          case AND:
+            res = 0xff;
+            for (std::size_t k = 0; k < v.size(); ++k) res &= at(k, i);
+            break;
+          case OR: res = x | rest; break;
+          case XOR:
+            for (std::size_t k = 0; k < v.size(); ++k) res ^= at(k, i);
+            break;
+          case NOT: res = ~x & 0xff; break;
+          case DIFF: res = x & ~rest & 0xff; break;
+          case DIFF1: res = ~x & rest & 0xff; break;
+          case ANDOR: res = x & rest; break;
+          case ONE: res = once & ~twice & 0xff; break;
+        }
+        r[i] = static_cast<char>(res);
+      }
+      if (len == 0) {
+        s.c_.del(a[2]);
+        return reply::integer(o, 0);
+      }
+      auto st = s.c_.set(a[2], r);
+      if (st != Status::ok) return status_err(o, st);
+      reply::integer(o, static_cast<std::int64_t>(len));
+    });
+  }
+  struct BfOp {
+    enum Kind { get, set, incrby } kind;
+    algo::BitType t;
+    std::uint64_t off;
+    std::int64_t arg = 0;
+    algo::Overflow ov;
+  };
+  static void bitfield_impl(S& s, Args a, std::string& o, bool ro) {
+    std::vector<BfOp> ops;
+    auto ov = algo::Overflow::wrap;
+    std::uint64_t max_bits = s.c_.max_value() * 8;
+    for (std::size_t i = 2; i < a.size();) {
+      auto w = a[i];
+      if (ieq(w, "overflow")) {
+        if (ro) return reply::error(o, "ERR BITFIELD_RO only supports the GET subcommand");
+        if (i + 1 >= a.size()) return syntax(o);
+        if (ieq(a[i + 1], "wrap")) ov = algo::Overflow::wrap;
+        else if (ieq(a[i + 1], "sat")) ov = algo::Overflow::sat;
+        else if (ieq(a[i + 1], "fail")) ov = algo::Overflow::fail;
+        else return reply::error(o, "ERR Invalid OVERFLOW type specified");
+        i += 2;
+        continue;
+      }
+      BfOp op{};
+      if (ieq(w, "get")) op.kind = BfOp::get;
+      else if (ieq(w, "set")) op.kind = BfOp::set;
+      else if (ieq(w, "incrby")) op.kind = BfOp::incrby;
+      else return syntax(o);
+      if (ro && op.kind != BfOp::get) return reply::error(o, "ERR BITFIELD_RO only supports the GET subcommand");
+      std::size_t need = op.kind == BfOp::get ? 3 : 4;
+      if (i + need > a.size()) return syntax(o);
+      if (!algo::parse_bit_type(a[i + 1], op.t))
+        return reply::error(o, "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.");
+      auto offs = a[i + 2];
+      bool mul = !offs.empty() && offs[0] == '#';
+      std::int64_t off = 0;
+      if (!to_i64(mul ? offs.substr(1) : offs, off) || off < 0) return reply::error(o, "ERR bit offset is not an integer or out of range");
+      auto bits = static_cast<std::uint64_t>(off) * (mul ? op.t.bits : 1);
+      if (bits + op.t.bits > max_bits) return reply::error(o, "ERR bit offset is not an integer or out of range");
+      op.off = bits;
+      if (op.kind != BfOp::get && !to_i64(a[i + 3], op.arg)) return not_int(o);
+      op.ov = ov;
+      ops.push_back(op);
+      i += need;
+    }
+    std::string_view key = a[1];
+    s.c_.atomically({&key, 1}, [&] {
+      std::string v;
+      bool exists = false;
+      if (!read_string(s, key, v, exists, o)) return;
+      std::size_t lo = std::string::npos, hi = 0;
+      std::string r;
+      reply::array(r, ops.size());
+      for (auto& op : ops) {
+        auto old = algo::bf_get(v, op.off, op.t);
+        if (op.kind == BfOp::get) {
+          reply::integer(r, old);
+          continue;
+        }
+        algo::i128 want = op.kind == BfOp::set ? static_cast<algo::i128>(op.arg) : static_cast<algo::i128>(old) + op.arg;
+        std::int64_t nv = 0;
+        if (!algo::bf_fit(want, op.t, op.ov, nv)) {
+          reply::null(r, s.proto_);
+          continue;
+        }
+        algo::bf_set(v, op.off, op.t, nv);
+        lo = std::min<std::size_t>(lo, op.off >> 3);
+        hi = std::max<std::size_t>(hi, (op.off + op.t.bits - 1) >> 3);
+        reply::integer(r, op.kind == BfOp::set ? old : nv);
+      }
+      if (lo != std::string::npos) {
+        std::size_t n = 0;
+        auto st = s.c_.setrange(key, lo, std::string_view(v).substr(lo, hi - lo + 1), n);
+        if (st != Status::ok) return status_err(o, st);
+      }
+      o += r;
+    });
+  }
+  static void bitfield(S& s, Args a, std::string& o) { bitfield_impl(s, a, o, false); }
+  static void bitfield_ro(S& s, Args a, std::string& o) { bitfield_impl(s, a, o, true); }
+
+  // ---- geo (positions are sorted-set members scored by their 52-bit geohash)
+  static bool parse_lonlat(std::string_view x, std::string_view y, algo::GeoPoint& p, std::string& o) {
+    double lon = 0, lat = 0;
+    if (!parse_score(x, lon) || !parse_score(y, lat)) return reply::error(o, "ERR value is not a valid float"), false;
+    if (!algo::geo_valid(lon, lat)) {
+      char b[128];
+      std::snprintf(b, sizeof b, "ERR invalid longitude,latitude pair %f,%f", lon, lat);
+      return reply::error(o, b), false;
+    }
+    p = {lon, lat};
+    return true;
+  }
+  static void geo_coord(S& s, std::string& o, algo::GeoPoint p) {
+    reply::array(o, 2);
+    reply::dbl(o, p.lon, s.proto_);
+    reply::dbl(o, p.lat, s.proto_);
+  }
+  static void geo_dist(S& s, std::string& o, double d) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.4f", d);
+    if (s.proto_ >= 3) reply::dbl(o, std::strtod(b, nullptr), 3);
+    else reply::bulk(o, b);
+  }
+  static void geoadd(S& s, Args a, std::string& o) {
+    ZSetObj::AddFlags f;
+    bool ch = false;
+    std::size_t i = 2;
+    for (; i < a.size(); ++i) {
+      if (ieq(a[i], "nx")) f.nx = true;
+      else if (ieq(a[i], "xx")) f.xx = true;
+      else if (ieq(a[i], "ch")) ch = true;
+      else break;
+    }
+    if (f.nx && f.xx) return reply::error(o, "ERR XX and NX options at the same time are not compatible");
+    if (i >= a.size() || (a.size() - i) % 3 != 0) return syntax(o);
+    std::vector<std::pair<double, std::string_view>> items;
+    for (; i < a.size(); i += 3) {
+      algo::GeoPoint p;
+      if (!parse_lonlat(a[i], a[i + 1], p, o)) return;
+      items.emplace_back(static_cast<double>(algo::geo_encode(p.lon, p.lat)), a[i + 2]);
+    }
+    std::int64_t n = 0;
+    auto st = s.c_.with(a[1], Type::zset, Access::create, [&](Obj* obj) {
+      auto* z = static_cast<ZSetObj*>(obj);
+      for (auto& [score, member] : items) {
+        double sc = score;
+        auto r = z->add(member, sc, f);
+        if (r == ZSetObj::AddResult::added || (ch && r == ZSetObj::AddResult::updated)) ++n;
+      }
+    });
+    if (st != Status::ok) return status_err(o, st);
+    reply::integer(o, n);
+  }
+  static void geopos(S& s, Args a, std::string& o) {
+    std::string r;
+    auto st = s.c_.with(a[1], Type::zset, Access::read, [&](Obj* obj) {
+      auto* z = static_cast<ZSetObj*>(obj);
+      reply::array(r, a.size() - 2);
+      for (std::size_t i = 2; i < a.size(); ++i) {
+        auto sc = z ? z->score(a[i]) : std::nullopt;
+        if (!sc) s.proto_ >= 3 ? reply::null(r, 3) : void(r.append("*-1\r\n"));
+        else geo_coord(s, r, algo::geo_decode(static_cast<std::uint64_t>(*sc)));
+      }
+    });
+    if (st != Status::ok) return status_err(o, st);
+    o += r;
+  }
+  static void geohash(S& s, Args a, std::string& o) {
+    std::string r;
+    auto st = s.c_.with(a[1], Type::zset, Access::read, [&](Obj* obj) {
+      auto* z = static_cast<ZSetObj*>(obj);
+      reply::array(r, a.size() - 2);
+      for (std::size_t i = 2; i < a.size(); ++i) {
+        auto sc = z ? z->score(a[i]) : std::nullopt;
+        if (!sc) reply::null(r, s.proto_);
+        else reply::bulk(r, algo::geo_hash_string(static_cast<std::uint64_t>(*sc)));
+      }
+    });
+    if (st != Status::ok) return status_err(o, st);
+    o += r;
+  }
+  static void geodist(S& s, Args a, std::string& o) {
+    if (a.size() > 5) return syntax(o);
+    double unit = a.size() == 5 ? algo::geo_unit(a[4]) : 1;
+    if (unit == 0) return reply::error(o, "ERR unsupported unit provided. please use M, KM, FT, MI");
+    std::optional<double> s1, s2;
+    auto st = s.c_.with(a[1], Type::zset, Access::read, [&](Obj* obj) {
+      if (!obj) return;
+      auto* z = static_cast<ZSetObj*>(obj);
+      s1 = z->score(a[2]);
+      s2 = z->score(a[3]);
+    });
+    if (st != Status::ok) return status_err(o, st);
+    if (!s1 || !s2) return reply::null(o, s.proto_);
+    geo_dist(s, o, algo::geo_distance(algo::geo_decode(static_cast<std::uint64_t>(*s1)), algo::geo_decode(static_cast<std::uint64_t>(*s2))) / unit);
+  }
+  struct GeoQuery {
+    bool from_member = false, from_lonlat = false, by_radius = false, by_box = false;
+    std::string_view member;
+    algo::GeoPoint c;
+    double radius = 0, width = 0, height = 0, unit = 1;
+    int sort = 0;  // 1 asc, 2 desc
+    std::int64_t count = 0;
+    bool any = false, withcoord = false, withdist = false, withhash = false, storedist = false;
+    std::string_view store;
+  };
+  struct GeoHit {
+    std::string member;
+    double dist;
+    std::uint64_t bits;
+    algo::GeoPoint p;
+  };
+  // Options after the centre and shape (shared by GEOSEARCH and GEORADIUS*).
+  static bool geo_options(Args a, std::size_t i, GeoQuery& q, bool allow_store, bool search, std::string& o) {
+    for (; i < a.size(); ++i) {
+      auto w = a[i];
+      if (ieq(w, "withcoord")) q.withcoord = true;
+      else if (ieq(w, "withdist")) q.withdist = true;
+      else if (ieq(w, "withhash")) q.withhash = true;
+      else if (ieq(w, "asc")) q.sort = 1;
+      else if (ieq(w, "desc")) q.sort = 2;
+      else if (ieq(w, "any")) q.any = true;
+      else if (ieq(w, "count") && i + 1 < a.size()) {
+        if (!to_i64(a[++i], q.count)) return not_int(o), false;
+        if (q.count <= 0) return reply::error(o, "ERR COUNT must be > 0"), false;
+      } else if (search && ieq(w, "frommember") && i + 1 < a.size()) {
+        if (q.from_member || q.from_lonlat) return reply::error(o, "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for geosearch"), false;
+        q.from_member = true, q.member = a[++i];
+      } else if (search && ieq(w, "fromlonlat") && i + 2 < a.size()) {
+        if (q.from_member || q.from_lonlat) return reply::error(o, "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for geosearch"), false;
+        if (!parse_lonlat(a[i + 1], a[i + 2], q.c, o)) return false;
+        q.from_lonlat = true, i += 2;
+      } else if (search && ieq(w, "byradius") && i + 2 < a.size()) {
+        if (q.by_radius || q.by_box) return reply::error(o, "ERR exactly one of BYRADIUS and BYBOX can be specified for geosearch"), false;
+        if (!parse_score(a[i + 1], q.radius) || q.radius < 0) return reply::error(o, "ERR radius cannot be negative"), false;
+        if ((q.unit = algo::geo_unit(a[i + 2])) == 0) return reply::error(o, "ERR unsupported unit provided. please use M, KM, FT, MI"), false;
+        q.by_radius = true, i += 2;
+      } else if (search && ieq(w, "bybox") && i + 3 < a.size()) {
+        if (q.by_radius || q.by_box) return reply::error(o, "ERR exactly one of BYRADIUS and BYBOX can be specified for geosearch"), false;
+        if (!parse_score(a[i + 1], q.width) || !parse_score(a[i + 2], q.height) || q.width < 0 || q.height < 0)
+          return reply::error(o, "ERR height or width cannot be negative"), false;
+        if ((q.unit = algo::geo_unit(a[i + 3])) == 0) return reply::error(o, "ERR unsupported unit provided. please use M, KM, FT, MI"), false;
+        q.by_box = true, i += 3;
+      } else if (search && allow_store && ieq(w, "storedist")) {
+        q.storedist = true;
+      } else if (!search && allow_store && (ieq(w, "store") || ieq(w, "storedist")) && i + 1 < a.size()) {
+        q.storedist = ieq(w, "storedist");
+        q.store = a[++i];
+      } else {
+        return syntax(o), false;
+      }
+    }
+    if (search && !(q.from_member || q.from_lonlat))
+      return reply::error(o, "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for geosearch"), false;
+    if (search && !(q.by_radius || q.by_box))
+      return reply::error(o, "ERR exactly one of BYRADIUS and BYBOX can be specified for geosearch"), false;
+    if (q.any && !q.count) return reply::error(o, "ERR the ANY argument requires COUNT argument"), false;
+    bool storing = !q.store.empty() || (search && allow_store);
+    if (storing && (q.withcoord || q.withdist || q.withhash))
+      return reply::error(o, std::string("ERR ") + (search ? "WITHDIST, WITHHASH and WITHCOORD options are not compatible with GEOSEARCHSTORE" :
+                                                             "STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options")),
+             false;
+    return true;
+  }
+  // Members of z inside the query's area. False (and an error reply) when FROMMEMBER is missing.
+  static bool geo_find(ZSetObj* z, GeoQuery& q, std::vector<GeoHit>& hits, std::string& o) {
+    if (!z) return true;
+    if (q.from_member) {
+      auto sc = z->score(q.member);
+      if (!sc) return reply::error(o, "ERR could not decode requested zset member"), false;
+      q.c = algo::geo_decode(static_cast<std::uint64_t>(*sc));
+    }
+    double r = q.radius * q.unit, w = q.width * q.unit, h = q.height * q.unit;
+    double half_w = q.by_box ? w / 2 : r, half_h = q.by_box ? h / 2 : r;
+    auto visit = [&](std::string_view m, double score) {
+      auto bits = static_cast<std::uint64_t>(score);
+      auto p = algo::geo_decode(bits);
+      double d = 0;
+      if (q.by_box) {
+        if (!algo::geo_in_box(q.c, p, w, h, d)) return;
+      } else if ((d = algo::geo_distance(q.c, p)) > r) {
+        return;
+      }
+      hits.push_back({std::string(m), d, bits, p});
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    if (z->size() > 64 && algo::geo_ranges(q.c, half_w, half_h, ranges)) {
+      for (auto& [lo, hi] : ranges) {
+        auto from = z->lower_rank(static_cast<double>(lo), false), to = z->lower_rank(static_cast<double>(hi), false);
+        if (from < to) z->range_rank(from, to - 1, false, visit);
+      }
+    } else if (z->size()) {
+      z->range_rank(0, z->size() - 1, false, visit);
+    }
+    if (q.sort || (q.count && !q.any))
+      std::stable_sort(hits.begin(), hits.end(), [&](const GeoHit& x, const GeoHit& y) { return q.sort == 2 ? x.dist > y.dist : x.dist < y.dist; });
+    if (q.count && hits.size() > static_cast<std::size_t>(q.count)) hits.resize(static_cast<std::size_t>(q.count));
+    return true;
+  }
+  static void geo_reply(S& s, const GeoQuery& q, const std::vector<GeoHit>& hits, std::string& o) {
+    reply::array(o, hits.size());
+    std::size_t extra = (q.withdist ? 1 : 0) + (q.withhash ? 1 : 0) + (q.withcoord ? 1 : 0);
+    for (auto& h : hits) {
+      if (!extra) {
+        reply::bulk(o, h.member);
+        continue;
+      }
+      reply::array(o, 1 + extra);
+      reply::bulk(o, h.member);
+      if (q.withdist) geo_dist(s, o, h.dist / q.unit);
+      if (q.withhash) reply::integer(o, static_cast<std::int64_t>(h.bits));
+      if (q.withcoord) geo_coord(s, o, h.p);
+    }
+  }
+  // Runs a query against src; with q.store set (or store_to), writes the hits to that key.
+  static void geo_run(S& s, std::string_view src, GeoQuery& q, std::string_view store_to, std::string& o) {
+    std::string_view keys[2] = {src, store_to};
+    s.c_.atomically({keys, store_to.empty() ? 1u : 2u}, [&] {
+      std::vector<GeoHit> hits;
+      bool ok = true;
+      auto st = s.c_.with(src, Type::zset, Access::read, [&](Obj* obj) { ok = geo_find(static_cast<ZSetObj*>(obj), q, hits, o); });
+      if (st != Status::ok) return status_err(o, st);
+      if (!ok) return;
+      if (store_to.empty()) return geo_reply(s, q, hits, o);
+      s.c_.del(store_to);
+      if (!hits.empty()) {
+        st = s.c_.with(store_to, Type::zset, Access::create, [&](Obj* obj) {
+          auto* z = static_cast<ZSetObj*>(obj);
+          for (auto& h : hits) {
+            double sc = q.storedist ? h.dist / q.unit : static_cast<double>(h.bits);
+            z->add(h.member, sc, {});
+          }
+        });
+        if (st != Status::ok) return status_err(o, st);
+      }
+      reply::integer(o, static_cast<std::int64_t>(hits.size()));
+    });
+  }
+  static void geosearch(S& s, Args a, std::string& o) {
+    GeoQuery q;
+    if (!geo_options(a, 2, q, false, true, o)) return;
+    geo_run(s, a[1], q, {}, o);
+  }
+  static void geosearchstore(S& s, Args a, std::string& o) {
+    GeoQuery q;
+    if (!geo_options(a, 3, q, true, true, o)) return;
+    geo_run(s, a[2], q, a[1], o);
+  }
+  // GEORADIUS key lon lat radius unit ... / GEORADIUSBYMEMBER key member radius unit ...
+  static void georadius_impl(S& s, Args a, std::string& o, bool by_member, bool ro) {
+    GeoQuery q;
+    std::size_t i = 2;
+    if (by_member) {
+      q.from_member = true, q.member = a[i++];
+    } else {
+      if (!parse_lonlat(a[2], a[3], q.c, o)) return;
+      q.from_lonlat = true, i = 4;
+    }
+    if (i + 1 >= a.size()) return syntax(o);
+    if (!parse_score(a[i], q.radius) || q.radius < 0) return reply::error(o, "ERR radius cannot be negative");
+    if ((q.unit = algo::geo_unit(a[i + 1])) == 0) return reply::error(o, "ERR unsupported unit provided. please use M, KM, FT, MI");
+    q.by_radius = true;
+    if (!geo_options(a, i + 2, q, !ro, false, o)) return;
+    geo_run(s, a[1], q, q.store, o);
+  }
+  static void georadius(S& s, Args a, std::string& o) { georadius_impl(s, a, o, false, false); }
+  static void georadius_ro(S& s, Args a, std::string& o) { georadius_impl(s, a, o, false, true); }
+  static void georadiusbymember(S& s, Args a, std::string& o) { georadius_impl(s, a, o, true, false); }
+  static void georadiusbymember_ro(S& s, Args a, std::string& o) { georadius_impl(s, a, o, true, true); }
+
+  // ---- SORT
+  struct SortSpec {
+    std::string_view by;  // empty: sort by the elements
+    bool nosort = false, desc = false, alpha = false;
+    std::int64_t offset = 0, count = -1;
+    std::vector<std::string_view> gets;
+    std::string_view store;
+  };
+  static bool parse_sort(Args a, SortSpec& sp, bool ro, std::string& o) {
+    for (std::size_t i = 2; i < a.size(); ++i) {
+      auto w = a[i];
+      if (ieq(w, "asc")) sp.desc = false;
+      else if (ieq(w, "desc")) sp.desc = true;
+      else if (ieq(w, "alpha")) sp.alpha = true;
+      else if (ieq(w, "limit") && i + 2 < a.size()) {
+        if (!to_i64(a[i + 1], sp.offset) || !to_i64(a[i + 2], sp.count)) return not_int(o), false;
+        i += 2;
+      } else if (ieq(w, "by") && i + 1 < a.size()) {
+        sp.by = a[++i];
+        sp.nosort = sp.by.find('*') == std::string_view::npos;
+      } else if (ieq(w, "get") && i + 1 < a.size()) {
+        sp.gets.push_back(a[++i]);
+      } else if (!ro && ieq(w, "store") && i + 1 < a.size()) {
+        sp.store = a[++i];
+      } else {
+        return syntax(o), false;
+      }
+    }
+    return true;
+  }
+  // Value of a BY / GET pattern for an element: "*" replaced by it, "key->field" reads a
+  // hash field. nullopt when the key or field is missing.
+  static std::optional<std::string> sort_lookup(S& s, std::string_view pat, std::string_view el) {
+    if (pat == "#") return std::string(el);
+    auto star = pat.find('*');
+    if (star == std::string_view::npos) return std::nullopt;
+    std::string_view field;
+    auto arrow = pat.find("->", star + 1);
+    std::string_view kp = pat;
+    if (arrow != std::string_view::npos && arrow + 2 < pat.size()) kp = pat.substr(0, arrow), field = pat.substr(arrow + 2);
+    std::string key = std::string(kp.substr(0, star)) + std::string(el) + std::string(kp.substr(star + 1));
+    std::optional<std::string> r;
+    if (field.empty()) {
+      s.c_.get(key, [&](std::string_view v) { r.emplace(v); });
+    } else {
+      s.c_.with(key, Type::hash, Access::read, [&](Obj* obj) {
+        if (!obj) return;
+        if (auto v = static_cast<HashObj*>(obj)->map().find(field)) r.emplace(*v);
+      });
+    }
+    return r;
+  }
+  static void sort_impl(S& s, Args a, std::string& o, bool ro) {
+    SortSpec sp;
+    if (!parse_sort(a, sp, ro, o)) return;
+    std::vector<std::string> els;
+    bool zset = false;
+    auto t = s.c_.type(a[1]);
+    if (t == Type::string) return status_err(o, Status::wrong_type);
+    if (t) {
+      auto st = s.c_.with(a[1], *t, Access::read, [&](Obj* obj) {
+        if (!obj) return;
+        switch (*t) {
+          case Type::list: static_cast<ListObj*>(obj)->range(0, -1, [&](std::string_view v) { els.emplace_back(v); }); break;
+          case Type::set: static_cast<SetObj*>(obj)->map().for_each([&](std::string_view k, std::string_view) { els.emplace_back(k); }); break;
+          case Type::zset: {
+            auto* z = static_cast<ZSetObj*>(obj);
+            zset = true;
+            if (z->size()) z->range_rank(0, z->size() - 1, false, [&](std::string_view m, double) { els.emplace_back(m); });
+            break;
+          }
+          default: break;
+        }
+      });
+      if (st != Status::ok) return status_err(o, st);
+    }
+    // a set has no order: without sorting, Redis still sorts it so results are stable
+    bool sorting = !sp.nosort || (t == Type::set && !sp.store.empty());
+    if (sorting) {
+      struct Item {
+        std::size_t i;
+        double num = 0;
+        std::string key;
+      };
+      std::vector<Item> items(els.size());
+      for (std::size_t k = 0; k < els.size(); ++k) {
+        items[k].i = k;
+        std::optional<std::string> v;
+        if (sp.by.empty() || sp.nosort) v = els[k];
+        else v = sort_lookup(s, sp.by, els[k]);
+        if (sp.alpha) {
+          items[k].key = v.value_or("");
+        } else if (v) {
+          if (!parse_score(*v, items[k].num) || std::isnan(items[k].num))
+            return reply::error(o, "ERR One or more scores can't be converted into double");
+        }
+      }
+      std::stable_sort(items.begin(), items.end(), [&](const Item& x, const Item& y) {
+        int c = sp.alpha ? x.key.compare(y.key) : (x.num < y.num ? -1 : x.num > y.num ? 1 : 0);
+        if (c == 0 && !sp.alpha) c = els[x.i].compare(els[y.i]);
+        return sp.desc ? c > 0 : c < 0;
+      });
+      std::vector<std::string> sorted;
+      sorted.reserve(els.size());
+      for (auto& it : items) sorted.push_back(std::move(els[it.i]));
+      els = std::move(sorted);
+    } else if (sp.desc && zset) {
+      std::reverse(els.begin(), els.end());
+    }
+    // LIMIT
+    auto n = static_cast<std::int64_t>(els.size());
+    std::int64_t start = std::clamp<std::int64_t>(sp.offset, 0, n);
+    std::int64_t len = sp.count < 0 ? n - start : std::min(sp.count, n - start);
+    std::vector<std::optional<std::string>> out;
+    for (std::int64_t k = start; k < start + len; ++k) {
+      auto& el = els[static_cast<std::size_t>(k)];
+      if (sp.gets.empty()) out.emplace_back(el);
+      else
+        for (auto g : sp.gets) out.push_back(sort_lookup(s, g, el));
+    }
+    if (sp.store.empty()) {
+      reply::array(o, out.size());
+      for (auto& v : out) v ? reply::bulk(o, *v) : reply::null(o, s.proto_);
+      return;
+    }
+    std::string_view dest = sp.store;
+    s.c_.atomically({&dest, 1}, [&] {
+      s.c_.del(dest);
+      if (!out.empty()) {
+        auto st = s.c_.with(dest, Type::list, Access::create, [&](Obj* obj) {
+          for (auto& v : out) static_cast<ListObj*>(obj)->push_back(v ? std::string_view(*v) : std::string_view());
+        });
+        if (st != Status::ok) return status_err(o, st);
+      }
+      reply::integer(o, static_cast<std::int64_t>(out.size()));
+    });
+  }
+  static void sort(S& s, Args a, std::string& o) { sort_impl(s, a, o, false); }
+  static void sort_ro(S& s, Args a, std::string& o) { sort_impl(s, a, o, true); }
+
+  // ---- LCS
+  static void lcs(S& s, Args a, std::string& o) {
+    bool want_len = false, want_idx = false, withlen = false;
+    std::int64_t minlen = 0;
+    for (std::size_t i = 3; i < a.size(); ++i) {
+      if (ieq(a[i], "len")) want_len = true;
+      else if (ieq(a[i], "idx")) want_idx = true;
+      else if (ieq(a[i], "withmatchlen")) withlen = true;
+      else if (ieq(a[i], "minmatchlen") && i + 1 < a.size()) {
+        if (!to_i64(a[++i], minlen)) return not_int(o);
+        if (minlen < 0) minlen = 0;
+      } else {
+        return syntax(o);
+      }
+    }
+    if (want_len && want_idx) return reply::error(o, "ERR If you want both the length and indexes, please just use IDX.");
+    std::string x, y;
+    bool ex = false;
+    std::string_view keys[2] = {a[1], a[2]};
+    bool ok = true;
+    s.c_.atomically(keys, [&] {
+      for (int k = 0; k < 2 && ok; ++k) {
+        auto t = s.c_.type(keys[k]);
+        if (t && *t != Type::string) {
+          reply::error(o, "WRONGTYPE The specified keys must contain string values");
+          ok = false;
+          return;
+        }
+        if (!read_string(s, keys[k], k ? y : x, ex, o)) ok = false;
+      }
+    });
+    if (!ok) return;
+    std::size_t n = x.size(), m = y.size();
+    if (static_cast<double>(n + 1) * static_cast<double>(m + 1) * sizeof(std::uint32_t) > static_cast<double>(s.c_.max_value()))
+      return reply::error(o, "ERR Insufficient memory, transient memory for LCS exceeds the largest value allowed (cache_max_value_bytes)");
+    std::vector<std::uint32_t> dp((n + 1) * (m + 1), 0);
+    auto at = [&](std::size_t i, std::size_t j) -> std::uint32_t& { return dp[i * (m + 1) + j]; };
+    for (std::size_t i = 1; i <= n; ++i)
+      for (std::size_t j = 1; j <= m; ++j)
+        at(i, j) = x[i - 1] == y[j - 1] ? at(i - 1, j - 1) + 1 : std::max(at(i - 1, j), at(i, j - 1));
+    std::uint32_t total = at(n, m);
+    if (want_len) return reply::integer(o, total);
+    std::string res(total, '\0');
+    std::size_t idx = total;
+    struct Match {
+      std::size_t a0, a1, b0, b1;
+    };
+    std::vector<Match> matches;
+    std::size_t i = n, j = m, as = n, ae = 0, bs = 0, be = 0;
+    while (i > 0 && j > 0) {
+      bool emit = false;
+      if (x[i - 1] == y[j - 1]) {
+        res[--idx] = x[i - 1];
+        if (as == n) as = ae = i - 1, bs = be = j - 1;
+        else if (as == i && bs == j) --as, --bs;
+        else emit = true;
+        if (as == 0 || bs == 0) emit = true;
+        --i, --j;
+      } else {
+        if (at(i - 1, j) > at(i, j - 1)) --i;
+        else --j;
+        if (as != n) emit = true;
+      }
+      if (emit) {
+        std::size_t len = ae - as + 1;
+        if (minlen == 0 || len >= static_cast<std::size_t>(minlen)) matches.push_back({as, ae, bs, be});
+        as = n;
+      }
+    }
+    if (!want_idx) return reply::bulk(o, res);
+    reply::map(o, 2, s.proto_);
+    reply::bulk(o, "matches");
+    reply::array(o, matches.size());
+    for (auto& mt : matches) {
+      reply::array(o, withlen ? 3 : 2);
+      reply::array(o, 2);
+      reply::integer(o, static_cast<std::int64_t>(mt.a0));
+      reply::integer(o, static_cast<std::int64_t>(mt.a1));
+      reply::array(o, 2);
+      reply::integer(o, static_cast<std::int64_t>(mt.b0));
+      reply::integer(o, static_cast<std::int64_t>(mt.b1));
+      if (withlen) reply::integer(o, static_cast<std::int64_t>(mt.a1 - mt.a0 + 1));
+    }
+    reply::bulk(o, "len");
+    reply::integer(o, total);
+  }
+
   static bool command_keys(const RespSession::Command& cmd, std::string_view name, Args a, std::vector<std::string_view>& keys) {
     auto n = static_cast<int>(a.size());
+    // keys in option positions: SORT (STORE, and BY / GET patterns, which name other keys:
+    // reported so a tenant's patterns must stay in its namespace, and false so EXEC locks
+    // every shard), GEORADIUS* STORE / STOREDIST
+    if (name == "sort" || name == "sort_ro") {
+      if (n > 1) keys.push_back(a[1]);
+      bool lookups = false;
+      for (int i = 2; i + 1 < n; ++i) {
+        if (ieq(a[static_cast<std::size_t>(i)], "store")) keys.push_back(a[static_cast<std::size_t>(++i)]);
+        else if (ieq(a[static_cast<std::size_t>(i)], "by") || ieq(a[static_cast<std::size_t>(i)], "get")) {
+          auto pat = a[static_cast<std::size_t>(++i)];
+          if (pat != "#" && pat.find('*') != std::string_view::npos) keys.push_back(pat), lookups = true;
+        } else if (ieq(a[static_cast<std::size_t>(i)], "limit")) {
+          i += 2;
+        }
+      }
+      return !lookups;
+    }
+    if (name == "georadius" || name == "georadiusbymember") {
+      if (n > 1) keys.push_back(a[1]);
+      for (int i = 2; i + 1 < n; ++i)
+        if (ieq(a[static_cast<std::size_t>(i)], "store") || ieq(a[static_cast<std::size_t>(i)], "storedist")) keys.push_back(a[static_cast<std::size_t>(++i)]);
+      return true;
+    }
     // commands whose keys follow a numkeys argument (at index `at`; some also have a
     // destination key at index 1)
     struct NumKeys {
@@ -2262,6 +3135,39 @@ struct RespImpl {
     static const std::unordered_map<std::string_view, C> t = {
         {"ping", {-1, F_NOAUTH | F_KEYLESS, 0, 0, 0, &ping}},
         {"echo", {2, F_KEYLESS, 0, 0, 0, &echo}},
+        // Pub/Sub (channel names are checked like keys for tenants)
+        {"subscribe", {-2, F_READ, 1, -1, 1, &subscribe}},
+        {"psubscribe", {-2, F_READ, 1, -1, 1, &psubscribe}},
+        {"ssubscribe", {-2, F_READ, 1, -1, 1, &ssubscribe}},
+        {"unsubscribe", {-1, F_KEYLESS, 0, 0, 0, &unsubscribe}},
+        {"punsubscribe", {-1, F_KEYLESS, 0, 0, 0, &punsubscribe}},
+        {"sunsubscribe", {-1, F_KEYLESS, 0, 0, 0, &sunsubscribe}},
+        {"publish", {3, F_WRITE, 1, 1, 1, &publish}},
+        {"spublish", {3, F_WRITE, 1, 1, 1, &spublish}},
+        {"pubsub", {-2, F_READ | F_KEYLESS, 0, 0, 0, &pubsub}},
+        // HyperLogLog
+        {"pfadd", {-2, F_WRITE, 1, 1, 1, &pfadd}},
+        {"pfcount", {-2, F_READ, 1, -1, 1, &pfcount}},
+        {"pfmerge", {-2, F_WRITE, 1, -1, 1, &pfmerge}},
+        // bit operations
+        {"bitop", {-4, F_WRITE, 2, -1, 1, &bitop}},
+        {"bitfield", {-2, F_WRITE, 1, 1, 1, &bitfield}},
+        {"bitfield_ro", {-2, F_READ, 1, 1, 1, &bitfield_ro}},
+        // geo
+        {"geoadd", {-5, F_WRITE, 1, 1, 1, &geoadd}},
+        {"geopos", {-2, F_READ, 1, 1, 1, &geopos}},
+        {"geohash", {-2, F_READ, 1, 1, 1, &geohash}},
+        {"geodist", {-4, F_READ, 1, 1, 1, &geodist}},
+        {"geosearch", {-7, F_READ, 1, 1, 1, &geosearch}},
+        {"geosearchstore", {-8, F_WRITE, 1, 2, 1, &geosearchstore}},
+        {"georadius", {-6, F_WRITE, 1, 1, 1, &georadius}},
+        {"georadius_ro", {-6, F_READ, 1, 1, 1, &georadius_ro}},
+        {"georadiusbymember", {-5, F_WRITE, 1, 1, 1, &georadiusbymember}},
+        {"georadiusbymember_ro", {-5, F_READ, 1, 1, 1, &georadiusbymember_ro}},
+        // SORT, LCS
+        {"sort", {-2, F_WRITE, 1, 1, 1, &sort}},
+        {"sort_ro", {-2, F_READ, 1, 1, 1, &sort_ro}},
+        {"lcs", {-3, F_READ, 1, 2, 1, &lcs}},
         {"quit", {-1, F_NOAUTH | F_KEYLESS, 0, 0, 0, &quit}},
         {"auth", {-2, F_NOAUTH | F_KEYLESS, 0, 0, 0, &auth}},
         {"hello", {-1, F_NOAUTH | F_KEYLESS, 0, 0, 0, &hello}},
@@ -2434,9 +3340,6 @@ struct RespImpl {
         {"script", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
         {"function", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
         {"fcall", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
-        {"publish", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
-        {"subscribe", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
-        {"psubscribe", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
         {"dump", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
         {"restore", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
         {"move", {-1, F_KEYLESS, 0, 0, 0, &unsupported}},
@@ -2450,6 +3353,21 @@ RespSession::RespSession(Cache& cache, Hooks hooks, bool auth_required, auth::Pr
     : c_(cache), h_(std::move(hooks)), auth_required_(auth_required), authed_(!auth_required), principal_(std::move(anonymous)),
       created_ms_(now_ms()) {
   cache_caps();
+}
+
+RespSession::~RespSession() { unsubscribe_all(); }
+
+std::size_t RespSession::subscriptions(bool shard) const {
+  if (!sink_) return 0;
+  return shard ? sink_->names[2].size() : sink_->names[0].size() + sink_->names[1].size();
+}
+
+void RespSession::unsubscribe_all() {
+  if (!sink_) return;
+  for (int k = 0; k < 3; ++k) {
+    for (auto& n : sink_->names[k]) c_.pubsub().unsubscribe(static_cast<PubSub::Kind>(k), n, sink_.get());
+    sink_->names[k].clear();
+  }
 }
 
 void RespSession::cache_caps() {
@@ -2527,6 +3445,16 @@ bool RespSession::dispatch(std::span<const std::string_view> argv, std::string& 
         return true;
       }
     }
+  }
+  // RESP2 subscribers may only manage subscriptions (RESP3 can run any command)
+  if (proto_ < 3 && sink_ && (subscriptions(false) || subscriptions(true)) && !RespImpl::allowed_subscribed(name)) {
+    reply::error(out, "ERR Can't execute '" + std::string(name) +
+                          "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context");
+    return true;
+  }
+  if (in_multi_ && (name == "subscribe" || name == "psubscribe" || name == "ssubscribe")) {
+    reply::error(out, "ERR Command not allowed inside a transaction");  // aborts it, as in Redis
+    return true;
   }
   if (in_multi_ && !(cmd.flags & F_TXN)) {  // queued until EXEC
     queued_.emplace_back(argv.begin(), argv.end());

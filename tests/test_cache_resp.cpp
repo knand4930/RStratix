@@ -85,7 +85,8 @@ struct RespConn {
       }
       case '*':
       case '%':
-      case '~': {
+      case '~':
+      case '>': {
         r.num = std::stoll(rest);
         auto n = r.num < 0 ? 0 : static_cast<std::size_t>(r.num) * (r.type == '%' ? 2 : 1);
         for (std::size_t i = 0; i < n; ++i) r.elems.push_back(read());
@@ -598,4 +599,197 @@ TEST("cache-resp/cache connections move to their own event loops") {
   // a node stop joins the loops
   n.rt->stop();
   CHECK_EQ(tcp->cache_loop_count(), 0u);
+}
+
+TEST("cache-resp/HyperLogLog, geo, BITOP and BITFIELD, SORT and LCS") {
+  TestServer srv;
+  RespConn r(srv.tcp_port());
+  // HyperLogLog
+  CHECK_EQ(r.cmd({"PFADD", "h", "a", "b", "c"}).num, 1);
+  CHECK_EQ(r.cmd({"PFADD", "h", "a"}).num, 0);
+  CHECK_EQ(r.cmd({"PFADD", "empty"}).num, 1);  // creates the key
+  CHECK_EQ(r.cmd({"PFCOUNT", "h"}).num, 3);
+  CHECK_EQ(r.cmd({"GETRANGE", "h", "8", "15"}).str, std::string("\x03\0\0\0\0\0\0\0", 8));  // estimate cached
+  CHECK_EQ(r.cmd({"PFCOUNT", "h"}).num, 3);
+  CHECK_EQ(r.cmd({"PFADD", "h", "d"}).num, 1);  // marks the cached estimate stale
+  CHECK_EQ(r.cmd({"PFCOUNT", "h"}).num, 4);
+  r.cmd({"PFADD", "h3", "a", "b", "c"});
+  r.cmd({"PFADD", "h2", "c", "d"});
+  CHECK_EQ(r.cmd({"PFCOUNT", "h3", "h2", "missing"}).num, 4);
+  CHECK_EQ(r.cmd({"PFMERGE", "hm", "h3", "h2"}).str, std::string("OK"));
+  CHECK_EQ(r.cmd({"PFCOUNT", "hm"}).num, 4);
+  CHECK_EQ(r.cmd({"STRLEN", "hm"}).num, 12304);  // dense, readable by Redis tools
+  r.cmd({"SET", "plain", "not an hll"});
+  CHECK(r.cmd({"PFADD", "plain", "x"}).str.starts_with("WRONGTYPE"));
+  r.cmd({"LPUSH", "lst", "x"});
+  CHECK(r.cmd({"PFCOUNT", "lst"}).str.starts_with("WRONGTYPE"));
+  // geo
+  CHECK_EQ(r.cmd({"GEOADD", "geo", "13.361389", "38.115556", "Palermo", "15.087269", "37.502669", "Catania"}).num, 2);
+  CHECK_EQ(r.cmd({"GEOADD", "geo", "NX", "0", "0", "Palermo"}).num, 0);
+  CHECK(r.cmd({"GEOADD", "geo", "0", "86", "x"}).type == '-');
+  CHECK_EQ(r.cmd({"GEODIST", "geo", "Palermo", "Catania", "km"}).str, std::string("166.2742"));
+  CHECK(r.cmd({"GEODIST", "geo", "Palermo", "nowhere"}).is_null());
+  auto gh = r.cmd({"GEOHASH", "geo", "Palermo", "Catania", "nowhere"});
+  CHECK(gh.elems.size() == 3 && gh.elems[0].str == "sqc8b49rny0" && gh.elems[1].str == "sqdtr74hyu0" && gh.elems[2].is_null());
+  auto gp = r.cmd({"GEOPOS", "geo", "Palermo", "nowhere"});
+  CHECK(gp.elems.size() == 2 && gp.elems[0].elems.at(0).str.starts_with("13.36138") && gp.elems[1].is_null());
+  auto gr = r.cmd({"GEORADIUS", "geo", "15", "37", "200", "km", "WITHDIST", "ASC"});
+  CHECK(gr.elems.size() == 2 && gr.elems[0].elems.at(0).str == "Catania" && gr.elems[0].elems.at(1).str == "56.4413");
+  CHECK_EQ(r.cmd({"GEORADIUS", "geo", "15", "37", "100", "km"}).elems.size(), 1u);
+  auto gs = r.cmd({"GEOSEARCH", "geo", "FROMMEMBER", "Palermo", "BYBOX", "400", "400", "km", "DESC", "COUNT", "1"});
+  CHECK(gs.elems.size() == 1 && gs.elems[0].str == "Catania");
+  CHECK_EQ(r.cmd({"GEOSEARCHSTORE", "gd", "geo", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "STOREDIST"}).num, 2);
+  CHECK(r.cmd({"ZSCORE", "gd", "Catania"}).str.starts_with("56.44"));
+  CHECK(r.cmd({"GEOSEARCH", "geo", "FROMLONLAT", "15", "37"}).type == '-');  // BYRADIUS or BYBOX required
+  // many members: the cell search finds the same members as a scan would
+  for (int i = 0; i < 500; ++i)
+    r.cmd({"GEOADD", "grid", std::to_string(-1.0 + (i % 25) * 0.1), std::to_string(50.0 + (i / 25) * 0.1), "p" + std::to_string(i)});
+  CHECK_EQ(r.cmd({"GEOSEARCH", "grid", "FROMLONLAT", "0.2", "51", "BYBOX", "1000", "1000", "km", "COUNT", "1000"}).elems.size(), 500u);
+  auto near = r.cmd({"GEOSEARCH", "grid", "FROMLONLAT", "0.2", "51", "BYRADIUS", "5", "km"});  // neighbours are ~7 km apart
+  CHECK_EQ(near.elems.size(), 1u);
+  // BITOP / BITFIELD
+  r.cmd({"SET", "k1", "foobar"});
+  r.cmd({"SET", "k2", "abcdef"});
+  CHECK_EQ(r.cmd({"BITOP", "AND", "dk", "k1", "k2"}).num, 6);
+  CHECK_EQ(r.cmd({"GET", "dk"}).str, std::string("`bc`ab"));
+  CHECK_EQ(r.cmd({"BITOP", "NOT", "dn", "k1"}).num, 6);
+  CHECK(r.cmd({"BITOP", "NOT", "dn", "k1", "k2"}).type == '-');
+  CHECK_EQ(r.cmd({"BITOP", "OR", "none", "nokey"}).num, 0);
+  CHECK_EQ(r.cmd({"EXISTS", "none"}).num, 0);
+  auto bf = r.cmd({"BITFIELD", "bf", "INCRBY", "u2", "100", "1", "OVERFLOW", "SAT", "INCRBY", "u2", "102", "5", "GET", "u2", "102"});
+  CHECK(bf.elems.size() == 3 && bf.elems[0].num == 1 && bf.elems[1].num == 3 && bf.elems[2].num == 3);
+  auto bf2 = r.cmd({"BITFIELD", "bf", "SET", "i8", "#1", "-100", "OVERFLOW", "FAIL", "INCRBY", "i8", "#1", "-100", "GET", "i8", "8"});
+  CHECK(bf2.elems.size() == 3 && bf2.elems[0].num == 0 && bf2.elems[1].is_null() && bf2.elems[2].num == -100);
+  CHECK(r.cmd({"BITFIELD_RO", "bf", "SET", "u8", "0", "1"}).type == '-');
+  CHECK_EQ(r.cmd({"BITFIELD_RO", "bf", "GET", "i8", "#1"}).elems.at(0).num, -100);
+  // SORT
+  r.cmd({"RPUSH", "l", "3", "1", "2"});
+  auto so = r.cmd({"SORT", "l"});
+  CHECK(so.elems.size() == 3 && so.elems[0].str == "1" && so.elems[2].str == "3");
+  r.cmd({"MSET", "w_1", "30", "w_2", "10", "w_3", "20", "o_1", "one", "o_2", "two"});
+  r.cmd({"HSET", "hh_3", "f", "three"});
+  auto sb = r.cmd({"SORT", "l", "BY", "w_*", "GET", "o_*", "GET", "hh_*->f", "GET", "#"});
+  CHECK(sb.elems.size() == 9 && sb.elems[0].str == "two" && sb.elems[1].is_null() && sb.elems[4].str == "three" && sb.elems[8].str == "1");
+  CHECK_EQ(r.cmd({"SORT", "l", "DESC", "LIMIT", "0", "2", "STORE", "ls"}).num, 2);
+  CHECK_EQ(r.cmd({"LINDEX", "ls", "0"}).str, std::string("3"));
+  r.cmd({"SADD", "words", "b", "c", "a"});
+  CHECK(r.cmd({"SORT", "words"}).type == '-');  // not numbers
+  CHECK_EQ(r.cmd({"SORT_RO", "words", "ALPHA"}).elems.at(0).str, std::string("a"));
+  CHECK(r.cmd({"SORT_RO", "words", "ALPHA", "STORE", "x"}).type == '-');
+  // LCS
+  r.cmd({"MSET", "ka", "ohmytext", "kb", "mynewtext"});
+  CHECK_EQ(r.cmd({"LCS", "ka", "kb"}).str, std::string("mytext"));
+  CHECK_EQ(r.cmd({"LCS", "ka", "kb", "LEN"}).num, 6);
+  auto lc = r.cmd({"LCS", "ka", "kb", "IDX", "MINMATCHLEN", "4", "WITHMATCHLEN"});
+  CHECK(lc.elems.size() == 4 && lc.elems[1].elems.size() == 1 && lc.elems[1].elems[0].elems.at(2).num == 4 && lc.elems[3].num == 6);
+  // inside a transaction
+  r.cmd({"MULTI"});
+  r.cmd({"PFADD", "th", "x"});
+  r.cmd({"SORT", "l", "BY", "w_*"});
+  auto ex = r.cmd({"EXEC"});
+  CHECK(ex.elems.size() == 2 && ex.elems[0].num == 1 && ex.elems[1].elems.size() == 3);
+}
+
+TEST("cache-resp/Pub/Sub: channels, patterns, shard channels, RESP3 pushes, slow and vanishing subscribers") {
+  TestServer srv;
+  RespConn sub(srv.tcp_port()), psub(srv.tcp_port()), pub(srv.tcp_port());
+  auto s1 = sub.cmd({"SUBSCRIBE", "news", "sport"});
+  CHECK(s1.elems.size() == 3 && s1.elems[0].str == "subscribe" && s1.elems[2].num == 1);
+  CHECK_EQ(sub.read().elems.at(2).num, 2);
+  CHECK(sub.cmd({"GET", "k"}).str.starts_with("ERR Can't execute"));
+  auto pg = sub.cmd({"PING"});
+  CHECK(pg.elems.size() == 2 && pg.elems[0].str == "pong");
+  CHECK_EQ(psub.cmd({"PSUBSCRIBE", "n*"}).elems.at(2).num, 1);
+  CHECK_EQ(pub.cmd({"PUBLISH", "news", "hello"}).num, 2);
+  CHECK_EQ(pub.cmd({"PUBLISH", "weather", "x"}).num, 0);
+  auto m = sub.read();
+  CHECK(m.elems.size() == 3 && m.elems[0].str == "message" && m.elems[1].str == "news" && m.elems[2].str == "hello");
+  auto pm = psub.read();
+  CHECK(pm.elems.size() == 4 && pm.elems[0].str == "pmessage" && pm.elems[1].str == "n*" && pm.elems[2].str == "news");
+  auto ch = pub.cmd({"PUBSUB", "CHANNELS"});
+  CHECK_EQ(ch.elems.size(), 2u);
+  auto ns = pub.cmd({"PUBSUB", "NUMSUB", "news", "nope"});
+  CHECK(ns.elems.size() == 4 && ns.elems[1].num == 1 && ns.elems[3].num == 0);
+  CHECK_EQ(pub.cmd({"PUBSUB", "NUMPAT"}).num, 1);
+  // shard channels are separate from plain channels
+  RespConn ssub(srv.tcp_port());
+  ssub.cmd({"SSUBSCRIBE", "news"});
+  CHECK_EQ(pub.cmd({"SPUBLISH", "news", "s"}).num, 1);
+  CHECK(ssub.read().elems.at(0).str == "smessage");
+  CHECK_EQ(pub.cmd({"PUBSUB", "SHARDNUMSUB", "news"}).elems.at(1).num, 1);
+  // unsubscribing from everything leaves subscribed mode
+  auto u = sub.cmd({"UNSUBSCRIBE"});
+  CHECK(u.elems.at(0).str == "unsubscribe");
+  CHECK_EQ(sub.read().elems.at(2).num, 0);
+  CHECK(sub.cmd({"SET", "k", "v"}).str == "OK");
+  CHECK_EQ(pub.cmd({"PUBLISH", "news", "again"}).num, 1);  // only the pattern now
+  psub.read();
+  // RESP3: pushes, and any command may run while subscribed
+  RespConn r3(srv.tcp_port());
+  CHECK(r3.cmd({"HELLO", "3"}).type == '%');
+  auto s3 = r3.cmd({"SUBSCRIBE", "c3"});
+  CHECK(s3.type == '>' || s3.type == '*');
+  CHECK_EQ(r3.cmd({"GET", "k"}).str, std::string("v"));
+  pub.cmd({"PUBLISH", "c3", "p"});
+  auto p3 = r3.read();
+  CHECK(p3.elems.size() == 3 && p3.elems[2].str == "p");
+  CHECK(r3.cmd({"MULTI"}).str == "OK");
+  CHECK(r3.cmd({"SUBSCRIBE", "x"}).type == '-');  // not inside a transaction
+  r3.cmd({"DISCARD"});
+  // two sessions publishing to each other at the same time (no lock-order deadlock), and
+  // subscribers that disconnect while messages are on their way
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> ts;
+  for (int c = 0; c < 2; ++c)
+    ts.emplace_back([&, c] {
+      RespConn x(srv.tcp_port());
+      x.cmd({"HELLO", "3"});
+      x.cmd({"SUBSCRIBE", c ? "ping-a" : "ping-b"});
+      for (int i = 0; i < 2000; ++i) {
+        x.send({"PUBLISH", c ? "ping-b" : "ping-a", std::to_string(i)});
+        // read until this command's integer reply, skipping pushes
+        while (x.read().type != ':') {}
+      }
+    });
+  ts.emplace_back([&] {
+    while (!stop.load()) {
+      RespConn v(srv.tcp_port());
+      v.cmd({"SUBSCRIBE", "ping-a", "ping-b"});
+      v.read();
+    }
+  });
+  for (int i = 0; i < 2; ++i) ts[static_cast<std::size_t>(i)].join();
+  stop = true;
+  ts[2].join();
+  // a subscriber that never reads is disconnected once max_pending_bytes is exceeded
+  RespConn slow(srv.tcp_port());
+  slow.cmd({"SUBSCRIBE", "flood"});
+  std::string big(64 << 10, 'x');
+  bool gone = false;
+  for (int i = 0; i < 20000 && !gone; ++i) gone = pub.cmd({"PUBLISH", "flood", big}).num == 0 && i > 0;
+  CHECK(gone);
+  CHECK(slow.closed_by_peer());
+}
+
+TEST("cache-resp/Pub/Sub and SORT stay inside a tenant's namespace") {
+  TestNode n([](Config& c) { c.auth_required = true; });
+  auto boot = n.bootstrap_token();
+  CHECK(n.rt->broker().tenants().create("acme", {}).has_value());
+  auto ten = tok_of(n.api("POST", "/api/v1/tokens", boot, {{"name", "acme-cache"}, {"roles", {"cache_client"}}, {"tenant", "acme"}}).second);
+  RespConn a(n.rt->tcp_port()), t(n.rt->tcp_port());
+  CHECK_EQ(a.cmd({"AUTH", boot}).str, std::string("OK"));
+  CHECK_EQ(t.cmd({"AUTH", ten}).str, std::string("OK"));
+  CHECK(t.cmd({"SUBSCRIBE", "other.ch"}).str.starts_with("NOPERM"));
+  CHECK(t.cmd({"PUBLISH", "other.ch", "x"}).str.starts_with("NOPERM"));
+  CHECK_EQ(t.cmd({"PUBLISH", "acme.ch", "x"}).num, 0);
+  a.cmd({"SUBSCRIBE", "other.ch"});
+  RespConn t2(n.rt->tcp_port());
+  t2.cmd({"AUTH", ten});
+  auto ch = t2.cmd({"PUBSUB", "CHANNELS"});
+  CHECK(ch.elems.empty());  // other tenants' channels are not listed
+  t.cmd({"RPUSH", "acme.l", "1", "2"});
+  CHECK_EQ(t.cmd({"SORT", "acme.l", "BY", "acme.w_*"}).elems.size(), 2u);
+  CHECK(t.cmd({"SORT", "acme.l", "BY", "other.w_*"}).str.starts_with("NOPERM"));
+  CHECK(t.cmd({"SORT", "acme.l", "GET", "other.o_*"}).str.starts_with("NOPERM"));
+  CHECK(t.cmd({"SORT", "acme.l", "STORE", "other.d"}).str.starts_with("NOPERM"));
 }

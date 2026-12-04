@@ -90,8 +90,12 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
         "# TYPE rstratix_cache_writes_total counter\nrstratix_cache_writes_total {}\n"
         "# TYPE rstratix_cache_expired_total counter\nrstratix_cache_expired_total {}\n"
         "# TYPE rstratix_cache_evicted_total counter\nrstratix_cache_evicted_total {}\n"
-        "# TYPE rstratix_cache_oom_rejections_total counter\nrstratix_cache_oom_rejections_total {}\n",
-        cs.keys, cs.keys_with_ttl, cs.used_memory, cs.max_memory, cs.hits, cs.misses, cs.writes, cs.expired, cs.evicted, cs.oom_rejections);
+        "# TYPE rstratix_cache_oom_rejections_total counter\nrstratix_cache_oom_rejections_total {}\n"
+        "# TYPE rstratix_cache_pubsub_channels gauge\nrstratix_cache_pubsub_channels {}\n"
+        "# TYPE rstratix_cache_pubsub_patterns gauge\nrstratix_cache_pubsub_patterns {}\n"
+        "# TYPE rstratix_cache_pubsub_published_total counter\nrstratix_cache_pubsub_published_total {}\n",
+        cs.keys, cs.keys_with_ttl, cs.used_memory, cs.max_memory, cs.hits, cs.misses, cs.writes, cs.expired, cs.evicted, cs.oom_rejections,
+        cache_->pubsub().channel_count(false) + cache_->pubsub().channel_count(true), cache_->pubsub().patterns(), cache_->pubsub().published());
   });
 }
 

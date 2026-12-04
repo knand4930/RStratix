@@ -30,6 +30,8 @@
 #include <utility>
 #include <vector>
 
+#include "rstratix/cache/pubsub.hpp"
+
 namespace rstratix::cache {
 
 // Non-owning callable reference (no allocation; the callable must outlive the call).
@@ -221,6 +223,9 @@ class Cache {
   // One active-expiry pass over every shard (the background thread calls this).
   void active_expire_cycle();
 
+  // Pub/Sub channels of the cache (PUBLISH / SUBSCRIBE), see pubsub.hpp.
+  PubSub& pubsub() { return pubsub_; }
+
   static std::uint64_t hash(std::string_view s);
   static bool glob(std::string_view pattern, std::string_view s, bool nocase = false);
 
@@ -230,7 +235,7 @@ class Cache {
   friend struct CacheAccess;
   Shard& shard_of(std::uint64_t h);
   bool over_limit() const;
-  void evict_until_ok(std::size_t from_shard);
+  bool evict_until_ok(std::size_t from_shard);
   bool evict_one(Shard& s);
   void account(Shard& s, std::int64_t delta);
   std::uint32_t lru_now() const { return clock_s_.load(std::memory_order_relaxed); }
@@ -252,6 +257,7 @@ class Cache {
   std::mutex wait_mu_;
   std::uint64_t wait_seq_ = 0;
   std::unordered_multimap<std::string, std::pair<std::uint64_t, std::shared_ptr<std::function<void()>>>> wait_map_;
+  PubSub pubsub_;
   std::jthread worker_;
   std::mutex wmu_;
   std::condition_variable_any wcv_;

@@ -3,6 +3,7 @@
 // TCP listener detects RESP on the broker port (see docs/CACHE.md) and feeds bytes here.
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -43,6 +44,10 @@ class RespSession {
     std::function<bool(const std::string& key, const std::string& value, std::string& error)> config_set;
     std::function<std::string()> info_server;  // "key:value\r\n" lines of INFO server
     std::function<std::string()> info_clients;
+    // Pub/Sub: queues an encoded message for this client. Called from publishers' threads,
+    // possibly while they hold their own session's locks: it must only queue and post.
+    // Unset: SUBSCRIBE is refused on this connection.
+    std::function<void(std::string&&)> push;
     std::uint64_t client_id = 0;
     std::string peer;
   };
@@ -50,6 +55,9 @@ class RespSession {
   // auth_required: commands other than AUTH / HELLO / QUIT need credentials first.
   // anonymous: the principal used until AUTH (all permissions on an open node).
   RespSession(Cache& cache, Hooks hooks, bool auth_required, auth::Principal anonymous);
+  ~RespSession();  // ends its subscriptions
+  RespSession(const RespSession&) = delete;
+  RespSession& operator=(const RespSession&) = delete;
 
   // Executes one command and appends its reply to `out`. Returns false when the
   // connection must close after the reply (QUIT).
@@ -64,6 +72,8 @@ class RespSession {
   std::int64_t block_deadline_ms() const { return block_deadline_; }
   void block_timeout(std::string& out);
   bool in_transaction() const { return in_multi_; }
+  // Channels + patterns subscribed (shard: shard channels).
+  std::size_t subscriptions(bool shard = false) const;
 
   bool authenticated() const { return authed_; }
   int protocol() const { return proto_; }
@@ -97,6 +107,10 @@ class RespSession {
   bool blocked_ = false, block_retry_ = false;
   std::vector<std::string> blocked_keys_;
   std::int64_t block_deadline_ = 0;
+  // Pub/Sub (created at the first SUBSCRIBE)
+  struct SubSink;
+  std::unique_ptr<SubSink> sink_;
+  void unsubscribe_all();
   bool dispatch(std::span<const std::string_view> argv, std::string& out, bool& queued);
 };
 
@@ -108,6 +122,7 @@ void integer(std::string& o, std::int64_t v);
 void bulk(std::string& o, std::string_view s);
 void null(std::string& o, int proto);
 void array(std::string& o, std::size_t n);
+void push(std::string& o, std::size_t n, int proto);  // RESP3 push (">"), RESP2: array
 void map(std::string& o, std::size_t n, int proto);  // RESP2: flat array of 2n
 void dbl(std::string& o, double v, int proto);
 }  // namespace reply
