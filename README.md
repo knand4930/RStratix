@@ -232,6 +232,21 @@ messages.
 | Replication across nodes | Kafka / Redpanda / NATS JetStream for streams; RStratix replicates queues (3 nodes, Raft), streams not yet |
 | Maturity, ecosystem | Kafka / Redpanda / NATS; RStratix is new and not yet proven in production |
 
+**In a real application.**
+A web-crawling service moved from Kafka + NATS + Redis to one RStratix 0.11 process
+([docs/benchmarks/application.md](docs/benchmarks/application.md)), measured through the
+service's own code, 5 runs on one host, with shipped defaults.
+
+- **Events and jobs:** every message was delivered on both stacks. Crawl events went
+  28× faster, mostly because the old code mirrored each event to Kafka. Jobs were enqueued
+  7–19× faster.
+- **Resources:** RStratix used 42× less broker CPU, and 22 MiB of memory at peak against
+  771 MiB.
+- **Where the old stack was ahead:** job latency during a burst (p50 10.7 ms against
+  1.6 ms), because RStratix accepted the burst 19× faster than one worker drained it. With
+  one job at a time, RStratix took 0.05 ms against 0.50 ms.
+- **Cache:** at parity with Redis on throughput. Redis used about half the CPU.
+
 ## 1. Download
 
 Release files are in [`dist/v0.11.0/`](dist/v0.11.0/). Most users need **one file**:
@@ -539,6 +554,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/benchmarks/brokers.md](docs/benchmarks/brokers.md) | RStratix vs Kafka vs Redpanda vs NATS: throughput, latency, CPU, memory |
 | [docs/benchmarks/scale.md](docs/benchmarks/scale.md) | 10M and 100M queued jobs, 100–1,000 producers and consumers, long-running soak |
 | [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
+| [docs/benchmarks/application.md](docs/benchmarks/application.md) | a web-crawling service on RStratix vs its old Kafka + NATS + Redis stack: events, jobs, cache, CPU, memory |
 | [docs/TENANTS.md](docs/TENANTS.md) | tenants: namespace confinement, quotas (soft/hard), fairness, administration |
 | [docs/SCHEMAS.md](docs/SCHEMAS.md) | schema registry: JSON Schema, versions, compatibility, broker and client validation, cost |
 | [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | client SDK plan (C ABI for other languages) and Kafka wire-compatibility assessment |

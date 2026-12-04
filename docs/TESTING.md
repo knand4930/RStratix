@@ -42,6 +42,7 @@ for debug and audit output.
 
 Results: [benchmarks/scale.md](benchmarks/scale.md),
 [benchmarks/replication.md](benchmarks/replication.md),
+[benchmarks/application.md](benchmarks/application.md) (a real service, against Kafka + NATS + Redis),
 [ENGINEERING.md](ENGINEERING.md#8-crash-testing).
 
 **Sanitizers.**

@@ -118,7 +118,8 @@ Next:
 - Lower CPU per request on the network path (one event loop per thread for the broker
   port) so a single core matches Redis.
 - Benchmarks against Redis and Dragonfly across value sizes, client counts, pipelining,
-  memory limits and key counts (`docs/benchmarks/cache.md`).
+  memory limits and key counts (`docs/benchmarks/cache.md`). An application-level comparison
+  with Redis already exists ([benchmarks/application.md](benchmarks/application.md)).
 
 ## Phase 5: transactions and exactly-once
 - Done (v0.5): atomic publish to several streams and queues (`publish_txn`), crash-safe

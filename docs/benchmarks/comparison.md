@@ -13,6 +13,7 @@ the limits of the measurements themselves.
 | [scaling/results.csv](scaling/results.csv) | every run |
 | [scaling/summary.json](scaling/summary.json) | medians and ranges per configuration |
 | [brokers.md](brokers.md) | the earlier four-way run (RStratix, Kafka, Redpanda, NATS) |
+| [application.md](application.md) | a real service moved from Kafka + NATS + Redis to RStratix: events, jobs and cache through its own code |
 
 **Latency is deliberately not reported.** No broker is declared the overall winner.
 

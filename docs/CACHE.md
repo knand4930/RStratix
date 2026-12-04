@@ -167,3 +167,17 @@ Collections, with 100 clients, no pipelining, 100k random keys, and redis-benchm
 | LRANGE (first 100) | 211 | 150 |
 
 RStratix uses all four cores where Redis executes commands on one. Per request, though, RStratix currently spends about twice the CPU of Redis (about 9 µs against 4.3 µs) in its shared network layer. A single-core deployment is therefore slower than Redis today; reducing that cost is on the [roadmap](ROADMAP.md).
+
+**Through a real application.** One application's own cache code was run against both
+servers: a web-crawling service's session store and crawl-control key, with Redis 8.12 on
+default settings. Throughput was at parity, within the run-to-run ranges:
+
+| Workload | RStratix | Redis |
+|---|---|---|
+| Session calls, sequential (one connection per call) | 14.8 k/s | 16.3 k/s |
+| Session calls, 16 tasks | 13.3 k/s | 13.4 k/s |
+| Control-key reads, sequential | 55.6 k/s | 58.8 k/s |
+| Control-key ops, 16 tasks | 542 k/s | 510 k/s |
+
+Redis used about half the CPU and less memory. See
+[benchmarks/application.md](benchmarks/application.md).
