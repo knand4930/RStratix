@@ -14,6 +14,7 @@ the limits of the measurements themselves.
 | [scaling/summary.json](scaling/summary.json) | medians and ranges per configuration |
 | [brokers.md](brokers.md) | the earlier four-way run (RStratix, Kafka, Redpanda, NATS), with latency |
 | [application.md](application.md) | a real service moved from Kafka + NATS + Redis to RStratix: events, jobs and cache through its own code |
+| [cache.md](cache.md) | the cache against Redis (and Dragonfly, when installed): client counts, pipelining, value sizes, skew, CPU, memory |
 
 **Latency is deliberately not reported.** No broker is declared the overall winner.
 
@@ -25,6 +26,7 @@ gives the version it measured; this table collects them.
 | Page | RStratix measured | Date | Still describes 0.11.0? |
 |---|---|---|---|
 | [application.md](application.md) | **0.11.0** (c097e71) | 2026-12-04 | yes |
+| [cache.md](cache.md) | after 0.11.0 (cache event loops) | 2026-12-04 | yes |
 | [improvements.md](improvements.md) | 0.6.0 → 0.7.0 and 0.8.0 → 0.9.0 A/B | 2026-12-03 | yes, as release-to-release changes |
 | This page and [scaling/](scaling/) | 0.6.0 (fca4c2c or later) | 2026-12-02/03 | broker rows are lower bounds; see below |
 | [reliability.md](reliability.md) | 0.6.0 (c036c8d or later) | 2026-12-02/03 | yes; the soaks failed on a rule changed in 0.7.0 and have not been rerun |

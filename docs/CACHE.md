@@ -118,6 +118,7 @@ Every setting has a default. Settings marked "runtime" also change with `rstrati
 | `cache_compact_max_entries` | `128` | yes | collections up to this many elements stay in the packed encoding |
 | `cache_compact_max_value_bytes` | `64` | yes | ...and only while every element is at most this long |
 | `cache_shards` | `0` | no | lock shards (0 = auto: a power of two, at least 64 and eight per CPU) |
+| `cache_io_threads` | `0` | no | event loops serving cache connections, one thread each (0 = one per core of the node's budget). They start with the first Redis-protocol connection; broker connections keep `io_threads` |
 
 The cache's memory is reported separately: the resource manager's `memory_pct` excludes it, and `cache_bytes` shows it. This keeps a full cache from looking like broker memory pressure.
 
@@ -142,20 +143,48 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 - **Hash tables.** Open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each slot is one 64-bit word: a 48-bit entry pointer plus a 16-bit hash tag, so most probes never touch the entry itself. Tables double at 80% load and shrink in the background when under 1/8 full.
 - **Entries.** One allocation per key: a 12-byte header, an 8-byte expiry only when the key has one, then the key and the value. An overwrite that fits the existing block is done in place; `APPEND` grows the block geometrically.
 - **Collections.** A key holding a hash, list, set or sorted set points to its own object, and that object's memory counts toward the limit and eviction like a string's. Small collections use one packed buffer of length-prefixed elements: at most `cache_compact_max_entries` elements (128), each at most `cache_compact_max_value_bytes` (64). Larger hashes and sets switch to an open-addressing table with one allocation per field. Lists are chains of packed 8 KiB chunks, so pushes and pops at either end are O(1). Large sorted sets keep a member table plus an ordered index of 256-item chunks. `OBJECT ENCODING` reports the encoding using Redis's names.
-- **Networking.** The RESP front end parses pipelined commands straight from the connection's read buffer and appends replies to the connection's reused output buffer. When the writer is idle, it sends with one direct non-blocking write. A client that stops reading makes the server stop reading from it (backpressure) rather than buffer without limit.
+- **Networking.** Cache and broker connections share one port. The first bytes of a connection tell the two protocols apart. A Redis-protocol connection is then moved off the broker's I/O pool onto one of the cache's own event loops: one single-threaded event loop per thread, `cache_io_threads` of them (by default one per core of the node's budget), started with the first cache connection. Loops share no scheduler queue, so throughput grows with cores. The broker's connections and `io_threads` are unchanged. TLS connections stay on the broker pool.
+- **Request path.** The RESP front end parses pipelined commands straight from the connection's read buffer and appends replies to the connection's reused output buffer. When the writer is idle, it sends with one direct non-blocking write. A request costs one read and one write system call and no coroutine switch; only a blocking pop or a client that stops reading suspends the connection. A client that stops reading makes the server stop reading from it (backpressure) rather than buffer without limit. Counters updated per request are striped per thread, so cores do not contend on them.
 
 ## Performance
 
-Measured on a 16-CPU host. The server had 4 CPUs and redis-benchmark ran on separate CPUs. Commands were `redis-benchmark -t set,get -d 64`. Redis 7 ran with persistence off on the same 4 CPUs.
+Measured with `rstratix-cachebench`, the load generator in this repository. Each client
+thread runs its own event loop over many connections, so the client is not the limit, as
+redis-benchmark is above about 4M requests/s. The method and every scenario are in
+[benchmarks/cache.md](benchmarks/cache.md).
+
+The setup:
+
+- **Host:** i7-12700F. The server ran on CPUs 0–7 (4 performance cores with
+  hyper-threading) and the client on CPUs 8–15.
+- **Workload:** 1M keys prefilled, 64-byte values, 1 SET per 10 GETs.
+- **Runs:** each cell is the median of 3 runs.
+- **Redis 8.12:** persistence off, `--io-threads 8`. That is its fastest multi-threaded
+  setting; without it, Redis handles about a quarter of these rates.
 
 | Workload | RStratix | Redis |
 |---|---|---|
-| SET, 50 clients, pipeline 32 | 2.52 M ops/s | 1.27 M ops/s |
-| GET, 50 clients, pipeline 32 | 2.48 M ops/s | 1.22 M ops/s |
-| SET, 100 clients, no pipeline | 400 k ops/s (p50 0.135 ms) | 222 k ops/s (p50 0.40 ms) |
-| GET, 100 clients, no pipeline | 363 k ops/s | 235 k ops/s |
+| 64 clients, no pipelining | **1.01M ops/s**, p99 0.11 ms | 676k ops/s, p99 0.22 ms |
+| 400 clients, no pipelining | **985k ops/s**, p99 0.75 ms | 830k ops/s, p99 0.90 ms |
+| 2,000 clients, no pipelining | **825k ops/s**, p99 5.1 ms | 710k ops/s, p99 **4.8 ms** |
+| 64 clients, pipeline 16 | **7.85M ops/s** | 2.22M ops/s |
+| 400 clients, half writes | **1.00M ops/s** | 837k ops/s |
+| 400 clients, 1 KiB values | **916k ops/s**, p99 0.92 ms | 798k ops/s, p99 **0.88 ms** |
+| 400 clients, 90 % of requests on 1 % of keys | **1.02M ops/s** | 842k ops/s |
+| Server CPU per request (400 clients) | **8.0 µs** | 9.3 µs |
+| Peak memory, 1M 64-byte keys | **139 MiB** (including the broker) | 146 MiB |
 
-Collections, with 100 clients, no pipelining, 100k random keys, and redis-benchmark's own tests. Steady-state rates, in thousands of requests per second:
+**On one core** (server on CPU 0), RStratix is level with single-threaded Redis without
+pipelining. With pipelining it is faster:
+
+| Workload | RStratix | Redis |
+|---|---|---|
+| 50 clients, no pipelining | 202k–233k ops/s, 4.2–4.9 µs per request | 213k–257k ops/s, 3.8–4.6 µs per request |
+| 50 clients, pipeline 16 | **1.60M–1.88M ops/s** | 1.31M–1.48M ops/s |
+
+Collections were measured in 0.10.0 with redis-benchmark against Redis 7. The server had
+4 CPUs; there were 100 clients, no pipelining and 100k random keys. Rates are in
+thousands of requests per second:
 
 | Command | RStratix | Redis |
 |---|---|---|
@@ -166,7 +195,9 @@ Collections, with 100 clients, no pipelining, 100k random keys, and redis-benchm
 | ZADD / ZPOPMIN | 386 / 438 | 201 / 256 |
 | LRANGE (first 100) | 211 | 150 |
 
-RStratix uses all four cores where Redis executes commands on one. Per request, though, RStratix currently spends about twice the CPU of Redis (about 9 µs against 4.3 µs) in its shared network layer. A single-core deployment is therefore slower than Redis today; reducing that cost is on the [roadmap](ROADMAP.md).
+Those collection rates were measured before cache connections had their own event loops,
+so they understate the current version.
+
 
 **Through a real application.** One application's own cache code was run against both
 servers: a web-crawling service's session store and crawl-control key, with Redis 8.12 on

@@ -393,6 +393,7 @@ void Runtime::build_listeners() {
     t.set_revision_provider([this] { return static_cast<std::uint64_t>(tokens_->revision()) + security_epoch_.load(); });
     t.set_policy(pol);
     t.set_allowlist(cidrs(lc.allow));
+    t.set_core_budget([this] { return resources_ ? resources_->core_budget() : 0u; });
   };
   // The TCP servers always exist (accessors / tests); they only listen when enabled.
   auto blc = cfg_.listener("broker");
@@ -698,6 +699,9 @@ void Runtime::build_services() {
     for (auto& t : io_threads_)
       if (t.joinable()) t.join();
     io_threads_.clear();
+    // cache connections run on their own event loops: stop those too
+    if (tcp_) tcp_->stop_cache_loops();
+    if (task_tcp_) task_tcp_->stop_cache_loops();
     // management work still running on the blocking / compute pools uses this node and
     // posts its result to io_: let it finish before anything is torn down
     if (!exec::Router::instance().wait_offloads(&static_cast<asio::execution_context&>(io_), std::chrono::seconds(60)))

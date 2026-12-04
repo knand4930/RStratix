@@ -18,6 +18,8 @@
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/net/protocol.hpp"
+#include "rstratix/ops/sysinfo.hpp"
+#include <sched.h>
 
 namespace rstratix::net {
 
@@ -135,13 +137,31 @@ class Session final : public SessionBase {
     signal_.expires_at(asio::steady_timer::time_point::max());
   }
 
+  // A connection moved here from another session (a cache connection handed to a cache
+  // event loop, see rehome): same connection id and statistics, and the bytes already read.
+  struct Adopted {
+    std::uint64_t owner;
+    std::shared_ptr<ConnectionStats> conn;
+    std::string peer, in;
+  };
+  Session(TcpServer& srv, Stream s, Adopted a)
+      : srv_(srv), b_(srv.broker()), stream_(std::move(s)), signal_(stream_.get_executor()), owner_(a.owner) {
+    signal_.expires_at(asio::steady_timer::time_point::max());
+    conn_ = std::move(a.conn);
+    peer_ = std::move(a.peer);
+    pending_in_ = std::move(a.in);
+    adopted_ = true;
+  }
+
   void start() {
-    boost::system::error_code ec;
-    auto ep = lowest().remote_endpoint(ec);
-    peer_ = ec ? std::string("?") : ep.address().to_string();
-    conn_ = b_.connections().open(owner_, std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls", peer_);
+    if (!adopted_) {
+      boost::system::error_code ec;
+      auto ep = lowest().remote_endpoint(ec);
+      peer_ = ec ? std::string("?") : ep.address().to_string();
+      conn_ = b_.connections().open(owner_, std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls", peer_);
+      m_conn_total.inc();
+    }
     srv_.register_session(owner_, weak_from_this());
-    m_conn_total.inc();
     m_conn_open.add(1);
     auto self = std::static_pointer_cast<Session>(shared_from_this());
     asio::co_spawn(stream_.get_executor(), [self]() -> awaitable<void> { co_await self->run(); }, asio::detached);
@@ -207,6 +227,10 @@ class Session final : public SessionBase {
   void do_close() {
     if (closed_) return;
     closed_ = true;
+    if (migrated_) {  // the connection lives on in its new session: only end this one's writer
+      signal_.cancel();
+      return;
+    }
     boost::system::error_code ec;
     lowest().shutdown(tcp::socket::shutdown_both, ec);
     lowest().close(ec);
@@ -453,9 +477,10 @@ class Session final : public SessionBase {
   // bytes of incomplete frames. Memory per idle connection is then independent of
   // read_buffer_bytes. TLS sessions need a buffer owned by the TLS layer and keep one.
   awaitable<void> reader() {
-    std::string in;
+    std::string in = std::move(pending_in_);
     if constexpr (std::is_same_v<Stream, tcp::socket>) {
       stream_.non_blocking(true);
+      if (!in.empty() && !co_await consume(in)) co_return;  // bytes read before an adoption
       for (;;) {
         co_await stream_.async_wait(tcp::socket::wait_read, use_awaitable);
         for (;;) {
@@ -492,7 +517,13 @@ class Session final : public SessionBase {
           bool more = n == buf.size();  // filled the buffer: probably more queued
           on_bytes_in(n);
           in.append(buf.data(), n);  // copy out before any suspension reuses the buffer
-          if (!co_await consume(in)) co_return;
+          if (mode_ == Mode::resp) {  // cache fast path: no coroutine unless the session must wait
+            auto st = resp_step(in);
+            if (st != RespStep::more && !co_await resp_finish(st, in)) co_return;
+            if (closed_) co_return;
+          } else if (!co_await consume(in)) {
+            co_return;
+          }
           if (!more) break;
         }
         if (in.empty() && in.capacity() > 256) std::string().swap(in);
@@ -551,6 +582,9 @@ class Session final : public SessionBase {
               close_reason_ = "redis protocol: cache disabled";
               co_return false;
             }
+            if constexpr (std::is_same_v<Stream, tcp::socket>) {
+              if (!adopted_ && rehome(in)) co_return false;  // continues on a cache event loop
+            }
             start_resp();
           } else {
             mode_ = Mode::binary;
@@ -586,6 +620,32 @@ class Session final : public SessionBase {
   }
 
   // ------------------------------------------------------------- Redis protocol (cache)
+  // Moves this connection to a cache event loop (TcpServer::cache_executor): the socket's
+  // descriptor and the bytes read so far go to a new session there, which keeps the
+  // connection id. False (stay here) when the loops are off or the socket cannot be
+  // released; true when this session is done with the connection.
+  bool rehome(std::string& in) {
+    auto ex = srv_.cache_executor();
+    if (!ex) return false;
+    boost::system::error_code ec;
+    auto proto = stream_.local_endpoint(ec).protocol();
+    if (ec) return false;
+    auto fd = stream_.release(ec);
+    if (ec) return false;
+    tcp::socket s(ex);
+    s.assign(proto, fd, ec);
+    if (ec) {  // the descriptor is already out of stream_: the connection ends here
+      ::close(fd);
+      close_reason_ = "cache connection could not be moved: " + ec.message();
+      return true;
+    }
+    migrated_ = true;
+    auto n = std::make_shared<Session<tcp::socket>>(srv_, std::move(s), Adopted{owner_, conn_, peer_, std::move(in)});
+    in.clear();
+    n->start();
+    return true;
+  }
+
   void start_resp() {
     mode_ = Mode::resp;
     const auto& pol = pols().policy("broker");
@@ -659,14 +719,43 @@ class Session final : public SessionBase {
   // outbound buffer (pipelined requests are answered with one write). While the client has
   // more than half of max_pending_bytes of replies unread, reading pauses (TCP pushes back)
   // instead of disconnecting it.
-  awaitable<bool> consume_resp(std::string& in) {
+  //
+  // resp_step is the synchronous part, called by the reader directly: a request costs no
+  // coroutine frame unless it has to wait (blocking pop, backpressure), which resp_finish does.
+  enum class RespStep : std::uint8_t { more, closed, blocked, backpressure };
+  awaitable<bool> consume_resp(std::string& in) { co_return co_await resp_finish(resp_step(in), in); }
+
+  awaitable<bool> resp_finish(RespStep st, std::string& in) {
+    for (;;) {
+      switch (st) {
+        case RespStep::more: co_return !closed_;
+        case RespStep::closed: co_return false;
+        case RespStep::blocked:
+          if (!co_await resp_block_wait(in)) co_return false;
+          st = resp_step(in);  // the rest of the pipeline
+          continue;
+        case RespStep::backpressure: {
+          auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+          asio::steady_timer t(stream_.get_executor());
+          while (!closed_ && pending_bytes() > max / 4) {
+            t.expires_after(std::chrono::milliseconds(1));
+            boost::system::error_code ec;
+            co_await t.async_wait(asio::redirect_error(use_awaitable, ec));
+          }
+          co_return !closed_;
+        }
+      }
+    }
+  }
+
+  RespStep resp_step(std::string& in) {
     std::size_t off = 0, n = 0;
-    bool keep = true, schedule = false, blocked = false;
+    bool keep = true, schedule = false, blocked = false, congested = false;
     {
       std::lock_guard lk(out_mu_);
-      if (closed_out_) co_return false;
+      if (closed_out_) return RespStep::closed;
       bool idle = out_buf_.empty() && !writing_ && !write_scheduled_;  // nothing queued or being written
-      auto lim = resp_->authenticated() ? cache::ParseLimits{b_.cache().settings().max_value, 1u << 20, 64u << 10} : cache::kPreAuthLimits;
+      auto lim = resp_->authenticated() ? cache::ParseLimits{b_.cache().max_value(), 1u << 20, 64u << 10} : cache::kPreAuthLimits;
       std::string_view all(in);
       std::string err;
       for (;;) {
@@ -693,7 +782,7 @@ class Session final : public SessionBase {
           break;
         }
         if (!was && resp_->authenticated())  // larger limits from now on
-          lim = cache::ParseLimits{b_.cache().settings().max_value, 1u << 20, 64u << 10};
+          lim = cache::ParseLimits{b_.cache().max_value(), 1u << 20, 64u << 10};
       }
       // Writer idle: send the replies here with one non-blocking write (no writer wake-up);
       // whatever the socket does not take is left to the writer.
@@ -710,28 +799,20 @@ class Session final : public SessionBase {
         }
       }
       if (!out_buf_.empty() && !write_scheduled_) schedule = write_scheduled_ = true;
+      auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
+      congested = max && out_buf_.size() + out_ref_bytes_ + writing_bytes_ > max / 2;
     }
     if (n) {
       m_cache_cmds.inc(n);
       if (conn_) conn_->frames_in.fetch_add(n, std::memory_order_relaxed), conn_->frames_out.fetch_add(n, std::memory_order_relaxed);
     }
     if (schedule) signal_.cancel();  // on this session's strand
-    in.erase(0, off);
-    if (!keep) co_return false;
-    if (blocked) {
-      if (!co_await resp_block_wait(in)) co_return false;
-      co_return co_await consume_resp(in);  // the rest of the pipeline
-    }
-    auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
-    if (max && pending_bytes() > max / 2) {
-      asio::steady_timer t(stream_.get_executor());
-      while (!closed_ && pending_bytes() > max / 4) {
-        t.expires_after(std::chrono::milliseconds(1));
-        boost::system::error_code ec;
-        co_await t.async_wait(asio::redirect_error(use_awaitable, ec));
-      }
-    }
-    co_return !closed_;
+    if (off == in.size()) in.clear();
+    else in.erase(0, off);
+    if (!keep) return RespStep::closed;
+    if (blocked) return RespStep::blocked;
+    if (congested) return RespStep::backpressure;
+    return closed_ ? RespStep::closed : RespStep::more;
   }
 
   // A blocking command at the front of `in` found nothing: wait until a write to one of its
@@ -752,7 +833,7 @@ class Session final : public SessionBase {
       std::uint64_t id;
       ~Unreg() { c.remove_waiter(id); }
     } unreg{b_.cache(), id};
-    auto lim = cache::ParseLimits{b_.cache().settings().max_value, 1u << 20, 64u << 10};
+    auto lim = cache::ParseLimits{b_.cache().max_value(), 1u << 20, 64u << 10};
     for (;;) {
       bool served = false, schedule = false;
       {
@@ -1894,6 +1975,8 @@ class Session final : public SessionBase {
   std::uint64_t get_rr_ = 0;
   std::uint64_t owner_;
   bool closed_ = false;
+  bool adopted_ = false, migrated_ = false;  // moved in from / out to another session (rehome)
+  std::string pending_in_;                   // adopted: bytes read before the move
 
   std::mutex out_mu_;
   std::string out_buf_;
@@ -1942,6 +2025,7 @@ TcpServer::TcpServer(asio::io_context& io, Broker& broker, auth::AuthProvider& a
 TcpServer::~TcpServer() {
   shutdown_ = true;
   stop();
+  stop_cache_loops();
   refresh_timer_.cancel();
 }
 
@@ -2010,6 +2094,56 @@ void TcpServer::register_session(std::uint64_t id, std::weak_ptr<SessionBase> s)
 void TcpServer::unregister_session(std::uint64_t id) {
   std::lock_guard lk(mu_);
   sessions_.erase(id);
+}
+
+asio::any_io_executor TcpServer::cache_executor() {
+  std::lock_guard lk(loops_mu_);
+  if (loops_.empty()) {
+    if (shutdown_) return {};
+    auto cfg = broker_.config();
+    unsigned n = cfg.cache_io_threads;
+    if (!n && core_budget_) n = core_budget_();
+    if (!n) {
+      cpu_set_t set;
+      n = ::sched_getaffinity(0, sizeof set, &set) == 0 ? static_cast<unsigned>(CPU_COUNT(&set)) : std::thread::hardware_concurrency();
+    }
+    n = std::clamp(n, 1u, 256u);
+    auto cpus = parse_cpu_list(cfg.cpu_affinity);
+    for (unsigned i = 0; i < n; ++i) {
+      auto l = std::make_unique<CacheLoop>();
+      l->thread = std::thread([ctx = &l->ctx, i, cpus] {
+        log::set_thread_service("cache");
+        ops::set_thread_name("rsx-cache-" + std::to_string(i));
+        if (!cpus.empty()) {
+          cpu_set_t set;
+          CPU_ZERO(&set);
+          CPU_SET(cpus[i % cpus.size()], &set);
+          pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+        }
+        ctx->run();
+      });
+      loops_.push_back(std::move(l));
+    }
+    log::emit(log::Level::info, "cache", std::format("cache connections served by {} event loops", n), {{"threads", std::to_string(n)}});
+  }
+  return loops_[loop_rr_.fetch_add(1, std::memory_order_relaxed) % loops_.size()]->ctx.get_executor();
+}
+
+void TcpServer::stop_cache_loops() {
+  std::vector<std::unique_ptr<CacheLoop>> v;
+  {
+    std::lock_guard lk(loops_mu_);
+    v.swap(loops_);
+  }
+  for (auto& l : v) l->work.reset(), l->ctx.stop();
+  for (auto& l : v)
+    if (l->thread.joinable()) l->thread.join();
+  // destroying the contexts destroys the sessions still parked on them
+}
+
+unsigned TcpServer::cache_loop_count() const {
+  std::lock_guard lk(loops_mu_);
+  return static_cast<unsigned>(loops_.size());
 }
 
 bool TcpServer::principal_valid(const auth::Principal& p) const { return !validator_ || validator_(p); }

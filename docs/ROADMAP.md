@@ -115,11 +115,13 @@ Next:
   (`SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`); a user guide ([CACHE-GUIDE.md](CACHE-GUIDE.md)).
 - Next: optional snapshots for warm restarts; Pub/Sub on the cache connection, bridged
   to subjects; HyperLogLog, `BITOP` / `BITFIELD`, `SORT`.
-- Lower CPU per request on the network path (one event loop per thread for the broker
-  port) so a single core matches Redis.
-- Benchmarks against Redis and Dragonfly across value sizes, client counts, pipelining,
-  memory limits and key counts (`docs/benchmarks/cache.md`). An application-level comparison
-  with Redis already exists ([benchmarks/application.md](benchmarks/application.md)).
+- Done: cache connections on their own event loops (one per core, `cache_io_threads`), with
+  no coroutine switch per request and per-thread counters. Against Redis 8.12 on 8 CPUs:
+  1.0M against 0.83M requests/s without pipelining, and 7.8M against 2.3M with pipelining.
+  One core is level with Redis. See [benchmarks/cache.md](benchmarks/cache.md).
+- Next: run the same comparison against Dragonfly (the harness supports it; the binary was
+  not on the measuring host), plus memory-limit and key-count scenarios; tail latency with
+  2,000+ clients, where Redis's p99 is slightly lower.
 
 ## Phase 5: transactions and exactly-once
 - Done (v0.5): atomic publish to several streams and queues (`publish_txn`), crash-safe

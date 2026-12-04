@@ -174,6 +174,8 @@ target_link_libraries(rstratix-loadtest PRIVATE rstratix_client rstratix_options
 enable_language(C)
 add_library(rstratix_faultfs SHARED tools/faultfs.c)  # LD_PRELOAD storage fault injection for rstratix-loadtest io-faults
 target_link_libraries(rstratix_faultfs PRIVATE dl)
+add_executable(rstratix-cachebench tools/cachebench.cpp)  # Redis-protocol load generator (RStratix, Redis, Dragonfly)
+target_link_libraries(rstratix-cachebench PRIVATE rstratix_options Threads::Threads)
 add_executable(rstratix-chaostest tools/chaostest.cpp)  # 3/5-node partitions, ack-time leader kill, cluster soak
 target_link_libraries(rstratix-chaostest PRIVATE rstratix_client rstratix_options)
 include(cmake/RStratixCompare.cmake)
@@ -267,7 +269,7 @@ install(FILES packaging/config/conf.d/50-dashboard.conf DESTINATION ${RSTRATIX_S
 install(FILES packaging/config/conf.d/50-monitoring.conf DESTINATION ${RSTRATIX_SYSCONFDIR}/conf.d COMPONENT monitoring)
 install(FILES deploy/grafana/rstratix-dashboard.json deploy/prometheus/prometheus.yml DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/monitoring COMPONENT monitoring)
 install(FILES packaging/config/conf.d/50-logging.conf DESTINATION ${RSTRATIX_SYSCONFDIR}/conf.d COMPONENT logging)
-install(TARGETS rstratix-bench rstratix-crashtest rstratix-scaletest rstratix-repltest rstratix-chaostest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT cluster-tools)
+install(TARGETS rstratix-bench rstratix-cachebench rstratix-crashtest rstratix-scaletest rstratix-repltest rstratix-chaostest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT cluster-tools)
 install(FILES packaging/config/cluster.conf.example DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/cluster COMPONENT cluster-tools)
 install(DIRECTORY deploy/docker/ DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/docker COMPONENT docker)
 install(DIRECTORY deploy/k8s/ DESTINATION ${CMAKE_INSTALL_DATADIR}/rstratix/kubernetes/manifests COMPONENT kubernetes)

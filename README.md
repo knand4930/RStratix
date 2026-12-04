@@ -553,6 +553,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/TESTING.md](docs/TESTING.md) | test suites, fault injection, benchmarks |
 | [docs/SCALING.md](docs/SCALING.md) | automatic resource limits, overload protection, autoscaling, consumer-scaling advice, sizing |
 | [docs/benchmarks/comparison.md](docs/benchmarks/comparison.md) | every broker comparison, durability classes, limits, and which RStratix version each benchmark measured |
+| [docs/benchmarks/cache.md](docs/benchmarks/cache.md) | the cache against Redis 8.12: 64–2,000 clients, pipelining, 1 KiB values, skewed keys, one core vs eight |
 | [docs/benchmarks/application.md](docs/benchmarks/application.md) | (0.11.0) a web-crawling service on RStratix vs its old Kafka + NATS + Redis stack: events, jobs, cache, CPU, memory |
 | [docs/benchmarks/improvements.md](docs/benchmarks/improvements.md) | release-to-release throughput changes (0.6 → 0.7, 0.8 → 0.9) and what 0.10 / 0.11 change |
 | [docs/benchmarks/reliability.md](docs/benchmarks/reliability.md) | (0.6.0) crash, disk-full, fault injection, cluster partitions, soaks |

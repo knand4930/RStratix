@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/broker/admin.hpp"
@@ -113,6 +114,17 @@ class TcpServer {
   void register_session(std::uint64_t id, std::weak_ptr<SessionBase> s);
   void unregister_session(std::uint64_t id);
 
+  // Cache connections (Redis protocol) are moved off the shared broker I/O pool onto
+  // dedicated event loops, one single-threaded io_context per thread ("thread per core",
+  // no shared scheduler queue). The loops start with the first cache connection;
+  // cache_io_threads sets their number (0 = the node's core budget).
+  void set_core_budget(std::function<unsigned()> fn) { core_budget_ = std::move(fn); }
+  // Executor of the next cache loop (round robin); null when the dedicated loops are off.
+  asio::any_io_executor cache_executor();
+  // Stops and joins the cache loops (node shutdown, after the broker I/O pool stopped).
+  void stop_cache_loops();
+  unsigned cache_loop_count() const;
+
  private:
   asio::awaitable<void> accept_loop(std::shared_ptr<asio::ip::tcp::acceptor> acc);
   asio::awaitable<void> refresh_loop();
@@ -144,6 +156,16 @@ class TcpServer {
   ServerLimits limits_;
   mutable std::mutex mu_;
   std::map<std::uint64_t, std::weak_ptr<SessionBase>> sessions_;
+
+  struct CacheLoop {
+    asio::io_context ctx{1};
+    asio::executor_work_guard<asio::io_context::executor_type> work{ctx.get_executor()};
+    std::thread thread;
+  };
+  std::function<unsigned()> core_budget_;
+  mutable std::mutex loops_mu_;
+  std::vector<std::unique_ptr<CacheLoop>> loops_;
+  std::atomic<std::size_t> loop_rr_{0};
 };
 
 // Builds a TLS server context from PEM files; verify_client enables mutual TLS.

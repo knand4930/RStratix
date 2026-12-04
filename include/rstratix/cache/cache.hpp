@@ -217,6 +217,7 @@ class Cache {
   Stats stats() const;
   std::uint64_t used_memory() const { return static_cast<std::uint64_t>(std::max<std::int64_t>(0, used_.load(std::memory_order_relaxed))); }
   unsigned shard_count() const { return static_cast<unsigned>(shards_.size()); }
+  std::uint64_t max_value() const { return max_value_.load(std::memory_order_relaxed); }  // lock-free (hot path)
   // One active-expiry pass over every shard (the background thread calls this).
   void active_expire_cycle();
 

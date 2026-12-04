@@ -113,6 +113,7 @@ struct Config {
   std::uint64_t cache_max_memory = 0;                // bytes; 0 = a quarter of the memory budget (max_memory, else RAM)
   std::string cache_eviction_policy = "allkeys-lru";  // noeviction | allkeys-lru | allkeys-lfu | allkeys-random | volatile-*
   std::uint32_t cache_shards = 0;                    // 0 = automatic (8 per core, at least 64)
+  std::uint32_t cache_io_threads = 0;                // event loops for cache connections (0 = core budget)
   std::uint64_t cache_max_value_bytes = 512ull << 20;
   std::uint32_t cache_eviction_samples = 5;          // keys compared per eviction (more = closer to exact LRU/LFU)
   std::uint32_t cache_lfu_log_factor = 10;

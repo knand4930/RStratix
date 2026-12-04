@@ -535,3 +535,67 @@ TEST("cache-resp/HTTP cache API: keys, TTL, scan, stats, flush and capabilities"
   CHECK_EQ(n.api("POST", "/api/v1/cache/flush", boot).first, 200u);
   CHECK_EQ(r.cmd({"DBSIZE"}).num, 0);
 }
+
+TEST("cache-resp/cache connections move to their own event loops") {
+  TestNode n([](Config& c) {
+    c.auth_required = true;
+    c.cache_io_threads = 3;
+  });
+  auto* tcp = n.rt->tcp();
+  CHECK_EQ(tcp->cache_loop_count(), 0u);  // nothing started until a cache client arrives
+  auto boot = n.bootstrap_token();
+  auto made = n.api("POST", "/api/v1/tokens", boot, {{"name", "app"}, {"roles", {"cache_client"}}});
+  auto app = tok_of(made.second);
+  auto app_id = std::string(made.second.as_object().at("id").as_string());
+  auto& conns = n.rt->broker().connections();
+  auto before = conns.active();
+
+  // several clients, spread over the loops; each keeps its connection entry
+  std::vector<std::unique_ptr<RespConn>> cs;
+  for (int i = 0; i < 6; ++i) {
+    cs.push_back(std::make_unique<RespConn>(n.rt->tcp_port()));
+    CHECK_EQ(cs.back()->cmd({"AUTH", app}).str, std::string("OK"));
+    CHECK_EQ(cs.back()->cmd({"SET", "k" + std::to_string(i), "v"}).str, std::string("OK"));
+  }
+  CHECK_EQ(tcp->cache_loop_count(), 3u);
+  CHECK_EQ(conns.active(), before + 6);
+  CHECK_EQ(tcp->connections(), 6u);
+  std::size_t resp_entries = 0;
+  for (auto& c : conns.list(false, 0))
+    if (c.as_object().contains("client_id") && c.as_object().at("client_id") == "resp") ++resp_entries;
+  CHECK_EQ(resp_entries, 6u);
+
+  // a pipeline sent in the same packet as the first command survives the move
+  {
+    RespConn p(n.rt->tcp_port());
+    p.send_raw(RespConn::encode({"AUTH", app}) + RespConn::encode({"SET", "p", "1"}) + RespConn::encode({"INCR", "p"}) +
+               RespConn::encode({"GET", "p"}));
+    CHECK_EQ(p.read().str, std::string("OK"));
+    CHECK_EQ(p.read().str, std::string("OK"));
+    CHECK_EQ(p.read().num, 2);
+    CHECK_EQ(p.read().str, std::string("2"));
+  }
+  CHECK(rtest::eventually([&] { return tcp->connections() == 6u; }));
+
+  // a blocking pop on one loop is woken by a push from another
+  std::thread waiter([&] {
+    auto r = cs[0]->cmd({"BLPOP", "jobs", "5"});
+    CHECK(r.type == '*' && r.elems.size() == 2 && r.elems[1].str == "j1");
+  });
+  std::this_thread::sleep_for(100ms);
+  CHECK_EQ(cs[1]->cmd({"RPUSH", "jobs", "j1"}).num, 1);
+  waiter.join();
+
+  // the binary protocol on the same port stays on the broker pool and works
+  CHECK(n.rt->broker().cache().get("k3", [](std::string_view) {}));
+
+  // revoking the token closes the moved sessions
+  CHECK_EQ(n.api("POST", "/api/v1/tokens/" + app_id + "/revoke", boot).first, 200u);
+  CHECK(cs[2]->closed_by_peer(5s));
+  CHECK(rtest::eventually([&] { return tcp->connections() == 0u; }, 5s));
+  CHECK(rtest::eventually([&] { return conns.active() == before; }, 5s));
+
+  // a node stop joins the loops
+  n.rt->stop();
+  CHECK_EQ(tcp->cache_loop_count(), 0u);
+}

@@ -12,13 +12,29 @@
 
 namespace rstratix::metrics {
 
+// Monotonic counter, striped over cache lines: each thread adds to its own stripe, so
+// counters bumped on every request by many I/O threads do not bounce one cache line between
+// cores. value() sums the stripes (scrapes are rare).
 class Counter {
  public:
-  void inc(std::uint64_t n = 1) noexcept { v_.fetch_add(n, std::memory_order_relaxed); }
-  std::uint64_t value() const noexcept { return v_.load(std::memory_order_relaxed); }
+  static constexpr std::size_t kStripes = 16;
+  void inc(std::uint64_t n = 1) noexcept { s_[stripe()].v.fetch_add(n, std::memory_order_relaxed); }
+  std::uint64_t value() const noexcept {
+    std::uint64_t t = 0;
+    for (auto& x : s_) t += x.v.load(std::memory_order_relaxed);
+    return t;
+  }
 
  private:
-  std::atomic<std::uint64_t> v_{0};
+  struct alignas(64) Stripe {
+    std::atomic<std::uint64_t> v{0};
+  };
+  std::array<Stripe, kStripes> s_{};
+  static std::size_t stripe() noexcept {
+    static std::atomic<std::size_t> next{0};
+    thread_local std::size_t idx = next.fetch_add(1, std::memory_order_relaxed) % kStripes;
+    return idx;
+  }
 };
 
 class Gauge {
