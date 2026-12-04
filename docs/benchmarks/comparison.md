@@ -12,10 +12,39 @@ the limits of the measurements themselves.
 | [scaling/REPORT.md](scaling/REPORT.md) | generated reports A–G, with charts |
 | [scaling/results.csv](scaling/results.csv) | every run |
 | [scaling/summary.json](scaling/summary.json) | medians and ranges per configuration |
-| [brokers.md](brokers.md) | the earlier four-way run (RStratix, Kafka, Redpanda, NATS) |
+| [brokers.md](brokers.md) | the earlier four-way run (RStratix, Kafka, Redpanda, NATS), with latency |
 | [application.md](application.md) | a real service moved from Kafka + NATS + Redis to RStratix: events, jobs and cache through its own code |
 
 **Latency is deliberately not reported.** No broker is declared the overall winner.
+
+## Which RStratix version each page measured
+
+The current release is **0.11.0**. Benchmarks are not rerun for every release. Each page
+gives the version it measured; this table collects them.
+
+| Page | RStratix measured | Date | Still describes 0.11.0? |
+|---|---|---|---|
+| [application.md](application.md) | **0.11.0** (c097e71) | 2026-12-04 | yes |
+| [improvements.md](improvements.md) | 0.6.0 → 0.7.0 and 0.8.0 → 0.9.0 A/B | 2026-12-03 | yes, as release-to-release changes |
+| This page and [scaling/](scaling/) | 0.6.0 (fca4c2c or later) | 2026-12-02/03 | broker rows are lower bounds; see below |
+| [reliability.md](reliability.md) | 0.6.0 (c036c8d or later) | 2026-12-02/03 | yes; the soaks failed on a rule changed in 0.7.0 and have not been rerun |
+| [brokers.md](brokers.md) | 0.5.0 (bd9f606) | 2026-12-02 | superseded by this page for throughput; still the only latency comparison |
+| [scale.md](scale.md) | 0.5.0 | 2026-12-02 | yes |
+| [replication.md](replication.md) | 0.5.0 (2d450d9) | 2026-12-02 | yes; the Raft code is unchanged since |
+| [connections.md](connections.md) | 0.3.0 | 2026-12-01 | yes; 0.6.0 re-measured 100k connections at the same cost |
+
+**What changed between the measured versions and 0.11.0:**
+
+| Release | Change | Effect on these numbers |
+|---|---|---|
+| 0.7.0 | large payloads written and shared without copies; stream partitions append under their own locks; cheaper `fsync=always`; I/O threads min(cores, 4) | measured A/B in [improvements.md](improvements.md): large jobs and events about 2× faster, events 4 → 4 +50 %, `fsync=always` rows +17 to +31 %, single-producer small messages −5 to −6 % |
+| 0.7.0 | host memory short because of other processes slows producers instead of refusing them | the cause of both soak failures in [reliability.md](reliability.md#soaks) |
+| 0.9.0 | subscriber backpressure; outbound buffers reused | events 1 → 2 +4 to +10 %; a slow subscriber is no longer disconnected during bursts ([improvements.md](improvements.md)) |
+| 0.10.0, 0.11.0 | in-memory cache with the Redis protocol on the broker port; cache transactions and blocking commands | the stream, queue, subject, storage and Raft code is unchanged. A connection's first bytes are checked once to tell the two protocols apart. Cache results: [application.md](application.md), [CACHE.md](../CACHE.md#performance) |
+
+So the RStratix rows on this page understate 0.11.0 for large messages, events with
+several producers and `fsync=always`. They have not been re-measured against the other
+brokers, so the cross-broker ratios below are still the 0.6.0 ones.
 
 ## Brokers and versions
 
@@ -43,8 +72,8 @@ These are single-node results on one host
 ([limits of the measurements](#limits-of-the-measurements)). Each cell is the median of 3
 or more runs, with the min–max range in brackets.
 
-The RStratix rows come from the current code: commit fca4c2c or later, with batched
-fan-out and per-consumer byte budgets. **The fsync-before-ack rows are provisional.**
+The RStratix rows come from 0.6.0: commit fca4c2c or later, with batched fan-out and
+per-consumer byte budgets ([what changed since](#which-rstratix-version-each-page-measured)). **The fsync-before-ack rows are provisional.**
 They were measured while two 24-hour soaks wrote to the same disk, and every
 acknowledgement in that class waits for a disk sync. They will be re-measured on a quiet
 disk.
@@ -129,9 +158,15 @@ The full tables and charts are in [scaling/REPORT.md](scaling/REPORT.md) (report
 | RabbitMQ | 7k | 230 | 555 |
 | Pulsar | 2k | 396 | 422 |
 
-**RStratix is behind Kafka and NATS JetStream with large messages.** Every producer
-sends with at most 16 MiB unconfirmed. At these sizes the copy and encode path
+**RStratix 0.6.0 was behind Kafka and NATS JetStream with large messages.** Every
+producer sends with at most 16 MiB unconfirmed. At these sizes the copy and encode path
 dominates, while RStratix's lead at small sizes comes from per-message overhead.
+
+0.7.0 removed most of those copies. In its A/B against 0.6.0, 64 KiB jobs went from 8.4k
+to 17.3k/s, 1 MiB jobs from 547 to 1,126/s and 1 MiB events from 421 to 782/s
+([improvements.md](improvements.md)). The A/B used a different run than this table, so
+its absolute numbers are not comparable with the other brokers' rows. The cross-broker
+large-message comparison has not been rerun.
 
 ### Leaders per category
 
@@ -180,10 +215,10 @@ for the other brokers, so there is no cross-broker comparison for those rows.
 
 | Broker | Limit observed | Where |
 |---|---|---|
-| RStratix | **Large messages:** behind Kafka and NATS JetStream at 64 KiB to 1 MiB. Before commit 6aeac43, 256 KiB–1 MiB jobs stalled workers (slow-consumer disconnects); fixed by `prefetch_bytes` | Large messages |
-| RStratix | **Events with 4 producers** reach 425k/s against Kafka's 631k/s: appends to one stream are serialized | Reference table |
-| RStratix | **Before commit f44b121, a full disk never recovered**: the active segment was not freed | [reliability.md](reliability.md) |
-| RStratix | **Without its own memory limit, admission control watches host memory:** other processes' memory use can make it refuse publishes | [reliability.md](reliability.md#soaks) |
+| RStratix | **Large messages (0.6.0):** behind Kafka and NATS JetStream at 64 KiB to 1 MiB. About 2× faster since 0.7.0, not re-measured against them. Before commit 6aeac43, 256 KiB–1 MiB jobs stalled workers (slow-consumer disconnects); fixed in 0.6.0 by `prefetch_bytes` | Large messages |
+| RStratix | **Events with 4 producers (0.6.0)** reach 425k/s against Kafka's 631k/s: appends to one stream were serialized. 0.7.0 appends per partition (+50 % in its A/B), not re-measured against Kafka | Reference table |
+| RStratix | **Before commit f44b121, a full disk never recovered**: the active segment was not freed. Fixed in 0.6.0 | [reliability.md](reliability.md) |
+| RStratix | **Up to 0.6.0, without its own memory limit, admission control watched host memory:** other processes' memory use could make it refuse publishes. Since 0.7.0 a host short of memory only slows producers | [reliability.md](reliability.md#soaks) |
 | Kafka | **Results split between two levels** (about 700k or 230k/s for events 4→4) at the same configuration. The 6 s consumer-group assignment, and the soak's disk writes, are the likely causes | CPU scaling |
 | Kafka | **Rejects 1 MiB payloads with its defaults**: `message.max.bytes` was raised to 2 MiB | Settings |
 | Redpanda | **Does not start with 8 cores under 1 GB** (memory per core) | RAM matrix |

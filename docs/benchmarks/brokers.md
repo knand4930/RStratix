@@ -12,7 +12,16 @@ through any particular application. The harness is `brokerbench`
 - RStratix through its C++ client, with automatic batching (`queue_producer`,
   `ack_batcher`).
 
-Measured on 2026-12-02, evening run, with RStratix built from `main` (commit `bd9f606`:
+> **Version.** This page measured RStratix **0.5.0**. For throughput it is superseded by
+> [comparison.md](comparison.md) (0.6.0, every broker, CPU and memory limits). It is kept
+> because it is the only page that compares **latency** across brokers. RStratix has
+> changed since in ways that affect these rows: 0.6.0 batched fan-out and added byte
+> budgets, 0.7.0 doubled large-message throughput, and 0.9.0 added subscriber
+> backpressure ([what changed](comparison.md#which-rstratix-version-each-page-measured)).
+> The 0.10 and 0.11 releases added the cache and did not change the message paths. None
+> of this has been re-measured against the other brokers here.
+
+Measured on 2026-12-02, evening run, with RStratix 0.5.0 built from `main` (commit `bd9f606`:
 batched event publishing, sharded queues, jemalloc). The machine was also running a 24-hour
 RStratix soak test at 10,000 messages/s, about one core. That load applied equally to
 every broker, because all runs were interleaved.

@@ -3,7 +3,13 @@
 Audience: engineers sizing RStratix for deep backlogs or many clients. Every number below
 was measured with `rstratix-scaletest` against a real `rstratixd` (release build,
 `standard` profile, `fsync` every 50 ms) on one machine: i7-12700F, 30 GB RAM, NVMe ext4.
-Measured on 2026-12-02.
+Measured on 2026-12-02 with RStratix **0.5.0**.
+
+> **Version.** Not re-measured for 0.11.0. Since 0.5.0, the queue path gained per-consumer
+> byte budgets (0.6.0) and copy-free large payloads (0.7.0), and 0.10.0 added the cache.
+> Lazy queues, the memory window and recovery work as described here. The 0.6.0 backlog
+> runs in [reliability.md](reliability.md#backlog-and-recovery) found similar figures:
+> 140 MiB of heap and a 0.75 s restart at 100M jobs, against 143 MiB and 0.50 s here.
 
 Memory figures are the broker's own heap (anonymous resident memory). The message log is
 memory-mapped; those pages are page cache the kernel reclaims under pressure, and are not
@@ -77,8 +83,12 @@ writes one JSON line with:
 - queue depth;
 - publish errors and redeliveries.
 
-**Interim result: the first 74 minutes of a 24-hour run** started on 2026-12-02 (release
-build, single node). The run continues; the final figures will replace these.
+**The first 74 minutes of a 24-hour run** started on 2026-12-02 (release build, single
+node). The run finished all 1,440 minutes. Its final result is in
+[reliability.md](reliability.md#single-node-24-hours): 864M messages sent and every accepted
+message delivered, with flat memory. The run counts as failed because 934,905 publishes in
+5 minutes were refused by host-memory admission control, a rule changed in 0.7.0. It has
+not been rerun since. The table below is the first 74 minutes.
 
 | | Median of the minutes | Worst minute |
 |---|---|---|

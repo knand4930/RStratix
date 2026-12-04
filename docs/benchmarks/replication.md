@@ -1,7 +1,16 @@
 # Replicated queues: throughput, failover and resynchronization
 
 Audience: engineers evaluating RStratix replication. Every number below was measured with
-`rstratix-repltest`, which starts three real `rstratixd` processes, on 2026-12-02.
+`rstratix-repltest`, which starts three real `rstratixd` processes, on 2026-12-02, with
+RStratix **0.5.0** (commit `2d450d9`).
+
+> **Version.** Not re-measured for 0.11.0. The Raft and replication code is unchanged
+> since. The queue path that the replicas apply has changed: sharded queues (0.5.0),
+> per-consumer byte budgets (0.6.0) and copy-free large payloads (0.7.0). Cache keys
+> (0.10.0, 0.11.0) are not replicated. The 0.6.0 failover and resync runs in
+> [reliability.md](reliability.md#distributed-cluster) passed the same checks: no loss, no
+> confirmed ack returned, equal copies. Their timings differ (failover 573 ms, a 10M resync
+> in 17.9 s) because they ran on a busier host alongside two soaks.
 
 **Read this first.**
 

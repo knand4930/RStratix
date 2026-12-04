@@ -5,8 +5,16 @@ one costs: server memory per connection, kernel memory, how fast connections are
 while connections are opened and while they sit idle, and the latency seen by an active client while
 the idle connections are held.
 
-All numbers below come from real runs on the machine described below (2026-12-01). Nothing is
-extrapolated unless it says so.
+All numbers below come from real runs on the machine described below (2026-12-01, RStratix
+**0.3.0**). Nothing is extrapolated unless it says so.
+
+> **Version.** Not re-measured for 0.11.0. The per-second session sweep found here was
+> removed the same day (see the update below) and is still gone in 0.11.0: sessions are
+> re-validated only when credentials change or a token expiry is due. The `minimal`
+> profile still uses 2 I/O threads. 0.6.0 re-measured 1k–100k connections at the same
+> cost, about 5.2 KB of broker memory each ([reliability.md](reliability.md#connections-and-concurrency)).
+> Since 0.10.0 a connection may also speak the Redis protocol: its first bytes are checked
+> once, and only cache connections carry a cache session.
 
 ## Summary
 
@@ -171,7 +179,9 @@ That is roughly 10 GB for 1M connections on one host, plus the fd limit raised a
    `TcpServer::refresh_loop` (`src/net/tcp_server.cpp`) wakes every second, copies a
    `shared_ptr` to every session under the session mutex, and calls `revalidate()` on each one.
    Doing this only when credentials or ACLs actually change (or only for authenticated sessions)
-   would make idle connections almost free in CPU. This report does not change the server.
+   would make idle connections almost free in CPU. **Since done:** see
+   [the update](#update-per-second-session-sweep-removed-same-day-same-machine). Idle CPU at
+   500k fell from 12.9 % to 5.8 % of a core.
 2. **Rare multi-millisecond PUB-ack outliers at high counts**: the maximum was 54 ms at 500k and 70 ms
    at 1M, but p99 stayed under 82 µs. This is likely related to the per-second sweep in point 1 (the
    sweep and its 500k-entry vector run on the server's threads), but that has **not** been confirmed

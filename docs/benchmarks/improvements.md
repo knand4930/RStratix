@@ -2,6 +2,30 @@
 
 Audience: operators and engineers comparing RStratix versions.
 
+## v0.10.0 and v0.11.0
+
+No throughput A/B was run for these releases. They add an in-memory cache with the Redis
+protocol on the broker port (0.10.0), then cache transactions, blocking commands,
+sorted-set algebra and bitmaps (0.11.0).
+
+The message paths are unchanged since 0.9.0: the stream, queue, subject, storage and Raft
+code. Two changes touch every node:
+
+- **Each new connection's first bytes are checked once** to tell the RStratix protocol from
+  the Redis protocol. There is no per-message cost.
+- **The cache runs a background expiry task** (`cache_expiry_interval_ms`). It can be turned
+  off with `cache_enabled = false`.
+
+0.11.0 also makes a stopping node wait up to 60 s for work it has handed to background
+pools. This affects shutdown only.
+
+The broker numbers measured for 0.9.0 below therefore still describe 0.11.0. What 0.11.0
+was measured on:
+
+- an application benchmark against Kafka + NATS + Redis
+  ([application.md](application.md));
+- the cache against Redis ([CACHE.md](../CACHE.md#performance)).
+
 ## v0.9.0 compared with v0.8.0
 
 Measured on the same machine as the [comparison](comparison.md) (i7-12700F, NVMe, ext4).
@@ -86,4 +110,4 @@ All settings are in `/etc/rstratix/rstratix.conf` (installed packages) and
 [config/rstratix.conf](../../config/rstratix.conf), with their defaults shown.
 
 The matrix results in [comparison.md](comparison.md) and [scaling/](scaling/) were measured
-with v0.6.0 and have not been re-measured with v0.7.0.
+with v0.6.0 and have not been re-measured with v0.7.0 or any later release.

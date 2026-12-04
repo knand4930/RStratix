@@ -3,6 +3,14 @@
 Audience: engineers deciding whether RStratix is reliable enough to run, and anyone
 reproducing the tests.
 
+> **Version.** Measured with RStratix **0.6.0** (commit `c036c8d` or later) on
+> 2026-12-02/03 and not rerun for 0.11.0. The two bugs found here were fixed in 0.6.0. The
+> admission rule both soaks failed on was changed in 0.7.0. Later releases changed
+> large-payload handling (0.7.0), subscriber backpressure (0.9.0) and added the cache
+> (0.10.0, 0.11.0). They did not change crash recovery, the storage format or Raft, which
+> is what these tests check. The soaks are the open item: they still count as failed until
+> they are rerun.
+
 Every test ran against the **release build** of `rstratixd` (0.6.0 code, commit `c036c8d`
 or later), as **real processes over real TCP**. Nothing is mocked. "Pass" means the test's
 own checks held: no acknowledged message lost, no job whose ack was confirmed delivered
@@ -328,8 +336,8 @@ publishes refused and new connections closed, whoever used the memory. It now is
 level to **elevated** (producers slowed, no refusals), and to critical only while the broker
 itself holds at least 40 % of its budget. Both thresholds are settings
 (`host_memory_low_pct`, `host_memory_critical_own_pct`). Covered by the test "resources/host short of
-memory". The change ships in **v0.7.0**. Both soaks need to be rerun with it; until then
-they count as failed.
+memory". The change shipped in **v0.7.0** and is in every release since, including
+0.11.0. The soaks have not been rerun with it yet; until then they count as failed.
 
 ## Not yet measured
 

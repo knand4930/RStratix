@@ -219,7 +219,9 @@ persisted for replay and queued for workers.
 
 Measured on one machine against Kafka 4.4, Redpanda 26.3 and NATS 2.15, each through its
 standard client, from one C++ harness
-([docs/benchmarks/brokers.md](docs/benchmarks/brokers.md)). Every broker delivered 100% of
+([docs/benchmarks/brokers.md](docs/benchmarks/brokers.md), RStratix 0.5.0–0.6.0; the
+message paths have not changed since 0.9.0, and
+[which version each benchmark measured](docs/benchmarks/comparison.md#which-rstratix-version-each-page-measured)). Every broker delivered 100% of
 messages.
 
 | | Best here |
@@ -550,11 +552,14 @@ cmake --build build-pkg --target binary-tarball
 | [docs/PLUGINS.md](docs/PLUGINS.md) | extending RStratix: strategies, storage backends, auth providers, processors |
 | [docs/TESTING.md](docs/TESTING.md) | test suites, fault injection, benchmarks |
 | [docs/SCALING.md](docs/SCALING.md) | automatic resource limits, overload protection, autoscaling, consumer-scaling advice, sizing |
-| [docs/benchmarks/connections.md](docs/benchmarks/connections.md) | measured 10k → 1,000,000 concurrent connections: memory, CPU, latency |
-| [docs/benchmarks/brokers.md](docs/benchmarks/brokers.md) | RStratix vs Kafka vs Redpanda vs NATS: throughput, latency, CPU, memory |
-| [docs/benchmarks/scale.md](docs/benchmarks/scale.md) | 10M and 100M queued jobs, 100–1,000 producers and consumers, long-running soak |
-| [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
-| [docs/benchmarks/application.md](docs/benchmarks/application.md) | a web-crawling service on RStratix vs its old Kafka + NATS + Redis stack: events, jobs, cache, CPU, memory |
+| [docs/benchmarks/comparison.md](docs/benchmarks/comparison.md) | every broker comparison, durability classes, limits, and which RStratix version each benchmark measured |
+| [docs/benchmarks/application.md](docs/benchmarks/application.md) | (0.11.0) a web-crawling service on RStratix vs its old Kafka + NATS + Redis stack: events, jobs, cache, CPU, memory |
+| [docs/benchmarks/improvements.md](docs/benchmarks/improvements.md) | release-to-release throughput changes (0.6 → 0.7, 0.8 → 0.9) and what 0.10 / 0.11 change |
+| [docs/benchmarks/reliability.md](docs/benchmarks/reliability.md) | (0.6.0) crash, disk-full, fault injection, cluster partitions, soaks |
+| [docs/benchmarks/connections.md](docs/benchmarks/connections.md) | (0.3.0) measured 10k → 1,000,000 concurrent connections: memory, CPU, latency |
+| [docs/benchmarks/brokers.md](docs/benchmarks/brokers.md) | (0.5.0) RStratix vs Kafka vs Redpanda vs NATS: throughput, latency, CPU, memory |
+| [docs/benchmarks/scale.md](docs/benchmarks/scale.md) | (0.5.0) 10M and 100M queued jobs, 100–1,000 producers and consumers, long-running soak |
+| [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | (0.5.0) replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
 | [docs/TENANTS.md](docs/TENANTS.md) | tenants: namespace confinement, quotas (soft/hard), fairness, administration |
 | [docs/SCHEMAS.md](docs/SCHEMAS.md) | schema registry: JSON Schema, versions, compatibility, broker and client validation, cost |
 | [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | client SDK plan (C ABI for other languages) and Kafka wire-compatibility assessment |

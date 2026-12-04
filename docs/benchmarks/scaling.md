@@ -13,6 +13,13 @@ in `docs/benchmarks/scaling/`:
 **Latency is not reported here.** The raw JSON lines keep the client's latency
 percentiles for diagnosis only.
 
+> **Version.** The generated results in `scaling/` were measured with RStratix **0.6.0**
+> and have not been regenerated since. Release-to-release changes are in
+> [improvements.md](improvements.md). Which numbers they move is in
+> [comparison.md](comparison.md#which-rstratix-version-each-page-measured). The method and
+> scripts on this page are current: rerunning them with a 0.11.0 `rstratixd` regenerates the
+> reports.
+
 ## What is measured
 
 | Axis | Levels |
