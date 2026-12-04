@@ -80,6 +80,11 @@ class RespSession {
   bool auth_required_, authed_;
   bool via_auth_ = false;  // signed in with AUTH / HELLO: that principal's permissions apply
   auth::Principal principal_;
+  // The principal's cache permissions, computed when it is set (AUTH / HELLO) so each
+  // command checks bits instead of scanning capability strings.
+  enum : std::uint8_t { kCapRead = 1, kCapWrite = 2, kCapAdmin = 4, kAdmin = 8 };
+  std::uint8_t caps_ = 0;
+  void cache_caps();
   int proto_ = 2;
   std::string name_;
   std::uint64_t commands_ = 0;

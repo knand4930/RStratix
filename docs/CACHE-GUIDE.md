@@ -320,9 +320,15 @@ is not set. Set it explicitly in production:
 rstratix config set cache_max_memory 4GB      # takes effect at once, no restart
 ```
 
-Memory is measured from real allocations, including the per-key overhead, so it
-matches what the process uses. To see what a key costs: `MEMORY USAGE <key>`. A small
-string key with a short value takes about 25–40 bytes, and a 1 KB value about 1.3 KB.
+Memory is measured from real allocations, including the per-key overhead and hash
+tables. To see what a key costs: `MEMORY USAGE <key>`. A small string key with a short
+value takes about 25–40 bytes, and a 1 KB value about 1.3 KB.
+
+Leave headroom above the limit for the rest of the process: the broker, connection
+buffers, and partly used allocator pages. In the
+[benchmarks](benchmarks/cache.md#0120-against-0110), a 128 MiB limit with every write
+evicting peaked at 173 MiB resident. Plan on the limit plus about 50 MiB, and more with
+many connections or a busy broker on the same node.
 
 **What happens when it is full?** Before each write that needs memory, the cache evicts
 keys according to `cache_eviction_policy`. If it still cannot get under the limit, the

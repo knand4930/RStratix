@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
-# Cache comparison: RStratix against Redis and Dragonfly with rstratix-cachebench.
+# RStratix cache benchmark: one or more rstratixd builds (for example the last release and
+# the current tree) under the same scenarios, with rstratix-cachebench.
 #
-#   bench/cache/run.sh <out.jsonl> [server ...]     servers: rstratix redis redis-io dragonfly
+#   bench/cache/run.sh <out.jsonl> [label=/path/to/rstratixd ...]   default: new=build-pkg/rstratixd
 #
-# Every server starts fresh on SERVER_CPUS with persistence off; the load generator runs on
-# CLIENT_CPUS. Each scenario prefills KEYS keys, then measures SECONDS. Environment:
-#   RSXD (build-pkg/rstratixd)  RSX_ARGS (extra rstratixd flags)  DRAGONFLY (dragonfly binary)
-#   SERVER_CPUS (0-7)  CLIENT_CPUS (8-15)  THREADS (8)  DURATION (5)  KEYS (1000000)  RUNS (1)
-#   SCENARIOS: lines of "<conns per thread> <pipeline> <SET:GET> <value bytes> <hot %>"
+# Every scenario starts a fresh node on SERVER_CPUS (standard profile); the load generator
+# runs on CLIENT_CPUS. Builds alternate within each scenario. Environment:
+#   SERVER_CPUS (0-7)  CLIENT_CPUS (8-15)  THREADS (8)  DURATION (5)  RUNS (1)  RSX_ARGS
+#   SCENARIOS: lines of
+#     <conns per thread> <pipeline> <SET:GET> <value bytes> <hot %> [workload] [keys] [max MiB] [policy] [auth]
+#   workload: kv (default) or a data-type workload of rstratix-cachebench (list, set, hash, zset,
+#   lrange, ...); keys default 1000000; max MiB 0 = no cache memory limit; policy default
+#   allkeys-lru; auth 1 = authentication on, clients use a cache_client token.
 set -u
-OUT=${1:?usage: run.sh <out.jsonl> [server ...]}
+OUT=${1:?usage: run.sh <out.jsonl> [label=rstratixd ...]}
 shift
-SERVERS=${*:-"rstratix redis-io dragonfly"}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-RSXD=${RSXD:-$ROOT/build-pkg/rstratixd}
+BUILDS=${*:-"new=$ROOT/build-pkg/rstratixd"}
 CB=${CB:-$ROOT/build-pkg/rstratix-cachebench}
-DRAGONFLY=${DRAGONFLY:-$(command -v dragonfly || true)}
 SERVER_CPUS=${SERVER_CPUS:-0-7}
 CLIENT_CPUS=${CLIENT_CPUS:-8-15}
 THREADS=${THREADS:-8}
 DURATION=${DURATION:-5}
-KEYS=${KEYS:-1000000}
 RUNS=${RUNS:-1}
 PORT=${PORT:-17811}
 W=${WORK:-/var/tmp/rsx-cachebench}
@@ -35,35 +36,46 @@ SCENARIOS=${SCENARIOS:-"8 1 1:10 64 0
 50 1 1:10 64 90"}
 mkdir -p "$W"
 
-wait_port() { for _ in $(seq 200); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0; sleep 0.05; done; return 1; }
-start() {  # start <server>; sets PID
+wait_port() { for _ in $(seq 200); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 0.05; done; return 1; }
+start() {  # start <rstratixd> <max MiB> <policy> <auth>; sets PID and TOKEN
   rm -rf "$W/data" && mkdir -p "$W/data"
-  case $1 in
-    rstratix) taskset -c "$SERVER_CPUS" "$RSXD" --profile=standard --auth_required=false --data_dir="$W/data" --log_dir="$W/data" \
-                --tcp_port=$PORT --http_port=$((PORT + 1)) --log_stderr=false ${RSX_ARGS:-} >"$W/server.log" 2>&1 & ;;
-    redis) taskset -c "$SERVER_CPUS" redis-server --port $PORT --bind 127.0.0.1 --save '' --appendonly no --dir "$W/data" >"$W/server.log" 2>&1 & ;;
-    redis-io) taskset -c "$SERVER_CPUS" redis-server --port $PORT --bind 127.0.0.1 --save '' --appendonly no --io-threads "$NCPU" \
-                --dir "$W/data" >"$W/server.log" 2>&1 & ;;
-    dragonfly) [[ -x $DRAGONFLY ]] || { echo "dragonfly binary not found (set DRAGONFLY)" >&2; return 1; }
-               taskset -c "$SERVER_CPUS" "$DRAGONFLY" --port $PORT --bind 127.0.0.1 --proactor_threads "$NCPU" --dbfilename '' \
-                 --dir "$W/data" --logtostderr=false --log_dir "$W/data" >"$W/server.log" 2>&1 & ;;
-  esac
+  local extra=()
+  (( $2 > 0 )) && extra+=(--cache_max_memory=$(( $2 * 1048576 )) --cache_eviction_policy="$3")
+  taskset -c "$SERVER_CPUS" "$1" --profile=standard --auth_required="$([[ $4 == 1 ]] && echo true || echo false)" \
+    --data_dir="$W/data" --log_dir="$W/data" --tcp_port=$PORT --http_port=$((PORT + 1)) --log_stderr=false \
+    "${extra[@]}" ${RSX_ARGS:-} >"$W/server.log" 2>&1 &
   PID=$!
-  wait_port
+  wait_port $PORT && wait_port $((PORT + 1)) || return 1
+  TOKEN=
+  if [[ $4 == 1 ]]; then
+    local boot
+    boot=$(cat "$W/data/bootstrap.token")
+    TOKEN=$(curl -s -X POST -H "Authorization: Bearer $boot" -H 'Content-Type: application/json' \
+      -d '{"name":"bench","roles":["cache_client"]}' "http://127.0.0.1:$((PORT + 1))/api/v1/tokens" |
+      sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    [[ -n $TOKEN ]] || { echo "could not create a token" >&2; return 1; }
+  fi
 }
 stop() { kill "$PID" 2>/dev/null; while kill -0 "$PID" 2>/dev/null; do sleep 0.05; done; }
 
 for run in $(seq "$RUNS"); do
-  while read -r conns pipe ratio size hot; do
+  while read -r conns pipe ratio size hot workload keys maxmb policy auth; do
     [[ -z $conns ]] && continue
-    for s in $SERVERS; do
-      start "$s" || continue
-      r=$(taskset -c "$CLIENT_CPUS" "$CB" --port $PORT --threads "$THREADS" --conns "$conns" --pipeline "$pipe" --ratio "$ratio" \
-            --value "$size" --hot "$hot" --keys "$KEYS" --prefill --seconds "$DURATION" --server-pid "$PID" | sed -n 's/^RESULT //p')
+    workload=${workload:-kv} keys=${keys:-1000000} maxmb=${maxmb:-0} policy=${policy:-allkeys-lru} auth=${auth:-0}
+    for b in $BUILDS; do
+      label=${b%%=*} bin=${b#*=}
+      start "$bin" "$maxmb" "$policy" "$auth" || { stop; continue; }
+      args=(--port $PORT --threads "$THREADS" --conns "$conns" --pipeline "$pipe" --ratio "$ratio" --value "$size" --hot "$hot"
+            --workload "$workload" --keys "$keys" --prefill --seconds "$DURATION" --server-pid "$PID")
+      [[ -n $TOKEN ]] && args+=(--auth "$TOKEN")
+      r=$(taskset -c "$CLIENT_CPUS" "$CB" "${args[@]}" | sed -n 's/^RESULT //p')
       rss=$(awk '/^VmHWM/{print $2}' "/proc/$PID/status")
+      cache_bytes=$(curl -s "http://127.0.0.1:$((PORT + 1))/metrics" 2>/dev/null | awk '/^rstratix_cache_memory_bytes /{print $2}')
       stop
-      printf '{"run":%d,"server":"%s","server_cpus":%d,"rss_peak_kib":%s,"result":%s}\n' "$run" "$s" "$NCPU" "${rss:-0}" "${r:-null}" >>"$OUT"
-      echo "$s c$((conns * THREADS)) P$pipe $ratio ${size}B hot$hot: $(echo "$r" | sed -n 's/.*"ops_per_s":\([0-9]*\).*"p99_ms":\([0-9.]*\).*"server_us_per_op":\([0-9.]*\).*/\1 ops\/s p99 \2 ms \3 us\/op/p')"
+      printf '{"run":%d,"build":"%s","server_cpus":%d,"max_mib":%d,"policy":"%s","auth":%d,"rss_peak_kib":%s,"cache_bytes":%s,"result":%s}\n' \
+        "$run" "$label" "$NCPU" "$maxmb" "$policy" "$auth" "${rss:-0}" "${cache_bytes:-0}" "${r:-null}" >>"$OUT"
+      echo "$label c$((conns * THREADS)) P$pipe $workload $ratio ${size}B hot$hot keys$keys max${maxmb}MiB auth$auth: $(echo "$r" |
+        sed -n 's/.*"get_hit_pct":\([-0-9.]*\).*"ops_per_s":\([0-9]*\).*"p99_ms":\([0-9.]*\).*"server_us_per_op":\([0-9.]*\).*/\2 ops\/s p99 \3 ms \4 us\/op hit \1/p')"
     done
   done <<<"$SCENARIOS"
 done

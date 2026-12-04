@@ -38,7 +38,7 @@ for debug and audit output.
 |---|---|
 | `rstratix-crashtest` | SIGKILL during stream publishing, queue publishing and acking, and disk full (`RLIMIT_FSIZE`): nothing acknowledged lost, no acked job returned |
 | `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours) |
-| `rstratix-cachebench` | Redis-protocol load generator for RStratix, Redis or Dragonfly: threads × connections, pipelining, SET:GET ratio, value size, skewed keys; reports ops/s, p50/p99/p99.9 and server CPU per request. `bench/cache/run.sh` runs the comparison matrix ([benchmarks/cache.md](benchmarks/cache.md)) |
+| `rstratix-cachebench` | load generator for the RStratix cache (Redis protocol): threads × connections, pipelining, SET:GET ratio, value size, skewed keys, collection workloads, authentication; reports ops/s, p50/p99/p99.9, GET hit rate and server CPU per request. `bench/cache/run.sh` runs builds side by side, for example the last release against the current one, with optional memory limit and eviction policy ([benchmarks/cache.md](benchmarks/cache.md)) |
 | `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower |
 
 Results: [benchmarks/scale.md](benchmarks/scale.md),

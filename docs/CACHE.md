@@ -49,7 +49,7 @@ Commands that are not implemented answer `ERR unknown command` or, for scripting
 ## Expiry and eviction
 
 - **Expiry.** An expired key is removed when it is next read. A background pass also samples keys that have a TTL every `cache_expiry_interval_ms` and deletes the expired ones, so memory is reclaimed even for keys nobody reads again.
-- **Memory limit.** The limit is `cache_max_memory` (by default a quarter of `max_memory`, or a quarter of RAM). Memory is counted from the allocator's real block sizes, including hash tables, not from payload lengths.
+- **Memory limit.** The limit is `cache_max_memory` (by default a quarter of `max_memory`, or a quarter of RAM). Memory is counted from the real block sizes (an entry's slab slot or allocator block), including hash tables, not from payload lengths. The process's resident size is higher: in the [benchmarks](benchmarks/cache.md#0120-against-0110), a 128 MiB limit under constant eviction peaked at 173 MiB resident, broker included.
 - **Over the limit.** A write first evicts keys under `cache_eviction_policy`. If memory is still over the limit, the write is refused with `OOM`, as in Redis. Reads and deletes always work.
 
 | Policy | Evicts |
@@ -141,7 +141,7 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 
 - **Shards.** Keys are spread by a 64-bit hash over independent shards, each with its own spin lock and hash table. Shards are chosen from different hash bits than table slots.
 - **Hash tables.** Open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each slot is one 64-bit word: a 48-bit entry pointer plus a 16-bit hash tag, so most probes never touch the entry itself. Tables double at 80% load and shrink in the background when under 1/8 full.
-- **Entries.** One allocation per key: a 12-byte header, an 8-byte expiry only when the key has one, then the key and the value. An overwrite that fits the existing block is done in place; `APPEND` grows the block geometrically.
+- **Entries.** One allocation per key: a 12-byte header, an 8-byte expiry only when the key has one, then the key and the value. An overwrite that fits the existing block is done in place; `APPEND` grows the block geometrically. Entries up to 1 KiB are carved from 16 KiB pages owned by their shard, in 24 size classes. An entry is created and freed only under its shard's lock, so a slot freed by an eviction on one thread is reused by the shard's next insert from any thread, and memory stays near the limit under eviction churn. An empty page is returned to the allocator, except the last page of its size class. Larger entries use the general allocator.
 - **Collections.** A key holding a hash, list, set or sorted set points to its own object, and that object's memory counts toward the limit and eviction like a string's. Small collections use one packed buffer of length-prefixed elements: at most `cache_compact_max_entries` elements (128), each at most `cache_compact_max_value_bytes` (64). Larger hashes and sets switch to an open-addressing table with one allocation per field. Lists are chains of packed 8 KiB chunks, so pushes and pops at either end are O(1). Large sorted sets keep a member table plus an ordered index of 256-item chunks. `OBJECT ENCODING` reports the encoding using Redis's names.
 - **Networking.** Cache and broker connections share one port. The first bytes of a connection tell the two protocols apart. A Redis-protocol connection is then moved off the broker's I/O pool onto one of the cache's own event loops: one single-threaded event loop per thread, `cache_io_threads` of them (by default one per core of the node's budget), started with the first cache connection. Loops share no scheduler queue, so throughput grows with cores. The broker's connections and `io_threads` are unchanged. TLS connections stay on the broker pool.
 - **Request path.** The RESP front end parses pipelined commands straight from the connection's read buffer and appends replies to the connection's reused output buffer. When the writer is idle, it sends with one direct non-blocking write. A request costs one read and one write system call and no coroutine switch; only a blocking pop or a client that stops reading suspends the connection. A client that stops reading makes the server stop reading from it (backpressure) rather than buffer without limit. Counters updated per request are striped per thread, so cores do not contend on them.
@@ -182,21 +182,23 @@ pipelining. With pipelining it is faster:
 | 50 clients, no pipelining | 202k–233k ops/s, 4.2–4.9 µs per request | 213k–257k ops/s, 3.8–4.6 µs per request |
 | 50 clients, pipeline 16 | **1.60M–1.88M ops/s** | 1.31M–1.48M ops/s |
 
-Collections were measured in 0.10.0 with redis-benchmark against Redis 7. The server had
-4 CPUs; there were 100 clients, no pipelining and 100k random keys. Rates are in
-thousands of requests per second:
+**0.12.0 against 0.11.0**, same host and tool, 400 clients, no pipelining unless stated,
+median of 3 runs. Collections use half writes, half reads or pops, over 1,000 keys:
 
-| Command | RStratix | Redis |
+| Workload | 0.11.0 | 0.12.0 |
 |---|---|---|
-| LPUSH / RPUSH | 490 / 496 | 231 / 235 |
-| LPOP / RPOP | 462 / 482 | 247 / 247 |
-| SADD / SPOP | 459 / 446 | 248 / 265 |
-| HSET | 408 | 235 |
-| ZADD / ZPOPMIN | 386 / 438 | 201 / 256 |
-| LRANGE (first 100) | 211 | 150 |
+| `GET` / `SET` 10:1, 1M keys | 514k ops/s, p99 1.03 ms | **990k ops/s**, p99 0.73 ms |
+| `LPUSH` / `RPOP` | 546k | **982k** |
+| `SADD` / `SPOP` | 521k | **990k** |
+| `HSET` / `HGET` | 528k | **968k** |
+| `ZADD` / `ZPOPMIN` | 485k | **843k** |
+| `INCR` | 559k | **1,006k** |
+| `LRANGE key 0 99` | 312k | **530k** |
+| 128 MiB limit, every write evicts (`allkeys-lru`) | 524k, 166 MiB peak | **959k**, 173 MiB peak |
+| authenticated clients, pipeline 16 | 4.68M | **7.95M** |
 
-Those collection rates were measured before cache connections had their own event loops,
-so they understate the current version.
+Single-key collections (every request on one key), skewed access with LRU and LFU,
+and p99 for every row are in [benchmarks/cache.md](benchmarks/cache.md#0120-against-0110).
 
 
 **Through a real application.** One application's own cache code was run against both

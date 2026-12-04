@@ -53,7 +53,139 @@ inline std::int64_t exp_of(char* e) {
 }
 inline void set_exp(char* e, std::int64_t x) { std::memcpy(e + kHdr, &x, 8); }
 inline std::size_t entry_size(std::size_t klen, std::size_t vlen, bool ttl) { return kHdr + (ttl ? 8 : 0) + klen + vlen; }
-inline std::size_t usable(char* e) { return ::malloc_usable_size(e); }
+constexpr std::uint8_t kSlab = 2;  // the entry lives in its shard's slab (else malloc)
+
+// ---------------------------------------------------------------- per-shard slab
+// Entries up to kSlabMax bytes are carved from 16 KiB pages owned by one shard. Entries
+// are created and freed only under their shard's lock, so a freed slot is reused by the
+// shard's next insert whatever thread makes it. Memory then stays near the cache's own
+// byte count under eviction churn from many threads, instead of spreading partially used
+// blocks over every thread's allocator arena.
+constexpr std::size_t kPage = 16384;
+constexpr std::size_t kPageHdr = 64;
+constexpr std::size_t kSlabMax = 1024;
+constexpr std::size_t kClasses = 24;
+constexpr std::uint16_t kClassSize[kClasses] = {16,  32,  48,  64,  80,  96,  112, 128, 144, 160, 176, 192,
+                                                208, 224, 240, 256, 320, 384, 448, 512, 640, 768, 896, 1024};
+inline unsigned class_of(std::size_t n) {
+  if (n <= 256) return n ? static_cast<unsigned>((n - 1) / 16) : 0;
+  if (n <= 512) return 16 + static_cast<unsigned>((n - 257) / 64);
+  return 20 + static_cast<unsigned>((n - 513) / 128);
+}
+
+class Slab;
+struct SlabPage {
+  Slab* owner;
+  SlabPage* prev;
+  SlabPage* next;
+  char* free;  // freed slots, linked through their first 8 bytes
+  std::uint32_t live, bump, cap;
+  std::uint16_t size, cls;
+};
+static_assert(sizeof(SlabPage) <= kPageHdr);
+inline SlabPage* page_of(char* e) { return reinterpret_cast<SlabPage*>(reinterpret_cast<std::uintptr_t>(e) & ~(kPage - 1)); }
+
+class Slab {
+ public:
+  Slab() = default;
+  Slab(const Slab&) = delete;
+  Slab& operator=(const Slab&) = delete;
+  ~Slab() {
+    for (auto*& head : partial_)
+      while (head) {
+        auto* p = head;
+        head = p->next;
+        std::free(p);
+      }
+  }
+
+  char* alloc(std::size_t n) {
+    unsigned c = class_of(n);
+    SlabPage* p = partial_[c];
+    if (!p) p = fresh(c);
+    char* r;
+    if (p->free) {
+      r = p->free;
+      std::memcpy(&p->free, r, sizeof(char*));
+    } else {
+      r = reinterpret_cast<char*>(p) + p->bump;
+      p->bump += p->size;
+    }
+    if (++p->live == p->cap) unlink(p);  // full: off the partial list
+    return r;
+  }
+
+  void release(char* e) {
+    auto* p = page_of(e);
+    bool was_full = p->live == p->cap;
+    std::memcpy(e, &p->free, sizeof(char*));
+    p->free = e;
+    --p->live;
+    if (was_full) {
+      link(p);
+    } else if (p->live == 0 && (p->prev || p->next)) {  // empty, and not the class's last page
+      unlink(p);
+      std::free(p);
+      --pages_;
+    }
+  }
+
+  std::size_t pages() const { return pages_; }
+
+ private:
+  SlabPage* fresh(unsigned c) {
+    auto* p = static_cast<SlabPage*>(std::aligned_alloc(kPage, kPage));
+    if (!p) throw std::bad_alloc();
+    p->owner = this;
+    p->prev = p->next = nullptr;
+    p->free = nullptr;
+    p->live = 0;
+    p->bump = kPageHdr;
+    p->size = kClassSize[c];
+    p->cls = static_cast<std::uint16_t>(c);
+    p->cap = static_cast<std::uint32_t>((kPage - kPageHdr) / p->size);
+    link(p);
+    ++pages_;
+    return p;
+  }
+  void link(SlabPage* p) {
+    auto& head = partial_[p->cls];
+    p->prev = nullptr;
+    p->next = head;
+    if (head) head->prev = p;
+    head = p;
+  }
+  void unlink(SlabPage* p) {
+    if (p->prev) p->prev->next = p->next;
+    else partial_[p->cls] = p->next;
+    if (p->next) p->next->prev = p->prev;
+    p->prev = p->next = nullptr;
+  }
+
+  SlabPage* partial_[kClasses] = {};
+  std::size_t pages_ = 0;
+};
+
+// Allocates an entry block of at least n bytes; *slab says where it came from.
+inline char* entry_alloc(Slab& sl, std::size_t n, bool* slab) {
+  if (n <= kSlabMax) {
+    *slab = true;
+    return sl.alloc(n);
+  }
+  *slab = false;
+  auto* e = static_cast<char*>(std::malloc(n));
+  if (!e) throw std::bad_alloc();
+  return e;
+}
+inline void entry_release(char* e) {
+  if (reinterpret_cast<Hdr*>(e)->flags & kSlab) page_of(e)->owner->release(e);
+  else std::free(e);
+}
+// Bytes the entry's block holds (what the cache accounts for it).
+inline std::size_t usable(char* e) {
+  if (reinterpret_cast<Hdr*>(e)->flags & kSlab) return page_of(e)->size;
+  return ::malloc_usable_size(e);
+}
 inline char* ptr_of(std::uint64_t slot) { return reinterpret_cast<char*>(static_cast<std::uintptr_t>(slot & kPtrMask)); }
 inline std::size_t ver_stripe(std::uint64_t h) { return (h >> 20) & 63; }
 inline std::uint64_t make_slot(char* e, std::uint64_t h) { return (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(e)) & kPtrMask) | (h & ~kPtrMask); }
@@ -68,7 +200,7 @@ inline Obj* obj_of(char* e) {
 inline std::size_t obj_mem(char* e) { return is_coll(e) ? obj_of(e)->mem() : 0; }
 inline void free_entry(char* e) {
   if (is_coll(e)) delete obj_of(e);
-  std::free(e);
+  entry_release(e);
 }
 Obj* new_obj(Type t) {
   switch (t) {
@@ -83,15 +215,15 @@ Obj* new_obj(Type t) {
 inline std::string_view ptr_bytes(Obj* const& o) { return {reinterpret_cast<const char*>(&o), sizeof o}; }
 
 // New entry holding key and the concatenation of the value parts.
-char* make_entry(std::string_view key, std::string_view v1, std::string_view v2, std::int64_t exp, Type t, std::uint32_t access) {
+char* make_entry(Slab& sl, std::string_view key, std::string_view v1, std::string_view v2, std::int64_t exp, Type t, std::uint32_t access) {
   bool ttl = exp != 0;
-  auto* e = static_cast<char*>(std::malloc(entry_size(key.size(), v1.size() + v2.size(), ttl)));
-  if (!e) throw std::bad_alloc();
+  bool slab;
+  char* e = entry_alloc(sl, entry_size(key.size(), v1.size() + v2.size(), ttl), &slab);
   auto* h = hdr(e);
   h->vlen = static_cast<std::uint32_t>(v1.size() + v2.size());
   h->klen = static_cast<std::uint16_t>(key.size());
   h->type = static_cast<std::uint8_t>(t);
-  h->flags = ttl ? kTTL : 0;
+  h->flags = static_cast<std::uint8_t>((ttl ? kTTL : 0) | (slab ? kSlab : 0));
   h->access = access;
   if (ttl) set_exp(e, exp);
   char* p = e + data_off(h);
@@ -216,6 +348,7 @@ struct Cache::Shard {
   std::uint32_t tick = 0;  // LRU: logical clock of this shard (one step per access)
   std::size_t types[5] = {};  // keys per Type
   std::uint64_t ver[64] = {};  // WATCH: write counters striped by key hash
+  Slab slab;  // this shard's entry blocks (destroyed after ~Shard frees the entries)
 
   std::size_t cap() const { return mask + 1; }
   ~Shard() {
@@ -500,7 +633,7 @@ static void remove_at(Cache& c, Cache::Shard& s, std::size_t i, void (*acct)(Cac
   --s.types[hdr(e)->type];
   ++s.ver[ver_stripe(Cache::hash(key_of(e)))];
   acct(c, s, -static_cast<std::int64_t>(usable(e) + obj_mem(e)));
-  if (keep_obj) std::free(e);
+  if (keep_obj) entry_release(e);
   else free_entry(e);
   --s.size;
   s.slots[i] = 0;
@@ -552,7 +685,7 @@ void replace_at(Cache& c, Cache::Shard& s, std::size_t i, char* e) {
   RSX_ACCT(c, s, static_cast<std::int64_t>(usable(e)) - static_cast<std::int64_t>(usable(old)));
   ++s.ver[ver_stripe(Cache::hash(key_of(e)))];
   s.slots[i] = (s.slots[i] & ~kPtrMask) | (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(e)) & kPtrMask);
-  std::free(old);
+  entry_release(old);
 }
 
 }  // namespace
@@ -759,11 +892,11 @@ static void store(Cache& c, Cache::Shard& s, std::size_t i, std::string_view key
       if (!v2.empty()) std::memcpy(p + v1.size(), v2.data(), v2.size());
       return;
     }
-    char* n = make_entry(key, v1, v2, exp, Type::string, hdr(e)->access);
+    char* n = make_entry(s.slab, key, v1, v2, exp, Type::string, hdr(e)->access);
     replace_at(c, s, i, n);
     return;
   }
-  insert_new(c, s, make_entry(key, v1, v2, exp, Type::string, new_access), h);
+  insert_new(c, s, make_entry(s.slab, key, v1, v2, exp, Type::string, new_access), h);
 }
 
 Status Cache::set(std::string_view key, std::string_view value, const SetOptions& o, FnRef<void(std::string_view)>* old, bool* had_old) {
@@ -868,12 +1001,13 @@ Status Cache::append(std::string_view key, std::string_view value, std::size_t& 
   } else {
     // grow geometrically so repeated APPENDs stay amortized O(1)
     std::size_t cap = std::max(need, usable(e) + usable(e) / 2);
-    auto* n = static_cast<char*>(std::malloc(cap));
-    if (!n) throw std::bad_alloc();
+    bool slab;
+    char* n = entry_alloc(s.slab, cap, &slab);
     std::size_t old_size = entry_size(key.size(), hdr(e)->vlen, hdr(e)->flags & kTTL);
     std::memcpy(n, e, old_size);
     std::memcpy(n + old_size, value.data(), value.size());
     hdr(n)->vlen = static_cast<std::uint32_t>(new_len);
+    hdr(n)->flags = static_cast<std::uint8_t>((hdr(n)->flags & ~kSlab) | (slab ? kSlab : 0));
     replace_at(*this, s, i, n);
   }
   ++s.writes;
@@ -984,10 +1118,10 @@ bool Cache::getex(std::string_view key, std::optional<std::int64_t> expire_at_ms
       set_exp(e, *expire_at_ms);
       ++s.ver[ver_stripe(h)];
     } else {
-      replace_at(*this, s, i, make_entry(key_of(e), val_of(e), {}, *expire_at_ms, Type::string, hdr(e)->access));
+      replace_at(*this, s, i, make_entry(s.slab, key_of(e), val_of(e), {}, *expire_at_ms, Type::string, hdr(e)->access));
     }
   } else if (persist_key && (hdr(e)->flags & kTTL)) {
-    replace_at(*this, s, i, make_entry(key_of(e), val_of(e), {}, 0, Type::string, hdr(e)->access));
+    replace_at(*this, s, i, make_entry(s.slab, key_of(e), val_of(e), {}, 0, Type::string, hdr(e)->access));
   }
   return true;
 }
@@ -1052,7 +1186,7 @@ bool Cache::expire(std::string_view key, std::int64_t at, ExpireCond c) {
     return true;
   }
   if (cur) set_exp(e, at), ++s.ver[ver_stripe(h)];
-  else replace_at(*this, s, i, make_entry(key_of(e), val_of(e), {}, at, static_cast<Type>(hdr(e)->type), hdr(e)->access));
+  else replace_at(*this, s, i, make_entry(s.slab, key_of(e), val_of(e), {}, at, static_cast<Type>(hdr(e)->type), hdr(e)->access));
   return true;
 }
 
@@ -1064,7 +1198,7 @@ bool Cache::persist(std::string_view key) {
   if (i == npos) return false;
   char* e = ptr_of(s.slots[i]);
   if (!(hdr(e)->flags & kTTL)) return false;
-  replace_at(*this, s, i, make_entry(key_of(e), val_of(e), {}, 0, static_cast<Type>(hdr(e)->type), hdr(e)->access));
+  replace_at(*this, s, i, make_entry(s.slab, key_of(e), val_of(e), {}, 0, static_cast<Type>(hdr(e)->type), hdr(e)->access));
   return true;
 }
 
@@ -1226,7 +1360,7 @@ Status Cache::with(std::string_view key, Type t, Access a, FnRef<void(Obj*)> fn)
     if (a == Access::read) ++s.hits;
   } else if (a == Access::create) {
     o = new_obj(t);
-    i = insert_new(*this, s, make_entry(key, ptr_bytes(o), {}, 0, t, RSX_NEW_ACCESS), h);
+    i = insert_new(*this, s, make_entry(s.slab, key, ptr_bytes(o), {}, 0, t, RSX_NEW_ACCESS), h);
     account(s, static_cast<std::int64_t>(o->mem()));
   } else if (a == Access::read) {
     ++s.misses;
@@ -1302,7 +1436,7 @@ Status Cache::with_keys(std::span<KeyOp> ops, FnRef<void()> fn) {
         if (!ops[j].replace && ops[j].key == ops[k].key && ops[j].obj) ops[k].obj = ops[j].obj;
       if (!ops[k].obj) {
         auto* o = new_obj(ops[k].type);
-        insert_new(*this, s, make_entry(ops[k].key, ptr_bytes(o), {}, 0, ops[k].type, RSX_NEW_ACCESS), hs[k]);
+        insert_new(*this, s, make_entry(s.slab, ops[k].key, ptr_bytes(o), {}, 0, ops[k].type, RSX_NEW_ACCESS), hs[k]);
         account(s, static_cast<std::int64_t>(o->mem()));
         ops[k].obj = o;
       }
@@ -1338,7 +1472,7 @@ Status Cache::with_keys(std::span<KeyOp> ops, FnRef<void()> fn) {
       ops[k].obj = nullptr;
       continue;
     }
-    insert_new(*this, s, make_entry(ops[k].key, ptr_bytes(o), {}, 0, ops[k].type, RSX_NEW_ACCESS), hs[k]);
+    insert_new(*this, s, make_entry(s.slab, ops[k].key, ptr_bytes(o), {}, 0, ops[k].type, RSX_NEW_ACCESS), hs[k]);
     account(s, static_cast<std::int64_t>(o->mem()));
   }
   return Status::ok;
@@ -1381,7 +1515,7 @@ Status Cache::rename(std::string_view from, std::string_view to, bool nx, bool& 
   char* e = ptr_of(sf.slots[i]);
   bool coll = is_coll(e);
   std::size_t om = obj_mem(e);
-  char* n = make_entry(to, val_of(e), {}, exp_of(e), static_cast<Type>(hdr(e)->type), hdr(e)->access);
+  char* n = make_entry(st.slab, to, val_of(e), {}, exp_of(e), static_cast<Type>(hdr(e)->type), hdr(e)->access);
   remove_at(*this, sf, i, RSX_ACCT, /*keep_obj=*/true);
   insert_new(*this, st, n, ht);
   if (coll) account(st, static_cast<std::int64_t>(om));
@@ -1416,9 +1550,9 @@ Status Cache::copy(std::string_view from, std::string_view to, bool replace, boo
   Obj* o = nullptr;
   if (is_coll(e)) {
     o = obj_of(e)->clone();
-    n = make_entry(to, ptr_bytes(o), {}, exp_of(e), t, RSX_NEW_ACCESS);
+    n = make_entry(st.slab, to, ptr_bytes(o), {}, exp_of(e), t, RSX_NEW_ACCESS);
   } else {
-    n = make_entry(to, val_of(e), {}, exp_of(e), t, RSX_NEW_ACCESS);
+    n = make_entry(st.slab, to, val_of(e), {}, exp_of(e), t, RSX_NEW_ACCESS);
   }
   insert_new(*this, st, n, ht);
   if (o) account(st, static_cast<std::int64_t>(o->mem()));

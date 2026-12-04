@@ -1,13 +1,23 @@
-# Cache benchmark: RStratix vs Redis (and Dragonfly)
+# Cache benchmark: RStratix 0.12.0
 
 Audience: engineers choosing a cache, or sizing the RStratix cache.
 
-Measured 2026-12-04 on the build after 0.11.0 that gives cache connections their own event
-loops ([CACHE.md, Design](../CACHE.md#design)). Every number below was measured. Dragonfly
-is not in the tables: its binary was not installed on the measuring host. The harness
-supports it (see [Reproduce](#reproduce)), and those runs are the next step.
+Measured 2026-12-04 on RStratix 0.12.0, which gives cache connections their own event loops
+and each cache shard its own entry allocator ([CACHE.md, Design](../CACHE.md#design)).
+Every number below was measured. [0.12.0 against 0.11.0](#0120-against-0110) covers
+strings, collections, a memory limit with eviction, and authenticated clients. The Redis
+tables further down are a one-time reference. They were measured with the same tool on a
+development build of 0.12.0, before the per-shard entry allocator was added.
 
 ## Summary
+
+- **Against 0.11.0.** 0.12.0 served 1.6–2.0× the requests per second in every scenario:
+  strings, all four collection types, a memory limit with eviction, and authenticated
+  clients. p99 was lower in all but one row, where it was level.
+- **Memory under eviction** stays near the limit: 173 MiB peak for a 128 MiB limit
+  (0.11.0: 166 MiB).
+
+Against Redis 8.12, as a one-time reference:
 
 - **Throughput.** On 8 server CPUs, RStratix served more requests per second than Redis
   8.12 with 8 I/O threads in every scenario:
@@ -21,12 +31,89 @@ supports it (see [Reproduce](#reproduce)), and those runs are the next step.
 - **Where Redis is ahead.** p99 latency with 2,000 clients (4.8 against 5.1 ms) and with
   1 KiB values (0.88 against 0.92 ms). Both differences are inside the run-to-run ranges.
 
-## What changed
+## 0.12.0 against 0.11.0
 
-Before this build, cache connections were served by the broker's I/O pool. On 8 CPUs that
+Both builds were run with the same tool and setup ([Setup](#setup)): 400 clients, no
+pipelining unless stated, 3 runs each, medians shown. The 0.11.0 binary is the released
+package.
+
+**Strings**, 1M keys, 64-byte values, 1 SET per 10 GETs unless stated:
+
+| Scenario | 0.11.0 ops/s | 0.12.0 ops/s | p99 ms, 0.11.0 → 0.12.0 |
+|---|---|---|---|
+| 64 clients | 541k | **1,014k** | 0.155 → 0.086 |
+| 400 clients | 514k | **990k** | 1.03 → 0.73 |
+| 2,000 clients | 443k | **850k** | 5.87 → 4.69 |
+| 64 clients, pipeline 16 | 4.74M | **7.91M** | 0.30 → 0.27 |
+| 400 clients, pipeline 16 | 4.62M | **7.67M** | 1.70 → 1.19 |
+| SET:GET 1:1 | 520k | **999k** | 1.01 → 0.77 |
+| 1 KiB values | 519k | **890k** | 1.03 → 0.82 |
+| 90 % of requests on 1 % of keys | 511k | **1,007k** | 1.04 → 0.81 |
+
+**Collections**, half writes and half reads or pops. "1,000 keys" spreads the requests over
+1,000 collections; "one key" sends every request to the same collection, so all of them
+take the same shard lock.
+
+| Workload | Commands | 1,000 keys, 0.11.0 → 0.12.0 | one key, 0.11.0 → 0.12.0 |
+|---|---|---|---|
+| list | `LPUSH` / `RPOP` | 546k → **982k** | 531k → **977k** |
+| set | `SADD` / `SPOP` | 521k → **990k** | 503k → **814k** |
+| hash | `HSET` / `HGET` | 528k → **968k** | 543k → **976k** |
+| sorted set | `ZADD` / `ZPOPMIN` | 485k → **843k** | 495k → **817k** |
+| counter | `INCR` | 559k → **1,006k** | |
+| list read | `LRANGE key 0 99` (100 × 64 B) | 312k → **530k** | |
+
+p99 was lower on 0.12.0 in every collection row, for example 0.95 → 0.67 ms for lists and
+1.60 → 1.24 ms for `LRANGE`. The one-key set row is the exception: p99 was level (1.17 →
+1.16 ms). `LRANGE` replies are about 7 KiB each, so at 0.12.0's rate the client needs more
+than 8 CPUs to read them. That row used 12 client threads on CPUs 8–19. With 8, the client
+was the bottleneck and its own queueing added about 2 ms to p99.
+
+**Memory limit and eviction.** `cache_max_memory` 128 MiB, 64-byte values, keys drawn from
+4M, so most writes evict:
+
+| Scenario | 0.11.0 | 0.12.0 | Peak RSS, 0.11.0 → 0.12.0 | GET hit rate |
+|---|---|---|---|---|
+| uniform keys, SET:GET 1:1, `allkeys-lru` | 524k ops/s | **959k** | 166 → 173 MiB | 31.0 % both |
+| same, pipeline 16 | 3.81M | **6.13M** | 167 → 174 MiB | 31.0 % both |
+| 90 % on 1 % of keys, 1:10, `allkeys-lru` | 554k | **1,017k** | 166 → 172 MiB | 88.1 → **92.0 %** |
+| same, `allkeys-lfu` | 549k | **1,006k** | 165 → 172 MiB | 88.5 → **92.0 %** |
+
+The resident size stays within about 45 MiB of the limit, which is the same as 0.11.0
+apart from the event loops' fixed cost (see [Memory](#memory)). The eviction policies did not
+change in 0.12.0. The higher hit rate in the skewed rows is most likely because 0.12.0
+served twice as many requests in the same 5 seconds, so the hot keys spent a larger share
+of the run already cached. This was not isolated.
+
+**Authenticated clients.** With `auth_required=true` and a token holding only
+`cache.read` and `cache.write`, rates match the unauthenticated runs: 1,006k ops/s
+(0.11.0: 548k), and 7.95M with pipeline 16 (0.11.0: 4.68M). The token is checked once per
+connection. 0.12.0 resolves the token's cache permissions into bits at `AUTH` time, so each
+command's permission check is a bit test.
+
+### Memory
+
+0.12.0 uses about 8–10 MiB more resident memory than 0.11.0 at the same data size: each
+cache event loop has its own thread stack and buffers. With 1M 64-byte keys, the peak was
+147 MiB, against 137 MiB on 0.11.0.
+
+Under eviction, entries are freed by whichever loop's write evicts them. Before 0.12.0,
+each entry was a general allocator block, and a block freed on one thread was not reused
+by an insert on another. With 8 loops writing and evicting, the process grew to 249 MiB
+for a 128 MiB limit, measured on a development build. 0.12.0 places entries up to 1 KiB in
+16 KiB pages owned by the entry's shard. An entry is created and freed only while its
+shard's lock is held, so a freed slot is reused by that shard's next insert, whichever
+thread makes it. Larger values still use the general allocator.
+
+In the hash rows, 0.12.0 made twice as many writes in the same 5 seconds and ended with
+88 MiB of hash data against 68 MiB. Peak RSS was 130 against 94 MiB.
+
+## What changed in 0.12.0
+
+Before 0.12.0, cache connections were served by the broker's I/O pool. On 8 CPUs that
 was 4 threads sharing one scheduler queue. Measured with the same tool, single runs:
 
-| 8 CPUs | 0.11.0 | this build | change |
+| 8 CPUs | 0.11.0 | 0.12.0 | change |
 |---|---|---|---|
 | 64 clients, no pipelining | 660k ops/s | 1.01M | +53 % |
 | 400 clients, no pipelining | 469k | 985k | +110 % |
@@ -48,11 +135,14 @@ The changes:
 3. **Per-thread counters.** Process-wide metric counters are striped over 16 cache lines,
    so loops bumping them on every request do not contend.
 4. **No configuration lock per request.** The value-size limit is read from an atomic.
+5. **Per-shard entry allocator.** Entries up to 1 KiB live in pages owned by their shard;
+   see [Memory](#memory).
+6. **Permission bits.** A connection's cache permissions are resolved once, at `AUTH`.
 
 **Broker check.** Broker throughput is unchanged, old against new rstratixd, alternating
 runs:
 
-| Workload | 0.11.0 | this build |
+| Workload | 0.11.0 | 0.12.0 |
 |---|---|---|
 | events 1→2, 256 B | 1.18M/s | 1.18M/s |
 | jobs 4→4, 256 B (5 runs) | 1.02M/s | 1.03M/s |
@@ -129,40 +219,50 @@ At one request per round trip, both servers spend most of each request in the ke
 
 - **One host, loopback.** There is no network: real deployments add a round trip to every
   request, and the client and server share caches and memory bandwidth.
-- **Dragonfly was not run.** Its binary was not available on this host. The runner
-  supports it (`DRAGONFLY=/path/to/dragonfly`).
-- **Strings only.** These runs use `GET` and `SET`. Collection commands were last measured
-  in 0.10.0 ([CACHE.md](../CACHE.md#performance)).
-- **No memory limit or eviction in these runs**, and no persistence on either side.
-  RStratix has no cache persistence. Redis had RDB and AOF turned off.
-- **Clients were not authenticated.** With authentication on, RStratix checks a token once
-  per connection and permissions per command; that cost is not included.
+- **5-second runs.** Long runs, where fragmentation and eviction reach a steady state, were
+  not measured. The eviction rows cover 5 seconds after writing 4M keys into a 128 MiB
+  limit.
+- **No persistence.** RStratix has no cache persistence. Redis, in the reference tables,
+  had RDB and AOF turned off.
+- **The Redis reference predates the final 0.12.0 build.** The string rows of
+  [0.12.0 against 0.11.0](#0120-against-0110) show the final build is within the
+  run-to-run ranges of that development build.
 
 ## Reproduce
 
 ```bash
 cmake --build build-pkg --target rstratixd rstratix-cachebench
-bench/cache/run.sh results.jsonl rstratix redis-io                    # 8 scenarios, one run each
-RUNS=3 bench/cache/run.sh results.jsonl rstratix redis-io
-DRAGONFLY=/path/to/dragonfly bench/cache/run.sh results.jsonl rstratix redis-io dragonfly
-SERVER_CPUS=0 THREADS=2 SCENARIOS="25 1 1:10 64 0" bench/cache/run.sh one-core.jsonl rstratix redis
+# 8 string scenarios, 3 runs, the released 0.11.0 against this build
+RUNS=3 bench/cache/run.sh results.jsonl old=/usr/bin/rstratixd new=build-pkg/rstratixd
+# collections, eviction and authentication
+RUNS=3 SCENARIOS="50 1 1:1 64 0 list 1000
+50 1 1:1 64 0 zset 1
+50 1 1:1 64 0 kv 4000000 128 allkeys-lru
+50 1 1:10 64 90 kv 4000000 128 allkeys-lfu
+50 16 1:10 64 0 kv 1000000 0 allkeys-lru 1" bench/cache/run.sh more.jsonl new=build-pkg/rstratixd
+# LRANGE: the client needs more CPUs to read 7 KiB replies
+RUNS=3 CLIENT_CPUS=8-19 THREADS=12 SCENARIOS="33 1 1:1 64 0 lrange 1000" bench/cache/run.sh lrange.jsonl
 ```
 
-`bench/cache/run.sh` starts each server fresh with persistence off. It then runs
-`rstratix-cachebench --prefill` per scenario and appends one JSON line per run:
+`bench/cache/run.sh` starts each rstratixd fresh for every scenario. It then runs
+`rstratix-cachebench` and appends one JSON line per run:
 
-- the server and its CPU count;
-- its peak RSS;
-- the tool's `RESULT`: ops/s, p50/p99/p99.9, errors, server CPU seconds and µs per
-  request.
+- the build label and the server's CPU count;
+- its peak RSS and the cache's own byte count (`/metrics`);
+- the memory limit, eviction policy and whether authentication was on;
+- the tool's `RESULT`: ops/s, p50/p99/p99.9, errors, GET hit rate, server CPU seconds and
+  µs per request.
 
 Scenarios are lines of `<connections per thread> <pipeline> <SET:GET> <value bytes>
-<hot %>`. Other variables: `SERVER_CPUS`, `CLIENT_CPUS`, `THREADS`, `DURATION`, `KEYS`,
-`RSX_ARGS`.
+<hot %> [workload] [keys] [memory limit MiB] [policy] [auth 0|1]`. Workloads are `kv`
+(GET/SET), `list`, `set`, `hash`, `zset`, `lpush`, `sadd`, `hset`, `zadd`, `lrange` and
+`incr`. With auth 1 the server requires authentication and the client uses a token with
+`cache.read` and `cache.write` only. Other variables: `SERVER_CPUS`, `CLIENT_CPUS`,
+`THREADS`, `DURATION`, `RUNS`, `RSX_ARGS`.
 
 Against any running server:
 
 ```bash
 rstratix-cachebench --port 7420 --threads 8 --conns 50 --pipeline 1 --ratio 1:10 \
-  --keys 1000000 --value 64 --prefill --seconds 10 [--auth TOKEN] [--server-pid PID]
+  --keys 1000000 --value 64 --prefill --seconds 10 [--workload kv] [--auth TOKEN] [--server-pid PID]
 ```

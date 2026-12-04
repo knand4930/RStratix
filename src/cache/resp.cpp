@@ -305,6 +305,7 @@ struct RespImpl {
       return false;
     }
     s.principal_ = std::move(*p);
+    s.cache_caps();
     s.authed_ = s.via_auth_ = true;
     return true;
   }
@@ -2447,7 +2448,15 @@ struct RespImpl {
 
 RespSession::RespSession(Cache& cache, Hooks hooks, bool auth_required, auth::Principal anonymous)
     : c_(cache), h_(std::move(hooks)), auth_required_(auth_required), authed_(!auth_required), principal_(std::move(anonymous)),
-      created_ms_(now_ms()) {}
+      created_ms_(now_ms()) {
+  cache_caps();
+}
+
+void RespSession::cache_caps() {
+  const auto& p = principal_;
+  caps_ = static_cast<std::uint8_t>((p.is_admin() ? kAdmin : 0) | (p.has("cache.read") ? kCapRead : 0) |
+                                    (p.has("cache.write") ? kCapWrite : 0) | (p.has("cache.admin") ? kCapAdmin : 0));
+}
 
 bool RespSession::execute(std::span<const std::string_view> argv, std::string& out) {
   if (argv.empty()) return true;
@@ -2494,7 +2503,7 @@ bool RespSession::dispatch(std::span<const std::string_view> argv, std::string& 
     return true;
   }
   // permissions: an open node (no authentication) allows everything
-  if ((auth_required_ || via_auth_) && !principal_.is_admin()) {
+  if ((auth_required_ || via_auth_) && !(caps_ & kAdmin)) {
     const auto& p = principal_;
     const char* need = (cmd.flags & F_ADMIN) ? "cache.admin" : (cmd.flags & F_WRITE) ? "cache.write" : (cmd.flags & F_READ) ? "cache.read" : nullptr;
     if (need) {
@@ -2509,7 +2518,8 @@ bool RespSession::dispatch(std::span<const std::string_view> argv, std::string& 
           for (auto k : keys) ok = ok && k.starts_with(pre);
         }
       } else {
-        ok = p.has(need) || ((cmd.flags & F_READ) && p.has("cache.write") && !(cmd.flags & F_ADMIN));
+        auto bit = (cmd.flags & F_ADMIN) ? kCapAdmin : (cmd.flags & F_WRITE) ? kCapWrite : kCapRead;
+        ok = (caps_ & bit) || ((cmd.flags & F_READ) && (caps_ & kCapWrite) && !(cmd.flags & F_ADMIN));
       }
       if (!ok) {
         reply::error(out, "NOPERM User " + p.name + " has no permissions to run the '" + std::string(name) + "' command" +

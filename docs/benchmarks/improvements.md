@@ -2,6 +2,22 @@
 
 Audience: operators and engineers comparing RStratix versions.
 
+## v0.12.0 compared with v0.11.0
+
+0.12.0 changes the cache only. It was measured A/B against the 0.11.0 package on the same
+host, 3 runs each ([cache.md](cache.md#0120-against-0110)):
+
+| Cache workload, 400 clients | 0.11.0 | 0.12.0 |
+|---|---|---|
+| `GET` / `SET` 10:1, no pipelining | 514k ops/s | **990k** |
+| `GET` / `SET` 10:1, pipeline 16 | 4.62M | **7.67M** |
+| `LPUSH` / `RPOP` | 546k | **982k** |
+| `ZADD` / `ZPOPMIN` | 485k | **843k** |
+| 128 MiB limit, every write evicts | 524k | **959k** |
+
+Broker throughput, alternating runs of the two builds, was unchanged: jobs 4 → 4 1.02M/s
+against 1.03M/s, events 1 → 2 1.18M/s for both.
+
 ## v0.10.0 and v0.11.0
 
 No throughput A/B was run for these releases. They add an in-memory cache with the Redis

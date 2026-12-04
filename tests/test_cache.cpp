@@ -570,3 +570,52 @@ TEST("cache/collections: keys, wrong types, emptied keys disappear, memory is re
   c.flush();
   CHECK_EQ(c.stats().used_memory, base);
 }
+
+TEST("cache/entry blocks: every size class, growth past the slab limit, moves between shards") {
+  Cache c(8);
+  auto base = c.used_memory();
+  // every size from 1 byte to past the 1 KiB slab limit, with and without expiry
+  for (std::size_t n = 1; n <= 1300; n += 7) {
+    auto k = "k" + std::to_string(n);
+    CHECK(c.set(k, std::string(n, static_cast<char>('a' + n % 26))) == Status::ok);
+    if (n % 2) CHECK(c.expire(k, now_ms() + 600000));
+  }
+  for (std::size_t n = 1; n <= 1300; n += 7) {
+    auto v = get(c, "k" + std::to_string(n));
+    CHECK(v && v->size() == n && (*v)[n - 1] == static_cast<char>('a' + n % 26));
+  }
+  // APPEND grows one value from a small slab slot to a malloc block
+  std::size_t len = 0;
+  std::string want;
+  for (int i = 0; i < 400; ++i) {
+    std::string part(7, static_cast<char>('0' + i % 10));
+    CHECK(c.append("grow", part, len) == Status::ok);
+    want += part;
+    CHECK_EQ(len, want.size());
+  }
+  CHECK_EQ(*get(c, "grow"), want);
+  CHECK(c.expire("grow", now_ms() + 600000));
+  CHECK(c.persist("grow"));
+  CHECK_EQ(*get(c, "grow"), want);
+  // RENAME and COPY build the new entry in the destination shard
+  for (int i = 0; i < 200; ++i) {
+    bool done = false;
+    auto from = "k" + std::to_string(1 + 7 * (i % 150)), to = "moved" + std::to_string(i);
+    auto before = get(c, from);
+    if (!before) continue;
+    CHECK(c.copy(from, "copy" + std::to_string(i), true, done) == Status::ok);
+    CHECK(c.rename(from, to, false, done) == Status::ok && done);
+    CHECK_EQ(*get(c, to), *before);
+    CHECK_EQ(*get(c, "copy" + std::to_string(i)), *before);
+  }
+  // churn: overwrite with other sizes and delete, then everything is given back
+  std::mt19937 rng(7);
+  for (int i = 0; i < 20000; ++i) {
+    auto k = "c" + std::to_string(rng() % 500);
+    if (rng() % 4 == 0) c.del(k);
+    else CHECK(c.set(k, std::string(rng() % 1500 + 1, 'z')) == Status::ok);
+  }
+  c.flush();
+  CHECK_EQ(c.dbsize(), 0u);
+  CHECK_EQ(c.used_memory(), base);
+}

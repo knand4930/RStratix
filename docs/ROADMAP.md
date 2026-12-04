@@ -101,7 +101,7 @@ Next:
 - Dashboard view of groups and lag.
 - More fault injection: network partitions between processes, disk failure.
 
-## Cache (v0.10, v0.11)
+## Cache (v0.10 to v0.12)
 - Done: in-memory key-value engine with the Redis protocol (RESP2/RESP3) on the broker
   port and an HTTP API; strings and counters, TTL with lazy and active expiry, a memory
   limit with eight eviction policies, capabilities `cache.read` / `cache.write` /
@@ -115,13 +115,14 @@ Next:
   (`SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`); a user guide ([CACHE-GUIDE.md](CACHE-GUIDE.md)).
 - Next: optional snapshots for warm restarts; Pub/Sub on the cache connection, bridged
   to subjects; HyperLogLog, `BITOP` / `BITFIELD`, `SORT`.
-- Done: cache connections on their own event loops (one per core, `cache_io_threads`), with
-  no coroutine switch per request and per-thread counters. Against Redis 8.12 on 8 CPUs:
-  1.0M against 0.83M requests/s without pipelining, and 7.8M against 2.3M with pipelining.
-  One core is level with Redis. See [benchmarks/cache.md](benchmarks/cache.md).
-- Next: run the same comparison against Dragonfly (the harness supports it; the binary was
-  not on the measuring host), plus memory-limit and key-count scenarios; tail latency with
-  2,000+ clients, where Redis's p99 is slightly lower.
+- Done (v0.12): cache connections on their own event loops (one per core,
+  `cache_io_threads`), with no coroutine switch per request and per-thread counters; a
+  per-shard entry allocator that keeps memory near the limit under eviction; permission
+  checks resolved once per connection. 1.6–2.0× the throughput of 0.11.0 across strings,
+  collections, eviction and authenticated clients. See
+  [benchmarks/cache.md](benchmarks/cache.md).
+- Next: longer eviction soaks (hours, not seconds) to confirm memory stays flat; tail
+  latency with 2,000+ clients.
 
 ## Phase 5: transactions and exactly-once
 - Done (v0.5): atomic publish to several streams and queues (`publish_txn`), crash-safe

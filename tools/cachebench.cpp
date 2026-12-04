@@ -1,16 +1,22 @@
-// rstratix-cachebench: load generator for Redis-protocol caches (RStratix, Redis, Dragonfly,
-// anything that speaks RESP). Unlike redis-benchmark it is built to saturate multi-threaded
-// servers: every client thread runs its own epoll loop over many non-blocking connections,
-// each connection keeps `pipeline` requests in flight, and runs are time-bounded.
+// rstratix-cachebench: load generator for the RStratix cache (Redis protocol on the broker
+// port). It is built to saturate a multi-threaded server: every client thread runs its own
+// epoll loop over many non-blocking connections, each connection keeps `pipeline` requests
+// in flight, and runs are time-bounded.
 //
-//   rstratix-cachebench --port 7420 --threads 8 --conns 50 --pipeline 1 --seconds 10 \
+//   rstratix-cachebench --port 7420 --threads 8 --conns 50 --pipeline 1 --seconds 10
 //                       --ratio 1:10 --keys 1000000 --value 64 [--auth TOKEN] [--server-pid N]
 //
-// --conns is per thread. --ratio is SET:GET. --prefill writes every key once before the run.
+// --conns is per thread. --workload picks the commands (default kv: SET and GET, --ratio
+// SET:GET); the others exercise one data type over --keys keys:
+//   lpush, list (LPUSH / RPOP), sadd, set (SADD / SPOP), hset, hash (HSET / HGET),
+//   zadd, zset (ZADD / ZPOPMIN), lrange (LRANGE 0 99 of 100-element lists), incr.
+// --prefill writes every key once before the run (lrange: 100 elements per list). Null
+// replies (missing keys, empty pops) are counted: for kv the GET hit rate is reported,
+// which shows how well an eviction policy keeps the requested keys.
 // --hot P makes P% of requests go to 1% of the keys (skewed load). --server-pid reports the
 // server's CPU seconds during the measured window (/proc/<pid>/stat), and CPU µs per request.
 // Latency is per request: the time from sending a batch to receiving the reply that completes
-// it (as memtier_benchmark reports it). Prints a human summary and one RESULT {json} line.
+// it. Prints a human summary and one RESULT {json} line.
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -44,6 +50,7 @@ struct Opts {
   int threads = 4, conns = 50, pipeline = 1;
   double seconds = 10, warmup = 1;
   int set_ratio = 1, get_ratio = 10;
+  std::string workload = "kv";
   std::uint64_t keys = 1000000;
   std::size_t value = 64;
   std::string auth, prefix = "key:";
@@ -94,7 +101,7 @@ std::uint64_t rnd(std::uint64_t& s) {  // xorshift64*
 
 // Counts complete replies at the front of buf (simple, error, integer, bulk, null, RESP3
 // scalars, and arrays of those). Returns bytes consumed; `replies` gets the count.
-std::size_t count_replies(const char* p, std::size_t n, int max, int& replies, int& errors) {
+std::size_t count_replies(const char* p, std::size_t n, int max, int& replies, int& errors, int* nulls = nullptr) {
   std::size_t off = 0;
   replies = 0;
   auto line_end = [&](std::size_t from) -> std::size_t {
@@ -110,6 +117,7 @@ std::size_t count_replies(const char* p, std::size_t n, int max, int& replies, i
     long long len = 0;
     if (t == '$' || t == '*' || t == '%' || t == '~' || t == '=' || t == '!') len = std::atoll(p + at + 1);
     std::size_t hdr = le + 1 - at;
+    if (depth == 0 && nulls && (t == '_' || ((t == '$' || t == '*') && len < 0))) ++*nulls;
     if (t == '$' || t == '=' || t == '!') {
       if (len < 0) return hdr;
       std::size_t total = hdr + static_cast<std::size_t>(len) + 2;
@@ -137,18 +145,17 @@ std::size_t count_replies(const char* p, std::size_t n, int max, int& replies, i
   return off;
 }
 
-void append_cmd(std::string& out, std::string_view a, std::string_view b, std::string_view c = {}) {
-  auto bulk = [&](std::string_view s) {
+void append_cmd(std::string& out, std::initializer_list<std::string_view> args) {
+  out += '*';
+  out += std::to_string(args.size());
+  out += "\r\n";
+  for (auto s : args) {
     out += '$';
     out += std::to_string(s.size());
     out += "\r\n";
     out.append(s);
     out += "\r\n";
-  };
-  out += c.empty() && !b.empty() ? "*2\r\n" : c.empty() ? "*1\r\n" : "*3\r\n";
-  bulk(a);
-  if (!b.empty()) bulk(b);
-  if (!c.empty()) bulk(c);
+  }
 }
 
 int connect_to(const Opts& o) {
@@ -202,7 +209,7 @@ struct Conn {
 
 struct ThreadResult {
   Hist hist;
-  std::uint64_t ops = 0, gets = 0, sets = 0, errors = 0;
+  std::uint64_t ops = 0, gets = 0, sets = 0, errors = 0, nulls = 0;
   bool failed = false;
   std::string error;
 };
@@ -215,7 +222,7 @@ void client_thread(const Opts& o, int tid, ThreadResult& r) {
   std::uint64_t seed = 0x9E3779B97F4A7C15ULL * static_cast<std::uint64_t>(tid + 1) + 12345;
   std::string value(o.value, 'x');
   for (std::size_t i = 0; i < value.size(); ++i) value[i] = static_cast<char>('a' + (i % 26));
-  std::string key;
+  std::string key, num_buf, mem_buf;
   int total_ratio = o.set_ratio + o.get_ratio;
   std::uint64_t hot_keys = std::max<std::uint64_t>(1, o.keys / 100);
   auto fill = [&](Conn& c) {
@@ -225,9 +232,35 @@ void client_thread(const Opts& o, int tid, ThreadResult& r) {
       std::uint64_t id = (o.hot && static_cast<int>(rnd(seed) % 100) < o.hot) ? rnd(seed) % hot_keys : rnd(seed) % o.keys;
       key.assign(o.prefix);
       key += std::to_string(id);
-      bool set = static_cast<int>(rnd(seed) % static_cast<std::uint64_t>(total_ratio)) < o.set_ratio;
-      if (set) append_cmd(c.out, "SET", key, value);
-      else append_cmd(c.out, "GET", key);
+      bool set = true;
+      auto num = [&](std::uint64_t mod) {
+        num_buf = std::to_string(rnd(seed) % mod);
+        return std::string_view(num_buf);
+      };
+      auto mem = [&](std::uint64_t mod) {
+        mem_buf = "m" + std::to_string(rnd(seed) % mod);
+        return std::string_view(mem_buf);
+      };
+      bool half = rnd(seed) & 1;
+      const auto& w = o.workload;
+      if (w == "kv") {
+        set = static_cast<int>(rnd(seed) % static_cast<std::uint64_t>(total_ratio)) < o.set_ratio;
+        if (set) append_cmd(c.out, {"SET", key, value});
+        else append_cmd(c.out, {"GET", key});
+      } else if (w == "lpush") append_cmd(c.out, {"LPUSH", key, value});
+      else if (w == "list") half ? append_cmd(c.out, {"LPUSH", key, value}) : append_cmd(c.out, {"RPOP", key});
+      else if (w == "sadd") append_cmd(c.out, {"SADD", key, mem(1000000)});
+      else if (w == "set") half ? append_cmd(c.out, {"SADD", key, mem(1000000)}) : append_cmd(c.out, {"SPOP", key});
+      else if (w == "hset") append_cmd(c.out, {"HSET", key, mem(1000), value});
+      else if (w == "hash") half ? append_cmd(c.out, {"HSET", key, mem(1000), value}) : append_cmd(c.out, {"HGET", key, mem(1000)});
+      else if (w == "zadd") {
+        auto sc = std::string(num(1000000));
+        append_cmd(c.out, {"ZADD", key, sc, mem(1000000)});
+      } else if (w == "zset") {
+        auto sc = std::string(num(1000000));
+        half ? append_cmd(c.out, {"ZADD", key, sc, mem(1000000)}) : append_cmd(c.out, {"ZPOPMIN", key});
+      } else if (w == "lrange") append_cmd(c.out, {"LRANGE", key, "0", "99"}), set = false;
+      else if (w == "incr") append_cmd(c.out, {"INCR", key});
       if (g_phase.load(std::memory_order_relaxed) == 1) (set ? r.sets : r.gets)++;
     }
     c.pending = o.pipeline;
@@ -251,7 +284,7 @@ void client_thread(const Opts& o, int tid, ThreadResult& r) {
     }
     if (!o.auth.empty()) {
       std::string a;
-      append_cmd(a, "AUTH", o.auth);
+      append_cmd(a, {"AUTH", o.auth});
       int e = 0;
       if (!roundtrip(c.fd, a, 1, &e) || e) {
         r.failed = true;
@@ -287,11 +320,11 @@ void client_thread(const Opts& o, int tid, ThreadResult& r) {
         c.in.append(buf, static_cast<std::size_t>(rd));
         if (static_cast<std::size_t>(rd) < sizeof buf) break;
       }
-      int done = 0, errs = 0;
-      auto used = count_replies(c.in.data(), c.in.size(), c.pending, done, errs);
+      int done = 0, errs = 0, nulls = 0;
+      auto used = count_replies(c.in.data(), c.in.size(), c.pending, done, errs, &nulls);
       c.in.erase(0, used);
       c.pending -= done;
-      if (g_phase.load(std::memory_order_relaxed) == 1) r.errors += static_cast<std::uint64_t>(errs);
+      if (g_phase.load(std::memory_order_relaxed) == 1) r.errors += static_cast<std::uint64_t>(errs), r.nulls += static_cast<std::uint64_t>(nulls);
       if (c.pending == 0) {
         if (g_phase.load(std::memory_order_relaxed) == 1) {
           auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - c.sent_at).count();
@@ -327,7 +360,8 @@ void usage() {
   std::puts(
       "usage: rstratix-cachebench [--host H] [--port P] [--threads T] [--conns C per thread] [--pipeline N]\n"
       "                           [--seconds S] [--warmup S] [--ratio SET:GET] [--keys K] [--value BYTES]\n"
-      "                           [--hot PCT] [--prefill] [--auth TOKEN] [--prefix STR] [--server-pid PID]");
+      "                           [--hot PCT] [--prefill] [--auth TOKEN] [--prefix STR] [--server-pid PID]\n"
+      "                           [--workload kv|lpush|list|sadd|set|hset|hash|zadd|zset|lrange|incr]");
 }
 
 }  // namespace
@@ -361,6 +395,12 @@ int main(int argc, char** argv) {
     else if (a == "--value") o.value = std::stoull(val());
     else if (a == "--hot") o.hot = std::clamp(std::stoi(val()), 0, 100);
     else if (a == "--prefill") o.prefill = true;
+    else if (a == "--workload") {
+      o.workload = val();
+      static const char* known[] = {"kv", "lpush", "list", "sadd", "set", "hset", "hash", "zadd", "zset", "lrange", "incr"};
+      if (std::find_if(std::begin(known), std::end(known), [&](const char* k) { return o.workload == k; }) == std::end(known))
+        return std::fprintf(stderr, "unknown workload %s\n", o.workload.c_str()), usage(), 2;
+    }
     else if (a == "--auth") o.auth = val();
     else if (a == "--prefix") o.prefix = val();
     else if (a == "--server-pid") o.server_pid = std::stoi(val());
@@ -370,19 +410,28 @@ int main(int argc, char** argv) {
       return usage(), 2;
     }
   }
-  if (o.prefill) {  // pipelined SET of every key, in chunks of 1,000
+  if (o.prefill && o.workload != "kv" && o.workload != "lrange") o.prefill = false;  // collections start empty
+  if (o.prefill) {  // pipelined SET of every key (lrange: RPUSH 100 elements), in chunks
     int fd = connect_to(o);
     if (fd < 0) return std::fprintf(stderr, "connect failed\n"), 1;
     if (!o.auth.empty()) {
       std::string a;
-      append_cmd(a, "AUTH", o.auth);
+      append_cmd(a, {"AUTH", o.auth});
       if (!roundtrip(fd, a, 1)) return std::fprintf(stderr, "AUTH failed\n"), 1;
     }
     std::string value(o.value, 'v'), req;
     for (std::uint64_t k = 0; k < o.keys;) {
       req.clear();
       int batch = 0;
-      for (; batch < 1000 && k < o.keys; ++batch, ++k) append_cmd(req, "SET", o.prefix + std::to_string(k), value);
+      for (; batch < 1000 && k < o.keys; ++batch, ++k) {
+        auto key = o.prefix + std::to_string(k);
+        if (o.workload == "lrange") {
+          for (int e = 0; e < 100; ++e) append_cmd(req, {"RPUSH", key, value});
+          batch += 99;
+        } else {
+          append_cmd(req, {"SET", key, value});
+        }
+      }
       if (!roundtrip(fd, req, batch)) return std::fprintf(stderr, "prefill failed\n"), 1;
     }
     ::close(fd);
@@ -402,23 +451,27 @@ int main(int argc, char** argv) {
   ThreadResult all;
   for (auto& r : res) {
     all.hist.merge(r.hist);
-    all.ops += r.ops, all.gets += r.gets, all.sets += r.sets, all.errors += r.errors;
+    all.ops += r.ops, all.gets += r.gets, all.sets += r.sets, all.errors += r.errors, all.nulls += r.nulls;
     if (r.failed && !all.failed) all.failed = true, all.error = r.error;
   }
   double ops = static_cast<double>(all.ops) / secs;
   double cpu = cpu1 - cpu0;
-  std::printf("%d threads x %d conns, pipeline %d, SET:GET %d:%d, %llu keys, %zu-byte values%s\n", o.threads, o.conns, o.pipeline,
-              o.set_ratio, o.get_ratio, static_cast<unsigned long long>(o.keys), o.value, o.hot ? ", skewed" : "");
+  double hit = o.workload == "kv" && all.gets ? 100.0 * (1.0 - static_cast<double>(all.nulls) / static_cast<double>(all.gets)) : -1;
+  std::printf("%d threads x %d conns, pipeline %d, workload %s, SET:GET %d:%d, %llu keys, %zu-byte values%s\n", o.threads, o.conns,
+              o.pipeline, o.workload.c_str(), o.set_ratio, o.get_ratio, static_cast<unsigned long long>(o.keys), o.value,
+              o.hot ? ", skewed" : "");
+  if (hit >= 0) std::printf("  GET hit rate %.2f %%\n", hit);
   std::printf("  %.0f ops/s   p50 %.3f ms   p99 %.3f ms   p99.9 %.3f ms   errors %llu%s\n", ops, all.hist.quantile_us(0.5) / 1000,
               all.hist.quantile_us(0.99) / 1000, all.hist.quantile_us(0.999) / 1000, static_cast<unsigned long long>(all.errors),
               all.failed ? ("   FAILED: " + all.error).c_str() : "");
   if (o.server_pid)
     std::printf("  server CPU %.2f s (%.2f cores), %.2f us per request\n", cpu, cpu / secs, all.ops ? cpu * 1e6 / static_cast<double>(all.ops) : 0);
   std::printf(
-      "RESULT {\"threads\":%d,\"conns_per_thread\":%d,\"pipeline\":%d,\"set\":%d,\"get\":%d,\"keys\":%llu,\"value\":%zu,\"hot\":%d,"
+      "RESULT {\"workload\":\"%s\",\"nulls\":%llu,\"get_hit_pct\":%.3f,\"threads\":%d,\"conns_per_thread\":%d,\"pipeline\":%d,\"set\":%d,\"get\":%d,\"keys\":%llu,\"value\":%zu,\"hot\":%d,"
       "\"seconds\":%.3f,\"ops\":%llu,\"ops_per_s\":%.0f,\"p50_ms\":%.4f,\"p99_ms\":%.4f,\"p999_ms\":%.4f,\"errors\":%llu,"
       "\"server_cpu_s\":%.3f,\"server_cores\":%.3f,\"server_us_per_op\":%.4f,\"ok\":%s}\n",
-      o.threads, o.conns, o.pipeline, o.set_ratio, o.get_ratio, static_cast<unsigned long long>(o.keys), o.value, o.hot, secs,
+      o.workload.c_str(), static_cast<unsigned long long>(all.nulls), hit, o.threads, o.conns, o.pipeline, o.set_ratio, o.get_ratio,
+      static_cast<unsigned long long>(o.keys), o.value, o.hot, secs,
       static_cast<unsigned long long>(all.ops), ops, all.hist.quantile_us(0.5) / 1000, all.hist.quantile_us(0.99) / 1000,
       all.hist.quantile_us(0.999) / 1000, static_cast<unsigned long long>(all.errors), cpu, cpu / secs,
       all.ops ? cpu * 1e6 / static_cast<double>(all.ops) : 0, all.failed || all.errors ? "false" : "true");
