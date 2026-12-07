@@ -189,8 +189,9 @@ per release, versioned `0.13.0~noble1`, `0.13.0~resolute1`. Launchpad mails the 
 and builds within minutes to hours. The upload is refused if the tag and the CMake version
 differ.
 
-To check the packaging without uploading, use *Actions* → *launchpad* → *Run workflow*
-with *upload* off. To upload the same version again after a fix, run it with *upload* on
+Every push to `main` and every pull request runs the build and test part, without
+uploading. A push that changes only documentation is skipped. To run it by hand, use
+*Actions* → *launchpad* → *Run workflow* with *upload* off. To upload the same version again after a fix, run it with *upload* on
 and *revision* `2`. Launchpad never accepts the same version twice.
 
 ## 6. Components (any installation type)

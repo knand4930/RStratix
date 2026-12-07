@@ -1,10 +1,11 @@
 # Publishes RStratix to a Launchpad PPA.
 #
-# On a version tag (v0.13.0), or when started by hand from the Actions tab:
-#   1. test:   builds the Debian packages from source on every Ubuntu release listed in
+#   1. test:   on every push to main, pull request, version tag or manual run: builds
+#              the Debian packages from source on every Ubuntu release listed in
 #              PPA_SERIES, installs them and runs the full test suite;
-#   2. upload: builds one signed source package per release and uploads it with dput.
-#              Launchpad then compiles it for that release and publishes it in the PPA.
+#   2. upload: only on a version tag (v0.13.0), or a manual run with "upload" on: builds
+#              one signed source package per release and uploads it with dput. Launchpad
+#              then compiles it for that release and publishes it in the PPA.
 #
 # One-time setup (repository Settings → Secrets and variables → Actions):
 #   secrets   LAUNCHPAD_GPG_PRIVATE_KEY  armored private key registered on your Launchpad
@@ -18,7 +19,11 @@ name: launchpad
 
 on:
   push:
+    branches: [main]
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
+    paths-ignore: ['docs/**', '**.md', 'dist/**']
+  pull_request:
+    paths-ignore: ['docs/**', '**.md', 'dist/**']
   workflow_dispatch:
     inputs:
       upload:
@@ -31,6 +36,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:  # a newer push to the same branch cancels the older build
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   SERIES: ${{ vars.PPA_SERIES || 'noble resolute' }}
