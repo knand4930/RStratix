@@ -1,0 +1,6 @@
+rstratix (0.12.0) UNRELEASED; urgency=medium
+
+  * Debian packaging for Launchpad PPA builds. Uploads get their changelog entry
+    from .github/workflows/launchpad.yml.
+
+ -- Nand Kishore <knand4930@gmail.com>  Mon, 07 Dec 2026 15:51:55 +0530

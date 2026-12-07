@@ -1,0 +1,140 @@
+# Publishes RStratix to a Launchpad PPA.
+#
+# On a version tag (v0.13.0), or when started by hand from the Actions tab:
+#   1. test:   builds the Debian packages from source on every Ubuntu release listed in
+#              PPA_SERIES, installs them and runs the full test suite;
+#   2. upload: builds one signed source package per release and uploads it with dput.
+#              Launchpad then compiles it for that release and publishes it in the PPA.
+#
+# One-time setup (repository Settings → Secrets and variables → Actions):
+#   secrets   LAUNCHPAD_GPG_PRIVATE_KEY  armored private key registered on your Launchpad
+#                                        account (gpg --armor --export-secret-keys KEYID)
+#             LAUNCHPAD_GPG_PASSPHRASE   its passphrase (empty if none)
+#   variables LAUNCHPAD_PPA              e.g. ppa:your-launchpad-id/rstratix
+#             PPA_SERIES                 optional, default "noble resolute"
+#             DEBFULLNAME, DEBEMAIL      optional, changelog author (default: maintainer)
+# See docs/INSTALL.md, "Publishing to the Launchpad PPA".
+name: launchpad
+
+on:
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: 'Upload to the PPA (off: build and test only)'
+        type: boolean
+        default: false
+      revision:
+        description: 'Upload revision, raise it to re-upload the same version'
+        default: '1'
+
+permissions:
+  contents: read
+
+env:
+  SERIES: ${{ vars.PPA_SERIES || 'noble resolute' }}
+
+jobs:
+  series:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.s.outputs.list }}
+    steps:
+      - id: s
+        run: |
+          json=$(printf '%s\n' $SERIES | sed 's/.*/"&"/' | paste -sd, -)
+          echo "list=[$json]" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: series
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        series: ${{ fromJSON(needs.series.outputs.list) }}
+    container: ubuntu:${{ matrix.series }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential devscripts equivs
+          mk-build-deps -i -r -t 'apt-get -y --no-install-recommends' debian/control
+      - name: Build the packages (as Launchpad does, without network access to sources)
+        run: dpkg-buildpackage -b -us -uc
+      - name: Install and run
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ../rstratix_*.deb ../rstratix-cluster-tools_*.deb ../rstratix-monitoring_*.deb
+          rstratix version | tee /dev/stderr | grep -q "installation: package"
+          test -x /usr/bin/rstratixd && test -x /usr/bin/rstratix-cachebench
+          test -f /usr/share/rstratix/dashboard/index.html
+          test -f /etc/rstratix/conf.d/50-monitoring.conf
+      - name: Test suite
+        run: |
+          cmake -S . -B build-test -DCMAKE_BUILD_TYPE=Release -DRSTRATIX_FETCH_BOOST=OFF -DRSTRATIX_BUILD_EXAMPLES=OFF
+          cmake --build build-test --target rstratix_tests -j"$(nproc)"
+          build-test/rstratix_tests
+
+  upload:
+    needs: [series, test]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.upload
+    runs-on: ubuntu-24.04
+    environment: launchpad
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends devscripts debhelper dput gnupg
+      - name: Version
+        id: v
+        run: |
+          ver=$(sed -n 's/^project(rstratix VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME#v}" != "$ver" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match CMakeLists.txt version $ver" >&2; exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Import the signing key
+        id: key
+        env:
+          KEY: ${{ secrets.LAUNCHPAD_GPG_PRIVATE_KEY }}
+        run: |
+          test -n "$KEY" || { echo "secret LAUNCHPAD_GPG_PRIVATE_KEY is not set" >&2; exit 1; }
+          test -n "${{ vars.LAUNCHPAD_PPA }}" || { echo "variable LAUNCHPAD_PPA is not set" >&2; exit 1; }
+          printf '%s\n' "$KEY" | gpg --batch --import
+          # debsign calls gpg: read the passphrase from a file instead of a prompt
+          printf 'pinentry-mode loopback\npassphrase-file %s/pass\n' "$RUNNER_TEMP" >> ~/.gnupg/gpg.conf
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/{print $10; exit}')
+          echo "fpr=$fpr" >> "$GITHUB_OUTPUT"
+      - name: Build, sign and upload one source package per Ubuntu release
+        env:
+          PASSPHRASE: ${{ secrets.LAUNCHPAD_GPG_PASSPHRASE }}
+          PPA: ${{ vars.LAUNCHPAD_PPA }}
+          DEBFULLNAME: ${{ vars.DEBFULLNAME || 'Nand Kishore' }}
+          DEBEMAIL: ${{ vars.DEBEMAIL || 'knand4930@gmail.com' }}
+          REV: ${{ inputs.revision || '1' }}
+          VER: ${{ steps.v.outputs.version }}
+          FPR: ${{ steps.key.outputs.fpr }}
+        run: |
+          set -eu
+          umask 077
+          printf '%s' "$PASSPHRASE" > "$RUNNER_TEMP/pass"
+          mkdir -p "$RUNNER_TEMP/out"
+          for s in $SERIES; do
+            src="$RUNNER_TEMP/src-$s/rstratix"
+            mkdir -p "$src"
+            git archive HEAD | tar -x -C "$src"
+            cat > "$src/debian/changelog" <<EOF
+          rstratix ($VER~${s}${REV}) $s; urgency=medium
+
+            * RStratix $VER: https://github.com/${GITHUB_REPOSITORY}/releases/tag/v$VER
+
+           -- $DEBFULLNAME <$DEBEMAIL>  $(date -R)
+          EOF
+            (cd "$src" && dpkg-buildpackage -S -d -us -uc)
+            changes=$(ls "$RUNNER_TEMP/src-$s"/rstratix_*_source.changes)
+            debsign -k"$FPR" "$changes"
+            dput "$PPA" "$changes"
+          done
+          rm -f "$RUNNER_TEMP/pass"

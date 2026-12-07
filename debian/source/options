@@ -1,0 +1,9 @@
+# Keep the default ignores (VCS metadata, editor files) and leave out what is not needed
+# to build: release binaries, local build trees, fetched dependencies, CI files.
+tar-ignore
+tar-ignore = "dist"
+tar-ignore = "build"
+tar-ignore = "build-*"
+tar-ignore = "obj-*"
+tar-ignore = ".deps"
+tar-ignore = ".github"

@@ -607,3 +607,7 @@ cmake --build build-pkg --target binary-tarball
   storage backends and auth providers are named strategies, replaceable in-process or
   through `dlopen` plugins.
 - **No lock-in.** No external services are required; Prometheus and Grafana are optional.
+
+## License
+
+RStratix is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE).

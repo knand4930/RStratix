@@ -1,0 +1,43 @@
+#!/usr/bin/make -f
+# Debian / Ubuntu source package for RStratix (Launchpad PPA builds).
+# Builds offline with the system Boost and installs each CMake install component into
+# its own binary package, so these packages hold the same files as the CPack ones.
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all optimize=-lto
+
+B := obj-deb
+# CMake install component : binary package
+COMPONENTS := core:rstratix monitoring:rstratix-monitoring logging:rstratix-logging \
+              cluster-tools:rstratix-cluster-tools docker:rstratix-docker kubernetes:rstratix-kubernetes
+
+%:
+	dh $@ --buildsystem=cmake --builddirectory=$(B)
+
+override_dh_auto_configure:
+	dh_auto_configure -- -DCMAKE_BUILD_TYPE=Release -DRSTRATIX_FETCH_BOOST=OFF \
+		-DRSTRATIX_BUILD_TESTS=OFF -DRSTRATIX_BUILD_EXAMPLES=OFF -DRSTRATIX_JEMALLOC=ON
+
+# The full test suite opens many sockets and takes minutes; CI runs it on every release
+# before the upload instead of the Launchpad builders.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	set -e; for c in $(COMPONENTS); do \
+		DESTDIR=$(CURDIR)/debian/$${c#*:} cmake --install $(B) --component $${c%%:*}; \
+	done
+
+# Maintainer scripts are shared with the CPack packages (debian/clean removes the copies).
+override_dh_installdeb:
+	cp packaging/deb/postinst debian/rstratix.postinst
+	cp packaging/deb/prerm debian/rstratix.prerm
+	cp packaging/deb/postrm debian/rstratix.postrm
+	cp packaging/deb/component-postinst debian/rstratix-monitoring.postinst
+	cp packaging/deb/component-postinst debian/rstratix-logging.postinst
+	dh_installdeb
+
+# The node is never enabled or started by the package (postinst explains how).
+override_dh_installsystemd:
+override_dh_installinit:
+
+# dwz rejects some DWARF 5 from newer compilers; debug symbols are kept as they are.
+override_dh_dwz:

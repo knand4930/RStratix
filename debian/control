@@ -1,0 +1,69 @@
+Source: rstratix
+Section: net
+Priority: optional
+Maintainer: Nand Kishore <knand4930@gmail.com>
+Build-Depends: debhelper-compat (= 13),
+               cmake (>= 3.24),
+               g++ (>= 4:13),
+               gfortran,
+               libboost-dev (>= 1.83),
+               libboost-json-dev (>= 1.83),
+               libjemalloc-dev,
+               libssl-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/knand4930/RStratix
+Vcs-Browser: https://github.com/knand4930/RStratix
+Vcs-Git: https://github.com/knand4930/RStratix.git
+Rules-Requires-Root: no
+
+Package: rstratix
+Architecture: any
+Depends: adduser, ${misc:Depends}, ${shlibs:Depends}
+Replaces: rstratix-dashboard
+Breaks: rstratix-dashboard
+Provides: rstratix-dashboard
+Description: messaging, event streaming, task queues and an in-memory cache
+ RStratix is a single-process broker: durable streams with consumer groups,
+ task queues with acknowledgements, retries and dead letters, publish/subscribe
+ subjects, and an in-memory key-value cache that speaks the Redis protocol, all
+ on one port, with an HTTP API and a web dashboard.
+ .
+ This package contains the node (rstratixd), the rstratix and rsxctl command-line
+ tools, the web dashboard and the systemd units. The node is not started
+ automatically: run "sudo rstratix start" after installing.
+
+Package: rstratix-monitoring
+Architecture: all
+Depends: rstratix (>= ${source:Version}), ${misc:Depends}
+Description: RStratix metrics, monitoring API and alerts
+ Enables the /metrics endpoint (Prometheus format), the monitoring API and the
+ alert engine of RStratix through a conf.d drop-in, and ships a Prometheus
+ scrape configuration and a Grafana dashboard.
+
+Package: rstratix-logging
+Architecture: all
+Depends: rstratix (>= ${source:Version}), ${misc:Depends}
+Description: RStratix structured log store
+ Enables the structured log store of RStratix (search, export and live tail
+ through the API) with a conf.d drop-in.
+
+Package: rstratix-cluster-tools
+Architecture: any
+Depends: rstratix (= ${binary:Version}), ${misc:Depends}, ${shlibs:Depends}
+Description: RStratix benchmark, cache-benchmark and cluster test tools
+ Load generators and test tools for RStratix: rstratix-bench,
+ rstratix-cachebench (Redis-protocol cache load), rstratix-crashtest,
+ rstratix-scaletest, rstratix-repltest and rstratix-chaostest, plus an example
+ cluster configuration.
+
+Package: rstratix-docker
+Architecture: all
+Depends: rstratix (>= ${source:Version}), ${misc:Depends}
+Description: RStratix Docker and Compose files
+ Dockerfile and docker-compose files for running RStratix in containers.
+
+Package: rstratix-kubernetes
+Architecture: all
+Depends: rstratix (>= ${source:Version}), ${misc:Depends}
+Description: RStratix Kubernetes manifests and Helm chart
+ Kubernetes manifests and a Helm chart for deploying RStratix.

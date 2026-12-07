@@ -1,0 +1,5 @@
+debian/rstratix.postinst
+debian/rstratix.prerm
+debian/rstratix.postrm
+debian/rstratix-monitoring.postinst
+debian/rstratix-logging.postinst

@@ -146,6 +146,53 @@ cmake --build build && sudo cmake --install build --component core
 # archive:   cmake --build build-pkg --target binary-tarball
 ```
 
+### Publishing to the Launchpad PPA (maintainers)
+
+`debian/` builds RStratix as an Ubuntu source package, and
+[`.github/workflows/launchpad.yml`](../.github/workflows/launchpad.yml) publishes it to a
+Launchpad PPA. Launchpad compiles it for each Ubuntu release, so users get updates with
+`apt upgrade`. The packages contain the same files as the release `.deb`s. They are built
+with the system Boost, so the build needs no network access.
+
+One-time setup:
+
+1. **Launchpad account and signing key.** Sign in at <https://launchpad.net>. Create a
+   GPG key if you have none (`gpg --full-generate-key`, RSA 4096). Publish it with
+   `gpg --keyserver keyserver.ubuntu.com --send-keys <KEYID>`. Add its fingerprint at
+   <https://launchpad.net/~/+editpgpkeys>, then confirm the encrypted email Launchpad
+   sends. Launchpad accepts only uploads signed by this key.
+2. **The PPA.** At <https://launchpad.net/~/+activate-ppa>, create a PPA named
+   `rstratix`. Its address is `ppa:<your-launchpad-id>/rstratix`. Builds are for amd64.
+   For arm64 too, tick it under the PPA's *Change details* → *Processors*.
+3. **The project page (optional).** At <https://launchpad.net/projects/+new>, register
+   `rstratix` with the licence *Apache Licence*. Under *Code*, import
+   `https://github.com/knand4930/RStratix.git` so Launchpad mirrors the repository.
+4. **GitHub settings.** In the repository, open *Settings* → *Secrets and variables* →
+   *Actions*. Add these secrets:
+   - `LAUNCHPAD_GPG_PRIVATE_KEY`, the output of `gpg --armor --export-secret-keys <KEYID>`;
+   - `LAUNCHPAD_GPG_PASSPHRASE`.
+
+   Add the variable `LAUNCHPAD_PPA` = `ppa:<your-launchpad-id>/rstratix`. Optionally set
+   `PPA_SERIES` (default `noble resolute`, that is Ubuntu 24.04 and 26.04), and
+   `DEBFULLNAME` / `DEBEMAIL` for the changelog author.
+
+Each release:
+
+```bash
+# CMakeLists.txt: project(rstratix VERSION 0.13.0 ...), committed
+git tag v0.13.0 && git push origin v0.13.0
+```
+
+On the tag, the workflow first builds the packages on every listed Ubuntu release,
+installs them and runs the test suite. Only then does it upload one signed source package
+per release, versioned `0.13.0~noble1`, `0.13.0~resolute1`. Launchpad mails the result
+and builds within minutes to hours. The upload is refused if the tag and the CMake version
+differ.
+
+To check the packaging without uploading, use *Actions* → *launchpad* → *Run workflow*
+with *upload* off. To upload the same version again after a fix, run it with *upload* on
+and *revision* `2`. Launchpad never accepts the same version twice.
+
 ## 6. Components (any installation type)
 
 ```bash

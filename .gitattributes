@@ -1,0 +1,6 @@
+# Packaging and CI files are not counted in GitHub's language statistics: the code is
+# C++, C, Fortran, assembly, CMake and shell. debian/rules is a Makefile only because
+# Debian requires one.
+debian/** linguist-vendored linguist-detectable=false
+.github/** linguist-vendored linguist-detectable=false
+packaging/arch/PKGBUILD linguist-detectable=false
