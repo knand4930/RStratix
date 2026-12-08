@@ -106,32 +106,43 @@ jobs:
             echo "tag ${GITHUB_REF_NAME} does not match CMakeLists.txt version $ver" >&2; exit 1
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-      - name: Import the signing key
-        id: key
+      - name: Import and check the signing key
         env:
           KEY: ${{ secrets.LAUNCHPAD_GPG_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.LAUNCHPAD_GPG_PASSPHRASE }}
           PPA: ${{ vars.LAUNCHPAD_PPA || secrets.LAUNCHPAD_PPA }}
         run: |
           test -n "$KEY" || { echo "secret LAUNCHPAD_GPG_PRIVATE_KEY is not set" >&2; exit 1; }
           test -n "$PPA" || { echo "variable LAUNCHPAD_PPA is not set" >&2; exit 1; }
+          case "$PPA" in
+            ppa:*/*) ;;
+            *) echo "LAUNCHPAD_PPA must look like ppa:<launchpad-id>/<ppa-name>" >&2; exit 1 ;;
+          esac
           printf '%s\n' "$KEY" | gpg --batch --import
+          gpg --batch --with-colons --list-secret-keys | grep -q '^sec:' || {
+            echo "LAUNCHPAD_GPG_PRIVATE_KEY holds no secret key: paste the whole output of" >&2
+            echo "gpg --armor --export-secret-keys <fingerprint>, BEGIN to END PGP PRIVATE KEY BLOCK" >&2
+            exit 1; }
           # debsign calls gpg: read the passphrase from a file instead of a prompt
+          umask 077
+          printf '%s' "$PASSPHRASE" > "$RUNNER_TEMP/pass"
           printf 'pinentry-mode loopback\npassphrase-file %s/pass\n' "$RUNNER_TEMP" >> ~/.gnupg/gpg.conf
-          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/{print $10; exit}')
-          echo "fpr=$fpr" >> "$GITHUB_OUTPUT"
+          echo test | gpg --batch --clearsign -o /dev/null || {
+            echo "LAUNCHPAD_GPG_PASSPHRASE does not unlock the signing key" >&2; exit 1; }
       - name: Build, sign and upload one source package per Ubuntu release
         env:
-          PASSPHRASE: ${{ secrets.LAUNCHPAD_GPG_PASSPHRASE }}
           PPA: ${{ vars.LAUNCHPAD_PPA || secrets.LAUNCHPAD_PPA }}
           DEBFULLNAME: ${{ vars.DEBFULLNAME || 'Nand Kishore' }}
           DEBEMAIL: ${{ vars.DEBEMAIL || 'knand4930@gmail.com' }}
           REV: ${{ inputs.revision || '1' }}
           VER: ${{ steps.v.outputs.version }}
-          FPR: ${{ steps.key.outputs.fpr }}
         run: |
           set -eu
           umask 077
-          printf '%s' "$PASSPHRASE" > "$RUNNER_TEMP/pass"
+          # found here, not passed from the import step: GitHub drops a step output
+          # that contains any secret's value
+          FPR=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/{print $10; exit}')
+          test -n "$FPR" || { echo "no secret signing key in the keyring" >&2; exit 1; }
           # Release notes: the bullets of debian/changelog's first entry when it is this
           # version, else one line pointing at the tagged source
           if [ "$(dpkg-parsechangelog -S Version)" = "$VER" ]; then
@@ -149,7 +160,7 @@ jobs:
             } > "$src/debian/changelog"
             (cd "$src" && dpkg-buildpackage -S -d -us -uc)
             changes=$(ls "$RUNNER_TEMP/src-$s"/rstratix_*_source.changes)
-            debsign -k"$FPR" "$changes"
+            debsign -k "$FPR" "$changes"
             dput "$PPA" "$changes"
           done
           rm -f "$RUNNER_TEMP/pass"
