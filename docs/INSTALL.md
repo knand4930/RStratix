@@ -202,10 +202,13 @@ notes of the matching `debian/changelog` entry (without one, a link to the tagge
 Launchpad mails the result and builds within minutes to hours. The upload is refused if
 the tag and the CMake version differ.
 
-Every push to `main` and every pull request runs the build and test part, without
-uploading. A push that changes only documentation is skipped. To run it by hand, use
-*Actions* → *launchpad* → *Run workflow* with *upload* off. To upload the same version again after a fix, run it with *upload* on
-and *revision* `2`. Launchpad never accepts the same version twice.
+Every push to `main` also runs the build and test part, then uploads each release
+whose version the PPA does not hold yet: a push that raises the version in
+`CMakeLists.txt` publishes it, any other push uploads nothing. Pull requests only build
+and test. A push that changes only documentation is skipped. To run it by hand, use
+*Actions* → *launchpad* → *Run workflow*, with *upload* off to only build and test. To
+upload the same version again after a fix, run it with *upload* on and *revision* `2`.
+Launchpad never accepts the same version twice.
 
 ## 6. Components (any installation type)
 
