@@ -11,8 +11,8 @@
 #   secrets   LAUNCHPAD_GPG_PRIVATE_KEY  armored private key registered on your Launchpad
 #                                        account (gpg --armor --export-secret-keys KEYID)
 #             LAUNCHPAD_GPG_PASSPHRASE   its passphrase (empty if none)
-#   variables LAUNCHPAD_PPA              e.g. ppa:your-launchpad-id/rstratix
-#             PPA_SERIES                 optional, default "noble resolute"
+#   variables LAUNCHPAD_PPA              e.g. ppa:your-launchpad-id/rstratix (a secret of that name works too)
+#             PPA_SERIES                 optional, default "noble resolute stonking"
 #             DEBFULLNAME, DEBEMAIL      optional, changelog author (default: maintainer)
 # See docs/INSTALL.md, "Publishing to the Launchpad PPA".
 name: launchpad
@@ -42,7 +42,7 @@ concurrency:  # a newer push to the same branch cancels the older build
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  SERIES: ${{ vars.PPA_SERIES || 'noble resolute' }}
+  SERIES: ${{ vars.PPA_SERIES || 'noble resolute stonking' }}
 
 jobs:
   series:
@@ -63,8 +63,9 @@ jobs:
       matrix:
         series: ${{ fromJSON(needs.series.outputs.list) }}
     container: ubuntu:${{ matrix.series }}
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build dependencies
         run: |
           apt-get update
@@ -90,8 +91,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.upload
     runs-on: ubuntu-24.04
     environment: launchpad
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Tools
         run: |
           sudo apt-get update
@@ -108,9 +110,10 @@ jobs:
         id: key
         env:
           KEY: ${{ secrets.LAUNCHPAD_GPG_PRIVATE_KEY }}
+          PPA: ${{ vars.LAUNCHPAD_PPA || secrets.LAUNCHPAD_PPA }}
         run: |
           test -n "$KEY" || { echo "secret LAUNCHPAD_GPG_PRIVATE_KEY is not set" >&2; exit 1; }
-          test -n "${{ vars.LAUNCHPAD_PPA }}" || { echo "variable LAUNCHPAD_PPA is not set" >&2; exit 1; }
+          test -n "$PPA" || { echo "variable LAUNCHPAD_PPA is not set" >&2; exit 1; }
           printf '%s\n' "$KEY" | gpg --batch --import
           # debsign calls gpg: read the passphrase from a file instead of a prompt
           printf 'pinentry-mode loopback\npassphrase-file %s/pass\n' "$RUNNER_TEMP" >> ~/.gnupg/gpg.conf
@@ -119,7 +122,7 @@ jobs:
       - name: Build, sign and upload one source package per Ubuntu release
         env:
           PASSPHRASE: ${{ secrets.LAUNCHPAD_GPG_PASSPHRASE }}
-          PPA: ${{ vars.LAUNCHPAD_PPA }}
+          PPA: ${{ vars.LAUNCHPAD_PPA || secrets.LAUNCHPAD_PPA }}
           DEBFULLNAME: ${{ vars.DEBFULLNAME || 'Nand Kishore' }}
           DEBEMAIL: ${{ vars.DEBEMAIL || 'knand4930@gmail.com' }}
           REV: ${{ inputs.revision || '1' }}
@@ -129,18 +132,21 @@ jobs:
           set -eu
           umask 077
           printf '%s' "$PASSPHRASE" > "$RUNNER_TEMP/pass"
-          mkdir -p "$RUNNER_TEMP/out"
+          # Release notes: the bullets of debian/changelog's first entry when it is this
+          # version, else one line pointing at the tagged source
+          if [ "$(dpkg-parsechangelog -S Version)" = "$VER" ]; then
+            notes=$(dpkg-parsechangelog -S Changes | sed -n '/^  \*/,$p')
+          else
+            notes="  * RStratix $VER: https://github.com/${GITHUB_REPOSITORY}/tree/v$VER"
+          fi
           for s in $SERIES; do
             src="$RUNNER_TEMP/src-$s/rstratix"
             mkdir -p "$src"
             git archive HEAD | tar -x -C "$src"
-            cat > "$src/debian/changelog" <<EOF
-          rstratix ($VER~${s}${REV}) $s; urgency=medium
-
-            * RStratix $VER: https://github.com/${GITHUB_REPOSITORY}/releases/tag/v$VER
-
-           -- $DEBFULLNAME <$DEBEMAIL>  $(date -R)
-          EOF
+            { printf 'rstratix (%s) %s; urgency=medium\n\n' "$VER~${s}${REV}" "$s"
+              printf '%s\n\n' "$notes"
+              printf ' -- %s <%s>  %s\n' "$DEBFULLNAME" "$DEBEMAIL" "$(date -R)"
+            } > "$src/debian/changelog"
             (cd "$src" && dpkg-buildpackage -S -d -us -uc)
             changes=$(ls "$RUNNER_TEMP/src-$s"/rstratix_*_source.changes)
             debsign -k"$FPR" "$changes"

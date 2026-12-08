@@ -4,6 +4,7 @@
 // full network stack over loopback). Use --server host:port to target a remote node.
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <fstream>
 #include <numeric>
 
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 #include <boost/asio.hpp>
+#include <boost/version.hpp>
 
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/broker/broker.hpp"
@@ -174,6 +176,39 @@ struct ConnRamp {
   }
 };
 
+// Per-operation connect timeout. Boost 1.86+ has asio::cancel_after; with older Boost
+// (Ubuntu 24.04 ships 1.83) a timer cancels the socket's pending operation instead. Both
+// complete the operation with operation_aborted. The worker runs on a strand, so the timer
+// handler and the guarded operation never run at the same time; `live` stops a handler that
+// was already queued when the operation finished from touching a destroyed socket.
+#if BOOST_VERSION >= 108600
+struct OpDeadline {
+  OpDeadline(asio::ip::tcp::socket&, std::chrono::milliseconds) {}
+};
+auto op_token(std::chrono::milliseconds timeout) { return asio::cancel_after(timeout, asio::as_tuple(asio::use_awaitable)); }
+#else
+struct OpDeadline {
+  std::shared_ptr<bool> live = std::make_shared<bool>(true);
+  asio::steady_timer timer;
+  OpDeadline(asio::ip::tcp::socket& s, std::chrono::milliseconds d) : timer(s.get_executor(), d) {
+    timer.async_wait([&s, live = live](const boost::system::error_code& ec) {
+      if (!ec && *live) s.cancel();
+    });
+  }
+  ~OpDeadline() {
+    *live = false;
+    timer.cancel();
+  }
+};
+auto op_token(std::chrono::milliseconds) { return asio::as_tuple(asio::use_awaitable); }
+#endif
+// Awaits start() (a socket operation) with a deadline of d.
+template <class Start>
+auto timed(asio::ip::tcp::socket& s, std::chrono::milliseconds d, Start start) -> decltype(start()) {
+  OpDeadline deadline(s, d);
+  co_return co_await start();
+}
+
 // GCC reports a false -Wmismatched-new-delete for asio's coroutine-frame allocator once the
 // coroutine is inlined into its spawner; the frame is allocated and freed by awaitable_frame_base.
 #pragma GCC diagnostic push
@@ -182,7 +217,7 @@ asio::awaitable<void> conn_worker(ConnRamp& R, const std::vector<asio::ip::tcp::
                                   const std::vector<asio::ip::address_v4>& srcs, const std::string& hello,
                                   std::chrono::milliseconds timeout, std::size_t max_failed) {
   auto ex = co_await asio::this_coro::executor;
-  auto tok = asio::cancel_after(timeout, asio::as_tuple(asio::use_awaitable));
+  auto tok = op_token(timeout);
   std::string in;
   char buf[2048];
   while (!R.stop) {
@@ -215,12 +250,12 @@ asio::awaitable<void> conn_worker(ConnRamp& R, const std::vector<asio::ip::tcp::
         continue;
       }
     }
-    auto [ce] = co_await s.async_connect(eps[epi], tok);
+    auto [ce] = co_await timed(s, timeout, [&] { return s.async_connect(eps[epi], tok); });
     if (ce) {
       fail("connect: " + ce.message());
       continue;
     }
-    auto [we, wn] = co_await asio::async_write(s, asio::buffer(hello), tok);
+    auto [we, wn] = co_await timed(s, timeout, [&] { return asio::async_write(s, asio::buffer(hello), tok); });
     if (we) {
       fail("write: " + we.message());
       continue;
@@ -229,7 +264,7 @@ asio::awaitable<void> conn_worker(ConnRamp& R, const std::vector<asio::ip::tcp::
     int frames = 0;
     bool err_reply = false;
     while (frames < 2) {  // CONNECT reply + PONG: the session is fully set up server-side
-      auto [re, n] = co_await s.async_read_some(asio::buffer(buf), tok);
+      auto [re, n] = co_await timed(s, timeout, [&] { return s.async_read_some(asio::buffer(buf), tok); });
       if (re) {
         fail("handshake read: " + re.message());
         break;
@@ -359,7 +394,7 @@ int bench_connections(const Opts& o, const std::string& host, std::uint16_t port
   {
     asio::io_context cio;
     for (std::size_t w = 0; w < window; ++w)
-      // Each worker on its own strand: cancel_after's timer and the guarded op must not race across threads.
+      // Each worker on its own strand: the deadline timer and the guarded op must not race across threads.
       asio::co_spawn(asio::make_strand(cio), conn_worker(R, eps, srcs, hello, std::chrono::milliseconds(o.connect_timeout_ms), max_failed),
                      [&R](std::exception_ptr e) {
                        if (!e) return;

@@ -2,6 +2,7 @@
 // persisted runtime configuration, and the token-generation CLI flow.
 #include <boost/asio.hpp>
 #include <cstdio>
+#include <openssl/kdf.h>
 #include <set>
 
 #include "node_fixture.hpp"
@@ -15,6 +16,16 @@ namespace asio = boost::asio;
 using namespace std::chrono_literals;
 
 namespace {
+// Argon2id needs OpenSSL 3.2+. Older OpenSSL (Ubuntu 24.04 ships 3.0) hashes new
+// passwords with PBKDF2 instead, so the expected hash format follows the library.
+bool have_argon2() {
+  static const bool yes = [] {
+    EVP_KDF* k = EVP_KDF_fetch(nullptr, "ARGON2ID", nullptr);
+    EVP_KDF_free(k);
+    return k != nullptr;
+  }();
+  return yes;
+}
 std::pair<unsigned, std::string> get(const std::string& url, const std::string& token = {}, const std::string& basic = {}) {
   net::HttpClientRequest r{url, "GET", "", {}};
   if (!token.empty()) r.headers.emplace_back("Authorization", "Bearer " + token);
@@ -41,7 +52,7 @@ std::string b64(const std::string& in) {
 
 TEST("auth-policies/argon2id hashing and legacy verification") {
   auto h = auth::hash_password("correct horse battery");
-  CHECK(h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+  CHECK(h.starts_with(have_argon2() ? "$argon2id$v=19$m=19456,t=2,p=1$" : "pbkdf2-sha256$"));
   CHECK(auth::verify_secret("correct horse battery", h));
   CHECK(!auth::verify_secret("correct horse batterY", h));
   CHECK(h != auth::hash_password("correct horse battery"));
@@ -52,14 +63,17 @@ TEST("auth-policies/argon2id hashing and legacy verification") {
 TEST("auth-policies/users: argon2id, lockout, disable, delete, services, replication") {
   rtest::TempDir d;
   auth::TokenStore ts(d.path / "sec", "n1", "c");
-  ts.set_lockout({3, 200});
+  // PBKDF2 (no Argon2 in OpenSSL < 3.2) takes ~0.25 s per check: a 200 ms lock would end
+  // before the test sees it
+  const std::int64_t lock_ms = have_argon2() ? 200 : 3000;
+  ts.set_lockout({3, lock_ms});
   CHECK(!ts.add_user({"bob", "", "", {"read_only"}, {}, {}}, "short", "admin"));  // weak password
   auto u = REQUIRE_OK(ts.add_user({"worker", "", "", {"read_only"}, {"task"}, [] {
     auth::Permissions p;
     p.consume = {"jobs*"};
     return p;
   }()}, "Worker-Passw0rd!", "admin"));
-  CHECK(u.password_hash.starts_with("$argon2id$"));
+  CHECK(u.password_hash.starts_with(have_argon2() ? "$argon2id$" : "pbkdf2-sha256$"));
   CHECK(!ts.add_user({"worker", "", "", {"read_only"}, {}, {}}, "Another-Passw0rd", "admin"));
   auto p = REQUIRE_OK(ts.authenticate_password("worker", "Worker-Passw0rd!", "1.2.3.4", "tcp", "task"));
   CHECK(p.can_consume("jobs-high"));
@@ -69,7 +83,7 @@ TEST("auth-policies/users: argon2id, lockout, disable, delete, services, replica
   for (int i = 0; i < 3; ++i) CHECK(!ts.authenticate_password("worker", "wrong", "6.6.6.6", "tcp", "task"));
   CHECK(!ts.authenticate_password("worker", "Worker-Passw0rd!", "1.2.3.4", "tcp", "task"));  // locked
   CHECK_EQ(ts.get_user("worker")->to_json().at("status").as_string(), "locked");
-  std::this_thread::sleep_for(250ms);
+  std::this_thread::sleep_for(std::chrono::milliseconds(lock_ms + 50));
   REQUIRE_OK(ts.authenticate_password("worker", "Worker-Passw0rd!", "1.2.3.4", "tcp", "task"));
   REQUIRE_OK(ts.set_user_disabled("worker", true, "admin"));
   CHECK(!ts.authenticate_password("worker", "Worker-Passw0rd!", "1.2.3.4", "tcp", "task"));

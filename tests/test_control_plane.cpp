@@ -215,7 +215,8 @@ TEST("control-plane/dashboard sign-in sessions: cookie, revocation, sign-out, CS
   // an administrator ends another session
   auto other = cookie_of(web(n, "POST", "/api/v1/session", "", true, {{"token", boot}}).set_cookie);
   std::string other_id;
-  for (auto& w : web(n, "GET", "/api/v1/auth/web-sessions", cookie).body.as_array())
+  auto sessions = web(n, "GET", "/api/v1/auth/web-sessions", cookie);  // named: the loop must not outlive it
+  for (auto& w : sessions.body.as_array())
     if (!w.as_object().at("current").as_bool()) other_id = std::string(w.as_object().at("id").as_string());
   CHECK(!other_id.empty());
   CHECK_EQ(web(n, "DELETE", "/api/v1/auth/web-sessions/" + other_id, cookie).status, 200u);

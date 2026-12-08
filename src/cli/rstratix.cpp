@@ -519,7 +519,8 @@ int cmd_logs(Api& api, const Args& a) {
   // Follow: poll each node with its own sequence cursor.
   std::vector<std::string> nodes;
   if (target == "all") {
-    for (auto& n : api.call("GET", "/api/v1/nodes").as_array())
+    auto all = api.call("GET", "/api/v1/nodes");  // named: a member of a temporary dies before the loop body
+    for (auto& n : all.as_array())
       if (jsonu::str(n.as_object(), "state") == "alive" || jsonu::str(n.as_object(), "state") == "draining") nodes.push_back(jsonu::str(n.as_object(), "node_id"));
   } else {
     nodes.push_back(target);

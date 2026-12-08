@@ -263,12 +263,17 @@ contains
       d = 0.0_dp
       q = 0.0_dp
       do i = b + 1, b + nfull, 4
-        do concurrent (j = 1:4) local(dj)
-          if (.not. ieee_is_nan(x(i + j - 1))) then
-            dj = x(i + j - 1) - bm
-            d(j) = d(j) + dj
-            q(j) = q(j) + dj * dj
-          end if
+        do concurrent (j = 1:4)
+          ! per-iteration temporary in a BLOCK, not a local() locality spec: gfortran
+          ! before 15 (Ubuntu 24.04 ships 13) rejects local()
+          block
+            real(dp) :: dl
+            if (.not. ieee_is_nan(x(i + j - 1))) then
+              dl = x(i + j - 1) - bm
+              d(j) = d(j) + dl
+              q(j) = q(j) + dl * dl
+            end if
+          end block
         end do
       end do
       do i = b + nfull + 1, b + len
@@ -347,15 +352,19 @@ contains
     last = real(m - 1, dp)
     if (k > SELECT_MAX) then
       call sort_range(a, 1_i8, m, depth_budget(m))
-      do concurrent (j = 1:k) local(h, lo, frac)
-        h = last * p(j)
-        lo = int(floor(h), i8)
-        frac = h - real(lo, dp)
-        if (frac > 0.0_dp) then
-          q(j) = lerp7(a(lo + 1), a(lo + 2), frac)
-        else
-          q(j) = a(lo + 1)
-        end if
+      do concurrent (j = 1:k)
+        block   ! per-iteration temporaries (see summary_impl on local())
+          real(dp) :: hj, fj
+          integer(i8) :: lj
+          hj = last * p(j)
+          lj = int(floor(hj), i8)
+          fj = hj - real(lj, dp)
+          if (fj > 0.0_dp) then
+            q(j) = lerp7(a(lj + 1), a(lj + 2), fj)
+          else
+            q(j) = a(lj + 1)
+          end if
+        end block
       end do
       return
     end if

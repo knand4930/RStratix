@@ -173,7 +173,8 @@ TEST("resources/memory pressure: producers refused (retryable), connections clos
   CHECK(cl->publish_queue("q", m).has_value());
   CHECK(client::Client::connect(o).has_value());
   bool saw = false;
-  for (auto& e : get(n, "/api/v1/resources")["history"].as_array())
+  auto res = get(n, "/api/v1/resources");  // named: the loop must not outlive it
+  for (auto& e : res["history"].as_array())
     saw |= jsonu::str(e.as_object(), "message").find("memory pressure ok -> ") != std::string::npos;
   CHECK(saw);
   // with automatic scaling off, pressure no longer gates (only configured limits apply)
@@ -252,7 +253,8 @@ TEST("resources/consumer-scaling advice follows backlog and processing time") {
   m.payload = "j";
   for (int i = 0; i < 50; ++i) REQUIRE_OK(cl->publish_queue("jobs", m));
   CHECK(rtest::eventually([&] {
-    for (auto& q : get(n, "/api/v1/scaling")["consumers"].as_array())
+    auto scaling = get(n, "/api/v1/scaling");  // named: the loop must not outlive it
+    for (auto& q : scaling["consumers"].as_array())
       if (jsonu::str(q.as_object(), "queue") == "jobs" && json::value_to<std::uint64_t>(q.as_object().at("desired")) >= 1 &&
           json::value_to<std::uint64_t>(q.as_object().at("backlog")) == 50)
         return true;
@@ -261,7 +263,8 @@ TEST("resources/consumer-scaling advice follows backlog and processing time") {
   CHECK_EQ(put(n, "consumers_max", "3"), 200u);
   CHECK_EQ(put(n, "consumers_min", "2"), 200u);
   CHECK(rtest::eventually([&] {
-    for (auto& q : get(n, "/api/v1/scaling")["consumers"].as_array())
+    auto scaling = get(n, "/api/v1/scaling");  // named: the loop must not outlive it
+    for (auto& q : scaling["consumers"].as_array())
       if (jsonu::str(q.as_object(), "queue") == "jobs") {
         auto d = json::value_to<std::uint64_t>(q.as_object().at("desired"));
         return d >= 2 && d <= 3;

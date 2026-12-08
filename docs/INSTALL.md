@@ -13,16 +13,26 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.12.0** (files in [`dist/v0.12.0/`](../dist/v0.12.0/)). Download the
+Current release: **0.13.0** (files in [`dist/v0.13.0/`](../dist/v0.13.0/)). Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
 prints a harmless `_apt ... Permission denied` notice.
 
+On Ubuntu 24.04, 26.04 and 26.10 the easiest way is the PPA; `apt upgrade` then installs
+new releases:
+
+```bash
+sudo add-apt-repository ppa:knand4930/rstratix
+sudo apt update && sudo apt install rstratix   # add-ons: rstratix-monitoring, rstratix-logging, ...
+```
+
+Otherwise:
+
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.12.0/rstratix_0.12.0_amd64.deb
-sudo apt install ./rstratix_0.12.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.13.0/rstratix_0.13.0_amd64.deb
+sudo apt install ./rstratix_0.13.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.12.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.13.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -173,21 +183,24 @@ One-time setup:
    - `LAUNCHPAD_GPG_PASSPHRASE`.
 
    Add the variable `LAUNCHPAD_PPA` = `ppa:<your-launchpad-id>/rstratix`. Optionally set
-   `PPA_SERIES` (default `noble resolute`, that is Ubuntu 24.04 and 26.04), and
+   `PPA_SERIES` (default `noble resolute stonking`, that is Ubuntu 24.04, 26.04 and 26.10), and
    `DEBFULLNAME` / `DEBEMAIL` for the changelog author.
 
 Each release:
 
 ```bash
-# CMakeLists.txt: project(rstratix VERSION 0.13.0 ...), committed
+# CMakeLists.txt: project(rstratix VERSION 0.13.0 ...)
+# debian/changelog: a new first entry "rstratix (0.13.0)" with the release notes
+git commit -am "release: version 0.13.0" && git push
 git tag v0.13.0 && git push origin v0.13.0
 ```
 
 On the tag, the workflow first builds the packages on every listed Ubuntu release,
 installs them and runs the test suite. Only then does it upload one signed source package
-per release, versioned `0.13.0~noble1`, `0.13.0~resolute1`. Launchpad mails the result
-and builds within minutes to hours. The upload is refused if the tag and the CMake version
-differ.
+per release, versioned `0.13.0~noble1`, `0.13.0~resolute1`, `0.13.0~stonking1`, with the
+notes of the matching `debian/changelog` entry (without one, a link to the tagged source).
+Launchpad mails the result and builds within minutes to hours. The upload is refused if
+the tag and the CMake version differ.
 
 Every push to `main` and every pull request runs the build and test part, without
 uploading. A push that changes only documentation is skipped. To run it by hand, use

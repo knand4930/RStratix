@@ -7,6 +7,19 @@
 #include <openssl/params.h>
 #include <openssl/rand.h>
 
+// Argon2 parameter names arrived in OpenSSL 3.2's headers; Ubuntu 24.04 ships 3.0. They
+// are fixed strings, so define them there: argon2id() then finds no ARGON2ID KDF at run
+// time on OpenSSL < 3.2 and hash_password() falls back to PBKDF2, as before.
+#ifndef OSSL_KDF_PARAM_THREADS
+#define OSSL_KDF_PARAM_THREADS "threads"
+#endif
+#ifndef OSSL_KDF_PARAM_ARGON2_LANES
+#define OSSL_KDF_PARAM_ARGON2_LANES "lanes"
+#endif
+#ifndef OSSL_KDF_PARAM_ARGON2_MEMCOST
+#define OSSL_KDF_PARAM_ARGON2_MEMCOST "memcost"
+#endif
+
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/network_v4.hpp>
 #include <boost/asio/ip/network_v6.hpp>

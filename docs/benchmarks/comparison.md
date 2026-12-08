@@ -20,13 +20,13 @@ the limits of the measurements themselves.
 
 ## Which RStratix version each page measured
 
-The current release is **0.12.0**. Benchmarks are not rerun for every release. Each page
+The current release is **0.13.0**. Benchmarks are not rerun for every release. Each page
 gives the version it measured; this table collects them.
 
-| Page | RStratix measured | Date | Still describes 0.12.0? |
+| Page | RStratix measured | Date | Still describes 0.13.0? |
 |---|---|---|---|
-| [application.md](application.md) | **0.11.0** (c097e71) | 2026-12-04 | yes; 0.12.0 changes only the cache, which is faster ([cache.md](cache.md)) |
-| [cache.md](cache.md) | **0.12.0**, against 0.11.0 | 2026-12-04 | yes |
+| [application.md](application.md) | **0.11.0** (c097e71) | 2026-12-04 | yes; 0.12.0 and 0.13.0 change only the cache, which is faster ([cache.md](cache.md)) |
+| [cache.md](cache.md) | **0.12.0**, against 0.11.0 | 2026-12-04 | for the commands it measured; 0.13.0 moved entries up to 224 bytes to 4 KiB shard pages, not re-measured |
 | [improvements.md](improvements.md) | 0.6.0 → 0.7.0 and 0.8.0 → 0.9.0 A/B | 2026-12-03 | yes, as release-to-release changes |
 | This page and [scaling/](scaling/) | 0.6.0 (fca4c2c or later) | 2026-12-02/03 | broker rows are lower bounds; see below |
 | [reliability.md](reliability.md) | 0.6.0 (c036c8d or later) | 2026-12-02/03 | yes; the soaks failed on a rule changed in 0.7.0 and have not been rerun |
@@ -35,7 +35,7 @@ gives the version it measured; this table collects them.
 | [replication.md](replication.md) | 0.5.0 (2d450d9) | 2026-12-02 | yes; the Raft code is unchanged since |
 | [connections.md](connections.md) | 0.3.0 | 2026-12-01 | yes; 0.6.0 re-measured 100k connections at the same cost |
 
-**What changed between the measured versions and 0.12.0:**
+**What changed between the measured versions and 0.13.0:**
 
 | Release | Change | Effect on these numbers |
 |---|---|---|
@@ -44,8 +44,9 @@ gives the version it measured; this table collects them.
 | 0.9.0 | subscriber backpressure; outbound buffers reused | events 1 → 2 +4 to +10 %; a slow subscriber is no longer disconnected during bursts ([improvements.md](improvements.md)) |
 | 0.10.0, 0.11.0 | in-memory cache with the Redis protocol on the broker port; cache transactions and blocking commands | the stream, queue, subject, storage and Raft code is unchanged. A connection's first bytes are checked once to tell the two protocols apart. Cache results: [application.md](application.md), [CACHE.md](../CACHE.md#performance) |
 | 0.12.0 | cache connections on their own event loops; per-shard cache entry allocator | cache 1.6–2.0× faster than 0.11.0 ([cache.md](cache.md)). Broker throughput measured unchanged against 0.11.0 ([cache.md](cache.md#what-changed-in-0120)) |
+| 0.13.0 | cache Pub/Sub, HyperLogLog, geo, BITOP/BITFIELD, SORT and LCS; cache entries up to 224 bytes on 4 KiB shard pages; Ubuntu packages | not measured. The new commands have no rows here; the smaller pages target memory use with small values |
 
-So the RStratix rows on this page understate 0.12.0 for large messages, events with
+So the RStratix rows on this page understate 0.13.0 for large messages, events with
 several producers and `fsync=always`. They have not been re-measured against the other
 brokers, so the cross-broker ratios below are still the 0.6.0 ones.
 

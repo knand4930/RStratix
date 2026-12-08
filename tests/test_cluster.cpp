@@ -63,7 +63,8 @@ TEST("cluster/membership, coordinator, token replication, forwarding, drain, fai
   CHECK_EQ(n1.api("POST", "/api/v1/nodes/node-2/drain", ops_t).first, 200u);
   CHECK(n2.rt->draining());
   CHECK(rtest::eventually([&] {
-    for (auto& m : n1.api("GET", "/api/v1/nodes", ops_t).second.as_array())
+    auto nodes = n1.api("GET", "/api/v1/nodes", ops_t);  // named: the loop must not outlive it
+    for (auto& m : nodes.second.as_array())
       if (m.as_object().at("node_id") == "node-2") return m.as_object().at("state") == "draining";
     return false;
   }, 5s));
@@ -91,7 +92,8 @@ TEST("cluster/membership, coordinator, token replication, forwarding, drain, fai
   // failure detection: node-3 goes away -> dead -> node-down incident on the coordinator
   n3.reset();
   CHECK(rtest::eventually([&] {
-    for (auto& m : n1.api("GET", "/api/v1/nodes", ops_t).second.as_array())
+    auto nodes = n1.api("GET", "/api/v1/nodes", ops_t);  // named: the loop must not outlive it
+    for (auto& m : nodes.second.as_array())
       if (m.as_object().at("node_id") == "node-3") return m.as_object().at("state") == "dead";
     return false;
   }, 10s));
@@ -110,7 +112,8 @@ TEST("cluster/membership, coordinator, token replication, forwarding, drain, fai
   CHECK_EQ(n1.api("POST", "/api/v1/nodes/node-3/remove", ops_t).first, 200u);
   CHECK_EQ(n1.api("POST", "/api/v1/nodes/node-1/remove", ops_t).first, 409u);  // cannot remove itself
   bool removed = false;
-  for (auto& m : n1.api("GET", "/api/v1/nodes", ops_t).second.as_array())
+  auto nodes = n1.api("GET", "/api/v1/nodes", ops_t);  // named: the loop must not outlive it
+  for (auto& m : nodes.second.as_array())
     if (m.as_object().at("node_id") == "node-3") removed = m.as_object().at("state") == "removed";
   CHECK(removed);
   // the node-down incident resolves? (node removed -> rule only tracks members) ; diagnostics still runs

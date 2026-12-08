@@ -856,7 +856,8 @@ int cmd_recover(Api& api, const Args& a) {
     }
   }
   int recovered = 0;
-  for (auto& s : api.call("GET", "/api/v1/services").as_array()) {
+  auto services = api.call("GET", "/api/v1/services");  // named: a member of a temporary dies before the loop body
+  for (auto& s : services.as_array()) {
     auto& o = s.as_object();
     if (o.at("status") == "failed" || (o.at("status") == "running" && !o.at("healthy").as_bool())) {
       auto r = api.call("POST", "/api/v1/services/" + jsonu::str(o, "name") + "/recover", {}, true);
