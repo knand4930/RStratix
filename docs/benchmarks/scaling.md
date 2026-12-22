@@ -17,7 +17,7 @@ percentiles for diagnosis only.
 > and have not been regenerated since. Release-to-release changes are in
 > [improvements.md](improvements.md). Which numbers they move is in
 > [comparison.md](comparison.md#which-rstratix-version-each-page-measured). The method and
-> scripts on this page are current: rerunning them with a 0.11.0 `rstratixd` regenerates the
+> scripts on this page are current: rerunning them with a 0.14.0 `rstratixd` regenerates the
 > reports.
 
 ## What is measured

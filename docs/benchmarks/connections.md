@@ -8,8 +8,8 @@ the idle connections are held.
 All numbers below come from real runs on the machine described below (2026-12-01, RStratix
 **0.3.0**). Nothing is extrapolated unless it says so.
 
-> **Version.** Not re-measured for 0.11.0. The per-second session sweep found here was
-> removed the same day (see the update below) and is still gone in 0.11.0: sessions are
+> **Version.** Not re-measured for 0.14.0. The per-second session sweep found here was
+> removed the same day (see the update below) and is still gone in 0.14.0: sessions are
 > re-validated only when credentials change or a token expiry is due. The `minimal`
 > profile still uses 2 I/O threads. 0.6.0 re-measured 1k–100k connections at the same
 > cost, about 5.2 KB of broker memory each ([reliability.md](reliability.md#connections-and-concurrency)).

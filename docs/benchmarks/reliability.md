@@ -253,7 +253,7 @@ nodes directly.
 | Minority / majority split (minority 1 of 3, 2 of 5): majority resumes | 711 ms [629–985] | 765 ms [700–987] |
 | Every link cut: writes refused everywhere | yes | yes |
 | Links healed: writes resume | 193 ms [70–441] | 99 ms [54–512] |
-| Lost / acks returned / replica depths equal | 0 / 0 / yes | 0 / 0 / yes |
+| Lost / acks returned / replica depths equal (see the note below) | 0 / 0 / yes | 0 / 0 / yes |
 
 **Leader SIGKILL while acks are being confirmed** (`--scenario ack-kill --backlog
 200000`):
@@ -268,7 +268,14 @@ nodes directly.
 **Not covered here** (see [Not yet measured](#not-yet-measured)):
 - **Membership changes and node replacement under a new identity:** not supported
   operationally (the replica set is fixed by configuration).
-- **Cross-machine replication:** only one host was available.
+- **Cross-machine replication:** measured later on three AWS machines, see
+  [multi-node-aws.md](multi-node-aws.md).
+
+> **Correction (2026-12-22).** The "equal depths" checks in this section compared a stats
+> field that does not exist, so they compared zeros. They did not prove that the replicas
+> matched. `rstratix-chaostest` now compares jobs held and the next sequence on every
+> replica (0.14.0). The partition, ack-kill and resync scenarios pass that check, locally
+> and on three machines. The loss and duplicate counts above were always measured correctly.
 
 ## Soaks
 
@@ -343,10 +350,9 @@ memory". The change shipped in **v0.7.0** and is in every release since, includi
 
 | Item | Why |
 |---|---|
-| Cross-machine replication | one host only; all cluster traffic is loopback |
 | Membership changes (adding or removing a voter at runtime) and replacing a node under a new identity | not supported operationally: the replica set is fixed by configuration (`replication_peers`). Replacing a wiped node under the same identity is tested |
 | Corruption injected into a running broker | covered by unit tests only (torn tails, mid-record corruption, repair) |
-| Power loss (unsynced page cache lost) | SIGKILL keeps the page cache; `fsync=interval` can lose up to 50 ms of acknowledged writes on power loss, by design. Use `fsync=always` where that is not acceptable |
+| Power loss of a single node (unsynced page cache lost) | SIGKILL keeps the page cache; on a standalone node `fsync=interval` can lose up to 50 ms of acknowledged writes on power loss, by design. Use `fsync=always` where that is not acceptable. Replicated queues were power-cycled on three machines with no acknowledged loss ([multi-node-aws.md](multi-node-aws.md)) |
 | A long churn soak (broker memory under hours of reconnections) | the 60 s test showed growth from 20 to 71 MiB without leaked descriptors |
 | Interrupted archival / tiered storage | there is no archival tier in this version |
 | 1,000,000+ connections on several hosts; more than 100,000 queues | beyond this host. Measured limits: 1M idle connections on one host ([connections.md](connections.md)); 4 descriptors per durable queue. Beyond these, nodes must be added; no number is claimed |

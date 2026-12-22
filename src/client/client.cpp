@@ -1,3 +1,8 @@
+#include <cerrno>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include "rstratix/client/client.hpp"
 
 #include <boost/asio.hpp>
@@ -61,6 +66,54 @@ void Client::close() {
   cb_cv_.notify_all();
 }
 
+namespace {
+// Blocking connect bounded by `timeout` (a plain connect to a crashed host waits for the
+// kernel's SYN retries, about two minutes). Linux applies SO_SNDTIMEO to connect().
+void connect_bounded(tcp::socket& s, const tcp::resolver::results_type& eps, std::chrono::milliseconds timeout) {
+  boost::system::error_code last = asio::error::host_not_found;
+  for (auto& e : eps) {
+    boost::system::error_code ec;
+    s.close(ec);
+    s.open(e.endpoint().protocol(), ec);
+    if (ec) {
+      last = ec;
+      continue;
+    }
+    // ::connect on the native socket: on timeout it returns EINPROGRESS, which asio's own
+    // synchronous connect would answer by polling without a limit.
+    int fd = s.native_handle();
+    timeval tv{static_cast<time_t>(timeout.count() / 1000), static_cast<suseconds_t>((timeout.count() % 1000) * 1000)};
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int rc;
+    do rc = ::connect(fd, e.endpoint().data(), static_cast<socklen_t>(e.endpoint().size()));
+    while (rc != 0 && errno == EINTR);
+    int saved = errno;
+    timeval zero{0, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero, sizeof zero);
+    if (rc == 0) return;
+    last = saved == EINPROGRESS || saved == EAGAIN ? make_error_code(asio::error::timed_out)
+                                                   : boost::system::error_code(saved, boost::system::system_category());
+  }
+  throw boost::system::system_error(last);
+}
+
+// Dead-server detection (Options::dead_peer_timeout).
+void detect_dead_peer(tcp::socket& s, std::chrono::milliseconds t) {
+  if (t.count() <= 0) return;
+  boost::system::error_code ec;
+  s.set_option(asio::socket_base::keep_alive(true), ec);
+  int fd = s.native_handle();
+  int idle = std::max<int>(1, static_cast<int>(t.count() / 1000)), intvl = 1, cnt = 2;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#ifdef TCP_USER_TIMEOUT
+  unsigned int ut = static_cast<unsigned int>(t.count());
+  ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof ut);
+#endif
+}
+}  // namespace
+
 Result<std::unique_ptr<Client>> Client::connect(Options opts) {
   std::unique_ptr<Client> c(new Client(std::move(opts)));
   auto& I = *c->impl_;
@@ -80,13 +133,14 @@ Result<std::unique_ptr<Client>> Client::connect(Options opts) {
       I.tls->set_verify_mode(c->opts_.tls_verify ? asio::ssl::verify_peer : asio::ssl::verify_none);
       if (c->opts_.tls_verify) I.tls->set_verify_callback(asio::ssl::host_name_verification(c->opts_.host));
       SSL_set_tlsext_host_name(I.tls->native_handle(), c->opts_.host.c_str());
-      asio::connect(I.tls->next_layer(), eps);
+      connect_bounded(I.tls->next_layer(), eps, c->opts_.connect_timeout);
       I.tls->handshake(asio::ssl::stream_base::client);
     } else {
       I.plain = std::make_unique<tcp::socket>(I.strand);
-      asio::connect(*I.plain, eps);
+      connect_bounded(*I.plain, eps, c->opts_.connect_timeout);
     }
     I.lowest().set_option(tcp::no_delay(true));
+    detect_dead_peer(I.lowest(), c->opts_.dead_peer_timeout);
   } catch (const std::exception& e) {
     return err(Errc::unavailable, std::format("connect {}:{}: {}", c->opts_.host, c->opts_.port, e.what()));
   }

@@ -556,6 +556,32 @@ TEST("queue/replication primitives: identical apply, snapshot import with tombst
   CHECK_EQ(c2->next_seq(), 58u);
 }
 
+TEST("queue/ack_range: a multiple ack on a replicated queue covers this connection's earlier deliveries only") {
+  rtest::TempDir d;
+  auto cfg = qc("rm", true);
+  cfg.replicas = 3;
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  q->set_replicated([](std::vector<std::uint64_t>) {});
+  std::vector<Message> v;
+  for (int i = 0; i < 10; ++i) v.push_back(m("j" + std::to_string(i)));
+  CHECK_EQ(q->apply_publish(std::move(v)), 0u);
+  auto first = q->pull(/*owner=*/1, 5);   // tags 0..4 to connection 1
+  auto second = q->pull(/*owner=*/2, 3);  // tags 5..7 to connection 2
+  CHECK_EQ(first.size(), 5u);
+  CHECK_EQ(second.size(), 3u);
+  if (first.size() != 5 || second.size() != 3) return;
+  auto r = q->ack_range(first.back().tag);
+  std::sort(r.begin(), r.end());
+  std::vector<std::uint64_t> want;
+  for (auto& g : first) want.push_back(g.tag);
+  std::sort(want.begin(), want.end());
+  CHECK(r == want);  // all five of connection 1, none of connection 2
+  CHECK_EQ(q->ack_range(second.front().tag).size(), 1u);  // nothing earlier on connection 2
+  q->apply_settle(r);
+  CHECK_EQ(q->depth(), 2u);  // ready; connection 2 still holds its 3 in flight
+  CHECK_EQ(q->ack_range(second.back().tag).size(), 3u);
+}
+
 TEST("queue/chunked resync: empty and lagging replicas converge chunk by chunk, retry counts kept") {
   rtest::TempDir d;
   auto cfg = qc("rs", true);

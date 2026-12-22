@@ -18,13 +18,32 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.10 (latest release).** Queues can be replicated across three nodes with
+> **Status: v0.14 (latest release).** Queues can be replicated across three nodes with
 > Raft over mutual TLS; streams are still single-copy. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration. Stream replication
 > and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **New in v0.14:** replicated queues proven on separate machines, and faster recovery.
+> - **Tested on three machines in three AWS zones.** Network partitions, power loss of a
+>   whole machine, a wiped replica, mutual TLS and a 30-minute soak with a node killed
+>   every 5 minutes: nothing acknowledged was lost and the three copies ended identical
+>   every time ([report](docs/benchmarks/multi-node-aws.md)).
+> - **Faster recovery from network faults**, measured against 0.13.0: writes resume
+>   after 1.5 s instead of 4.5 s when one node is split away, and after 0.5 s instead of
+>   1.5 s when the network heals. Dead links between nodes are detected in about 2 s.
+> - **Fix: acks with `multiple` on replicated queues.** Every job up to the tag is now
+>   settled on all replicas. Before, only the named job was, and the rest were redelivered.
+> - **Client fails fast.** `connect_timeout` bounds the connect, and the new
+>   `dead_peer_timeout` (2 s) ends a connection to a server whose machine died.
+> - **Clusters:** the config check warns when a cluster node keeps HTTP on loopback, and
+>   the cluster settings are documented in [docs/REPLICATION.md](docs/REPLICATION.md).
+> - **Test tool:** `rstratix-chaostest --remote` drives installed nodes on other machines
+>   (partitions, power loss, wiped disks).
+> - Every release now has a version tag and a page under
+>   [Releases](https://github.com/knand4930/RStratix/releases) with its downloads.
 >
 > **New in v0.13:** more of the Redis command set in the cache, written for RStratix.
 > - **Pub/Sub.** `PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE`, sharded `SPUBLISH` / `SSUBSCRIBE`
@@ -196,6 +215,11 @@ persisted for replay and queued for workers.
 >   another node takes over and redelivers what was in flight.
 >   - Measured with three real processes ([docs/REPLICATION.md](docs/REPLICATION.md)):
 >     failover in about 0.8 s, nothing acknowledged lost, no acked job returned.
+>   - Measured on three separate machines in three AWS zones
+>     ([docs/benchmarks/multi-node-aws.md](docs/benchmarks/multi-node-aws.md)): network
+>     partitions, power loss of a whole machine, a wiped disk and a 30-minute soak, with
+>     nothing acknowledged lost. Writes resume about 1.6 s after the leader is cut off
+>     from the network and 2.5 s after its machine loses power.
 >   - With two nodes down, writes are refused rather than split.
 >   - 310–330k batched publishes/s on one shared disk.
 > - **Transactions.** One atomic publish to several streams and queues. Either everything
@@ -276,32 +300,43 @@ service's own code, 5 runs on one host, with shipped defaults.
 
 ## 1. Download
 
-Release files are in [`dist/v0.13.0/`](dist/v0.13.0/). Most users need **one file**:
+There are three ways to get RStratix:
+
+- **Ubuntu 24.04, 26.04, 26.10:** the PPA `ppa:knand4930/rstratix` ([Install](#2-install)).
+  `apt upgrade` then brings new releases.
+- **Any release, by version:** the
+  [Releases page](https://github.com/knand4930/RStratix/releases). Each release has a
+  tag (`v0.14.0`), its notes and its files. The newest is always at
+  [releases/latest](https://github.com/knand4930/RStratix/releases/latest).
+- **The current release, from this repository:** [`dist/v0.14.0/`](dist/v0.14.0/), the
+  same files.
+
+Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.13.0_amd64.deb`](dist/v0.13.0/rstratix_0.13.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.13.0-linux-x86_64.tar.gz`](dist/v0.13.0/rstratix-0.13.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.13.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.14.0_amd64.deb`](dist/v0.14.0/rstratix_0.14.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.14.0-linux-x86_64.tar.gz`](dist/v0.14.0/rstratix-0.14.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.14.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.13.0_all.deb`](dist/v0.13.0/rstratix-monitoring_0.13.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.13.0_all.deb`](dist/v0.13.0/rstratix-logging_0.13.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.13.0_amd64.deb`](dist/v0.13.0/rstratix-cluster-tools_0.13.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, and a cluster configuration template |
-| [`rstratix-docker_0.13.0_all.deb`](dist/v0.13.0/rstratix-docker_0.13.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.13.0_all.deb`](dist/v0.13.0/rstratix-kubernetes_0.13.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.14.0_all.deb`](dist/v0.14.0/rstratix-monitoring_0.14.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.14.0_all.deb`](dist/v0.14.0/rstratix-logging_0.14.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.14.0_amd64.deb`](dist/v0.14.0/rstratix-cluster-tools_0.14.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
+| [`rstratix-docker_0.14.0_all.deb`](dist/v0.14.0/rstratix-docker_0.14.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.14.0_all.deb`](dist/v0.14.0/rstratix-kubernetes_0.14.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
 cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.13.0
-curl -LO $BASE/rstratix_0.13.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.14.0
+curl -LO $BASE/rstratix_0.14.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.13.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.14.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -324,7 +359,7 @@ files as the `.deb` below.
 ### Debian / Ubuntu (downloaded package)
 
 ```bash
-sudo apt install ./rstratix_0.13.0_amd64.deb
+sudo apt install ./rstratix_0.14.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -333,8 +368,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.13.0-linux-x86_64.tar.gz
-cd rstratix-0.13.0
+tar xzf rstratix-0.14.0-linux-x86_64.tar.gz
+cd rstratix-0.14.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start
@@ -596,6 +631,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/benchmarks/connections.md](docs/benchmarks/connections.md) | (0.3.0) measured 10k → 1,000,000 concurrent connections: memory, CPU, latency |
 | [docs/benchmarks/brokers.md](docs/benchmarks/brokers.md) | (0.5.0) RStratix vs Kafka vs Redpanda vs NATS: throughput, latency, CPU, memory |
 | [docs/benchmarks/scale.md](docs/benchmarks/scale.md) | (0.5.0) 10M and 100M queued jobs, 100–1,000 producers and consumers, long-running soak |
+| [docs/benchmarks/multi-node-aws.md](docs/benchmarks/multi-node-aws.md) | (0.14.0, against 0.13.0) three machines in three AWS zones: partitions, power loss, wiped replica, mutual TLS, soak, cluster control plane; six problems found and fixed |
 | [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | (0.5.0) replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
 | [docs/TENANTS.md](docs/TENANTS.md) | tenants: namespace confinement, quotas (soft/hard), fairness, administration |
 | [docs/SCHEMAS.md](docs/SCHEMAS.md) | schema registry: JSON Schema, versions, compatibility, broker and client validation, cost |

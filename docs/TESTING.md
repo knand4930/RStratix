@@ -2,7 +2,7 @@
 
 ## Test suites
 
-`./build/rstratix_tests [filter]` runs everything (159 tests). The optional argument is a
+`./build/rstratix_tests [filter]` runs everything (217 tests). The optional argument is a
 substring filter, for example `./build/rstratix_tests queue`. Set `RSTRATIX_TEST_LOG=1`
 for debug and audit output.
 
@@ -39,9 +39,17 @@ for debug and audit output.
 | `rstratix-crashtest` | SIGKILL during stream publishing, queue publishing and acking, and disk full (`RLIMIT_FSIZE`): nothing acknowledged lost, no acked job returned |
 | `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours) |
 | `rstratix-cachebench` | load generator for the RStratix cache (Redis protocol): threads × connections, pipelining, SET:GET ratio, value size, skewed keys, collection workloads, authentication; reports ops/s, p50/p99/p99.9, GET hit rate and server CPU per request. `bench/cache/run.sh` runs builds side by side, for example the last release against the current one, with optional memory limit and eviction policy ([benchmarks/cache.md](benchmarks/cache.md)) |
+| `rstratix-chaostest` | 3- or 5-node clusters: `partition` (leader isolated, minority split, every link cut, healed), `ack-kill` (leader SIGKILL while acks are confirmed), `soak` (mixed load with periodic kills), `bench` (batched and single publishes, consume + ack), `resync` (wiped follower catches up a backlog), `power-loss` (remote only). Each run checks: nothing acknowledged lost, no confirmed ack returned, identical replica state (jobs held, next sequence). `--remote 1=host1,2=host2,3=host3 --ssh "ssh {host}"` drives installed nodes on separate machines: systemd for start and kill, iptables for partitions, sysrq for power loss. Set `CHAOS_PROBE=1` to print replication status every 200 ms |
 | `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower |
 
-Results: [benchmarks/scale.md](benchmarks/scale.md),
+**Separate machines.** `rstratix-chaostest --remote` runs the failure scenarios against
+three installed nodes. The three-machine report used it on AWS, one node per availability
+zone, together with a script of 19 control-plane checks (membership, token replication,
+forwarding, drain, failure detection, rejoin). The cloud setup scripts are local and not
+part of this repository.
+
+Results: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md) (three machines),
+[benchmarks/scale.md](benchmarks/scale.md),
 [benchmarks/replication.md](benchmarks/replication.md),
 [benchmarks/application.md](benchmarks/application.md) (a real service, against Kafka + NATS + Redis),
 [ENGINEERING.md](ENGINEERING.md#8-crash-testing).

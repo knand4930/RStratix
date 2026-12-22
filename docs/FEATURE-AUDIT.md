@@ -26,11 +26,11 @@ implemented; the gap is named), **Missing** (nothing in the code).
 
 | Feature | Status | Evidence / gap |
 |---|---|---|
-| Replicated queues | **Exists** | `node/replication.cpp`: Raft group per queue, metadata group, failover tested with real processes |
+| Replicated queues | **Exists** | `node/replication.cpp`: Raft group per queue, metadata group, failover tested with real processes and on three separate machines ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)) |
 | Replicated stream storage | **Missing** | streams are single-copy (`broker/stream.cpp`) |
 | Dynamic cluster membership | **Partial** | the Raft core supports conf changes (`raft/raft.cpp`, test `raft/group: add a fourth voter`). **Gap:** not exposed; replicas are fixed by `replication_peers` |
 | Automatic client reconnection and leader discovery | **Missing** | `client/client.cpp` has no reconnect logic and no multi-endpoint list; `not_leader` errors carry the leader address, but nothing acts on it |
-| Automatic failover | **Partial** | broker side: yes (about 0.8 s). Clients must reconnect themselves (see above) |
+| Automatic failover | **Partial** | broker side: yes (about 0.8 s on one host; 1.1–1.7 s across machines after a leader kill, 2.5 s write pause after power loss of the leader's machine). The client detects a dead server within `dead_peer_timeout` (2 s), but must reconnect itself (see above) |
 | Chunked snapshot transfer and resync | **Exists** | manifest snapshots plus chunked pull (`Queue::export_range` / `import_range`); safe rejoin after disk loss in the Raft core |
 | Geo-replication / broker federation | **Exists** | `node/federation.cpp`: links pull a remote stream or queue into a local one (TLS, tokens, reconnect with backoff and jitter, exact resume for stream mirrors, loop prevention, backpressure, metrics); see [FEDERATION.md](FEDERATION.md). **Gap:** push mode |
 

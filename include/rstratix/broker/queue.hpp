@@ -138,6 +138,9 @@ class Queue {
   Result<void> in_progress(std::uint64_t tag, std::uint64_t owner = 0);  // renew the lease (heartbeat)
   // Lease check without settling (replicated queues settle through Raft).
   Result<void> check_lease(std::uint64_t tag, std::uint64_t owner) const;
+  // The deliveries an ack of `tag` with multiple=true covers: `tag` and every earlier one
+  // in flight to the same consumer on the same connection (as ack() settles locally).
+  std::vector<std::uint64_t> ack_range(std::uint64_t tag) const;
 
   // Cancellation. A pending job is removed; a job in flight is settled at once and its
   // worker learns it on its next renewal, ack or nack ("job cancelled"). Exactly one of

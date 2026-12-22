@@ -82,10 +82,10 @@ documented feature sets in general terms, not a version-by-version audit.
 | 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 queues: ✅ replicated on three nodes with Raft (`"replicas": 3`, [REPLICATION.md](REPLICATION.md)); streams: local mirrors via pipelines, replication ⏳ | `raft`, `node/replication` |
 | 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ✅ federation links: stream mirror/source, queue shovel, TLS, loop prevention, exact resume ([FEDERATION.md](FEDERATION.md)) | `node/federation` |
 | 30 | Geo-replication | ● | ○ | ● | ● | ○ | ⏳ | |
-| 31 | High availability | ● | ● | ● | ● | ● | 🟡 node failure detection + systemd restart; data HA ⏳ | `node/cluster` |
+| 31 | High availability | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ survive the loss of a whole machine (tested on three AWS VMs in three zones: power loss, partitions, wiped disk; [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)); node failure detection + systemd restart ✅; streams ⏳ | `raft`, `node/cluster` |
 | 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and the cluster metadata | `raft`, `node/replication` |
 | 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer rebalancing ✅; replica placement ⏳ | |
-| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (about 0.8 s after SIGKILL of the leader, nothing acknowledged lost; wiped replicas resynchronize in chunks); streams ⏳; clients reconnect manually ⏳ | `raft`, `node/replication` |
+| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (one host: about 0.8 s after SIGKILL of the leader; three machines: 1.1–1.7 s after SIGKILL, 1.6 s after a network partition, 2.5 s write pause when the leader's machine loses power; nothing acknowledged lost; wiped replicas resynchronize in chunks); streams ⏳; clients reconnect manually ⏳ | `raft`, `node/replication` |
 | 35 | Horizontal scaling | ● | ● | ● | ● | ● | ⏳ (vertical: multi-core I/O pool) | |
 | 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ⏳ | |
 | 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs | `node/cluster`, `control_plane` |

@@ -1,3 +1,21 @@
+rstratix (0.14.0) UNRELEASED; urgency=medium
+
+  * RStratix 0.14.0: replicated queues tested on three separate machines (AWS,
+    three zones): network partitions, power loss, a wiped replica, mutual TLS
+    and a soak, with nothing acknowledged lost.
+  * Fixes acks with "multiple" on replicated queues: every job up to the tag is
+    settled on all replicas (before, only the named job was).
+  * Raft links detect a dead peer in about 2 s (keepalive, TCP_USER_TIMEOUT) and
+    reconnect with at most 500 ms backoff; an isolated leader steps down within
+    one election timeout.
+  * Client: connect_timeout bounds the connect; new dead_peer_timeout (2 s) ends
+    a connection to a server whose machine died.
+  * Config check warns when a cluster node keeps the HTTP listener on loopback.
+  * rstratix-chaostest drives installed nodes on other machines (--remote) and
+    gains the power-loss, bench and resync scenarios.
+
+ -- Nand Kishore <knand4930@gmail.com>  Tue, 22 Dec 2026 21:00:00 +0530
+
 rstratix (0.13.0) UNRELEASED; urgency=medium
 
   * RStratix 0.13.0: cache Pub/Sub, HyperLogLog, geo commands, BITOP/BITFIELD,

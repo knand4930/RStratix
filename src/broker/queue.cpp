@@ -1052,6 +1052,17 @@ Result<void> Queue::check_lease(std::uint64_t tag, std::uint64_t owner) const {
   return {};
 }
 
+std::vector<std::uint64_t> Queue::ack_range(std::uint64_t tag) const {
+  std::lock_guard lk(mu_);
+  std::vector<std::uint64_t> tags{tag};
+  auto it = entries_.find(tag);
+  if (it == entries_.end()) return tags;
+  auto owner_c = it->second.consumer, owner_o = it->second.owner;
+  for (auto& [seq, e] : entries_)
+    if (seq < tag && e.state == State::inflight && e.consumer == owner_c && e.owner == owner_o) tags.push_back(seq);
+  return tags;
+}
+
 Result<void> Queue::ack(std::uint64_t tag, bool multiple, std::uint64_t owner) {
   Effects fx;
   {

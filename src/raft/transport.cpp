@@ -16,6 +16,8 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <boost/asio/ssl.hpp>
 #include <openssl/x509.h>
 #include <chrono>
@@ -40,6 +42,35 @@ constexpr std::uint32_t kHelloMagic = 0x48525352;  // "RSRH" little endian
 constexpr std::int64_t kClockWindowMs = 30'000;
 constexpr std::size_t kMacLen = 32;
 constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
+// Reconnect backoff cap. A replica has a handful of peers, so retrying often is cheap,
+// and after a partition heals the link comes back within this time.
+constexpr auto kMaxBackoff = std::chrono::milliseconds(500);
+
+// Dead-link detection. A partition that drops packets leaves a TCP connection open:
+// writes keep succeeding into the send buffer while the kernel retransmits with
+// exponential backoff, and Linux gives up only after about 15 minutes. Once the network
+// heals, traffic resumes only at the next retransmission, seconds later. So:
+//  - outbound: TCP_USER_TIMEOUT closes a connection whose data stays unacknowledged for
+//    2 s (heartbeats flow every tick, so a live link always acknowledges), and the
+//    writer reconnects with a fresh SYN;
+//  - both directions: keepalive probes after 2 s of silence close a dead connection
+//    within about 4 s, so stale inbound connections do not linger.
+void set_link_options(asio::ip::tcp::socket& s, bool outbound) {
+  boost::system::error_code ec;
+  s.set_option(asio::ip::tcp::no_delay(true), ec);
+  s.set_option(asio::socket_base::keep_alive(true), ec);
+  int fd = s.native_handle();
+  int idle = 2, intvl = 1, cnt = 2;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#ifdef TCP_USER_TIMEOUT
+  if (outbound) {
+    unsigned int user_timeout_ms = 2000;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof user_timeout_ms);
+  }
+#endif
+}
 
 using Strand = asio::strand<asio::io_context::executor_type>;
 namespace ssl = asio::ssl;
@@ -222,7 +253,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
     auto& [cec, ep] = std::get<0>(r);
     (void)ep;
     if (cec) co_return false;
-    p->sock.set_option(tcp::no_delay(true), ec);
+    set_link_options(p->sock, /*outbound=*/true);
     p->tls.reset();
     co_return true;
   }
@@ -264,7 +295,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
         ++p->connect_failures;
         drop_queue(*p);
         co_await sleep(p, backoff);
-        backoff = std::min(backoff * 2, std::chrono::milliseconds(2000));
+        backoff = std::min<std::chrono::milliseconds>(backoff * 2, kMaxBackoff);
         continue;
       }
       // Hello.
@@ -308,7 +339,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
       if (self->stopped || p->removed) break;
       ++p->reconnects;
       co_await sleep(p, backoff);
-      backoff = std::min(backoff * 2, std::chrono::milliseconds(2000));
+      backoff = std::min<std::chrono::milliseconds>(backoff * 2, kMaxBackoff);
     }
     p->connected = false;
     boost::system::error_code ec;
@@ -327,8 +358,7 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
         if (ec == asio::error::operation_aborted || !self->acceptor.is_open()) break;
         continue;
       }
-      boost::system::error_code oec;
-      sock.set_option(tcp::no_delay(true), oec);
+      set_link_options(sock, /*outbound=*/false);
       auto c = std::make_shared<InConn>(std::move(sock));
       {
         std::lock_guard lk(self->mu);

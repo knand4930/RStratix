@@ -192,9 +192,22 @@ format; see the roadmap).
   explicit delay and to ack-wait expiry. Once `max_deliveries` is reached the message is
   dead-lettered with `x-death-*` headers.
 
-## 6. Distributed clustering and replication (design, planned for phases 3–4)
+## 6. Distributed clustering and replication (queues implemented, streams planned)
 
-None of this exists in v0.1. It is the target design the code is structured for.
+Status in 0.14:
+
+- **Implemented:** cluster membership and the control plane; a Raft metadata group for
+  replicated queues; one Raft group per replicated queue (publishes, acks, retries,
+  expiry), with mutual TLS, chunked resynchronization and leadership transfer. See
+  [REPLICATION.md](REPLICATION.md).
+- **Link health (0.14):** Raft links use keepalive and `TCP_USER_TIMEOUT`, so a peer whose
+  machine vanished is detected in about 2 s. Reconnects back off to at most 500 ms. A
+  leader checks quorum on every tick and steps down within one election timeout of
+  losing its majority.
+- **Tested on separate machines:** [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md).
+- **Not implemented yet:** replicated streams, placement and rebalancing, runtime
+  membership changes, the cluster-aware client. The rest of this section is the target
+  design for those.
 
 ### 6.1 Topology
 - Nodes form a cluster with a **Raft metadata group** (3 or 5 voters) that owns

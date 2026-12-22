@@ -178,7 +178,8 @@ class Node {
     enum class State : std::uint8_t { probe, replicate, snapshot } state = State::probe;
     bool paused = false;          // probe: one message until a response
     std::size_t inflight = 0;     // replicate: messages awaiting a response
-    bool recent_active = false;   // check-quorum
+    bool recent_active = false;   // heard from within the current election period (status)
+    int silent_ticks = 0;         // ticks since the last response (check-quorum)
     std::uint64_t pending_snapshot = 0;
     int snapshot_wait = 0;        // ticks spent waiting for a snapshot to be acknowledged
   };

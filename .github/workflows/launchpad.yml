@@ -1,15 +1,19 @@
-# Publishes RStratix to a Launchpad PPA.
+# Publishes RStratix to a Launchpad PPA, and each tagged version as a GitHub Release.
 #
 #   1. test:   on every push to main, pull request, version tag or manual run: builds
 #              the Debian packages from source on every Ubuntu release listed in
 #              PPA_SERIES, installs them and runs the full test suite;
-#   2. upload: on a push to main, a version tag (v0.13.0), or a manual run with "upload"
+#   2. upload: on a push to main, a version tag (v0.14.0), or a manual run with "upload"
 #              on, once the tests pass: builds one signed source package per release and
 #              uploads it with dput. Launchpad then compiles it for that release and
-#              publishes it in the PPA. A release whose version (0.13.0~noble1) the PPA
+#              publishes it in the PPA. A release whose version (0.14.0~noble1) the PPA
 #              already holds is skipped, so a push that does not raise the version in
 #              CMakeLists.txt uploads nothing; raise "revision" in a manual run to
 #              re-upload the same version.
+#   3. release: on a version tag, once the tests pass: a GitHub Release named after the
+#              tag, with the notes of debian/changelog and the files of dist/v<version>/
+#              attached, so every version stays downloadable from the Releases page.
+#              Push the release commit first and the tag after its run has uploaded.
 #
 # One-time setup (repository Settings → Secrets and variables → Actions):
 #   secrets   LAUNCHPAD_GPG_PRIVATE_KEY  armored private key registered on your Launchpad
@@ -99,6 +103,11 @@ jobs:
     runs-on: ubuntu-24.04
     environment: launchpad
     timeout-minutes: 30
+    # one upload at a time: a tag pushed right after its commit waits for the commit's
+    # upload instead of sending the same version twice
+    concurrency:
+      group: launchpad-upload
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v5
       - name: Tools
@@ -183,3 +192,61 @@ jobs:
           done
           echo "::notice::uploaded $uploaded source package(s) to $PPA"
           rm -f "$RUNNER_TEMP/pass"
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create the GitHub Release with the files of dist/v<version>/
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          ver=${TAG#v}
+          cmake_ver=$(sed -n 's/^project(rstratix VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [ "$ver" != "$cmake_ver" ]; then
+            echo "tag $TAG does not match CMakeLists.txt version $cmake_ver" >&2; exit 1
+          fi
+          dir="dist/v$ver"
+          test -f "$dir/SHA256SUMS" || { echo "$dir holds no release files: build them and commit them before tagging" >&2; exit 1; }
+          (cd "$dir" && sha256sum --check SHA256SUMS)
+          anchor=$(printf '%s' "${ver%.*}" | tr -d .)   # "### Upgrading to 0.14" -> upgrading-to-014
+          # Notes: the bullets of this version's debian/changelog entry, then how to install
+          { echo "## Changes"
+            echo
+            awk -v v="$ver" '
+              /^rstratix \(/ { on = ($2 == "(" v ")"); next }
+              /^ -- /        { on = 0 }
+              on && NF       { sub(/^  \* /, "- "); sub(/^    /, "  "); print }' debian/changelog
+            echo
+            echo "## Install"
+            echo
+            echo "Ubuntu 24.04, 26.04, 26.10:"
+            echo
+            echo '```bash'
+            echo "sudo add-apt-repository ppa:knand4930/rstratix"
+            echo "sudo apt update && sudo apt install rstratix"
+            echo '```'
+            echo
+            echo "Debian, Ubuntu, Mint (x86-64), from the file below:"
+            echo
+            echo '```bash'
+            echo "cd /tmp && curl -LO https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/rstratix_${ver}_amd64.deb"
+            echo "sudo apt install ./rstratix_${ver}_amd64.deb"
+            echo '```'
+            echo
+            echo "Any other Linux x86-64: \`rstratix-${ver}-linux-x86_64.tar.gz\`. Check downloads with \`SHA256SUMS\`."
+            echo "Upgrade notes: [docs/INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/$TAG/docs/INSTALL.md#upgrading-to-$anchor)."
+          } > "$RUNNER_TEMP/notes.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "RStratix $ver" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release upload "$TAG" "$dir"/* --clobber
+          else
+            gh release create "$TAG" "$dir"/* --title "RStratix $ver" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+          fi

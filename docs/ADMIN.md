@@ -91,7 +91,7 @@ methods (`token`, `password`, `mtls`):
 | `broker` | binary protocol default for: |
 | `producer` / `consumer` / `task` | publish ops / subscribe-fetch-group ops / queue ops |
 | `internal` | node-to-node RPC: **always** HMAC-SHA256 with `cluster_secret` and a 30 s replay window; cannot be disabled |
-| `replication` | not available (not implemented) |
+| `replication` | not a configurable surface: Raft links (port 7490) always authenticate with HMAC (`cluster_secret`) and can use mutual TLS ([REPLICATION.md](REPLICATION.md#tls-between-replicas)) |
 
 ```bash
 rstratix auth status                 # policies, listeners, endpoints, TLS, allowlists, users, tokens

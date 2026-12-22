@@ -11,6 +11,10 @@ them changes.
 
 Measured 2026-12-04 with RStratix 0.11.0 (the release tarball, commit c097e71).
 
+> **Version.** Not re-measured for 0.14.0. 0.12.0 made the cache 1.6–2.0× faster and 0.13.0
+> added cache commands ([cache.md](cache.md)). 0.14.0 changes replication and the client's
+> timeouts; this single-node service does not use either path.
+
 **Summary**
 
 - **Events and jobs.** RStratix delivered every message, as did the old stack. It sent

@@ -29,8 +29,14 @@ struct Options {
   bool tls = false;
   std::string tls_ca, tls_cert, tls_key;  // cert/key for mutual TLS
   bool tls_verify = true;
-  std::chrono::milliseconds connect_timeout{5000};
+  std::chrono::milliseconds connect_timeout{5000};  // TCP connect + handshake
   std::chrono::milliseconds request_timeout{10000};
+  // A server whose host crashed or became unreachable sends no reset: without this the
+  // client waits out request_timeout. With it, the connection fails once sent data has
+  // gone unacknowledged this long (TCP_USER_TIMEOUT), or after this long of silence
+  // when idle (keepalive probes), and every pending request gets "connection lost" so
+  // the application can reconnect to another replica. 0 = operating-system defaults.
+  std::chrono::milliseconds dead_peer_timeout{2000};
 };
 
 struct Delivery {

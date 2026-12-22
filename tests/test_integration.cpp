@@ -632,3 +632,16 @@ TEST("integration/sharded queue: routing by key, per-key order, exactly once, ag
   run(true);
   run(false);  // after a restart: the shards come back with their data
 }
+
+TEST("integration/client: connect to an unreachable host ends within connect_timeout") {
+  // 192.0.2.0/24 (TEST-NET-1) is never routed: SYNs vanish or the route is refused at once.
+  client::Options o;
+  o.host = "192.0.2.1";
+  o.port = 7420;
+  o.connect_timeout = std::chrono::milliseconds(700);
+  auto t0 = std::chrono::steady_clock::now();
+  auto c = client::Client::connect(o);
+  auto took = std::chrono::steady_clock::now() - t0;
+  CHECK(!c);
+  CHECK(took < std::chrono::milliseconds(2500));
+}

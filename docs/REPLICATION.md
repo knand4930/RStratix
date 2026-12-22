@@ -41,6 +41,29 @@ tcp_host             = 0.0.0.0
 | `replication_tls_cert`, `replication_tls_key`, `replication_tls_ca` | mutual TLS between replicas (TLS 1.2+); every node's certificate must be signed by the cluster CA |
 | `replication_tls_cn_prefix` | e.g. `rstratix-node-`: node N must present a certificate with CN `rstratix-node-N`, so one node cannot impersonate another |
 
+### Cluster membership and the control plane
+
+The control plane (members, tokens, forwarding, drain, failure detection) runs over the
+HTTP port, 7480. Add these settings to the same file:
+
+```ini
+node_id        = node-1
+cluster_name   = prod
+advertise_url  = http://10.0.0.1:7480
+cluster_seeds  = http://10.0.0.1:7480,http://10.0.0.2:7480,http://10.0.0.3:7480
+http_host      = 0.0.0.0
+```
+
+- **`http_host` is required.** The packaged `rstratix.conf` binds HTTP to `127.0.0.1`.
+  - Peers cannot reach a node that keeps that default. The cluster does not form, and the
+    replicated queues still work.
+  - `rstratixd --check-config` warns when `cluster_seeds` or `advertise_url` names another
+    host while HTTP listens on loopback.
+- **Restrict port 7480 to the nodes and your admin network.** Internal calls are always
+  signed with `cluster_secret`, but the port also serves the admin API.
+- **`dead_after_ms`** (default 15 s) sets when a silent node is reported dead and alerted.
+  Replicated queues do not wait for it: Raft fails over in seconds.
+
 Port 7490 must be reachable between the nodes only. Without the TLS settings, each
 connection is authenticated (HMAC with `cluster_secret`) but not encrypted. In that case
 the node logs a warning when it listens beyond loopback. Use TLS on any network you do not
@@ -85,6 +108,14 @@ not_leader: queue jobs is served by replica 2 at 10.0.0.2:7420
 
 Clients retry against the address in that error.
 
+If the leader's machine dies, it sends no TCP reset. The C++ client
+(`rstratix::client::Options`) detects that within `dead_peer_timeout` (default 2 s): it
+uses keepalive and `TCP_USER_TIMEOUT`. Pending requests then fail with "connection lost",
+so the application can reconnect to another replica.
+
+- Without `dead_peer_timeout` (`0`), a request waits out `request_timeout` (10 s).
+- `connect_timeout` (5 s) bounds a connect to a machine that does not answer.
+
 ## What is replicated
 
 - Publishes, acks, and removals decided on the leader (expiry, dead-lettering,
@@ -121,6 +152,28 @@ queue settles it on every replica once committed.
 
 ## Measured
 
+### Three machines (AWS, 0.14.0, 2026-12-22)
+
+Three VMs in three availability zones, about 1.7 ms apart. Full report:
+[benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md).
+
+| Check | Result |
+|---|---|
+| Batched publishing, majority-acknowledged | 395k–514k jobs/s (374k/s with mutual TLS) |
+| One publish at a time, p50 / p99 | 4.3–5.6 ms / 4.9–6.2 ms |
+| Leader isolated by a network partition: writes resume on the majority | 1.6 s median (5 runs); the old leader accepts nothing |
+| Minority split / every link cut, then healed | resume after 1.5 s / 0.5 s median |
+| Power loss of the leader's machine: longest pause in acknowledged writes | 2.5 s; a follower's machine: 11 ms |
+| Leader SIGKILL: new leader | 1.1–1.7 s |
+| Wiped replica resynchronized over the network, 1M jobs | 2.8–3.5 s, drained exactly |
+| 30-minute soak with mutual TLS, a node killed every 5 minutes | 451k jobs, 0 lost, memory flat |
+| Acknowledged publishes lost / confirmed acks returned, over 46 failure runs and the soak | 0 / 0, replicas identical every time |
+
+The power-loss runs reboot the machine without syncing, so its page cache is lost. No
+acknowledged write was missing afterwards.
+
+### One machine
+
 Full results, including resynchronization with 1M, 10M and 100M-job backlogs, are in
 [benchmarks/replication.md](benchmarks/replication.md). In short, three processes on one
 machine with one shared NVMe disk:
@@ -134,5 +187,5 @@ machine with one shared NVMe disk:
 | Wiped follower resynchronized: 1M / 10M / 100M-job backlog | 2.8 s / 7.6 s / 90–113 s, drained exactly |
 | Acknowledged publishes lost / acked jobs returned | 0 / 0 |
 
-This is one machine with one shared disk. It validates the replication logic, not
-host-level high availability, which needs separate machines.
+This setup validates the replication logic. The three-machine results above cover the
+loss of a whole host.

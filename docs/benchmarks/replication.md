@@ -4,8 +4,10 @@ Audience: engineers evaluating RStratix replication. Every number below was meas
 `rstratix-repltest`, which starts three real `rstratixd` processes, on 2026-12-02, with
 RStratix **0.5.0** (commit `2d450d9`).
 
-> **Version.** Not re-measured for 0.11.0. The Raft and replication code is unchanged
-> since. The queue path that the replicas apply has changed: sharded queues (0.5.0),
+> **Version.** Not re-measured on one host since 0.5.0. The Raft and replication code was
+> unchanged up to 0.13.0. 0.14.0 detects dead links faster, checks quorum on every tick
+> and fixes acks with `multiple`; it was measured on three machines
+> ([multi-node-aws.md](multi-node-aws.md)). The queue path that the replicas apply has changed: sharded queues (0.5.0),
 > per-consumer byte budgets (0.6.0) and copy-free large payloads (0.7.0). Cache keys
 > (0.10.0, 0.11.0) are not replicated. The 0.6.0 failover and resync runs in
 > [reliability.md](reliability.md#distributed-cluster) passed the same checks: no loss, no
@@ -17,8 +19,9 @@ RStratix **0.5.0** (commit `2d450d9`).
 - All three replicas ran on **one machine** (i7-12700F, 20 threads, one shared NVMe ext4
   disk), talking over loopback.
 - This proves the replication logic: no acknowledged loss, no split brain, correct resync.
-- It is **not** proof of host-level high availability. A real deployment loses a whole
-  machine, its network or its disk; that needs separate hosts and has not been measured.
+- It is **not** proof of host-level high availability: a real deployment loses a whole
+  machine, its network or its disk. That was measured separately on three AWS machines:
+  [multi-node-aws.md](multi-node-aws.md).
 - Sharing one disk also makes commit latency worse than on separate machines, because the
   three replicas' fsyncs queue behind each other.
 

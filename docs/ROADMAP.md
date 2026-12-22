@@ -88,6 +88,17 @@ Done (v0.5):
 - **Multi-process tests** (`rstratix-repltest`): leader SIGKILL under load, rejoin and
   convergence, loss of quorum (writes refused), majority restored.
   See [REPLICATION.md](REPLICATION.md).
+- **v0.14 (replication on separate machines):**
+  - tested on three machines in three AWS zones (2026-12-22): network partitions, power
+    loss, a wiped replica, mutual TLS, a 30-minute soak and the cluster control plane, with
+    nothing acknowledged lost ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md));
+  - acks with `multiple` on replicated queues settle every job up to the tag;
+  - Raft links detect a dead peer in about 2 s (keepalive, `TCP_USER_TIMEOUT`) and
+    reconnect with at most 500 ms backoff; check-quorum runs on every tick;
+  - the client bounds its connect and detects a dead server (`dead_peer_timeout`);
+  - the config check warns about a cluster node with HTTP on loopback;
+  - `rstratix-chaostest --remote` with the power-loss, bench and resync scenarios;
+  - version tags with a GitHub Release per version.
 
 Next:
 

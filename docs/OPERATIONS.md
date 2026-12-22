@@ -80,10 +80,25 @@ Prometheus Operator) creates:
 - the config as a ConfigMap and the auth file as a Secret;
 - client and headless Services, and a PodDisruptionBudget.
 
-**Keep `replicas: 1` in v0.1.** Clustering is not implemented, and extra replicas would
-be independent brokers. Availability comes from fast, crash-safe restarts on durable
-storage. `terminationGracePeriodSeconds: 60` gives the broker time to flush and compact
+**Keep `replicas: 1` with this manifest.** It does not set the replication settings, so
+extra pods would be independent brokers. With one pod, availability comes from fast,
+crash-safe restarts on durable storage. For replicated queues, configure three nodes as
+in [Three-node cluster](#three-node-cluster). `terminationGracePeriodSeconds: 60` gives the broker time to flush and compact
 its metadata on SIGTERM.
+
+### Three-node cluster
+
+Replicated queues need three machines. See [REPLICATION.md](REPLICATION.md#configure-three-nodes)
+for the settings, including `http_host = 0.0.0.0`: the packaged config binds HTTP to
+loopback, and the nodes cannot form a cluster with that default. The settings were tested
+on three AWS machines in separate zones ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)).
+
+Open these ports between the nodes only:
+
+- 7490: Raft.
+- 7480: cluster API and admin.
+
+Clients need 7420.
 
 ## Monitoring
 

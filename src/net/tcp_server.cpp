@@ -1671,8 +1671,12 @@ class Session final : public SessionBase {
             break;
           }
           if (f.op == Op::Q_ACK) {
+            // multiple=true settles every earlier delivery of this consumer too, as on a
+            // local queue (it used to settle only `tag`; the rest came back after ack_wait)
+            bool multiple = r.u8() != 0;
+            auto tags = multiple ? q->ack_range(tag) : std::vector<std::uint64_t>{tag};
             auto self = std::static_pointer_cast<Session>(shared_from_this());
-            R->settle(qn, {tag}, [self, corr = f.corr](Result<void> res) {
+            R->settle(qn, std::move(tags), [self, corr = f.corr](Result<void> res) {
               if (!res) {
                 if (corr) self->reply_err(corr, res.error());
                 return;

@@ -13,7 +13,9 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.13.0** (files in [`dist/v0.13.0/`](../dist/v0.13.0/)). Download the
+Current release: **0.14.0**. Its files are in [`dist/v0.14.0/`](../dist/v0.14.0/) and on
+the [Releases page](https://github.com/knand4930/RStratix/releases), which also keeps
+every earlier tagged release. Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
 prints a harmless `_apt ... Permission denied` notice.
 
@@ -29,10 +31,10 @@ Otherwise:
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.13.0/rstratix_0.13.0_amd64.deb
-sudo apt install ./rstratix_0.13.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.14.0/rstratix_0.14.0_amd64.deb
+sudo apt install ./rstratix_0.14.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.13.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.14.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -173,7 +175,10 @@ One-time setup:
    sends. Launchpad accepts only uploads signed by this key.
 2. **The PPA.** At <https://launchpad.net/~/+activate-ppa>, create a PPA named
    `rstratix`. Its address is `ppa:<your-launchpad-id>/rstratix`. Builds are for amd64.
-   For arm64 too, tick it under the PPA's *Change details* → *Processors*.
+   For arm64 too, tick it under the PPA's *Change details* → *Processors*. Also tick
+   **amd64v3**: on Ubuntu 26.04 and later, recent x86-64 machines (for example AWS c7i and
+   m7a) use the `amd64v3` apt architecture and do not find packages built only for
+   `amd64`.
 3. **The project page (optional).** At <https://launchpad.net/projects/+new>, register
    `rstratix` with the licence *Apache Licence*. Under *Code*, import
    `https://github.com/knand4930/RStratix.git` so Launchpad mirrors the repository.
@@ -189,15 +194,20 @@ One-time setup:
 Each release:
 
 ```bash
-# CMakeLists.txt: project(rstratix VERSION 0.13.0 ...)
-# debian/changelog: a new first entry "rstratix (0.13.0)" with the release notes
-git commit -am "release: version 0.13.0" && git push
-git tag v0.13.0 && git push origin v0.13.0
+# CMakeLists.txt: project(rstratix VERSION 0.14.0 ...)
+# debian/changelog: a new first entry "rstratix (0.14.0)" with the release notes
+# README.md, docs/INSTALL.md, deploy/, packaging/arch/PKGBUILD: the new version
+# dist/v0.14.0/: the release packages, the tarball and SHA256SUMS (see "Building")
+git commit -am "release: version 0.14.0" && git push       # 1. tests, then the PPA upload
+git tag -a v0.14.0 -m "RStratix 0.14.0" && git push origin v0.14.0   # 2. the GitHub Release
 ```
+
+Push the commit first and the tag once its run has uploaded. Then the tag's run finds the
+version in the PPA and skips the upload.
 
 On the tag, the workflow first builds the packages on every listed Ubuntu release,
 installs them and runs the test suite. Only then does it upload one signed source package
-per release, versioned `0.13.0~noble1`, `0.13.0~resolute1`, `0.13.0~stonking1`, with the
+per release, versioned `0.14.0~noble1`, `0.14.0~resolute1`, `0.14.0~stonking1`, with the
 notes of the matching `debian/changelog` entry (without one, a link to the tagged source).
 Launchpad mails the result and builds within minutes to hours. The upload is refused if
 the tag and the CMake version differ.
@@ -286,6 +296,25 @@ Check the installed version with `rstratix version`.
   implicitly.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.14
+
+- No data migration: data directories and configuration files from 0.13 work unchanged.
+- The replication protocol is unchanged. Upgrade a replicated cluster one node at a
+  time. A cluster mixing 0.13 and 0.14 nodes for longer was not tested.
+- **Fixed: acks with `multiple` on replicated queues.** 0.13 settled only the named job;
+  the others were redelivered after `ack_wait`. After the upgrade, every job up to the
+  tag is settled on all replicas. No client change is needed.
+- **Clusters:** `rstratixd --check-config` now warns when `cluster_seeds` or
+  `advertise_url` names another host while HTTP listens on loopback. Set
+  `http_host = 0.0.0.0` on cluster nodes ([REPLICATION.md](REPLICATION.md#cluster-membership-and-the-control-plane)).
+- **Raft links** detect a dead peer in about 2 s and reconnect with at most 500 ms
+  backoff. No setting changes.
+- **C++ client:** `connect_timeout` now bounds the TCP connect. New option
+  `dead_peer_timeout` (default 2 s) fails a connection to a server whose machine died;
+  set it to `0` for the old behaviour. Recompile applications that use the client
+  library.
+- From 0.12 or older, the notes below also apply.
 
 ### Upgrading to 0.13
 

@@ -1,5 +1,7 @@
 #include "rstratix/raft/raft.hpp"
 
+#include <limits>
+
 #include <algorithm>
 
 #include "rstratix/common/bytes.hpp"
@@ -305,19 +307,26 @@ void Node::tick() {
   if (role_ == Role::leader) {
     ++heartbeat_elapsed_;
     ++election_elapsed_;
+    // Check-quorum on every tick: step down as soon as a majority has been silent for an
+    // election timeout. (Checking once per election period instead let an isolated leader
+    // keep its clients waiting for up to two timeouts.) A follower votes for someone else
+    // only after an election timeout without hearing from this leader, so this leader has
+    // stepped down by then.
+    if (cfg_.check_quorum) {
+      std::size_t active = 0;
+      for (auto& [id, p] : progress_) {
+        if (id != id_ && p.silent_ticks < std::numeric_limits<int>::max()) ++p.silent_ticks;
+        if (id == id_ || p.silent_ticks < cfg_.election_ticks) ++active;
+      }
+      if (active < quorum()) {
+        become_follower(term_, 0);  // cannot reach a majority: stop accepting writes
+        return;
+      }
+    }
     if (election_elapsed_ >= cfg_.election_ticks) {
       election_elapsed_ = 0;
-      if (cfg_.check_quorum) {
-        std::size_t active = 0;
-        for (auto& [id, p] : progress_) {
-          if (id == id_ || p.recent_active) ++active;
-          if (id != id_) p.recent_active = false;
-        }
-        if (active < quorum()) {
-          become_follower(term_, 0);  // cannot reach a majority: stop accepting writes
-          return;
-        }
-      }
+      for (auto& [id, p] : progress_)
+        if (id != id_) p.recent_active = false;
       transfer_target_ = 0;  // a transfer that did not finish within one timeout is abandoned
     }
     // A snapshot (or its acknowledgement) can be lost with a dropped connection: after
@@ -418,6 +427,7 @@ void Node::step(const Message& m) {
         if (auto it = progress_.find(m.from); it != progress_.end()) {
           auto& p = it->second;
           p.recent_active = true;
+          p.silent_ticks = 0;
           p.paused = false;
           // A follower whose log is shorter than what it acknowledged (disk lost or
           // replaced) is repaired from its real position (or by a snapshot).
@@ -535,6 +545,7 @@ void Node::handle_append_resp(const Message& m) {
   if (it == progress_.end()) return;
   auto& p = it->second;
   p.recent_active = true;
+  p.silent_ticks = 0;
   if (m.reject) {
     if (m.term > term_) return;  // handled by the term check (we stepped down)
     // Stale rejections (for a probe we already moved past) are ignored.

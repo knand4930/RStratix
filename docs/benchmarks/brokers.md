@@ -18,8 +18,9 @@ through any particular application. The harness is `brokerbench`
 > changed since in ways that affect these rows: 0.6.0 batched fan-out and added byte
 > budgets, 0.7.0 doubled large-message throughput, and 0.9.0 added subscriber
 > backpressure ([what changed](comparison.md#which-rstratix-version-each-page-measured)).
-> The 0.10 and 0.11 releases added the cache and did not change the message paths. None
-> of this has been re-measured against the other brokers here.
+> The 0.10 to 0.13 releases added and extended the cache, and 0.14.0 changed replication
+> and the client's timeouts. They did not change the single-node message paths. None of
+> this has been re-measured against the other brokers here.
 
 Measured on 2026-12-02, evening run, with RStratix 0.5.0 built from `main` (commit `bd9f606`:
 batched event publishing, sharded queues, jemalloc). The machine was also running a 24-hour
@@ -161,7 +162,8 @@ alternating comparison is meaningful.
 
 **Not covered:**
 
-- multi-node clusters and failover;
+- multi-node clusters and failover (for RStratix alone, see
+  [multi-node-aws.md](multi-node-aws.md));
 - large messages;
 - long-running soak tests;
 - tuning beyond the settings above.

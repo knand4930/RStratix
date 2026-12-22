@@ -177,6 +177,22 @@ ConfigReport Config::validate() const {
     if (!listener("internal").enabled) warn("cluster_secret is set but the internal surface is disabled: this node cannot receive heartbeats");
     if (dead_after_ms <= suspect_after_ms) err("dead_after_ms must be greater than suspect_after_ms");
     if (suspect_after_ms < 2 * heartbeat_interval_ms) warn("suspect_after_ms is less than two heartbeat intervals: expect false suspicions");
+    // Peers on other machines reach this node's internal surface (cluster HTTP). The
+    // packaged configuration binds HTTP to 127.0.0.1, so a cluster across hosts needs
+    // http_host (or the internal listener) set to an address the peers can reach.
+    ip::address in_addr;
+    if (auto in = listener("internal"); in.enabled && parse_addr(in.host, in_addr) && in_addr.is_loopback()) {
+      auto local = [](std::string_view s) {
+        return s.find("127.") != std::string_view::npos || s.find("localhost") != std::string_view::npos || s.find("[::1]") != std::string_view::npos;
+      };
+      bool remote_peer = !trim(advertise_url).empty() && !local(advertise_url);
+      for (auto& s : split(cluster_seeds, ','))
+        if (!trim(s).empty() && !local(s)) remote_peer = true;
+      if (remote_peer)
+        warn(std::format("cluster_seeds / advertise_url name other hosts but the internal surface listens on {}:{}: peers cannot reach "
+                         "this node. Set http_host = 0.0.0.0 (or this node's private address) and limit access with http_allow or a firewall",
+                         in.host, in.port));
+    }
   } else if (!trim(cluster_seeds).empty()) {
     err("cluster_seeds requires cluster_secret (node-to-node calls are always authenticated)");
   }

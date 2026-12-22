@@ -56,3 +56,6 @@ rstratix-diagnostics*.json
 *~
 .DS_Store
 
+
+# --- AWS test cluster: local only (Terraform, test scripts, credentials, state, results)
+servertesting/

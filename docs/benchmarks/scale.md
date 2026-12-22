@@ -5,8 +5,9 @@ was measured with `rstratix-scaletest` against a real `rstratixd` (release build
 `standard` profile, `fsync` every 50 ms) on one machine: i7-12700F, 30 GB RAM, NVMe ext4.
 Measured on 2026-12-02 with RStratix **0.5.0**.
 
-> **Version.** Not re-measured for 0.11.0. Since 0.5.0, the queue path gained per-consumer
+> **Version.** Not re-measured for 0.14.0. Since 0.5.0, the queue path gained per-consumer
 > byte budgets (0.6.0) and copy-free large payloads (0.7.0), and 0.10.0 added the cache.
+> 0.14.0 changes replication only; these are single-node runs.
 > Lazy queues, the memory window and recovery work as described here. The 0.6.0 backlog
 > runs in [reliability.md](reliability.md#backlog-and-recovery) found similar figures:
 > 140 MiB of heap and a 0.75 s restart at 100M jobs, against 143 MiB and 0.50 s here.
