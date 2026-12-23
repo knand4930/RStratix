@@ -84,7 +84,7 @@ class SchemaRegistry {
 
  private:
   void load();
-  void save() const;
+  Result<void> save() const;
   std::vector<SchemaVersion*> live_locked(const std::string& subject);
   std::vector<std::string> check_locked(const std::string& subject, const JsonSchema& candidate) const;
 

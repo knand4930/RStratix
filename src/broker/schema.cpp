@@ -11,7 +11,9 @@
 #include <set>
 
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
+#include "rstratix/common/log.hpp"
 #include "rstratix/common/message.hpp"
 
 namespace rstratix {
@@ -571,7 +573,7 @@ void SchemaRegistry::load() {
   }
 }
 
-void SchemaRegistry::save() const {
+Result<void> SchemaRegistry::save() const {
   json::object subjects;
   for (auto& [s, vs] : subjects_) {
     json::array a;
@@ -583,12 +585,13 @@ void SchemaRegistry::save() const {
   for (auto& [s, n] : max_versions_) maxv[s] = n;
   auto body = json::serialize(json::object{{"next_id", next_id_}, {"compatibility", compat}, {"max_versions", maxv}, {"subjects", subjects}});
   std::filesystem::create_directories(std::filesystem::path(file_).parent_path());
-  auto tmp = file_ + ".tmp";
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd < 0) return;
-  bool ok = ::write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size()) && ::fdatasync(fd) == 0;
-  ::close(fd);
-  if (ok) std::filesystem::rename(tmp, file_);
+  try {
+    write_durable(file_, body);
+  } catch (const std::exception& e) {
+    log::error("{}", e.what());
+    return err(Errc::internal, std::string("the change is active but was not saved and is lost at the next restart: ") + e.what());
+  }
+  return {};
 }
 
 std::vector<SchemaVersion*> SchemaRegistry::live_locked(const std::string& subject) {
@@ -666,7 +669,7 @@ Result<SchemaVersion> SchemaRegistry::register_schema(const std::string& subject
     auto live = live_locked(subject);
     for (std::size_t i = 0; live.size() > it->second && i < live.size() - it->second; ++i) live[i]->deleted = true;
   }
-  save();
+  if (auto r = save(); !r) return std::unexpected(r.error());
   return sv;
 }
 
@@ -731,7 +734,7 @@ Result<std::size_t> SchemaRegistry::remove(const std::string& subject, std::opti
   }
   if (vs.empty()) subjects_.erase(it);
   if (version && !n) return err(Errc::not_found, std::format("subject {} has no version {} to delete", subject, *version));
-  save();
+  if (auto r = save(); !r) return std::unexpected(r.error());
   return n;
 }
 
@@ -751,15 +754,13 @@ Result<std::vector<std::string>> SchemaRegistry::check(const std::string& subjec
 Result<void> SchemaRegistry::set_compatibility(const std::string& subject, Compatibility c) {
   std::lock_guard lk(mu_);
   compat_[subject] = c;
-  save();
-  return {};
+  return save();
 }
 
 Result<void> SchemaRegistry::set_max_versions(const std::string& subject, std::uint32_t n) {
   std::lock_guard lk(mu_);
   max_versions_[subject] = n;
-  save();
-  return {};
+  return save();
 }
 
 Result<std::uint64_t> SchemaRegistry::validate(const std::string& subject, std::string_view payload, std::optional<std::uint64_t> id) const {

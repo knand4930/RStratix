@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 
+#include "rstratix/common/durable_file.hpp"
 #include "node_fixture.hpp"
 
 using namespace rstratix;
@@ -47,6 +48,44 @@ TEST("install/data_dir lock prevents a second node; storage format guard") {
     refused = std::string(e.what()).find("storage format 99") != std::string::npos;
   }
   CHECK(refused);
+}
+
+TEST("install/a FORMAT file left empty by a power failure is written again") {
+  rtest::TempDir d;
+  std::ofstream(d.path / "FORMAT").flush();
+  { TestNode a([&](Config& c) { c.data_dir = d.str(); }); }
+  std::ifstream in(d.path / "FORMAT");
+  std::string name;
+  int version = 0;
+  in >> name >> version;
+  CHECK_EQ(name, std::string("rstratix-storage"));
+  CHECK_EQ(version, 1);
+}
+
+TEST("install/state files are replaced as one step, with their mode from the start") {
+  rtest::TempDir d;
+  auto f = d.path / "state";
+  auto read = [&] {
+    std::ifstream in(f);
+    return std::string((std::istreambuf_iterator<char>(in)), {});
+  };
+  std::ofstream(d.path / "state.tmp") << "left by an interrupted write, readable by everyone";
+  rstratix::write_durable(f, "one", 0600);
+  CHECK_EQ(read(), std::string("one"));
+  CHECK_EQ(static_cast<int>(fs::status(f).permissions()) & 0777, 0600);
+  rstratix::write_durable(f, std::string(300'000, 'x'), 0600);
+  CHECK_EQ(read().size(), std::size_t{300'000});
+  CHECK(!fs::exists(d.path / "state.tmp"));
+  // A failed write reports it and leaves the previous content alone.
+  fs::create_directories(d.path / "state.tmp" / "in the way");
+  bool threw = false;
+  try {
+    rstratix::write_durable(f, "two");
+  } catch (const std::system_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK_EQ(read().size(), std::size_t{300'000});
 }
 
 TEST("install/conf.d drop-ins, reload applies dynamic keys, minimal profile footprint") {

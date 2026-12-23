@@ -75,6 +75,7 @@ add_library(rstratix_core
   ${RSTRATIX_COMPUTE_SOURCES}
   src/common/exec.cpp
   src/common/decompress.cpp
+  src/common/durable_file.cpp
   src/storage/sync.cpp
   src/raft/raft.cpp
   src/raft/storage.cpp

@@ -8,6 +8,7 @@
 #include <fstream>
 
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 
@@ -80,17 +81,18 @@ void TenantStore::load() {
   }
 }
 
-void TenantStore::save() const {
+Result<void> TenantStore::save() const {
   json::object root;
   for (auto& [n, t] : t_) root[n] = json::object{{"description", t.description}, {"created_ms", t.created_ms}, {"quotas", t.q.to_json()}};
   auto body = json::serialize(root);
   std::filesystem::create_directories(std::filesystem::path(file_).parent_path());
-  auto tmp = file_ + ".tmp";
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd < 0) return;
-  bool ok = ::write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size()) && ::fdatasync(fd) == 0;
-  ::close(fd);
-  if (ok) std::filesystem::rename(tmp, file_);
+  try {
+    write_durable(file_, body);
+  } catch (const std::exception& e) {
+    log::error("{}", e.what());
+    return err(Errc::internal, std::string("the change is active but was not saved and is lost at the next restart: ") + e.what());
+  }
+  return {};
 }
 
 TenantStore::Tenant* TenantStore::find_locked(const std::string& n) {
@@ -107,8 +109,7 @@ Result<void> TenantStore::create(const std::string& name, TenantQuotas q, std::s
   t.created_ms = now_ms();
   t.q = q;
   t_[name] = std::move(t);
-  save();
-  return {};
+  return save();
 }
 
 Result<void> TenantStore::update(const std::string& name, TenantQuotas q) {
@@ -116,15 +117,13 @@ Result<void> TenantStore::update(const std::string& name, TenantQuotas q) {
   auto* t = find_locked(name);
   if (!t) return err(Errc::not_found, "unknown tenant " + name);
   t->q = q;
-  save();
-  return {};
+  return save();
 }
 
 Result<void> TenantStore::remove(const std::string& name) {
   std::lock_guard lk(mu_);
   if (!t_.erase(name)) return err(Errc::not_found, "unknown tenant " + name);
-  save();
-  return {};
+  return save();
 }
 
 bool TenantStore::exists(const std::string& name) const {

@@ -21,6 +21,16 @@
 // publishing to a stream and a queue. Every second round a leader is SIGKILLed in the middle
 // of the change. Then the copies are compared as above, and the queue is drained and checked.
 //
+// Remote mode (--remote HOST,HOST,...): the nodes run on separate machines, controlled over
+// ssh (--ssh, "{host}" is replaced; the user needs sudo). --daemon and --data are then paths
+// on those machines. Node N runs on machine N, and `membership` needs a fourth machine; a
+// new node takes over the machine of the one removed before. --faults chooses what happens
+// to a leader, in turn:
+//   kill       SIGKILL
+//   power      immediate reboot without a sync: the page cache is lost, as in a power cut
+//   partition  iptables drops the Raft port in both directions; clients still reach the node
+// The machines must be made for the test: data is erased, iptables rules are flushed.
+//
 // One RESULT JSON line on stdout; exit code 0 only if every check passed.
 #include <signal.h>
 #include <sys/wait.h>
@@ -61,8 +71,29 @@ struct Args {
   std::uint64_t snapshot_every = 200;
   std::string pki;  // optional: ca.pem + node<N>.pem/.key (CN rstratix-node-N) -> Raft over mutual TLS
   int port = 18620, seconds = 10;
-  int rounds = 20;  // membership
+  int rounds = 20;            // membership
+  int pace_ms = 0;            // stream: pause of a producer after each batch (long runs: every copy is read into memory)
+  std::uint64_t preload = 0;  // membership: MiB written to the stream before the first round
+  std::vector<std::string> remote;
+  std::string ssh =
+      "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 -o ServerAliveInterval=2 -o ServerAliveCountMax=3 {host}";
+  std::vector<std::string> faults{"kill"};
 };
+
+std::string shell_quote(const std::string& s) {
+  std::string r = "'";
+  for (char ch : s) r += ch == '\'' ? std::string("'\\''") : std::string(1, ch);
+  return r + "'";
+}
+std::vector<std::string> split_list(const std::string& s) {
+  std::vector<std::string> out;
+  for (std::size_t at = 0; at <= s.size();) {
+    auto e = std::min(s.find(',', at), s.size());
+    if (e > at) out.push_back(s.substr(at, e - at));
+    at = e + 1;
+  }
+  return out;
+}
 
 std::uint64_t g_fail = 0;
 void fail(const std::string& s) {
@@ -83,18 +114,55 @@ class Cluster {
  public:
   explicit Cluster(const Args& a) : a_(a) {
     for (int i = 1; i <= 3; ++i) nodes_[i] = Node{i, -1, a.port + i, peers(), clients(), false};
+    for (std::size_t m = 0; m < a.remote.size(); ++m)  // what an earlier run left
+      ssh(static_cast<int>(m) + 1, std::format("pkill -9 -f 'data_dir[=]{}/n'; iptables -F; rm -rf {}/n*; mkdir -p {}", a_.data, a_.data, a_.data));
   }
   ~Cluster() {
     for (auto& [i, n] : nodes_) kill(i, SIGKILL);
   }
-  std::string peers() const {
-    return std::format("1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}", a_.port + 101, a_.port + 102, a_.port + 103);
+  bool is_remote() const { return !a_.remote.empty(); }
+  std::string host(int i) const { return is_remote() ? a_.remote[static_cast<std::size_t>(i - 1) % a_.remote.size()] : "127.0.0.1"; }
+  std::string client_addr(int i) const { return std::format("{}:{}", host(i), a_.port + i); }
+  std::string raft_addr(int i) const { return std::format("{}:{}", host(i), a_.port + 100 + i); }
+  std::string peers() const { return std::format("1={},2={},3={}", raft_addr(1), raft_addr(2), raft_addr(3)); }
+  std::string clients() const { return std::format("1={},2={},3={}", client_addr(1), client_addr(2), client_addr(3)); }
+  // As root on the machine of node i; the exit status, 255 when it cannot be reached.
+  int ssh(int i, const std::string& cmd) const {
+    auto t = a_.ssh;
+    for (std::size_t at; (at = t.find("{host}")) != std::string::npos;) t.replace(at, 6, host(i));
+    int st = std::system((t + " " + shell_quote("sudo sh -c " + shell_quote(cmd)) + " </dev/null >/dev/null 2>&1").c_str());
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
   }
-  std::string clients() const {
-    return std::format("1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}", a_.port + 1, a_.port + 2, a_.port + 3);
+  // The machine answers and accepts commands (again).
+  bool wait_machine(int i, std::chrono::seconds max = 300s) const {
+    for (auto end = Clock::now() + max; Clock::now() < end; std::this_thread::sleep_for(1s))
+      if (ssh(i, "true") == 0) return true;
+    return false;
   }
-  std::string client_addr(int i) const { return std::format("127.0.0.1:{}", a_.port + i); }
-  std::string raft_addr(int i) const { return std::format("127.0.0.1:{}", a_.port + 100 + i); }
+  void fault(int i, const std::string& kind) {
+    if (kind == "kill") return kill(i, SIGKILL);
+    if (kind == "power") {
+      ssh(i, "echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger");
+      nodes_[i].pid = -1;
+    } else if (kind == "partition") {
+      ssh(i, std::format("for c in INPUT OUTPUT; do for d in dport sport; do iptables -A $c -p tcp --$d {}:{} -j DROP; done; done", a_.port + 100, a_.port + 199));
+    }
+  }
+  void repair(int i, const std::string& kind) {
+    if (kind == "partition") {
+      if (ssh(i, "iptables -F") != 0) fail("cannot heal the partition of node " + std::to_string(i));
+      return;
+    }
+    if (kind == "power") {
+      std::this_thread::sleep_for(5s);  // until it is really down
+      if (!wait_machine(i)) return fail("the machine of node " + std::to_string(i) + " did not come back");
+    }
+    start(i);
+  }
+  // Removes what a node that left the cluster has stored.
+  void erase(int i) {
+    if (is_remote()) ssh(i, std::format("rm -rf {}/n{}", a_.data, i));
+  }
   // A further node, configured with the replicas of the moment and itself.
   void prepare(int i, const std::vector<int>& now) {
     Node n{i, -1, a_.port + i, std::format("{}={}", i, raft_addr(i)), std::format("{}={}", i, client_addr(i)), true};
@@ -104,38 +172,51 @@ class Cluster {
     }
     nodes_[i] = std::move(n);
   }
+  std::vector<std::string> command(int i, const fs::path& dir) const {
+    std::vector<std::string> args = {a_.daemon,
+                                     "--profile=standard",
+                                     "--data_dir=" + dir.string(),
+                                     std::format("--tcp_port={}", a_.port + i),
+                                     std::format("--http_port={}", a_.port + 50 + i),
+                                     "--tcp_host=" + host(i),
+                                     "--http_host=127.0.0.1",
+                                     "--auth_required=false",
+                                     "--log_stderr=false",
+                                     "--cluster_secret=repltest-secret-0123456789",
+                                     std::format("--replication_id={}", i),
+                                     std::format("--replication_port={}", a_.port + 100 + i),
+                                     "--replication_peers=" + nodes_.at(i).peers,
+                                     "--replication_clients=" + nodes_.at(i).clients,
+                                     std::format("--replication_join={}", nodes_.at(i).join),
+                                     "--replication_tick_ms=50",
+                                     "--replication_election_ticks=10",
+                                     std::format("--replication_snapshot_every={}", a_.snapshot_every)};
+    if (!a_.pki.empty()) {
+      auto f = [&](const std::string& n) { return (fs::path(a_.pki) / n).string(); };
+      args.push_back("--replication_tls_cert=" + f(std::format("node{}.pem", i)));
+      args.push_back("--replication_tls_key=" + f(std::format("node{}.key", i)));
+      args.push_back("--replication_tls_ca=" + f("ca.pem"));
+      args.push_back("--replication_tls_cn_prefix=rstratix-node-");
+    }
+    if (is_remote()) args.push_back("--allow_unauthenticated_exposure=true");  // machines made for the test, on a private network
+    return args;
+  }
   void start(int i) {
     auto dir = fs::path(a_.data) / std::format("n{}", i);
+    if (is_remote()) {
+      std::string line;
+      for (auto& x : command(i, dir)) line += shell_quote(x) + " ";
+      if (ssh(i, std::format("mkdir -p {0}; (ulimit -n 65536) 2>/dev/null && ulimit -n 65536; setsid {1} >> {0}/stderr.log 2>&1 < /dev/null & echo $! > {0}.pid", dir.string(), line)) != 0)
+        fail("cannot start node " + std::to_string(i));
+      nodes_[i].pid = 1;  // runs, as far as this side knows
+      return;
+    }
     fs::create_directories(dir);
     auto pid = ::fork();
     if (pid == 0) {
       auto log = dir / "rstratixd.log";
       if (auto* f = std::freopen(log.c_str(), "a", stderr)) (void)f;
-      std::vector<std::string> args = {a_.daemon,
-                                       "--profile=standard",
-                                       "--data_dir=" + dir.string(),
-                                       std::format("--tcp_port={}", a_.port + i),
-                                       std::format("--http_port={}", a_.port + 50 + i),
-                                       "--tcp_host=127.0.0.1",
-                                       "--http_host=127.0.0.1",
-                                       "--auth_required=false",
-                                       "--log_stderr=false",
-                                       "--cluster_secret=repltest-secret-0123456789",
-                                       std::format("--replication_id={}", i),
-                                       std::format("--replication_port={}", a_.port + 100 + i),
-                                       "--replication_peers=" + nodes_[i].peers,
-                                       "--replication_clients=" + nodes_[i].clients,
-                                       std::format("--replication_join={}", nodes_[i].join),
-                                       "--replication_tick_ms=50",
-                                       "--replication_election_ticks=10",
-                                       std::format("--replication_snapshot_every={}", a_.snapshot_every)};
-      if (!a_.pki.empty()) {
-        auto f = [&](const std::string& n) { return (fs::path(a_.pki) / n).string(); };
-        args.push_back("--replication_tls_cert=" + f(std::format("node{}.pem", i)));
-        args.push_back("--replication_tls_key=" + f(std::format("node{}.key", i)));
-        args.push_back("--replication_tls_ca=" + f("ca.pem"));
-        args.push_back("--replication_tls_cn_prefix=rstratix-node-");
-      }
+      auto args = command(i, dir);
       std::vector<char*> argv;
       for (auto& s : args) argv.push_back(s.data());
       argv.push_back(nullptr);
@@ -148,6 +229,11 @@ class Cluster {
   void kill(int i, int sig) {
     auto& n = nodes_[i];
     if (n.pid <= 0) return;
+    if (is_remote()) {
+      ssh(i, std::format("p=$(cat {0}/n{1}.pid); kill -{2} $p; for t in $(seq 300); do kill -0 $p 2>/dev/null || exit 0; sleep 0.1; done; exit 1", a_.data, i, sig));
+      n.pid = -1;
+      return;
+    }
     ::kill(n.pid, sig);
     int st = 0;
     ::waitpid(n.pid, &st, 0);
@@ -156,6 +242,8 @@ class Cluster {
   bool up(int i) const { return nodes_.at(i).pid > 0; }
   std::unique_ptr<client::Client> connect(int i, std::chrono::milliseconds wait = 10s) const {
     client::Options o;
+    o.host = host(i);
+    o.connect_timeout = std::min<std::chrono::milliseconds>(wait, 2s);
     o.port = static_cast<std::uint16_t>(a_.port + i);
     o.client_id = "repltest";
     o.request_timeout = 3s;
@@ -387,7 +475,7 @@ int resync_scenario(const Args& a) {
   std::cout << "RESULT " << json::serialize(result) << std::endl;
   for (int i = 1; i <= 3; ++i) c.kill(i, SIGTERM);
   std::error_code ec;
-  if (!g_fail) fs::remove_all(a.data, ec);
+  if (!g_fail && a.remote.empty()) fs::remove_all(a.data, ec);
   return g_fail ? 1 : 0;
 }
 
@@ -440,7 +528,7 @@ int stream_scenario(const Args& a) {
   Cluster c(a);
   for (int i = 1; i <= 3; ++i) c.start(i);
   client::ClusterOptions o;
-  for (int i = 1; i <= 3; ++i) o.endpoints.push_back(std::format("127.0.0.1:{}", a.port + i));
+  for (int i = 1; i <= 3; ++i) o.endpoints.push_back(c.client_addr(i));
   o.client.connect_timeout = 1s;
   o.client.request_timeout = 3s;
   std::unique_ptr<client::ClusterClient> cc;
@@ -467,6 +555,7 @@ int stream_scenario(const Args& a) {
   std::atomic<std::uint64_t> batches{0}, errors{0};
   std::vector<std::uint64_t> last(kProducers, 0);
   std::vector<double> gap(kProducers, 0);
+  std::atomic<double> pause{0};  // the longest one since the last fault
   std::vector<std::thread> ps;
   for (int k = 0; k < kProducers; ++k)
     ps.emplace_back([&, k] {
@@ -481,15 +570,19 @@ int stream_scenario(const Args& a) {
           ms.push_back(std::move(m));
         }
         while (!cc->publish_batch(name, ms)) ++errors;
-        gap[static_cast<std::size_t>(k)] = std::max(gap[static_cast<std::size_t>(k)], ms_since(prev));
+        auto took = ms_since(prev);
+        gap[static_cast<std::size_t>(k)] = std::max(gap[static_cast<std::size_t>(k)], took);
+        for (auto p = pause.load(); p < took && !pause.compare_exchange_weak(p, took);) {}
         prev = Clock::now();
         seq += 20;
+        if (a.pace_ms) std::this_thread::sleep_for(std::chrono::milliseconds(a.pace_ms)), prev = Clock::now();
         last[static_cast<std::size_t>(k)] = seq - 1;
         ++batches;
       }
     });
   auto t0 = Clock::now();
   int kills = 0;
+  std::map<std::string, std::vector<double>> pauses;
   while (ms_since(t0) < a.seconds * 1000.0) {
     std::this_thread::sleep_for(1500ms);
     int l = leader();
@@ -497,11 +590,17 @@ int stream_scenario(const Args& a) {
       fail("no leader");
       break;
     }
-    c.kill(l, SIGKILL);
+    auto kind = a.faults[static_cast<std::size_t>(kills) % a.faults.size()];
+    pause = 0;
+    auto began = Clock::now();
+    c.fault(l, kind);
     ++kills;
-    std::this_thread::sleep_for(1500ms);
-    c.start(l);
-    std::this_thread::sleep_for(1000ms);
+    std::this_thread::sleep_for(kind == "partition" ? 6000ms : 1500ms);
+    c.repair(l, kind);
+    if (c.is_remote() && !c.connect(l, 60s)) fail(std::format("node {} does not serve again", l));
+    std::this_thread::sleep_for(c.is_remote() ? 3000ms : 1000ms);
+    pauses[kind].push_back(pause.load());
+    std::cerr << std::format("  {} of leader {}: longest pause {:.0f} ms, repaired after {:.1f} s\n", kind, l, pause.load(), ms_since(began) / 1000);
   }
   auto elapsed = ms_since(t0) / 1000;
   stop = true;
@@ -515,7 +614,13 @@ int stream_scenario(const Args& a) {
   if (doubled) fail(std::format("{} messages stored twice", doubled));
   if (!equal) fail("the copies differ");
   result["seconds"] = elapsed;
-  result["leader_kills"] = kills;
+  result["leader_faults"] = kills;
+  json::object by;
+  for (auto& [kind, v] : pauses) {
+    std::ranges::sort(v);
+    by[kind] = {{"runs", v.size()}, {"pause_ms_median", v[v.size() / 2]}, {"pause_ms_max", v.back()}};
+  }
+  result["faults"] = by;
   result["messages"] = expected;
   result["messages_per_s"] = static_cast<double>(expected) / elapsed;
   result["publish_errors_after_retries"] = errors.load();
@@ -528,7 +633,7 @@ int stream_scenario(const Args& a) {
   cc.reset();
   for (int i = 1; i <= 3; ++i) c.kill(i, SIGTERM);
   std::error_code ec;
-  if (!g_fail) fs::remove_all(a.data, ec);
+  if (!g_fail && a.remote.empty()) fs::remove_all(a.data, ec);
   return g_fail ? 1 : 0;
 }
 
@@ -559,6 +664,20 @@ int membership_scenario(const Args& a) {
     return std::cerr << "create: " << r.error().message << "\n", 1;
   if (auto r = cc->admin({{"op", "queue.create"}, {"config", {{"name", queue}, {"durable", true}, {"replicas", 3}, {"dedup_window_ms", 3'600'000}}}}); !r)
     return std::cerr << "create: " << r.error().message << "\n", 1;
+
+  // Data that every new replica has to copy.
+  const std::uint64_t preloaded = a.preload * 1024;
+  for (std::uint64_t n = 0; n < preloaded;) {
+    std::vector<Message> ms;
+    for (int i = 0; i < 1000 && n < preloaded; ++i) {
+      Message m;
+      m.msg_id = std::format("pre:{}", ++n);
+      m.key = std::format("k{}", n % 11);
+      m.payload = std::string(1024, static_cast<char>('a' + n % 26));
+      ms.push_back(std::move(m));
+    }
+    if (auto r = cc->publish_batch(name, ms); !r) return std::cerr << "preload: " << r.error().message << "\n", 1;
+  }
 
   std::atomic<bool> stop{false};
   std::atomic<std::uint64_t> errors{0};
@@ -610,9 +729,10 @@ int membership_scenario(const Args& a) {
     }
   });
 
-  auto t0 = Clock::now();
   int kills = 0;
   double slowest = 0;
+  std::vector<double> took;
+  auto t0 = Clock::now();
   auto lead = [&](bool metadata) {
     for (auto t = Clock::now(); ms_since(t) < 20000; std::this_thread::sleep_for(20ms))
       for (int i : now) {
@@ -633,7 +753,7 @@ int membership_scenario(const Args& a) {
   // The change is complete when the newest replica says so.
   auto finished = [&](int on, std::size_t n) {
     json::value seen;
-    for (auto t = Clock::now(); ms_since(t) < 90000; std::this_thread::sleep_for(50ms)) {
+    for (auto t = Clock::now(); ms_since(t) < 90000 + static_cast<double>(a.preload) * 200; std::this_thread::sleep_for(50ms)) {
       auto cl = c.connect(on, 1s);
       if (!cl) continue;
       auto r = cl->admin({{"op", "replicas.list"}});
@@ -655,10 +775,11 @@ int membership_scenario(const Args& a) {
     auto crash = [&](bool metadata) {
       int l = lead(metadata);
       if (!l) return fail("no leader");
-      c.kill(l, SIGKILL);
+      auto kind = a.faults[static_cast<std::size_t>(kills) % a.faults.size()];
+      c.fault(l, kind);
       ++kills;
-      std::this_thread::sleep_for(700ms);
-      c.start(l);
+      std::this_thread::sleep_for(kind == "partition" ? 5000ms : 700ms);
+      c.repair(l, kind);
     };
     change({{"op", "replicas.add"}, {"id", fresh}, {"raft", c.raft_addr(fresh)}, {"client", c.client_addr(fresh)}});
     if (round % 4 == 1) crash(false);
@@ -670,6 +791,8 @@ int membership_scenario(const Args& a) {
     if (!finished(fresh, 3)) fail(std::format("round {}: replica {} was not removed", round, oldest));
     now.erase(now.begin());
     c.kill(oldest, SIGTERM);
+    c.erase(oldest);
+    took.push_back(ms_since(began) / 1000);
     slowest = std::max(slowest, ms_since(began));
     std::cerr << std::format("  round {}: replicas {} {} {} after {:.1f} s\n", round + 1, now[0], now[1], now[2], ms_since(began) / 1000);
   }
@@ -679,6 +802,9 @@ int membership_scenario(const Args& a) {
   std::uint64_t expected = 0;
   for (auto x : last) expected += x;
   auto copies = read_copies(c, name, kParts, now, last);
+  std::size_t pre = 0;
+  if (!copies.all.empty()) pre = static_cast<std::size_t>(std::ranges::count_if(copies.all.front(), [](auto& x) { return x.find("/pre:") != std::string::npos; }));
+  if (pre != preloaded) fail(std::format("{} of {} preloaded messages are there", pre, preloaded));
   if (copies.missing) fail(std::format("{} acknowledged messages missing", copies.missing));
   if (copies.doubled) fail(std::format("{} messages stored twice", copies.doubled));
   if (!copies.equal()) fail("the copies differ");
@@ -711,6 +837,8 @@ int membership_scenario(const Args& a) {
   if (lost_jobs) fail(std::format("{} acknowledged jobs missing", lost_jobs));
   result["seconds"] = elapsed;
   result["slowest_round_ms"] = slowest;
+  result["round_s"] = json::value_from(took);
+  result["preloaded_mib"] = a.preload;
   result["leader_kills"] = kills;
   result["messages"] = expected;
   result["jobs"] = jobs;
@@ -727,7 +855,7 @@ int membership_scenario(const Args& a) {
   cc.reset();
   for (int i : now) c.kill(i, SIGTERM);
   std::error_code ec;
-  if (!g_fail) fs::remove_all(a.data, ec);
+  if (!g_fail && a.remote.empty()) fs::remove_all(a.data, ec);
   return g_fail ? 1 : 0;
 }
 
@@ -739,7 +867,8 @@ int main(int argc, char** argv) {
   auto usage = [](std::ostream& o) {
     o << "usage: rstratix-repltest --daemon PATH --data DIR [--seconds N] [--port N] [--pki DIR]\n"
          "                         [--scenario replication|resync|stream|membership] [--backlog N] [--wipe 0|1]\n"
-         "                         [--snapshot-every N] [--rounds N]\n"
+         "                         [--snapshot-every N] [--rounds N] [--preload MIB] [--pace-ms N]\n"
+         "                         [--remote HOST,HOST,... [--ssh 'ssh ... {host}'] [--faults kill,power,partition]]\n"
          "Starts three rstratixd processes under DIR (wiped first and removed on success).\n";
   };
   for (int i = 1; i < argc; ++i)
@@ -755,13 +884,28 @@ int main(int argc, char** argv) {
     else if (k == "--scenario") a.scenario = v;
     else if (k == "--backlog") a.backlog = std::stoull(v);
     else if (k == "--wipe") a.wipe = v != "0";
+    else if (k == "--remote") a.remote = split_list(v);
+    else if (k == "--ssh") a.ssh = v;
+    else if (k == "--faults") a.faults = split_list(v);
+    else if (k == "--pace-ms") a.pace_ms = std::stoi(v);
+    else if (k == "--preload") a.preload = std::stoull(v);
     else if (k == "--rounds") a.rounds = std::clamp(std::stoi(v), 1, 45);
     else if (k == "--snapshot-every") a.snapshot_every = std::stoull(v);
     else return std::cerr << "unknown option " << k << "\n", usage(std::cerr), 2;
   }
   a.daemon = fs::absolute(a.daemon).string();
+  if (!a.remote.empty()) {
+    a.data = fs::absolute(a.data).string();
+    if (a.remote.size() < (a.scenario == "membership" ? 4u : 3u)) return std::cerr << "--remote: not enough machines\n", 2;
+    if (a.scenario != "stream" && a.scenario != "membership") return std::cerr << "--remote: only for the scenarios stream and membership\n", 2;
+    if (a.data.size() < 6 || !std::ranges::all_of(a.data, [](unsigned char ch) { return std::isalnum(ch) || std::strchr("/._-", ch); }))
+      return std::cerr << "--data: a plain absolute path on the machines\n", 2;
+  }
+  for (auto& f : a.faults)
+    if (f != "kill" && (a.remote.empty() || (f != "power" && f != "partition"))) return std::cerr << "--faults: kill; with --remote also power, partition\n", 2;
+  if (a.faults.empty()) return std::cerr << "--faults is empty\n", 2;
   std::error_code ec;
-  fs::remove_all(a.data, ec);
+  if (a.remote.empty()) fs::remove_all(a.data, ec);
   if (a.scenario == "resync") return resync_scenario(a);
   if (a.scenario == "stream") return stream_scenario(a);
   if (a.scenario == "membership") return membership_scenario(a);
@@ -1059,6 +1203,6 @@ int main(int argc, char** argv) {
   result["ok"] = g_fail == 0;
   std::cout << "RESULT " << json::serialize(result) << std::endl;
   for (int i = 1; i <= 3; ++i) c.kill(i, SIGTERM);
-  if (!g_fail) fs::remove_all(a.data, ec);
+  if (!g_fail && a.remote.empty()) fs::remove_all(a.data, ec);
   return g_fail ? 1 : 0;
 }

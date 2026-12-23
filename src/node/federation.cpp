@@ -16,6 +16,7 @@
 #include "rstratix/broker/subject.hpp"
 #include "rstratix/client/client.hpp"
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
@@ -154,12 +155,11 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
     }
     auto body = json::serialize(json::object{{"links", std::move(arr)}});
     std::filesystem::create_directories(file.parent_path());
-    auto tmp = file.string() + ".tmp";
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);  // holds credentials
-    if (fd < 0) return;
-    bool ok = ::write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size()) && ::fdatasync(fd) == 0;
-    ::close(fd);
-    if (ok) std::filesystem::rename(tmp, file);
+    try {
+      write_durable(file, body, 0600);  // holds credentials
+    } catch (const std::exception& e) {
+      log::error("federation links not saved: {}", e.what());
+    }
   }
   void load() {
     std::error_code ec;

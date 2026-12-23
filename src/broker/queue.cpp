@@ -12,6 +12,7 @@
 #include "rstratix/common/bytes.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
@@ -1375,18 +1376,15 @@ void Queue::compact() {
     for (auto seq : skip_) settled(seq, seq + 1);
     for (auto& [seq, rt] : pending_retry_) out += retry_record(seq, rt.first, rt.second);
   }
-  auto tmp = dir_ / "acks.wal.tmp";
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd < 0) return;
-  bool ok = ::write(fd, out.data(), out.size()) == static_cast<ssize_t>(out.size()) && ::fdatasync(fd) == 0;
-  ::close(fd);
-  if (!ok) return;
-  std::error_code ec;
-  std::filesystem::rename(tmp, dir_ / "acks.wal", ec);
-  if (!ec) {
-    open_ack_journal();
-    ack_dirty_ = false;
+  try {
+    write_durable(dir_ / "acks.wal", out);
+  } catch (const std::exception& e) {
+    log::warn("queue {}: ack journal not compacted: {}", cfg_.name, e.what());
+    open_ack_journal();  // the file may have been replaced before the error
+    return;
   }
+  open_ack_journal();
+  ack_dirty_ = false;
 }
 
 void Queue::flush() {

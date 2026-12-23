@@ -22,6 +22,7 @@
 #include <set>
 
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/ops/sysinfo.hpp"
@@ -222,7 +223,13 @@ void Runtime::lock_data_dir() {
   if (fs::exists(fs::path(cfg_.data_dir) / ops::kRestoreMarker))
     throw std::runtime_error("data_dir " + cfg_.data_dir + " holds a restore that did not finish: remove it and run `rstratix backup restore` again");
   auto fmt = fs::path(cfg_.data_dir) / "FORMAT";
-  if (fs::exists(fmt)) {
+  // Up to 0.15 this file was not forced to disk: a power failure in the first seconds of
+  // a new node left it empty. Those versions knew one format only, so it is known.
+  std::error_code size_ec;
+  bool empty = fs::file_size(fmt, size_ec) == 0 && !size_ec;
+  if (empty)
+    log::emit(log::Level::warn, "recovery", "FORMAT is empty after a power failure during the first start; written again", {{"data_dir", cfg_.data_dir}});
+  if (!empty && fs::exists(fmt)) {
     std::ifstream in(fmt);
     std::string name;
     int version = 0;
@@ -232,7 +239,7 @@ void Runtime::lock_data_dir() {
       throw std::runtime_error(std::format("data_dir {} uses storage format {} but this binary supports up to {}: upgrade RStratix "
                                            "or restore the pre-upgrade backup", cfg_.data_dir, version, kStorageFormat));
   } else {
-    std::ofstream(fmt) << "rstratix-storage " << kStorageFormat << "\n";
+    write_durable(fmt, std::format("rstratix-storage {}\n", kStorageFormat));
   }
 }
 
@@ -287,11 +294,7 @@ void Runtime::make_bootstrap_token() {
                                 "system");
   if (!issued) return;
   bootstrap_path_ = (fs::path(cfg_.data_dir) / "bootstrap.token").string();
-  {
-    std::ofstream f(bootstrap_path_, std::ios::trunc);
-    f << issued->token << "\n";
-  }
-  ::chmod(bootstrap_path_.c_str(), 0600);
+  write_durable(bootstrap_path_, issued->token + "\n", 0600);
   // The token itself is never logged; only where to find it.
   log::emit(log::Level::warn, "auth", "created one-time super_admin bootstrap token (valid 24h); read it from the file, log in, then revoke it",
             {{"file", bootstrap_path_}, {"token_id", issued->record.id}});
@@ -566,12 +569,11 @@ Result<json::object> Runtime::backup_config(const std::string& actor) {
   fs::create_directories(dir);
   auto name = std::format("config-{}.conf", now_ms());
   auto path = dir / name;
-  {
-    std::ofstream f(path);
-    f << config().to_file();
-    if (!f) return err(Errc::internal, "cannot write " + path.string());
+  try {
+    write_durable(path, config().to_file(), 0600);  // may contain secrets
+  } catch (const std::exception& e) {
+    return err(Errc::internal, e.what());
   }
-  ::chmod(path.c_str(), 0600);  // may contain secrets
   log::audit(actor, "config.backup", name, true);
   return json::object{{"name", name}, {"path", path.string()}};
 }

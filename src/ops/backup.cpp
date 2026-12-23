@@ -15,6 +15,7 @@
 
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 
 namespace rstratix::ops {
@@ -293,8 +294,7 @@ Result<BackupInfo> restore_backup(const fs::path& backup, const fs::path& data_d
     fs::create_directories(data_dir);
     Fd lock(lock_dir(data_dir));
     auto marker = data_dir / kRestoreMarker;
-    if (!(std::ofstream(marker) << "restoring from " << backup.string() << "\n")) fail(Errc::internal, "cannot write " + marker.string());
-    sync_dir(data_dir);
+    write_durable(marker, "restoring from " + backup.string() + "\n");
     std::vector<const Entry*> dirs;
     for (auto& e : m.entries) {
       auto to = data_dir / e.path;

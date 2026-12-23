@@ -75,7 +75,7 @@ class TenantStore {
     std::int64_t refill_us = 0;
     std::int64_t last_warn_ms = 0;
   };
-  void save() const;
+  Result<void> save() const;
   void load();
   Tenant* find_locked(const std::string& n);
   std::string file_;

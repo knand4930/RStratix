@@ -10,6 +10,7 @@
 
 #include "rstratix/common/bytes.hpp"
 #include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/log.hpp"
 
 namespace rstratix::raft {
@@ -91,31 +92,6 @@ std::string read_all(int fd, const std::string& path) {
   return s;
 }
 
-void fsync_dir(const std::string& dir) {
-  int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd < 0) fail("open dir " + dir);
-  int rc = ::fsync(fd);
-  ::close(fd);
-  if (rc != 0) fail("fsync dir " + dir);
-}
-
-// tmp + fdatasync + rename + fsync(dir).
-void write_file_atomic(const std::string& dir, const std::string& name, const std::string& data, bool sync) {
-  auto path = dir + "/" + name, tmp = path + ".tmp";
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd < 0) fail("open " + tmp);
-  try {
-    write_all(fd, data.data(), data.size(), 0, tmp);
-    if (sync && ::fdatasync(fd) != 0) fail("fdatasync " + tmp);
-  } catch (...) {
-    ::close(fd);
-    throw;
-  }
-  ::close(fd);
-  if (::rename(tmp.c_str(), path.c_str()) != 0) fail("rename " + tmp);
-  if (sync) fsync_dir(dir);
-}
-
 struct Parsed {
   std::uint32_t len = 0;
   std::string_view payload;
@@ -149,6 +125,7 @@ std::unique_ptr<DiskStorage> DiskStorage::open(const std::string& dir, bool fsyn
   auto path = dir + "/log";
   s->fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   if (s->fd_ < 0) fail("open " + path);
+  if (fsync) sync_directory(dir);
   return s;
 }
 
@@ -282,7 +259,7 @@ void DiskStorage::write_snapshot(const Snapshot& s) {
       for (auto v : s.learners) w.varint(v);
     }
   });
-  write_file_atomic(dir_, "snapshot", out, fsync_);
+  write_durable(dir_ + "/snapshot", out, 0644, fsync_);
   snap_file_bytes_ = out.size();
   snap_ = s;
 }
@@ -366,7 +343,7 @@ void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<N
     write_all(nfd, out.data(), out.size(), 0, tmp);
     if (fsync_ && ::fdatasync(nfd) != 0) fail("fdatasync " + tmp);
     if (::rename(tmp.c_str(), path.c_str()) != 0) fail("rename " + tmp);
-    if (fsync_) fsync_dir(dir_);
+    if (fsync_) sync_directory(dir_);
   } catch (...) {
     ::close(nfd);
     throw;

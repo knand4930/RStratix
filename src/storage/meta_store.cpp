@@ -7,6 +7,7 @@
 
 #include "rstratix/common/bytes.hpp"
 #include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/log.hpp"
 
 namespace rstratix::storage {
@@ -53,6 +54,7 @@ void MetaStore::open_for_append() {
   if (fd_ >= 0) ::close(fd_);
   fd_ = ::open(file_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   if (fd_ < 0) throw std::system_error(errno, std::generic_category(), "open " + file_.string());
+  if (sync_) sync_directory(file_.parent_path());
 }
 
 std::vector<MetaStore::Entry> MetaStore::load() {
@@ -98,7 +100,7 @@ void MetaStore::append(const std::string& kind, json::object value) {
   std::lock_guard lk(mu_);
   if (fd_ < 0) open_for_append();
   write_all(fd_, rec);
-  if (sync_) ::fdatasync(fd_);
+  if (sync_ && ::fdatasync(fd_) != 0) throw std::system_error(errno, std::generic_category(), "metadata journal: fdatasync");
   ++since_compact_;
 }
 
@@ -110,18 +112,12 @@ void MetaStore::sync() {
 void MetaStore::compact(const std::vector<Entry>& snapshot) {
   std::string all;
   for (auto& [k, v] : snapshot) all += frame(k, v);
-  auto tmp = file_;
-  tmp += ".tmp";
   std::lock_guard lk(mu_);
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd < 0) throw std::system_error(errno, std::generic_category(), "open " + tmp.string());
-  write_all(fd, all);
-  ::fdatasync(fd);
-  ::close(fd);
-  std::filesystem::rename(tmp, file_);
-  if (int dfd = ::open(file_.parent_path().c_str(), O_RDONLY | O_DIRECTORY); dfd >= 0) {
-    ::fsync(dfd);
-    ::close(dfd);
+  try {
+    write_durable(file_, all);
+  } catch (...) {
+    open_for_append();  // the file may have been replaced before the error
+    throw;
   }
   since_compact_ = snapshot.size();
   open_for_append();

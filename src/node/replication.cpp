@@ -22,6 +22,7 @@
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/common/bytes.hpp"
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/raft/group.hpp"
@@ -143,18 +144,11 @@ struct QueueSM final : raft::StateMachine {
     if (synced) return;
     resync(copy_source, copy_until);
     q->flush();
-    auto tmp = marker;
-    tmp += ".tmp";
-    {
-      std::ofstream out(tmp, std::ios::trunc);
-      out << copy_source << ' ' << copy_until << '\n';
+    try {
+      write_durable(marker, std::format("{} {}\n", copy_source, copy_until));
+    } catch (const std::exception& e) {
+      log::warn("{}", e.what());  // without it the copy is only checked once more
     }
-    if (int fd = ::open(tmp.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
-      ::fsync(fd);
-      ::close(fd);
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, marker, ec);  // without it the copy is only checked once more
     synced = true;
   }
   bool copy_complete(std::uint64_t source, std::uint64_t until) const {
@@ -1280,14 +1274,9 @@ void Replication::Impl::load_base_voters() {
   }
   // `join` is about a node without any state; one that has some was a member before.
   if (!o.join || std::filesystem::exists(std::filesystem::path(o.dir) / "meta")) base_voters = voters();
-  auto tmp = path;
-  tmp += ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::trunc);
-    for (auto v : base_voters) out << v << "\n";
-    if (!out.flush()) throw std::runtime_error("cannot write " + tmp.string());
-  }
-  std::filesystem::rename(tmp, path);
+  std::string text;
+  for (auto v : base_voters) text += std::format("{}\n", v);
+  write_durable(path, text);
 }
 
 json::object Replication::Impl::members_json() const {
