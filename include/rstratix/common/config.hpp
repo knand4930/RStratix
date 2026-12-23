@@ -45,7 +45,12 @@ struct Config {
   std::string node_id = "node-1";
   std::string region;  // geo identity (e.g. "eu-west"); shown to peers and federation links
   std::string data_dir = "./data";
-  std::string tier_dir;  // second volume for old stream segments (tiered storage); empty = none
+  std::string tier_dir;  // second volume for old stream segments (tiered storage), or s3://bucket/prefix; empty = none
+  std::string tier_s3_endpoint;          // "" = Amazon S3 in tier_s3_region
+  std::string tier_s3_region = "us-east-1";
+  std::string tier_s3_credentials_file;  // "" = AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+  std::string tier_s3_ca_file;           // "" = the system's
+  std::size_t tier_cache_bytes = 256 << 20;  // memory for blocks read from the object store
   std::string tcp_host = "127.0.0.1";  // secure default: expose explicitly
   std::uint16_t tcp_port = 7420;
   std::uint16_t quic_port = 0;  // UDP port for the binary protocol over QUIC (0 = off; needs tls_cert)

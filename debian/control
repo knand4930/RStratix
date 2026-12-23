@@ -29,8 +29,8 @@ Description: messaging, event streaming, task queues and an in-memory cache
  on one port, with an HTTP API and a web dashboard.
  .
  This package contains the node (rstratixd), the rstratix and rsxctl command-line
- tools, the web dashboard and the systemd units. The node is not started
- automatically: run "sudo rstratix start" after installing.
+ tools, the connector program (rstratix-connect), the web dashboard and the
+ systemd units. The node is not started automatically: run "sudo rstratix start" after installing.
 
 Package: rstratix-monitoring
 Architecture: all

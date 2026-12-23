@@ -135,13 +135,14 @@ void GroupCoordinator::expire(std::int64_t now) {
   }
 }
 
-Result<void> GroupCoordinator::check_commit_locked(const Group& g, const TopicPartition& tp, std::uint64_t generation,
+Result<void> GroupCoordinator::check_commit_locked(Group& g, const TopicPartition& tp, std::uint64_t generation,
                                                    const std::string& member_id) {
   if (!member_id.empty()) {  // member commit: fenced by current ownership
     auto m = std::find_if(g.members.begin(), g.members.end(), [&](auto& x) { return x.id == member_id; });
     if (m == g.members.end()) return err(Errc::conflict, "unknown member (session expired?) - rejoin");
     if (std::find(m->owned.begin(), m->owned.end(), tp) == m->owned.end())
       return err(Errc::conflict, "partition is not owned by this member - rejoin");
+    m->last_seen = now_ms();  // who commits is alive, even if a slow handler delays its heartbeats
   } else if (generation && generation != g.generation) {
     return err(Errc::conflict, std::format("stale generation {} (current {})", generation, g.generation));
   }
@@ -149,10 +150,11 @@ Result<void> GroupCoordinator::check_commit_locked(const Group& g, const TopicPa
 }
 
 Result<void> GroupCoordinator::check_commit(const std::string& group, const std::string& stream, std::uint32_t partition,
-                                            std::uint64_t generation, const std::string& member_id) const {
+                                            std::uint64_t generation, const std::string& member_id) {
   std::lock_guard lk(mu_);
   auto it = groups_.find(group);
-  return check_commit_locked(it == groups_.end() ? Group{} : it->second, {stream, partition}, generation, member_id);
+  Group none;
+  return check_commit_locked(it == groups_.end() ? none : it->second, {stream, partition}, generation, member_id);
 }
 
 void GroupCoordinator::store_offset(const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset) {

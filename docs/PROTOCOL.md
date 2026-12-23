@@ -89,7 +89,8 @@ Group state JSON: `{group, member_id, generation, assignment: [{stream, partitio
 members: [...]}`. `assignment` contains only partitions the member owns *now*. With
 cooperative rebalancing, newly assigned partitions appear in a later heartbeat, once
 the previous owner has released them. Members should commit with their `member_id`;
-commits for partitions they no longer own fail with `conflict`.
+commits for partitions they no longer own fail with `conflict`. A commit also counts as a sign of
+life, like a heartbeat, but it does not release partitions (since 0.17).
 
 ## Semantics notes
 

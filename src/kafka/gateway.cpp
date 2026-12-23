@@ -681,7 +681,7 @@ class Conn final : public net::SessionBase {
       case Api::metadata: co_await metadata(in, v); break;
       case Api::produce: co_return co_await produce(in, v);
       case Api::fetch: co_await fetch(in, v); break;
-      case Api::list_offsets: list_offsets(in, v); break;
+      case Api::list_offsets: co_await list_offsets(in, v); break;
       case Api::find_coordinator: co_await find_coordinator(in, v); break;
       case Api::join_group: co_await join_group(in, v); break;
       case Api::sync_group: co_await sync_group(in, v); break;
@@ -1304,8 +1304,13 @@ class Conn final : public net::SessionBase {
               throttled_us = std::clamp<std::uint64_t>(meter->delivery.debt_us(), 5'000, 100'000);
               meter->held_back.fetch_add(1, std::memory_order_relaxed);
             }
-            auto r = !left ? Result<std::vector<Message>>{} : s->fetch(p, static_cast<std::uint64_t>(w.offset), std::min<std::uint64_t>(left, 100'000),
-                              std::min<std::size_t>(max_bytes - got, static_cast<std::size_t>(std::max(w.max, 1))));
+            Result<std::vector<Message>> r;
+            if (left) {
+              auto read = [s, p, at = static_cast<std::uint64_t>(w.offset), n = std::min<std::uint64_t>(left, 100'000),
+                           bytes = std::min<std::size_t>(max_bytes - got, static_cast<std::size_t>(std::max(w.max, 1)))] { return s->fetch(p, at, n, bytes); };
+              if (s->slow(p, static_cast<std::uint64_t>(w.offset))) r = co_await exec::offload("tier_read", read);
+              else r = read();
+            }
             if (r) ms = std::move(*r), end = std::max(end, ms.empty() ? end : static_cast<std::int64_t>(ms.back().offset) + 1);
             else code = code_of(r.error());
             if (meter) meter->delivery.charge(ms.size()), meter->delivered.fetch_add(ms.size(), std::memory_order_relaxed);
@@ -1367,7 +1372,7 @@ class Conn final : public net::SessionBase {
     if (!closed_) co_await timer->async_wait(asio::redirect_error(use_awaitable, e));
   }
 
-  void list_offsets(In& in, std::int16_t v) {
+  awaitable<void> list_offsets(In& in, std::int16_t v) {
     in.i32();
     if (v >= 2) in.i8();
     if (v >= 2) out_.i32(0);
@@ -1393,10 +1398,17 @@ class Conn final : public net::SessionBase {
         if (!code && ts == -1) at = static_cast<std::int64_t>(s->end_offset(up));
         else if (!code && ts == -2) at = static_cast<std::int64_t>(s->start_offset(up));
         else if (!code) {
-          auto r = s->offset_for_timestamp(up, ts);
-          if (!r) code = code_of(r.error());
-          else if (*r < s->end_offset(up))
-            if (auto m = s->fetch(up, *r, 1, 1); m && !m->empty()) at = static_cast<std::int64_t>(m->front().offset), t = m->front().timestamp_ms;
+          auto find = [s, up, ts]() -> Result<std::vector<Message>> {
+            auto r = s->offset_for_timestamp(up, ts);
+            if (!r) return std::unexpected(r.error());
+            if (*r >= s->end_offset(up)) return std::vector<Message>{};
+            return s->fetch(up, *r, 1, 1);
+          };
+          Result<std::vector<Message>> m;
+          if (s->slow(up, s->start_offset(up))) m = co_await exec::offload("tier_read", find);
+          else m = find();
+          if (!m) code = code_of(m.error());
+          else if (!m->empty()) at = static_cast<std::int64_t>(m->front().offset), t = m->front().timestamp_ms;
         }
         out_.i32(p);
         out_.i16(code);

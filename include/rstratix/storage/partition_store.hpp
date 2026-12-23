@@ -42,6 +42,7 @@ class PartitionStore {
   virtual bool move_segment(std::int64_t) { return false; }
   virtual void set_tiering(std::int64_t, std::uint64_t) {}
   virtual TierInfo tier_info() const { return {}; }
+  virtual bool slow(std::uint64_t) const { return false; }
   virtual void set_retention(std::uint64_t bytes, std::int64_t ms) = 0;
   virtual bool persistent() const = 0;
   // Close and delete all data.

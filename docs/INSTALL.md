@@ -42,7 +42,7 @@ The core package `rstratix` installs only:
 
 | Path | Content |
 |---|---|
-| `/usr/bin/rstratixd`, `/usr/bin/rstratix`, `/usr/bin/rsxctl` | daemon, admin CLI, messaging CLI |
+| `/usr/bin/rstratixd`, `/usr/bin/rstratix`, `/usr/bin/rsxctl`, `/usr/bin/rstratix-connect` | daemon, admin CLI, messaging CLI, [connectors](CONNECTORS.md) |
 | `/usr/lib/systemd/system/rstratix.service`, `rstratix@.service` | systemd units (not started or enabled automatically) |
 | `/etc/rstratix/rstratix.conf` | configuration (conffile: your edits survive upgrades) |
 | `/etc/rstratix/conf.d/50-dashboard.conf`, `/usr/share/rstratix/dashboard/` | web dashboard (on by default, loopback only; disable with `rstratix component remove dashboard`) |

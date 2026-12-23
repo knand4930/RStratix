@@ -94,6 +94,8 @@ class Stream {
   // Groups by partition and appends each group with one write.
   // `partition`: all of them go there instead of being partitioned.
   Result<std::vector<PublishAck>> publish_batch(std::vector<Message> msgs, std::optional<std::uint32_t> partition = std::nullopt);
+  // A fetch from this offset waits for the object store: run it with exec::offload("tier_read").
+  bool slow(std::uint32_t partition, std::uint64_t offset) const;
   Result<std::vector<Message>> fetch(std::uint32_t partition, std::uint64_t offset, std::size_t max_msgs,
                                      std::size_t max_bytes) const;
   Result<std::uint64_t> offset_for_timestamp(std::uint32_t partition, std::int64_t ts) const;
@@ -113,7 +115,7 @@ class Stream {
   // (or nullopt when no group consumes the partition).
   void enforce_retention(std::int64_t now, const std::function<std::optional<std::uint64_t>(std::uint32_t)>& interest_floor);
   // Moves segments that are due to the second storage tier; returns how many.
-  std::size_t move_segments(std::int64_t now);
+  std::size_t move_segments(std::int64_t now, std::stop_token st = {});
   Result<void> purge(std::optional<std::uint64_t> up_to = std::nullopt);
   std::size_t compact();
   storage::VerifyReport verify() const;

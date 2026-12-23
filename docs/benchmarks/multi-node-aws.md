@@ -325,7 +325,9 @@ joins empty and the oldest leaves.
 The 4 GiB run stopped because the test's client used a connection to a machine that had just
 lost power, and gave up on `replicas.add`. The servers were healthy. `ClusterClient` now
 repeats `replicas.add` and `replicas.remove`, which is safe because repeating them changes
-nothing. **The 4 GiB run has not been repeated on separate machines yet.**
+nothing. It was then repeated on **one** machine, with
+kills only: 20 of 20 rounds, 15 leader kills, 4,547,660 messages and 142,976 jobs, none lost or
+doubled, copies equal, longest pause 3.2 s. **It has not been repeated on separate machines yet.**
 
 **Found and fixed:** after a power loss, a node could be left with an empty `FORMAT` file and
 refuse to start. Small state files are now written to a temporary file, synced, renamed, and

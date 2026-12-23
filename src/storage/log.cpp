@@ -1,4 +1,5 @@
 #include "rstratix/storage/log.hpp"
+#include "rstratix/storage/object_store.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -61,10 +62,10 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
       Segment::Moved m{o.at("base").to_number<std::uint64_t>(), o.at("size").to_number<std::uint64_t>(), o.at("next").to_number<std::uint64_t>(),
                        o.at("count").to_number<std::uint64_t>(), o.at("max_ts").to_number<std::int64_t>(), std::string(o.at("dir").as_string())};
       std::error_code fe;
-      if (!cfg.tier_dir.empty() && !fs::exists(m.dir / Segment::file_name(m.base, ".log"), fe) &&
+      if (!cfg.tier_dir.empty() && !ObjectStore::is(cfg.tier_dir) && !ObjectStore::is(m.dir) && !fs::exists(m.dir / Segment::file_name(m.base, ".log"), fe) &&
           fs::exists(cfg.tier_dir / Segment::file_name(m.base, ".log"), fe))
         m.dir = cfg.tier_dir;  // the volume is mounted somewhere else now
-      auto seg = Segment::open_moved(m, cfg.max_record_bytes);
+      auto seg = Segment::open_moved(m, cfg.max_record_bytes, dir);
       bool local = std::ranges::find(bases, m.base) != bases.end();
       if (!seg->reachable()) {
         if (local) continue;  // still complete here: it is moved again later
@@ -74,7 +75,7 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
       if (local) {
         std::erase(bases, m.base);
         fs::remove(dir / Segment::file_name(m.base, ".log"));
-        fs::remove(dir / Segment::file_name(m.base, ".idx"));
+        if (!seg->in_object_store()) fs::remove(dir / Segment::file_name(m.base, ".idx"));
       }
       l->tiered_[m.base] = m;
       l->segs_.emplace(m.base, std::move(seg));
@@ -433,6 +434,14 @@ void Log::set_tiering(std::int64_t after_ms, std::uint64_t after_bytes) {
   cfg_.tier_after_bytes = after_bytes;
 }
 
+bool Log::slow(std::uint64_t from) const {
+  std::shared_lock lk(mu_);
+  auto it = segs_.upper_bound(std::max(from, start_offset_));
+  if (it != segs_.begin()) --it;
+  while (it != segs_.end() && it->second->next_offset() <= from) ++it;
+  return it != segs_.end() && it->second->in_object_store();
+}
+
 TierInfo Log::tier_info() const {
   std::vector<std::shared_ptr<Segment>> moved;
   {
@@ -496,7 +505,7 @@ bool Log::move_segment(std::int64_t now) {
       throw;
     }
   }
-  std::shared_ptr<Segment> there = Segment::open_moved(m, cfg_.max_record_bytes);
+  std::shared_ptr<Segment> there = Segment::open_moved(m, cfg_.max_record_bytes, dir_);
   bool swapped = false;
   {
     std::unique_lock lk(mu_);
@@ -506,7 +515,7 @@ bool Log::move_segment(std::int64_t now) {
     drop_moved({there});
     return true;
   }
-  seg->remove();
+  seg->remove(there->in_object_store());
   static auto& n = metrics::Registry::global().counter("rstratix_tier_moved_segments_total", "", "Log segments moved to the second storage tier");
   static auto& b = metrics::Registry::global().counter("rstratix_tier_moved_bytes_total", "", "Bytes moved to the second storage tier");
   n.inc();
@@ -523,7 +532,7 @@ void Log::destroy() {
   lk.unlock();
   for (auto& s : moved) s->remove();
   std::error_code ec;
-  if (!cfg_.tier_dir.empty()) {  // only what is empty now
+  if (!cfg_.tier_dir.empty() && !ObjectStore::is(cfg_.tier_dir)) {  // only what is empty now
     fs::remove(cfg_.tier_dir, ec);
     fs::remove(cfg_.tier_dir.parent_path(), ec);
   }

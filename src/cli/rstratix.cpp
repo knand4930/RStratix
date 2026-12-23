@@ -27,6 +27,7 @@
 #include <thread>
 
 #include "rstratix/ops/backup.hpp"
+#include "rstratix/storage/object_store.hpp"
 #include "rstratix/common/ids.hpp"
 #include "rstratix/common/config.hpp"
 #include "rstratix/auth/token_store.hpp"

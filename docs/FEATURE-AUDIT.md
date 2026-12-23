@@ -45,7 +45,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Storage engine abstraction | **Exists** | `storage/partition_store.hpp`: `StorageBackends` registry (`file`, `memory`, plugins via `plugin.hpp`) |
 | Parallel queues (sharding) | **Exists** | `shards` on a queue: independent locks and stores, routing by message id or key, shard-aware tags ([PROTOCOL.md](PROTOCOL.md#sharded-queues)). **Gap:** sharded and replicated together |
 | Efficient large backlogs | **Exists** | lazy queues with a memory window: 100M jobs in 143 MiB of heap (`docs/benchmarks/scale.md`) |
-| Tiered storage (NVMe + object storage) | **Partial** (0.17) | full segments move to a second volume, verified before the local file is deleted ([OPERATIONS.md](OPERATIONS.md#tiered-storage)). **Gap:** S3-compatible stores |
+| Tiered storage (NVMe + object storage) | **Partial** (0.17) | full segments move to a second volume, verified before the local file is deleted or to an S3-compatible store ([OPERATIONS.md](OPERATIONS.md#tiered-storage)). **Gap:** segments are never shared between replicas; no instance roles |
 | Built-in key-value store | **Missing** | compacted streams give last-value-per-key, but there is no KV API |
 | Built-in object storage | **Missing** | — |
 
@@ -92,7 +92,7 @@ Each area of the platform checked against the code. "Planned" names the mileston
 | Security and governance | **Partial** | TLS / mTLS, RBAC, tenants, audit log, token rotation (`rotated_from`), HttpOnly dashboard sessions | no encryption at rest, no external secret store (Vault, KMS) |
 | Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent`, OTLP span export for requests and publishes, p99.9 and p99.99 (0.17), alerts, dashboard | no spans for delivery and replication |
 | Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0; both were started again on 2026-12-23 and have not finished ([reliability.md](benchmarks/reliability.md)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
-| Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran) | no stateful stream processing, no connector framework |
+| Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran), `rstratix-connect` (0.17): file source, HTTP sink, windows, joins and look-ups with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | other connectors; state larger than memory; Kafka Streams is untested |
 | Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | no AVX2 / AVX-512 variants chosen at run time |
 
 ## Roadmap
@@ -116,7 +116,7 @@ performance matters, and documentation.
 | M10 | Schema registry | – | JSON Schema done; next: Protocol Buffers, registry replication |
 | M11 | Workflow DAG | M4, M5 | workflow definitions, dependency tracking, fan-out and fan-in, failure policies |
 | M12 | KV and object store | M3 | KV on replicated compacted streams (get, put, watch, compare-and-set); objects as chunked streams |
-| M13 | Tiered storage (**second volume done in 0.17**) | M3 | sealed segments offloaded to S3-compatible storage, read-through cache, retention by tier |
+| M13 | Tiered storage (**done in 0.17**) | M3 | sealed segments offloaded to S3-compatible storage, read-through cache, retention by tier |
 | M14 | ~~Federation and geo-replication~~ | – | done: pull links with exact stream resume and loop prevention |
 | M15 | Protocol compression | — | LZ4 or Zstandard per batch, negotiated at connect; benchmarked against uncompressed |
 

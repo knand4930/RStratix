@@ -85,6 +85,7 @@ add_library(rstratix_core
   src/common/config.cpp
   src/common/message.cpp
   src/common/config_validate.cpp
+  src/storage/object_store.cpp
   src/storage/segment.cpp
   src/storage/log.cpp
   src/storage/meta_store.cpp
@@ -112,12 +113,13 @@ add_library(rstratix_core
   src/auth/token_store.cpp
   src/auth/scram.cpp
   src/net/codec.cpp
+  src/net/http_client.cpp
   src/ops/sysinfo.cpp
   src/ops/service.cpp
   src/ops/backup.cpp
 )
 target_include_directories(rstratix_core PUBLIC include)
-target_link_libraries(rstratix_core PUBLIC rstratix_boost Threads::Threads OpenSSL::Crypto ${RSTRATIX_COMPUTE_LIBS} PRIVATE rstratix_options)
+target_link_libraries(rstratix_core PUBLIC rstratix_boost Threads::Threads OpenSSL::SSL OpenSSL::Crypto ${RSTRATIX_COMPUTE_LIBS} PRIVATE rstratix_options)
 target_compile_definitions(rstratix_core PUBLIC ${RSTRATIX_COMPUTE_DEFS})
 target_compile_definitions(rstratix_core PUBLIC RSTRATIX_VERSION="${PROJECT_VERSION}")
 
@@ -146,7 +148,7 @@ add_library(rstratix_server_lib
 )
 target_link_libraries(rstratix_server_lib PUBLIC rstratix_core rstratix_client OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
 
-add_library(rstratix_client src/client/client.cpp src/client/cluster_client.cpp src/client/udp_publisher.cpp src/net/quic.cpp src/net/http_client.cpp)
+add_library(rstratix_client src/client/client.cpp src/client/cluster_client.cpp src/client/udp_publisher.cpp src/net/quic.cpp)
 target_link_libraries(rstratix_client PUBLIC rstratix_core OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
 
 add_executable(rstratixd src/server/main.cpp)
@@ -170,6 +172,12 @@ endif()
 
 add_executable(rsxctl src/cli/rsxctl.cpp)
 target_link_libraries(rsxctl PRIVATE rstratix_client rstratix_options)
+
+# connectors: a program of its own, next to the brokers
+add_library(rstratix_connect_lib src/connect/runner.cpp src/connect/builtin.cpp src/connect/processor.cpp src/connect/stateful.cpp)
+target_link_libraries(rstratix_connect_lib PUBLIC rstratix_client PRIVATE rstratix_options)
+add_executable(rstratix-connect src/cli/connect.cpp)
+target_link_libraries(rstratix-connect PRIVATE rstratix_connect_lib rstratix_options)
 
 add_executable(rstratix src/cli/rstratix.cpp)
 target_link_libraries(rstratix PRIVATE rstratix_client rstratix_options)
@@ -239,9 +247,10 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_trace.cpp
     tests/test_backup.cpp
     tests/test_membership.cpp
+    tests/test_connect.cpp tests/test_object_store.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
-  target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)
+  target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_connect_lib rstratix_client rstratix_options)
   target_compile_definitions(rstratix_tests PRIVATE RSTRATIX_CLI_PATH="$<TARGET_FILE:rstratix>")
   add_dependencies(rstratix_tests rstratix rstratixd)
   # Independent parts, so that `ctest -j4` runs them side by side.
@@ -280,7 +289,7 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/share/dashboard/index.html
 add_custom_target(rstratix_dashboard_asset ALL DEPENDS ${CMAKE_BINARY_DIR}/share/dashboard/index.html)
 
 # core: one process, minimal profile, systemd units, CLI
-install(TARGETS rstratixd rstratix rsxctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT core)
+install(TARGETS rstratixd rstratix rsxctl rstratix-connect RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT core)
 install(FILES packaging/systemd/rstratix.service packaging/systemd/rstratix@.service DESTINATION ${RSTRATIX_UNITDIR} COMPONENT core)
 install(FILES packaging/config/rstratix.conf DESTINATION ${RSTRATIX_SYSCONFDIR} COMPONENT core)
 install(FILES README.md LICENSE NOTICE DESTINATION ${CMAKE_INSTALL_DOCDIR} COMPONENT core)
@@ -363,8 +372,8 @@ file(GLOB RSTRATIX_TARBALL_DOCS ${CMAKE_SOURCE_DIR}/README.md ${CMAKE_SOURCE_DIR
 add_custom_target(binary-tarball
   COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_BINARY_DIR}/tarball
   COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin
-  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:rstratixd> $<TARGET_FILE:rstratix> $<TARGET_FILE:rsxctl> ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/
-  COMMAND strip ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratixd ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratix ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rsxctl
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:rstratixd> $<TARGET_FILE:rstratix> $<TARGET_FILE:rsxctl> $<TARGET_FILE:rstratix-connect> ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/
+  COMMAND strip ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratixd ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratix ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rsxctl ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratix-connect
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/packaging ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/packaging
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/share/dashboard/index.html ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/share/rstratix/dashboard/index.html
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/docs ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/docs
@@ -373,5 +382,5 @@ add_custom_target(binary-tarball
   COMMAND ${CMAKE_COMMAND} -DLIB=${RSTRATIX_JEMALLOC_LIB} -DDEST=${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}
           -P ${CMAKE_SOURCE_DIR}/cmake/BundleJemalloc.cmake
   COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_BINARY_DIR}/tarball tar -czf ${CMAKE_BINARY_DIR}/rstratix-${PROJECT_VERSION}-linux-${CMAKE_SYSTEM_PROCESSOR}.tar.gz rstratix-${PROJECT_VERSION}
-  DEPENDS rstratixd rstratix rsxctl rstratix_dashboard_asset
+  DEPENDS rstratixd rstratix rsxctl rstratix-connect rstratix_dashboard_asset
   COMMENT "binary tarball: install with ./rstratix-${PROJECT_VERSION}/bin/rstratix install")

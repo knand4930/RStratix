@@ -39,6 +39,7 @@ const std::vector<WorkloadInfo>& workloads() {
       {"log_query", Pool::blocking, "log search, trace/request-id lookup and statistics over log files"},
       {"log_export", Pool::blocking, "log export"},
       {"config_backup", Pool::blocking, "configuration backup and restore (file I/O, fsync)"},
+      {"tier_read", Pool::blocking, "reads of messages that are in the object store (network I/O)"},
       {"webhook", Pool::blocking, "outbound alert notifications and channel tests (network I/O)"},
       {"kafka", Pool::blocking, "Kafka listener: logins, topic management, large batches"},
       {"transaction", Pool::blocking, "atomic publishes to several destinations (wait for the transaction log)"},

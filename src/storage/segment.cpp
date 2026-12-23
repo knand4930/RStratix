@@ -17,6 +17,7 @@
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
+#include "rstratix/storage/object_store.hpp"
 
 namespace rstratix::storage {
 
@@ -225,10 +226,14 @@ void Segment::map_file() {
   }
 }
 
-void Segment::remove() {
+void Segment::remove(bool keep_index) {
   std::error_code ec;
-  std::filesystem::remove(path_, ec);
-  std::filesystem::remove(dir_ / file_name(base_, ".idx"), ec);
+  if (object_) {
+    ObjectStore::instance().remove_later(path_);
+  } else {
+    std::filesystem::remove(path_, ec);
+  }
+  if (!keep_index) std::filesystem::remove(dir_ / file_name(base_, ".idx"), ec);
 }
 
 std::uint64_t Segment::lookup(std::uint64_t offset) const {
@@ -245,8 +250,19 @@ std::size_t Segment::read_at(std::uint64_t pos, std::size_t len, std::string& ou
     out.append(map_ + pos, len);
     return len;
   }
-  auto file = moved_ ? moved_file() : nullptr;
   auto old = out.size();
+  if (object_) {
+    try {
+      ObjectStore::instance().read(path_, size_, pos, len, out);
+    } catch (...) {
+      out.resize(old);
+      failed_ = true;
+      throw;
+    }
+    failed_ = false;
+    return len;
+  }
+  auto file = moved_ ? moved_file() : nullptr;
   out.resize(old + len);
   std::size_t got = 0;
   while (got < len) {
@@ -284,14 +300,16 @@ std::shared_ptr<Segment::File> Segment::moved_file() const {
 
 bool Segment::reachable() const {
   if (!moved_) return true;
+  if (object_) return !failed_;
   std::error_code ec;
   auto n = std::filesystem::file_size(path_, ec);
   return !ec && n == size_;
 }
 
-std::unique_ptr<Segment> Segment::open_moved(const Moved& m, std::size_t max_record) {
+std::unique_ptr<Segment> Segment::open_moved(const Moved& m, std::size_t max_record, const std::filesystem::path& home) {
   std::unique_ptr<Segment> s(new Segment());
-  s->dir_ = m.dir;
+  s->object_ = ObjectStore::is(m.dir);
+  s->dir_ = s->object_ ? home : m.dir;
   s->path_ = m.dir / file_name(m.base, ".log");
   s->base_ = m.base;
   s->size_ = m.size;
@@ -306,6 +324,25 @@ std::unique_ptr<Segment> Segment::open_moved(const Moved& m, std::size_t max_rec
 }
 
 Segment::Moved Segment::copy_to(const std::filesystem::path& dir) const {
+  if (ObjectStore::is(dir)) {
+    if (auto r = scan(); r.valid_bytes != size_) throw std::runtime_error(std::format("{}: invalid data at byte {}", path_.string(), r.valid_bytes));
+    auto to = dir / file_name(base_, ".log");
+    auto& store = ObjectStore::instance();
+    store.put(to, size_, [&](std::uint64_t pos, std::size_t len, std::string& out) {
+      if (copy_progress) copy_progress();
+      if (read_at(pos, len, out) != len) throw std::runtime_error("short read of " + path_.string());
+    });
+    std::string mine;
+    for (std::uint64_t pos = 0; pos < size_; pos += ObjectStore::kPart) {  // what the store gives back
+      auto n = std::min<std::uint64_t>(ObjectStore::kPart, size_ - pos);
+      mine.clear();
+      if (copy_progress) copy_progress();
+      read_at(pos, n, mine);
+      if (store.get(to, pos, n) != mine) throw std::runtime_error("the copy " + to.string() + " differs from the original");
+    }
+    write_index(dir_);
+    return {base_, size_, next_, count_, max_ts_, dir};
+  }
   std::filesystem::create_directories(dir);
   auto to = dir / file_name(base_, ".log"), tmp = dir / file_name(base_, ".log.tmp");
   std::uint32_t crc = 0;
@@ -316,6 +353,7 @@ Segment::Moved Segment::copy_to(const std::filesystem::path& dir) const {
     std::string buf;
     for (std::uint64_t at = 0; at < size_; at += buf.size()) {
       buf.clear();
+      if (copy_progress) copy_progress();
       if (!read_at(at, 1 << 20, buf)) throw std::runtime_error("short read of " + path_.string());
       crc = crc32c(crc, buf.data(), buf.size());
       pwrite_all(out.fd, buf.data(), buf.size(), at, "write " + tmp.string());
@@ -331,6 +369,7 @@ Segment::Moved Segment::copy_to(const std::filesystem::path& dir) const {
     std::uint32_t back = 0;
     std::uint64_t n = 0;
     for (;;) {
+      if (copy_progress) copy_progress();
       auto r = ::read(in.fd, buf.data(), buf.size());
       if (r < 0 && errno == EINTR) continue;
       if (r < 0) throw_errno("read " + tmp.string());

@@ -293,13 +293,15 @@ int cmd_backup(const Args& a) {
   if (a.pos.size() < 3 || (sub != "create" && sub != "verify" && sub != "restore"))
     die("usage: rstratix backup create|restore DIR [--data-dir D | --file CONF], or rstratix backup verify DIR");
   std::string data = a.get("data-dir");
-  if (sub != "verify" && data.empty()) {
-    Config c;
+  Config c;
+  if (sub != "verify" && (data.empty() || !a.get("file").empty())) {
     std::vector<std::string> e;
     auto path = config_file_path(a);
     if (!load_config_file(path, c, e)) die("cannot read " + path + ": give --data-dir or --file");
-    data = c.data_dir;
+    if (data.empty()) data = c.data_dir;
   }
+  // Segments in an object store belong into the backup: --file says how to reach it.
+  storage::ObjectStore::instance().configure({c.tier_s3_endpoint, c.tier_s3_region, c.tier_s3_credentials_file, c.tier_s3_ca_file, c.tier_cache_bytes});
   std::vector<std::string> problems;
   auto r = sub == "create" ? ops::create_backup(data, a.pos[2]) : sub == "verify" ? ops::verify_backup(a.pos[2], &problems) : ops::restore_backup(a.pos[2], data);
   for (auto& p : problems) std::cerr << "  " << p << "\n";

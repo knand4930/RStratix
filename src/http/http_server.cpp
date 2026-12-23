@@ -500,6 +500,8 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     if (op == "fetch") {
       auto st = jsonu::str(o, "stream");
       if (!principal_.can_consume(st)) return error(o, {Errc::forbidden, "consume not permitted"});
+      if (auto s = b_.stream(st); s && s->slow(jsonu::num<std::uint32_t>(o, "partition", 0), jsonu::num<std::uint64_t>(o, "offset", 0)))
+        return error(o, {Errc::invalid_argument, "these messages are in the object store: read them with GET /api/v1/streams/{name}/messages"});
       auto r = metered_fetch(b_, st, jsonu::num<std::uint32_t>(o, "partition", 0), jsonu::num<std::uint64_t>(o, "offset", 0),
                         jsonu::num<std::size_t>(o, "max", 100), jsonu::num<std::size_t>(o, "max_bytes", 1 << 20));
       if (!r) return error(o, r.error());
@@ -598,9 +600,10 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
               co_await bhttp::async_write(stream_, res, use_awaitable);
               break;
             }
-            auto [p, authed] = principal_for(req, "ws", "websocket");
+            // Not a structured binding: GCC 15 does not destroy one that lives across co_await.
+            auto who = principal_for(req, "ws", "websocket");
             auto peer = peer_ip();
-            auto wss = std::make_shared<WsSession<ws::stream<Stream>>>(srv_, ws::stream<Stream>(std::move(stream_)), p, authed, peer);
+            auto wss = std::make_shared<WsSession<ws::stream<Stream>>>(srv_, ws::stream<Stream>(std::move(stream_)), who.first, who.second, peer);
             co_await wss->run(req);
             co_return;
           }
@@ -629,6 +632,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
         try {
           auto wl = exec::http_workload(req.method_string(), req.target());
           if (wl.empty() && waits_for_majority(req)) wl = "replicated_publish";
+          if (wl.empty() && waits_for_object_store(req)) wl = "tier_read";
           res = co_await exec::offload(std::move(wl), std::move(handle_req));
         } catch (const exec::Overloaded& e) {
           res = reply_err({Errc::unavailable, e.what()});
@@ -1099,6 +1103,15 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     if (P.size() != 5 || P[2] != "streams" || P[4] != "messages") return false;
     auto s = b_.stream(P[3]);
     return s && s->replicated();
+  }
+
+  bool waits_for_object_store(const Request& req) const {
+    if (req.method() != bhttp::verb::get) return false;
+    auto t = parse_target(req.target());
+    if (t.parts.size() != 5 || t.parts[2] != "streams" || t.parts[4] != "messages") return false;
+    auto s = b_.stream(t.parts[3]);
+    auto part = static_cast<std::uint32_t>(t.qn("partition", 0));
+    return s && part < s->partition_count() && s->slow(part, t.q("since_ms").empty() ? t.qn("offset", 0) : s->start_offset(part));
   }
 
   Response route(const Request& req) {

@@ -1648,7 +1648,18 @@ class Session final : public SessionBase {
           reply_err(f.corr, *no);
           break;
         }
-        std::uint64_t at = ts == -1 ? s->start_offset(part) : ts == -2 ? s->end_offset(part) : *s->offset_for_timestamp(part, ts);
+        std::uint64_t at = 0;
+        if (ts >= 0) {
+          auto o = s->slow(part, s->start_offset(part)) ? co_await exec::offload("tier_read", [s, part, ts] { return s->offset_for_timestamp(part, ts); })
+                                                        : s->offset_for_timestamp(part, ts);
+          if (!o) {
+            reply_err(f.corr, o.error());
+            break;
+          }
+          at = *o;
+        } else {
+          at = ts == -1 ? s->start_offset(part) : s->end_offset(part);
+        }
         std::string body;
         Writer w(body);
         w.varint(s->start_offset(part));
@@ -2162,7 +2173,10 @@ class Session final : public SessionBase {
       }
       max = std::min(max, std::max<std::uint64_t>(1, meter->delivery.available()));
     }
-    auto res = b_.fetch(st, part, off, max, max_bytes);
+    Result<std::vector<Message>> res;
+    if (auto s = b_.stream(st); s && s->slow(part, off))
+      res = co_await exec::offload("tier_read", [this, self = shared_from_this(), st, part, off, max, max_bytes] { return b_.fetch(st, part, off, max, max_bytes); });
+    else res = b_.fetch(st, part, off, max, max_bytes);
     if (res && res->empty() && wait_ms > 0) {
       // The broker holds only a weak reference to the timer: a fetch still waiting when the
       // node stops must not leave one behind that outlives the event loop.

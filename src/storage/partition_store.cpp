@@ -30,6 +30,7 @@ class FileStore final : public PartitionStore {
   bool move_segment(std::int64_t now) override { return log_->move_segment(now); }
   void set_tiering(std::int64_t ms, std::uint64_t bytes) override { log_->set_tiering(ms, bytes); }
   TierInfo tier_info() const override { return log_->tier_info(); }
+  bool slow(std::uint64_t from) const override { return log_->slow(from); }
   void set_retention(std::uint64_t b, std::int64_t ms) override { log_->set_retention(b, ms); }
   bool persistent() const override { return true; }
   void destroy() override {

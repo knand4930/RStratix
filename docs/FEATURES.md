@@ -45,7 +45,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
 | 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
 | 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window, survives restart; producer sequences without a time limit | `dedup`, `stream`, `queue` |
-| 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; consume-transform-produce transactions for Kafka clients, also on a cluster (0.17) | `dedup`, `pipeline`, `broker` |
+| 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; consume-transform-produce transactions for Kafka clients, also on a cluster (0.17); windows and joins with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | `dedup`, `pipeline`, `broker` |
 | 20 | At-least-once | ● | ● | ● | ● | ● | ✅ | queues, groups |
 | 21 | At-most-once | ● | ● | ● | ● | ● | ✅ core subjects, fire-and-forget publish | |
 | 47 | Transactional messaging | – | ● | ● | ● | ○ | ✅ atomic publish to several streams and queues (`publish_txn`, op 16): all-or-nothing, crash-safe through a transaction log. No read isolation; local queues only | `broker` |
@@ -71,7 +71,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Log compaction | – | ● | ● | ● | – | ✅ | `log` |
 | – | Max-length / overflow policies | ● | – | – | ● | ● | ✅ drop_head / reject_publish / reject_publish_dlx | `queue` |
 | – | Sealed / deny-purge streams | ● | – | – | – | – | ✅ | `stream` |
-| – | Tiered / object storage | ○ | ● | ● | ● | – | 🟡 second volume (0.17); no object store | |
+| – | Tiered / object storage | ○ | ● | ● | ● | – | 🟡 second volume or S3-compatible store (0.17) | |
 | – | KV / object store | ● | – | – | – | – | ⏳ (compacted streams cover keyed state today) | |
 
 ## 4. Distribution and scale
@@ -131,7 +131,8 @@ documented feature sets in general terms, not a version-by-version audit.
 | 79 | Docker | ✅ optional package: image + Compose stack | `deploy/docker` |
 | 80 | Prometheus + Grafana | ✅ metrics + provisioned dashboard | `deploy/` |
 | – | Wire compatibility (Kafka API, AMQP 0-9-1, NATS, MQTT, STOMP) | 🟡 Kafka protocol listener ([KAFKA.md](KAFKA.md)); the others ⏳ | `kafka` |
-| – | Connectors (Kafka Connect / Pulsar IO style) | ⏳ as pipeline sources / sinks | |
+| – | Connectors (Kafka Connect / Pulsar IO style) | 🟡 own framework with a file source and an HTTP sink ([CONNECTORS.md](CONNECTORS.md)); Kafka Connect plugins do not run in it | `connect` |
+| – | Stateful stream processing (Kafka Streams style) | 🟡 windows, stream joins and table look-ups in `rstratix-connect`; state in memory, replicated as a stream | `connect` |
 
 ## 7. Installation and operations (v0.2)
 

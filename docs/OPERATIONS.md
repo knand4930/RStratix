@@ -168,8 +168,8 @@ example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
 
 ## Tiered storage
 
-Unreleased (0.17). Old segments of a stream move to a second, larger and cheaper volume and
-stay readable at the same offsets.
+Unreleased (0.17). Old segments of a stream move to a second, larger and cheaper volume, or to an
+S3-compatible object store, and stay readable at the same offsets.
 
 ```ini
 tier_dir = /mnt/big/rstratix      # a directory for this node alone; read at start
@@ -184,6 +184,8 @@ rsxctl admin '{"op":"stream.update","config":{"name":"orders","tier_after_ms":86
   segment being written never moves.
 - **How:** it is copied, synced, read back and compared. Only then is the local file
   deleted. A crash at any step leaves at least one complete copy, and the move is repeated.
+- **Its own service:** `tiering` moves segments (`rstratix service status tiering`), so a slow volume
+  or store does not hold up retention or anything else.
 - **Retention** covers both volumes: expired segments are deleted from the second one too.
 - **If the second volume is missing**, publishing and recent messages go on. Reads of moved
   messages fail with an error, never with a silent gap, and work again when the volume is
@@ -191,13 +193,53 @@ rsxctl admin '{"op":"stream.update","config":{"name":"orders","tier_after_ms":86
   Failed moves are counted in `rstratix_tier_errors_total`: alert on it.
 - **Backups** (`rstratix backup create`) include moved segments. A restore puts them back on
   the local volume, so it needs room for all of them.
-- **Not possible:** with `compact`, and with storage other than `file`. An S3-compatible
-  store is not supported yet; a mounted file system is.
+- **Not possible:** with `compact`, and with storage other than `file`.
 - **Going back:** once `tier_dir` has been set, versions before 0.17 refuse the data
   directory ([INSTALL.md](INSTALL.md)).
 
+### In an object store
+
+```ini
+tier_dir = s3://my-bucket/node-1                 # bucket and prefix; the prefix is for this node alone
+tier_s3_region = eu-central-1
+tier_s3_credentials_file = /etc/rstratix/s3.keys # aws_access_key_id = ...  aws_secret_access_key = ...
+# tier_s3_endpoint = https://minio.example:9000  # for a store other than Amazon S3
+# tier_s3_ca_file = /etc/rstratix/ca.pem
+# tier_cache_bytes = 268435456                   # memory for blocks of 4 MiB that were read
+```
+
+Everything above applies, and:
+
+- **Credentials** need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and
+  `s3:AbortMultipartUpload` on the prefix, and `s3:ListBucket` on the bucket (without it S3 answers
+  403 instead of 404 for an object that is not there, and the first start fails). The file is
+  read again for every request, so keys can be replaced while the node runs. Without a file the
+  `AWS_*` environment variables are used. Roles of an instance are not supported.
+- **One prefix, one node.** The first start leaves an object `RSTRATIX-OWNER` there, and a second
+  node is refused. In a cluster every replica keeps its own copy in its own prefix.
+- **Moves** upload a segment (in parts of 16 MiB when larger), read all of it back and compare it.
+- **Reads** come through a cache and run outside the event loops; expect tens of milliseconds
+  for a block that is not cached. A WebSocket `fetch` of such messages is refused: use HTTP or
+  the binary protocol.
+- **Outage:** requests are tried three times; then reads of moved messages fail with an error and
+  segments stay local until the store answers. The node also starts without it, except the first
+  time with a new `tier_dir`.
+- **Deleting:** expired segments leave the stream at once, and their objects are deleted soon after,
+  again and again if the store does not answer. A node that stops or is killed before that leaves
+  them behind: they only cost space.
+- **Unfinished uploads** stay when a node is killed during one: give the bucket a rule that aborts incomplete multipart uploads after a day. Do **not** let bucket
+  rules delete objects: retention belongs to the stream.
+- **Backups:** `rstratix backup create DIR --file CONF` downloads the segments (the file
+  says how to reach the store). A restored node needs a new prefix.
+- **Losing the node's disk** loses the list of its segments (`tiered.json`) with everything else:
+  the store is no backup. A replica that is replaced copies everything from the others.
+
+**Tested** with Amazon S3 (100 MB, node killed 8 times during uploads) and with a small store in the
+tests that fails, hangs up and damages. Other stores are untested.
+
 Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`,
-`rstratix_tier_errors_total`.
+`rstratix_tier_errors_total`, `rstratix_tier_requests_total`,
+`rstratix_tier_request_errors_total`, `rstratix_tier_read_bytes_total`.
 
 ## Backup and recovery
 

@@ -1,3 +1,4 @@
+#include "rstratix/storage/object_store.hpp"
 #include "rstratix/broker/broker.hpp"
 #include <cstring>
 #include <tuple>
@@ -325,7 +326,16 @@ std::size_t Broker::purge_tenant(const std::string& tenant) {
   return n;
 }
 
-void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {
+void Broker::move_segments(std::int64_t now, std::stop_token st) {
+  try {
+    storage::ObjectStore::instance().remove_due();
+  } catch (const std::exception& e) {
+    if (!st.stop_requested()) log::error("deleting expired segments from the object store failed, it is tried again: {}", e.what());
+  }
+  for (auto& s : streams()) s->move_segments(now, st);
+}
+
+void Broker::run_housekeeping(std::int64_t now, bool compact_streams, bool move_segments) {
   last_retention_ = now;
   {
     // Before retention and compaction: once the destinations are flushed, no
@@ -349,7 +359,7 @@ void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {
         if (!upto.empty()) rep->truncate(std::move(upto));
       }
     }
-    s->move_segments(now);  // after retention: what is about to go is not copied first
+    if (move_segments) s->move_segments(now);  // after retention: what is about to go is not copied first
     s->save_state();
     if (compact_streams) s->compact();  // deferred under resource pressure (CPU/disk heavy, optional)
   }

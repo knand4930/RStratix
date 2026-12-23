@@ -68,6 +68,9 @@ struct GroupConsumerOptions {
   std::string start = "earliest";  // where to begin without a committed offset: earliest|latest
   std::size_t max_batch = 500;
   std::uint64_t wait_ms = 500;
+  // A member stays in the group while its handler works on one message, however slow it is,
+  // but at most this long (0 = without limit): then its partitions go to another member.
+  std::int64_t max_handler_ms = 300'000;
 };
 
 // Thread-safe client for the RStratix binary protocol. I/O runs on an internal thread;

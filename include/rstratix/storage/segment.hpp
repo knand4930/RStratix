@@ -1,9 +1,11 @@
 #pragma once
 #include <sys/uio.h>
 
+#include <atomic>
 #include <span>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,6 +21,9 @@ inline constexpr std::size_t kRecordHeader = 8;
 // Default upper bound used to reject corrupt length fields during recovery; override via
 // LogConfig::max_record_bytes (0 = only bounded by the file size).
 inline constexpr std::size_t kDefaultMaxRecord = 0;
+
+// Called now and then by this thread while it copies a segment; may throw to give up.
+inline thread_local std::function<void()> copy_progress;
 
 struct RecordInfo {
   std::uint64_t offset;
@@ -57,12 +62,14 @@ class Segment {
     std::filesystem::path dir;
   };
   // Never fails: while the file cannot be reached, reads throw and are tried again.
-  static std::unique_ptr<Segment> open_moved(const Moved& m, std::size_t max_record = kDefaultMaxRecord);
+  // `home` is the directory it came from: the index of a segment in an object store stays there.
+  static std::unique_ptr<Segment> open_moved(const Moved& m, std::size_t max_record = kDefaultMaxRecord, const std::filesystem::path& home = {});
   // Copies this sealed segment into `dir`, durably, and reads the copy back from the
   // device: every record is checked. Throws when anything differs.
   Moved copy_to(const std::filesystem::path& dir) const;
   bool moved() const { return moved_; }
-  bool reachable() const;  // moved: the file is there and has its size
+  bool in_object_store() const { return object_; }  // reads can take long: not on an event loop
+  bool reachable() const;  // moved: the file is there and has its size (object store: the last read worked)
 
   // Appends pre-framed records (one write syscall). `infos` describe each record.
   void append(std::string_view framed, const std::vector<RecordInfo>& infos);
@@ -77,7 +84,7 @@ class Segment {
   // see the zeros (reads stop at size_bytes()); seal() and close trim them.
   void zero_ahead(std::uint64_t upto, std::uint64_t chunk);
   void seal();  // stop accepting writes, persist index, mmap for reads
-  void remove();  // unlinks the files; readers that still hold the segment can finish
+  void remove(bool keep_index = false);  // unlinks the files; readers that still hold the segment can finish
 
   // Returns the file position of the last indexed record with offset <= `offset`.
   std::uint64_t lookup(std::uint64_t offset) const;
@@ -118,7 +125,8 @@ class Segment {
   std::size_t max_record_ = 0;
   std::uint64_t bytes_since_index_ = 0;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> index_;  // (offset, position)
-  bool sealed_ = false, moved_ = false;
+  bool sealed_ = false, moved_ = false, object_ = false;
+  mutable std::atomic<bool> failed_{false};  // the last read from the object store
   struct File;  // an open file of a moved segment
   std::shared_ptr<File> moved_file() const;
   mutable std::mutex file_mu_;

@@ -93,7 +93,7 @@ class LoopService : public Service {
  public:
   using Step = std::function<void(std::stop_token)>;
   LoopService(std::string name, std::string type, std::string description, std::vector<std::string> deps,
-              std::function<std::int64_t()> interval_ms, Step step);
+              std::function<std::int64_t()> interval_ms, Step step, std::int64_t grace_ms = 2000);  // unhealthy after 3 intervals + grace
   ~LoopService() override;
   void wake();
   bool self_heartbeat() const override { return true; }
@@ -108,6 +108,7 @@ class LoopService : public Service {
  private:
   std::function<std::int64_t()> interval_;
   Step step_;
+  std::int64_t grace_ms_;
   std::jthread thread_;
   std::atomic<std::uint32_t> tid_{0};
   std::mutex wake_mu_;

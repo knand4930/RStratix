@@ -145,9 +145,9 @@ json::object Service::info() const {
 
 // ------------------------------------------------------------------ LoopService
 LoopService::LoopService(std::string name, std::string type, std::string description, std::vector<std::string> deps,
-                         std::function<std::int64_t()> interval_ms, Step step)
+                         std::function<std::int64_t()> interval_ms, Step step, std::int64_t grace_ms)
     : Service(std::move(name), std::move(type), std::move(description), std::move(deps)),
-      interval_(std::move(interval_ms)), step_(std::move(step)) {
+      interval_(std::move(interval_ms)), step_(std::move(step)), grace_ms_(grace_ms) {
   beat_interval_ms_ = interval_();
 }
 
@@ -211,7 +211,7 @@ Health LoopService::health() const {
   auto h = Service::health();
   if (state() != ServiceState::running) return h;
   auto age = now_ms() - last_heartbeat();
-  auto limit = 3 * beat_interval_ms_ + 2000;
+  auto limit = 3 * beat_interval_ms_ + grace_ms_;
   if (age > limit) return {false, std::format("no heartbeat for {} ms (limit {} ms) - worker stuck?", age, limit)};
   return {true, std::format("heartbeat {} ms ago", age)};
 }

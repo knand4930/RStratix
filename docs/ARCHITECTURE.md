@@ -187,7 +187,9 @@ format; see the roadmap).
   only after the previous owner has heartbeated and dropped it. Commits are fenced by
   ownership, so two members never process the same partition at once (the integration
   test checks for zero duplicates). Sessions expire after `session_timeout_ms` without a
-  heartbeat. `exclusive` groups admit a single member (Pulsar exclusive subscription).
+  heartbeat or a commit. The client's `run_group_consumer` commits its progress while a slow
+  handler works, so the member keeps its place (at most `max_handler_ms` per message, default
+  5 minutes). `exclusive` groups admit a single member (Pulsar exclusive subscription).
 - **Queue dispatch.** A pluggable policy chooses among consumers that have credit:
   `round_robin`, `least_loaded`, `key_shared` (per-key affinity, Pulsar Key_Shared) or
   `single_active` (RabbitMQ single-active-consumer).

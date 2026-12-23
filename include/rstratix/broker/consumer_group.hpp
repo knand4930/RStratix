@@ -56,7 +56,7 @@ class GroupCoordinator {
   // Offsets of replicated streams: the leader checks, the commit goes through Raft, and
   // every replica stores it (no journal: the stream's Raft state holds the offsets).
   Result<void> check_commit(const std::string& group, const std::string& stream, std::uint32_t partition,
-                            std::uint64_t generation, const std::string& member_id) const;
+                            std::uint64_t generation, const std::string& member_id);
   void store_offset(const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset);
   struct StoredOffset {
     std::string group;
@@ -103,7 +103,7 @@ class GroupCoordinator {
     std::vector<Member> members;  // join order
     std::map<TopicPartition, std::uint64_t> offsets;
   };
-  static Result<void> check_commit_locked(const Group& g, const TopicPartition& tp, std::uint64_t generation,
+  static Result<void> check_commit_locked(Group& g, const TopicPartition& tp, std::uint64_t generation,
                                           const std::string& member_id);
   void rebalance_locked(const std::string& name, Group& g);
   // Computes the member's currently-available partitions (target minus partitions still

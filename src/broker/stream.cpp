@@ -608,6 +608,11 @@ Result<std::vector<Message>> Stream::fetch(std::uint32_t p, std::uint64_t offset
   }
 }
 
+bool Stream::slow(std::uint32_t p, std::uint64_t offset) const {
+  std::shared_lock lk(mu_);
+  return p < parts_.size() && parts_[p]->slow(offset);
+}
+
 Result<std::uint64_t> Stream::offset_for_timestamp(std::uint32_t p, std::int64_t ts) const {
   std::shared_lock lk(mu_);
   if (p >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
@@ -823,17 +828,18 @@ void Stream::enforce_retention(std::int64_t now,
   }
 }
 
-std::size_t Stream::move_segments(std::int64_t now) {
+std::size_t Stream::move_segments(std::int64_t now, std::stop_token st) {
   std::size_t n = 0;
   for (std::uint32_t p = 0;; ++p) {
     // The lock is given up between segments: copying one can take seconds.
     for (int k = 0; k < 16; ++k) {
       std::shared_lock lk(mu_);
-      if (p >= parts_.size()) return n;
+      if (p >= parts_.size() || st.stop_requested()) return n;
       try {
         if (!parts_[p]->move_segment(now)) break;
         ++n;
       } catch (const std::exception& e) {
+        if (st.stop_requested()) return n;  // given up on purpose
         static auto& errors = metrics::Registry::global().counter("rstratix_tier_errors_total", "", "Failed moves to the second storage tier (the data stays where it was)");
         errors.inc();
         log::error("stream {}: moving a segment to the second storage tier failed, it stays where it is: {}", cfg_.name, e.what());

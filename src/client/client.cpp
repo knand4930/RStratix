@@ -7,6 +7,7 @@
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
+#include <condition_variable>
 #include <cstring>
 #include <format>
 #include <random>
@@ -1184,6 +1185,36 @@ Result<void> Client::run_group_consumer(const GroupConsumerOptions& o,
   std::vector<Pos> owned;
   std::uint64_t generation = 0;
 
+  // While a handler runs, this thread shows the server that the member is alive, by
+  // committing how far it got. Not with heartbeats: those would also hand over partitions
+  // that this member still works on.
+  struct Work {
+    std::mutex mu;  // also held during its commits: they never overtake those of the loop
+    std::condition_variable_any cv;
+    bool busy = false;
+    Pos at;
+    std::uint64_t generation = 0;
+    std::string member;
+    std::chrono::steady_clock::time_point since;  // the start of the running handler
+  } work;
+  std::jthread keepalive;
+  if (o.session_timeout_ms > 0)
+    keepalive = std::jthread([&](std::stop_token stop) {
+      std::unique_lock lk(work.mu);
+      while (!stop.stop_requested()) {
+        work.cv.wait_for(lk, stop, std::chrono::milliseconds(std::max<std::int64_t>(50, o.session_timeout_ms / 3)), [] { return false; });
+        if (stop.stop_requested() || closed_) return;
+        if (!work.busy) continue;
+        if (o.max_handler_ms > 0 && std::chrono::steady_clock::now() - work.since > std::chrono::milliseconds(o.max_handler_ms)) continue;
+        (void)commit(o.group, work.at.stream, work.at.partition, work.at.next, work.generation, work.member);
+      }
+    });
+  auto idle = [&] {
+    std::lock_guard lk(work.mu);
+    work.busy = false;
+  };
+  std::size_t turn = 0;  // the partition to go on with
+
   auto load_assignment = [&](const json::object& s) -> Result<void> {
     generation = jsonu::num<std::uint64_t>(s, "generation");
     owned.clear();
@@ -1231,8 +1262,11 @@ Result<void> Client::run_group_consumer(const GroupConsumerOptions& o,
       last_hb = {};  // force a heartbeat to pick up new assignments
       continue;
     }
-    bool any = false;
-    for (auto& p : owned) {
+    bool any = false, check_in = false;
+    if (turn >= owned.size()) turn = 0;
+    for (std::size_t k = 0; k < owned.size() && !check_in; ++k) {
+      auto at = (turn + k) % owned.size();
+      auto& p = owned[at];
       auto wait = owned.size() == 1 ? o.wait_ms : 0;
       auto msgs = fetch(p.stream, p.partition, p.next, static_cast<std::uint32_t>(o.max_batch), 4 << 20,
                         static_cast<std::uint32_t>(wait));
@@ -1240,22 +1274,48 @@ Result<void> Client::run_group_consumer(const GroupConsumerOptions& o,
       if (msgs->empty()) continue;
       any = true;
       for (auto& m : *msgs) {
-        if (!handler(m, p.partition)) {
+        {
+          std::lock_guard lk(work.mu);
+          work.at = p;
+          work.generation = generation;
+          work.member = member;
+          work.since = std::chrono::steady_clock::now();
+          work.busy = true;
+        }
+        bool more = false;
+        try {
+          more = handler(m, p.partition);
+        } catch (...) {  // this message is not done, those before it are
+          idle();
+          (void)commit(o.group, p.stream, p.partition, p.next, generation, member);
+          (void)group_leave(o.group, member);
+          throw;
+        }
+        idle();
+        if (!more) {
           (void)commit(o.group, p.stream, p.partition, m.offset + 1, generation, member);
           (void)group_leave(o.group, member);
           return {};
         }
         p.next = m.offset + 1;
+        // A long batch is left in time for a heartbeat. The rest is fetched again, after the
+        // other partitions had their turn.
+        if (st.stop_requested() || std::chrono::steady_clock::now() - last_hb > hb_every) {
+          check_in = true;
+          turn = at + 1;
+          break;
+        }
       }
       if (auto c = commit(o.group, p.stream, p.partition, p.next, generation, member); !c) {
         if (c.error().code == Errc::conflict) {  // rebalanced underneath us
           last_hb = {};
+          check_in = true;
           break;
         }
         return c;
       }
     }
-    if (!any && owned.size() > 1) std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::uint64_t>(o.wait_ms, 50)));
+    if (!any && !check_in && owned.size() > 1) std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::uint64_t>(o.wait_ms, 50)));
   }
   (void)group_leave(o.group, member);
   return {};

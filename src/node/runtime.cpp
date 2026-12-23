@@ -1,4 +1,6 @@
+#include <random>
 #include <cstdio>
+#include "rstratix/storage/object_store.hpp"
 #include "rstratix/node/resources.hpp"
 #include "rstratix/compute/engine.hpp"
 #include "rstratix/common/crc32c.hpp"
@@ -243,6 +245,7 @@ void Runtime::lock_data_dir() {
   }
   if (version < wanted) write_durable(fmt, std::format("rstratix-storage {}\n", wanted));
   if (cfg_.tier_dir.empty()) return;
+  if (storage::ObjectStore::is(cfg_.tier_dir)) return claim_object_store();
   // The second volume belongs to one node, like data_dir.
   fs::create_directories(cfg_.tier_dir);
   auto tl = fs::path(cfg_.tier_dir) / ".lock";
@@ -253,6 +256,33 @@ void Runtime::lock_data_dir() {
     tier_lock_fd_ = -1;
     throw std::runtime_error("another RStratix node is already using tier_dir " + cfg_.tier_dir + ": every node needs its own");
   }
+}
+
+// Two nodes with the same prefix would overwrite each other's segments. The first one leaves
+// its mark there; the mark's twin in data_dir spares later starts the question, so that a
+// node also starts while the store is away.
+void Runtime::claim_object_store() {
+  if (!cfg_.tier_dir.starts_with("s3://") || cfg_.tier_dir.size() == 5 || cfg_.tier_dir[5] == '/' || cfg_.tier_dir.ends_with('/'))
+    throw std::runtime_error("tier_dir must be a directory or s3://bucket/prefix, without a slash at the end");
+  auto& store = storage::ObjectStore::instance();
+  store.configure({cfg_.tier_s3_endpoint, cfg_.tier_s3_region, cfg_.tier_s3_credentials_file, cfg_.tier_s3_ca_file, cfg_.tier_cache_bytes});
+  auto mark = fs::path(cfg_.data_dir) / "TIER-OWNER";
+  std::string id, where;
+  if (std::ifstream in(mark); in) in >> id >> where;
+  if (id.empty()) {
+    std::random_device rd;
+    for (int i = 0; i < 4; ++i) id += std::format("{:08x}", rd());
+  }
+  if (where == cfg_.tier_dir) return;
+  auto there = fs::path(cfg_.tier_dir) / "RSTRATIX-OWNER";
+  try {
+    if (auto have = store.get(there); !have) store.put(there, id);
+    else if (*have != id) throw std::runtime_error("another RStratix node uses it, or used it: every node needs a prefix of its own");
+    if (auto back = store.get(there); !back || *back != id) throw std::runtime_error("another RStratix node took it at the same moment");
+  } catch (const std::exception& e) {
+    throw std::runtime_error("tier_dir " + cfg_.tier_dir + ": " + e.what());
+  }
+  write_durable(mark, id + " " + cfg_.tier_dir + "\n");
 }
 
 // Execution pools and group commit are process-wide (one node per process in
@@ -520,6 +550,7 @@ std::vector<std::string> Runtime::resolve_services(const std::string& name) cons
   if (name == "broker") {
     auto v = listener_service("broker");
     v.insert(v.end(), {"scheduler", "housekeeping", "pipeline-worker"});
+    if (services_.get("tiering")) v.push_back("tiering");
     return v;
   }
   if (name == "task-distribution" || name == "task") {
@@ -785,7 +816,7 @@ void Runtime::build_services() {
       "housekeeping", "worker", "Retention, compaction, queue/group expiry, metadata + log retention, token usage persistence",
       std::vector<std::string>{"broker"}, [cfgv] { return static_cast<std::int64_t>(std::max<std::uint32_t>(100, cfgv().retention_check_ms)); },
       [this](std::stop_token) {
-        broker_->run_housekeeping(now_ms(), /*compact_streams=*/!resources_->background_reduced());
+        broker_->run_housekeeping(now_ms(), /*compact_streams=*/!resources_->background_reduced(), /*move_segments=*/false);
         tokens_->persist_usage();
         log::enforce_retention();
 #if defined(__GLIBC__)
@@ -803,6 +834,23 @@ void Runtime::build_services() {
         }
 #endif
       }));
+  if (!cfg_.tier_dir.empty()) {
+    // Apart from the housekeeping: a large segment or a slow store takes minutes.
+    auto mover = std::make_shared<std::weak_ptr<LoopService>>();
+    auto tiering = std::make_shared<LoopService>(
+        "tiering", "worker", "Moves old stream segments to the second storage tier",
+        std::vector<std::string>{"broker"}, [cfgv] { return static_cast<std::int64_t>(std::max<std::uint32_t>(100, cfgv().retention_check_ms)); },
+        [this, mover](std::stop_token st) {
+          storage::copy_progress = [mover, st] {
+            if (st.stop_requested()) throw std::runtime_error("the node is stopping");
+            if (auto s = mover->lock()) s->beat();
+          };
+          broker_->move_segments(now_ms(), st);
+        },
+        /*grace_ms=*/120'000);
+    *mover = tiering;
+    services_.add(tiering);
+  }
   services_.add(std::make_shared<LoopService>(
       "resource-manager", "worker", "Resource detection, effective limits, pressure control loop, admission gates, consumer-scaling advice",
       std::vector<std::string>{"broker"}, [cfgv] { return static_cast<std::int64_t>(std::max<std::uint32_t>(50, cfgv().resource_interval_ms)); },

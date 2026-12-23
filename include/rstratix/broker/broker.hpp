@@ -56,7 +56,8 @@ class Broker {
 
   void run_timers(std::int64_t now_ms);        // queue timers, interval fsync
   // retention, compaction, expiry, metadata; stream compaction is skipped under resource pressure
-  void run_housekeeping(std::int64_t now_ms, bool compact_streams = true);
+  void run_housekeeping(std::int64_t now_ms, bool compact_streams = true, bool move_segments = true);
+  void move_segments(std::int64_t now_ms, std::stop_token st);  // tiered storage; can take long
   bool run_pipelines_once();                   // true if any pipeline made progress
   void wait_pipeline_work(std::chrono::milliseconds max, std::stop_token st = {});
   void wake_pipelines();

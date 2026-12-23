@@ -94,6 +94,8 @@ class Log {
   bool move_segment(std::int64_t now_ms);
   void set_tiering(std::int64_t after_ms, std::uint64_t after_bytes);
   TierInfo tier_info() const;
+  // A read from this offset asks the object store: not for an event loop.
+  bool slow(std::uint64_t from) const;
   // Deletes everything, the second tier included (the log must not be used afterwards).
   void destroy();
 

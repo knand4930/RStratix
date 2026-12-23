@@ -662,6 +662,7 @@ cmake --build build-pkg --target binary-tarball
 | [docs/benchmarks/scale.md](docs/benchmarks/scale.md) | (0.5.0) 10M and 100M queued jobs, 100–1,000 producers and consumers, long-running soak |
 | [docs/benchmarks/multi-node-aws.md](docs/benchmarks/multi-node-aws.md) | (0.14.0, against 0.13.0) three machines in three AWS zones: partitions, power loss, wiped replica, mutual TLS, soak, cluster control plane; six problems found and fixed |
 | [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | (0.5.0) replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
+| [docs/CONNECTORS.md](docs/CONNECTORS.md) | `rstratix-connect`: files into streams, streams to HTTP receivers, windows and joins, writing further kinds |
 | [docs/TENANTS.md](docs/TENANTS.md) | tenants: namespace confinement, quotas (soft/hard), fairness, administration |
 | [docs/SCHEMAS.md](docs/SCHEMAS.md) | schema registry: JSON Schema, versions, compatibility, broker and client validation, cost |
 | [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) | what is ready, what is not, gaps by risk with acceptance criteria |

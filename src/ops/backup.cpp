@@ -18,6 +18,7 @@
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
+#include "rstratix/storage/object_store.hpp"
 #include "rstratix/storage/segment.hpp"
 
 namespace rstratix::ops {
@@ -91,6 +92,25 @@ Copied stream_file(const fs::path& from, const fs::path& to, unsigned mode) {
   return c;
 }
 
+Copied download(const fs::path& object, std::uint64_t size, const fs::path& to) {
+  Fd out(::open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+  if (out.fd < 0) fail_io("cannot create " + to.string());
+  Copied c;
+  while (c.bytes < size) {
+    auto part = storage::ObjectStore::instance().get(object, c.bytes, std::min<std::uint64_t>(storage::ObjectStore::kPart, size - c.bytes));
+    c.crc = crc32c(c.crc, part.data(), part.size());
+    c.bytes += part.size();
+    for (std::size_t off = 0; off < part.size();) {
+      auto w = ::write(out.fd, part.data() + off, part.size() - off);
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0) fail_io("cannot write " + to.string());
+      off += static_cast<std::size_t>(w);
+    }
+  }
+  if (::fchmod(out.fd, 0644) != 0 || ::fsync(out.fd) != 0) fail_io("cannot write " + to.string());
+  return c;
+}
+
 void sync_dir(const fs::path& d) {
   Fd f(::open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
   if (f.fd < 0 || ::fsync(f.fd) != 0) fail_io("cannot sync " + d.string());
@@ -99,7 +119,7 @@ void sync_dir(const fs::path& d) {
 // What a node recreates or what only describes the machine it ran on.
 bool excluded(const std::string& rel) {
   auto top = rel.substr(0, rel.find('/'));
-  return top == ".lock" || top == ".running" || top == ".write-probe" || top == "crash" || top == "logs" || top == kRestoreMarker;
+  return top == ".lock" || top == ".running" || top == ".write-probe" || top == "TIER-OWNER" || top == "crash" || top == "logs" || top == kRestoreMarker;
 }
 
 bool safe_relative(const std::string& p) {
@@ -202,6 +222,7 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
     // Segments on a second volume (tiered.json, see storage/log.hpp) go into the backup as
     // ordinary segments: a restored node has all of them in data_dir.
     std::map<fs::path, fs::path> elsewhere;
+    std::map<fs::path, std::uint64_t> sizes;  // of those in an object store
     for (auto it = fs::recursive_directory_iterator(data_dir, fs::directory_options::follow_directory_symlink); it != fs::recursive_directory_iterator(); ++it) {
       auto rel = it->path().lexically_relative(data_dir).generic_string();
       if (excluded(rel)) {
@@ -214,7 +235,8 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
         for (auto& x : json::parse(body).as_object().at("segments").as_array()) {
           auto& o = x.as_object();
           auto file = storage::Segment::file_name(o.at("base").to_number<std::uint64_t>(), ".log");
-          elsewhere[fs::path(rel).parent_path() / file] = fs::path(std::string(o.at("dir").as_string())) / file;
+          auto& from = elsewhere[fs::path(rel).parent_path() / file] = fs::path(std::string(o.at("dir").as_string())) / file;
+          if (storage::ObjectStore::is(from)) sizes[fs::path(rel).parent_path() / file] = o.at("size").to_number<std::uint64_t>();
         }
         continue;
       }
@@ -234,6 +256,12 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
     for (auto& rel : found) {
       auto other = elsewhere.find(rel);
       auto from = other == elsewhere.end() ? data_dir / rel : other->second, to = dest / "data" / rel;
+      if (auto far = sizes.find(rel); far != sizes.end()) {
+        auto c = download(from, far->second, to);
+        text += json::serialize(json::object{{"path", rel.generic_string()}, {"mode", 0644}, {"type", "file"}, {"size", c.bytes}, {"crc32c", c.crc}}) + "\n";
+        ++info.files, info.bytes += c.bytes;
+        continue;
+      }
       struct stat st{};
       if (::stat(from.c_str(), &st) != 0) fail_io("cannot read " + from.string());
       json::object o{{"path", rel.generic_string()}, {"mode", st.st_mode & 0777}};

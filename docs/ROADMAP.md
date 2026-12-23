@@ -175,8 +175,9 @@ Next:
 - Protocol gateways onto the same core: AMQP 0-9-1 and 1.0, NATS
   client protocol, MQTT 3.1.1 / 5, STOMP.
 - Cross-cluster mirrors and sources, active-active geo-replication.
-- S3-compatible store as a third storage tier (a second volume is supported since 0.17).
-- Stateful stream processing: windows, joins, aggregations with changelog streams;
-  WASM processors.
+- Stateful processing beyond windows, joins and look-ups (0.17): session windows, state larger
+  than memory; WASM processors.
 - KV and object-store APIs on compacted streams.
-- SDKs: Go, Java, Python, Rust, TypeScript; connectors framework.
+- SDKs: Go, Java, Python, Rust, TypeScript.
+- More connectors for the framework of 0.17 ([CONNECTORS.md](CONNECTORS.md)): databases, object
+  stores, rotated log files.

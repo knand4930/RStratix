@@ -345,6 +345,7 @@ class Runtime {
   std::function<void()> shutdown_hook_;
   int lock_fd_ = -1, tier_lock_fd_ = -1;
   void lock_data_dir();
+  void claim_object_store();
 };
 
 }  // namespace rstratix::node

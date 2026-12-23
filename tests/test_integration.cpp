@@ -311,6 +311,59 @@ TEST("integration/consumer group rebalances and commits") {
   CHECK_EQ(dupes.load(), 0);  // cooperative rebalancing: no partition is ever read twice
 }
 
+TEST("integration/a slow handler keeps its place in the group and nothing is repeated") {
+  TestServer srv;
+  auto admin = srv.client();
+  REQUIRE_OK(admin->admin({{"op", "stream.create"}, {"config", {{"name", "slow"}, {"partitions", 2}}}}));
+  std::vector<Message> batch;
+  for (int i = 0; i < 40; ++i) {
+    Message m;
+    m.subject = "slow";
+    m.key = "k" + std::to_string(i);
+    m.payload = std::to_string(i);
+    batch.push_back(std::move(m));
+  }
+  REQUIRE_OK(admin->publish_batch("slow", batch));
+  std::mutex mu;
+  std::vector<std::string> seen;
+  std::set<std::string> distinct;
+  std::atomic<bool> fail{true};
+  auto run = [&](std::stop_token st) {
+    auto c = srv.client();
+    client::GroupConsumerOptions o;
+    o.group = "g";
+    o.streams = {"slow"};
+    o.wait_ms = 50;
+    o.session_timeout_ms = 400;
+    while (!st.stop_requested()) {
+      try {
+        (void)c->run_group_consumer(o, [&](const Message& m, std::uint32_t) {
+          // One message takes longer than the session, a batch many times as long.
+          std::this_thread::sleep_for(m.payload == "7" ? 1500ms : 60ms);
+          if (m.payload == "20" && fail.exchange(false)) throw std::runtime_error("once");
+          std::lock_guard lk(mu);
+          seen.push_back(m.payload);
+          distinct.insert(m.payload);
+          return true;
+        }, st);
+      } catch (const std::runtime_error&) {
+      }
+    }
+  };
+  std::jthread a(run);
+  std::this_thread::sleep_for(300ms);
+  std::jthread b(run);  // joins while the first one works
+  CHECK(rtest::eventually([&] {
+    std::lock_guard lk(mu);
+    return distinct.size() == 40;
+  }, 20s));
+  a.request_stop();
+  b.request_stop();
+  a.join();
+  b.join();
+  CHECK_EQ(seen.size(), 40u);
+}
+
 TEST("integration/authentication and authorization over TCP and HTTP") {
   rtest::TempDir authdir;
   auto file = authdir.path / "auth.json";
