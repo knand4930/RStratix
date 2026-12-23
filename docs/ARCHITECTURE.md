@@ -205,8 +205,9 @@ Status in 0.14:
   leader checks quorum on every tick and steps down within one election timeout of
   losing its majority.
 - **Tested on separate machines:** [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md).
-- **Not implemented yet:** replicated streams, placement and rebalancing, runtime
-  membership changes, the cluster-aware client. The rest of this section is the target
+- **Since then:** replicated streams, the cluster-aware client, and replicas that are added
+  and removed at runtime ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)).
+- **Not implemented yet:** placement and rebalancing. The rest of this section is the target
   design for those.
 
 ### 6.1 Topology

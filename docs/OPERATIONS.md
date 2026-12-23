@@ -100,6 +100,9 @@ Open these ports between the nodes only:
 
 Clients need 7420.
 
+To add a node, or replace one that is lost for good, see
+[Add, remove and replace replicas](REPLICATION.md#add-remove-and-replace-replicas).
+
 ## Monitoring
 
 Main metrics (`/metrics`):

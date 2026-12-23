@@ -26,6 +26,13 @@
 // always adds exactly its message count). A replica that fell behind the leader's
 // compacted log receives a snapshot: the unsettled messages and the next sequence.
 //
+// Membership: the replicas come from the configuration until the first change at run time;
+// from then on the metadata group holds the list. A change only records what is wanted. The
+// leader of every group then moves its own group there, one step at a time: a new replica
+// joins as a learner (it copies the data, without a vote), becomes a voter once it has it,
+// and only when every wanted replica votes is one that is not wanted removed. Each step can
+// be repeated, so a leader that fails in between is simply followed by the next one.
+//
 // Streams: duplicates are decided by the leader before it proposes, against what is stored
 // and what is in flight; a new leader serves only once it has applied everything committed
 // before its term, so a message re-sent after a failover is recognised. A stream snapshot
@@ -52,6 +59,7 @@ struct ReplicationOptions {
   std::string tls_cert, tls_key, tls_ca, tls_cn_prefix;  // empty cert = no TLS
   std::map<std::uint64_t, std::string> peers;    // every replica's Raft address (may include self)
   std::map<std::uint64_t, std::string> clients;  // every replica's client address
+  bool join = false;  // first start of a replica being added to a running cluster
   std::string dir;
   int tick_ms = 100;
   int election_ticks = 10;
@@ -89,6 +97,8 @@ class Replication {
   Leader stream_leader(const std::string& stream) const;
   Leader metadata_leader() const;              // creates and deletes replicated resources
   std::uint64_t id() const;                    // this node
+  // Still joining, or removed: it does not know which queues and streams exist now.
+  bool outside() const;
   std::map<std::uint64_t, std::string> clients() const;  // every replica -> its client address
 
   void create_queue(QueueConfig cfg, Done done);  // through the metadata group

@@ -50,7 +50,7 @@ class DiskStorage {
 
   // Writes the snapshot file, then rewrites the log without entries <= index (new file,
   // fdatasync, rename, fsync dir). No-op when index <= the current snapshot index.
-  void compact(std::uint64_t index, std::uint64_t term, std::vector<NodeId> voters, std::string data);
+  void compact(std::uint64_t index, std::uint64_t term, std::vector<NodeId> voters, std::vector<NodeId> learners, std::string data);
 
   std::uint64_t bytes() const;       // log + snapshot file sizes
   std::uint64_t last_index() const;  // last entry index (snapshot index when the log is empty)

@@ -34,6 +34,8 @@ boost::json::object GroupStatus::to_json() const {
     ps.push_back(boost::json::object{{"id", p.id}, {"match", p.match}, {"lag", p.lag}, {"active", p.active}, {"state", p.state}});
   boost::json::array vs;
   for (auto v : voters) vs.push_back(v);
+  boost::json::array ls;
+  for (auto v : learners) ls.push_back(v);
   boost::json::array hist;
   for (std::size_t i = 0; i < latency_hist.size(); ++i) {
     boost::json::object b{{"count", latency_hist[i]}};
@@ -52,6 +54,7 @@ boost::json::object GroupStatus::to_json() const {
                              {"first_index", first_index},
                              {"snapshot_index", snapshot_index},
                              {"voters", std::move(vs)},
+                             {"learners", std::move(ls)},
                              {"peers", std::move(ps)},
                              {"stopped", stopped},
                              {"elections_started", elections_started},
@@ -121,10 +124,11 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
   std::string snap_data;  // wrapped state at snap_index (fills outgoing snapshot messages)
   struct PendingSnap {
     std::uint64_t index, term;
-    std::vector<NodeId> voters;
+    std::vector<NodeId> voters, learners;
     std::string data;
   };
   std::optional<PendingSnap> pending_snap;
+  std::uint64_t size_check = 0;  // applied index at which the size of a kept log is looked at again
   struct Waiter {
     std::uint64_t term;
     Callback cb;
@@ -348,8 +352,8 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     } else if (e.type == EntryType::conf_change) {
       if (auto cc = ConfChange::decode(e.data)) {
         node->apply_conf_change(*cc);
-        if (cc->node != opts.raft.id) {
-          if (cc->op == ConfChange::Op::add_voter) {
+        if (cc->node != opts.raft.id && opts.manage_peers) {
+          if (cc->op != ConfChange::Op::remove_voter) {
             if (!cc->context.empty()) {
               // Replaying old entries after a restart must not override newer addresses.
               if (e.index <= replay_upto) transport.add_peer(cc->node, cc->context);
@@ -417,10 +421,11 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
   std::map<NodeId, std::string> address_book() const {
     std::map<NodeId, std::string> out;
     auto peers = transport.peers();
-    for (auto v : node->voters()) {
-      if (v == opts.raft.id) out[v] = transport.address();
-      else if (auto it = peers.find(v); it != peers.end()) out[v] = it->second;
-    }
+    for (auto* set : {&node->voters(), &node->learners()})
+      for (auto v : *set) {
+        if (v == opts.raft.id) out[v] = transport.address();
+        else if (auto it = peers.find(v); it != peers.end()) out[v] = it->second;
+      }
     return out;
   }
 
@@ -428,16 +433,27 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     if (opts.compact_every == 0 || stopped) return;
     if (!pending_snap && applied >= snap_index + opts.compact_every) {
       PendingSnap ps{applied, applied_term, std::vector<NodeId>(node->voters().begin(), node->voters().end()),
+                     std::vector<NodeId>(node->learners().begin(), node->learners().end()),
                      wrap_snapshot(address_book(), sm.snapshot())};
       pending_snap = std::move(ps);
       ++metrics.snapshots_taken;
     }
     if (pending_snap && applied >= pending_snap->index + opts.compact_tail) {
+      if (node->needed(pending_snap->index)) {
+        if (applied < size_check) return;
+        if (applied - snap_index < opts.keep_entries && node->log_bytes() < opts.keep_bytes) {
+          // counted again after a while: it walks the whole log
+          size_check = applied + std::max<std::uint64_t>(1, std::min<std::uint64_t>(1000, opts.keep_entries / 10));
+          return;
+        }
+        node->forget_copying();  // too long; it begins again with a newer snapshot
+      }
+      size_check = 0;
       auto ps = std::move(*pending_snap);
       pending_snap.reset();
       if (ps.index <= snap_index) return;
-      node->compact(ps.index, ps.data);
-      storage->compact(ps.index, ps.term, ps.voters, ps.data);
+      node->compact(ps.index, ps.data, ps.voters, ps.learners);
+      storage->compact(ps.index, ps.term, ps.voters, ps.learners, ps.data);
       snap_index = ps.index;
       snap_data = std::move(ps.data);
     }
@@ -471,8 +487,9 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     s.first_index = ns.first_index;
     s.snapshot_index = ns.snapshot_index;
     s.voters = ns.voters;
+    s.learners = ns.learners;
     for (auto& p : ns.progress)
-      if (p.id != ns.id) s.peers.push_back({p.id, p.match, ns.last_index > p.match ? ns.last_index - p.match : 0, p.active, p.state});
+      if (p.id != ns.id) s.peers.push_back({p.id, p.match, ns.last_index > p.match ? ns.last_index - p.match : 0, p.active, p.can_vote, p.state});
     s.stopped = stopped;
     s.pending_proposals = waiters.size();
     s.syncs = storage->syncs();

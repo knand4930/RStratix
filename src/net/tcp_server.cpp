@@ -477,7 +477,12 @@ class Session final : public SessionBase {
   void reply_err(std::uint32_t corr, const Error& e) {
     std::string b;
     Writer w(b);
-    proto::encode_error(w, e.code, e.message);
+    // A replica that is still joining, or was removed, cannot say that something does not exist.
+    if (auto* R = e.code == Errc::not_found && (e.message.starts_with("unknown queue") || e.message.starts_with("unknown stream")) ? srv_.replication() : nullptr;
+        R && R->outside())
+      proto::encode_error(w, Errc::unavailable, "not_leader: this node is not a replica of the cluster (yet); retry at another one (" + e.message + ")");
+    else
+      proto::encode_error(w, e.code, e.message);
     send(Op::ERR, corr, b);
   }
   void reply_json(std::uint32_t corr, const json::value& v) { reply_ok(corr, json::serialize(v)); }

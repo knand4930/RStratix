@@ -351,7 +351,7 @@ memory". The change shipped in **v0.7.0** and is in every release since, includi
 
 | Item | Why |
 |---|---|
-| Membership changes (adding or removing a voter at runtime) and replacing a node under a new identity | not supported operationally: the replica set is fixed by configuration (`replication_peers`). Replacing a wiped node under the same identity is tested |
+| Membership changes on separate machines | possible since 0.17 and tested on one host ([REPLICATION.md](../REPLICATION.md#add-remove-and-replace-replicas)); not yet measured across machines |
 | Corruption injected into a running broker | covered by unit tests only (torn tails, mid-record corruption, repair) |
 | Power loss of a single node (unsynced page cache lost) | SIGKILL keeps the page cache; on a standalone node `fsync=interval` can lose up to 50 ms of acknowledged writes on power loss, by design. Use `fsync=always` where that is not acceptable. Replicated queues were power-cycled on three machines with no acknowledged loss ([multi-node-aws.md](multi-node-aws.md)) |
 | A long churn soak (broker memory under hours of reconnections) | the 60 s test showed growth from 20 to 71 MiB without leaked descriptors |

@@ -59,6 +59,8 @@ class Sim {
     Config c;
     c.id = id;
     c.voters = voters.empty() ? members_ : voters;
+    if (joined_.contains(id)) c.voters.clear();  // learns the members from the leader
+    c.safe_rejoin = joined_.contains(id);
     c.election_ticks = 10;
     c.seed = rng_();
     c.max_entries_per_msg = 64;
@@ -139,6 +141,21 @@ class Sim {
   std::map<NodeId, SimNode> nodes_;
   std::set<std::string> committed_;  // everything ever applied by any node
   std::vector<NodeId> members_;
+  std::set<NodeId> joined_;  // started later, with empty disks and no list of members
+  void compact(NodeId id) {
+    auto& n = nodes_[id];
+    if (n.applied_index <= n.disk.snap.index) return;
+    Snapshot s;
+    s.index = n.applied_index;
+    for (auto& e : n.disk.log)
+      if (e.index == s.index) s.term = e.term;
+    s.data = encode_sm(n.applied);
+    s.voters.assign(n.node->voters().begin(), n.node->voters().end());
+    s.learners.assign(n.node->learners().begin(), n.node->learners().end());
+    n.node->compact(s.index, s.data);
+    std::erase_if(n.disk.log, [&](auto& e) { return e.index <= s.index; });
+    n.disk.snap = s;
+  }
   std::map<std::uint64_t, NodeId> leaders_by_term_;
 
  private:
@@ -238,7 +255,7 @@ TEST("raft/message wire format round-trips") {
   m.reject_hint = 39;
   m.entries.push_back(Entry{7, 42, EntryType::normal, "hello"});
   m.entries.push_back(Entry{7, 43, EntryType::conf_change, ConfChange{ConfChange::Op::add_voter, 9, "10.0.0.9:7490"}.encode()});
-  m.snapshot = Snapshot{30, 5, {1, 2, 3}, "sm-data"};
+  m.snapshot = Snapshot{30, 5, {1, 2, 3}, {4}, "sm-data"};
   std::string w;
   m.encode(w);
   auto d = Message::decode(w);
@@ -251,6 +268,7 @@ TEST("raft/message wire format round-trips") {
   CHECK(cc && cc->node == 9 && cc->context == "10.0.0.9:7490");
   CHECK_EQ(d.snapshot.voters.size(), 3u);
   CHECK_EQ(d.snapshot.data, "sm-data");
+  CHECK(d.snapshot.learners == std::vector<NodeId>{4});
   bool threw = false;
   try {
     Message::decode(std::string_view(w).substr(0, w.size() / 2));
@@ -473,4 +491,129 @@ TEST("raft/regression: follower down while the in-flight window fills, then catc
   }
   s.heal();
   CHECK(eventually(s, [&] { return s.converged(all(s)) && s.nodes_[f].applied.size() == 405; }, 500));
+}
+
+TEST("raft/learner: copies the log without a vote, and does not count towards a majority") {
+  Sim s({1, 2, 3});
+  auto l = s.wait_leader();
+  for (int i = 0; i < 30; ++i) s.propose("m" + std::to_string(i));
+  s.run(10);
+  // Replacing a dead replica: writes go on while the new one is still unreachable.
+  NodeId dead = l == 3 ? 2 : 3;
+  s.crash(dead);
+  s.joined_ = {4};
+  s.start(4);
+  s.run(60);  // it hears from nobody: it must not make itself a leader
+  CHECK(s.nodes_[4].node->role() == Role::follower);
+  CHECK_EQ(s.nodes_[4].node->term(), 0u);
+  s.crash(4);
+  CHECK(s.nodes_[l].node->propose_conf_change({ConfChange::Op::add_learner, 4, ""}) != 0);
+  CHECK(eventually(s, [&] { return s.nodes_[l].node->learners().contains(4); }));
+  for (int i = 0; i < 10; ++i) CHECK(s.propose("n" + std::to_string(i)));
+  CHECK(eventually(s, [&] { return s.nodes_[l].applied.size() == 40; }));
+  s.start(4);
+  CHECK(eventually(s, [&] { return s.nodes_[4].applied.size() == 40; }));
+  CHECK(s.nodes_[4].node->learners().contains(4) && !s.nodes_[4].node->voters().contains(4));
+  s.nodes_[4].node->campaign();
+  CHECK(s.nodes_[4].node->role() == Role::follower);
+  s.nodes_[l].node->transfer_leadership(4);  // refused: writes are still accepted
+  CHECK(s.propose("after"));
+  CHECK(eventually(s, [&] { return s.nodes_[l].node->propose_conf_change({ConfChange::Op::add_voter, 4, ""}) != 0; }, 50));
+  CHECK(eventually(s, [&] { return s.nodes_[4].node->voters().size() == 4 && s.nodes_[4].node->learners().empty(); }));
+  CHECK(eventually(s, [&] { return s.nodes_[l].node->propose_conf_change({ConfChange::Op::remove_voter, dead, ""}) != 0; }, 50));
+  CHECK(eventually(s, [&] { return s.nodes_[4].node->voters() == (std::set<NodeId>{l, 6 - l - dead, 4}); }));
+  // The new replica is a full one: it takes over with the last old follower.
+  s.crash(l);
+  CHECK(eventually(s, [&] { return s.leader() != 0 && s.propose("end"); }));
+  CHECK(eventually(s, [&] { return s.committed_.contains("end"); }));
+}
+
+TEST("raft/membership: a new leader changes nothing before it committed an entry of its term") {
+  Config c;
+  c.id = 1;
+  c.voters = {1, 2, 3};
+  c.pre_vote = false;
+  Node n(c, {});
+  auto pump = [&] {
+    while (n.has_ready()) {
+      auto r = n.ready();
+      n.advance(r);
+    }
+  };
+  n.campaign();
+  Message m;
+  m.type = MsgType::vote_resp;
+  m.from = 2;
+  m.to = 1;
+  m.term = n.term();
+  n.step(m);
+  pump();
+  CHECK(n.role() == Role::leader);
+  CHECK_EQ(n.propose_conf_change({ConfChange::Op::remove_voter, 3, ""}), 0u);
+  m.type = MsgType::append_resp;
+  m.index = n.last_index();
+  n.step(m);
+  pump();
+  CHECK_EQ(n.commit(), n.last_index());
+  CHECK(n.propose_conf_change({ConfChange::Op::remove_voter, 3, ""}) != 0);
+}
+
+// Two disjoint majorities, or a joiner that takes itself for the whole cluster, would show
+// up as two different histories: the simulation checks that after every step.
+TEST("raft/membership changes under crashes, partitions and message loss keep one history") {
+  int total = 0;
+  for (std::uint64_t seed = 1; seed <= 60; ++seed) {
+    Sim s({1, 2, 3}, seed, 0.08);
+    s.joined_ = {4, 5, 6};
+    std::mt19937_64 rng(seed * 7919);
+    auto pick = [&](std::uint64_t n) { return rng() % n; };
+    int n = 0, changes = 0;
+    for (int round = 0; round < 250; ++round) {
+      for (int i = 0; i < 3; ++i) s.propose("p" + std::to_string(n++));
+      NodeId id = 1 + pick(6);
+      bool known = s.nodes_.contains(id);
+      std::size_t down = 0;
+      for (auto& [_, x] : s.nodes_) down += !x.up;
+      switch (pick(8)) {
+        case 0:
+          if (known && s.nodes_[id].up && down < 2) s.crash(id);
+          break;
+        case 1:
+        case 2:
+          if (!known && s.joined_.contains(id)) s.start(id);
+          else if (known && !s.nodes_[id].up) s.restart(id);
+          break;
+        case 3: s.partition({id, 1 + pick(6)}); break;
+        case 4: s.heal(); break;
+        case 5:
+          if (known && s.nodes_[id].up) s.compact(id);
+          break;
+        default:
+          if (auto l = s.leader()) {
+            auto& node = *s.nodes_[l].node;
+            auto& vs = node.voters();
+            auto op = node.learners().contains(id) ? ConfChange::Op::add_voter
+                      : vs.contains(id)            ? ConfChange::Op::remove_voter
+                                                   : ConfChange::Op::add_learner;
+            if (op == ConfChange::Op::remove_voter && vs.size() <= 3) break;
+            changes += node.propose_conf_change({op, id, ""}) != 0;
+          }
+      }
+      s.run(static_cast<int>(1 + pick(12)));
+    }
+    s.heal();
+    for (auto& [id, x] : s.nodes_)
+      if (!x.up) s.restart(id);
+    total += changes;
+    CHECK(eventually(s, [&] { return s.leader() != 0 && s.propose("last"); }));
+    CHECK(eventually(s, [&] { return s.committed_.contains("last"); }));
+    auto l = s.leader();
+    CHECK(eventually(s, [&] {
+      if (!(l = s.leader())) return false;
+      return s.converged(s.nodes_[l].node->voters());
+    }));
+    std::set<std::string> have(s.nodes_[l].applied.begin(), s.nodes_[l].applied.end());
+    for (auto& c : s.committed_) CHECK(have.contains(c));  // nothing committed was lost
+  }
+  CHECK(total > 300);  // the changes did happen
 }

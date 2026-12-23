@@ -74,6 +74,7 @@ class Transport {
   bool add_peer(NodeId id, std::string addr);  // only if unknown; true when added
   void remove_peer(NodeId id);
   bool has_peer(NodeId id) const;
+  bool connected(NodeId id) const;  // the outgoing connection is open
   std::map<NodeId, std::string> peers() const;
 
   // Side channel on the same authenticated connections: opaque byte messages on a

@@ -45,6 +45,12 @@ std::string ConfChange::encode() const {
   w.u8(static_cast<std::uint8_t>(op));
   w.varint(node);
   w.str(context);
+  if (!voters.empty()) {  // older versions ignore what follows the context
+    w.varint(voters.size());
+    for (auto v : voters) w.varint(v);
+    w.varint(learners.size());
+    for (auto v : learners) w.varint(v);
+  }
   return b;
 }
 
@@ -53,10 +59,17 @@ std::optional<ConfChange> ConfChange::decode(std::string_view b) {
     Reader r(b);
     ConfChange c;
     auto op = r.u8();
-    if (op > 1) return std::nullopt;
+    if (op > 2) return std::nullopt;
     c.op = static_cast<Op>(op);
     c.node = r.varint();
     c.context = r.str();
+    if (r.remaining()) {
+      for (auto* set : {&c.voters, &c.learners}) {
+        auto n = r.varint();
+        if (n > 1024) return std::nullopt;
+        for (std::uint64_t i = 0; i < n; ++i) set->push_back(r.varint());
+      }
+    }
     return c;
   } catch (const DecodeError&) {
     return std::nullopt;
@@ -99,6 +112,10 @@ void Message::encode(std::string& out) const {
     w.varint(snapshot.voters.size());
     for (auto v : snapshot.voters) w.varint(v);
     w.str(snapshot.data);
+    if (!snapshot.learners.empty()) {
+      w.varint(snapshot.learners.size());
+      for (auto v : snapshot.learners) w.varint(v);
+    }
   }
 }
 
@@ -127,6 +144,11 @@ Message Message::decode(std::string_view b) {
     if (nv > 1024) throw DecodeError("too many voters");
     for (std::uint64_t i = 0; i < nv; ++i) m.snapshot.voters.push_back(r.varint());
     m.snapshot.data = r.str();
+    if (r.remaining()) {
+      auto nl = r.varint();
+      if (nl > 1024) throw DecodeError("too many learners");
+      for (std::uint64_t i = 0; i < nl; ++i) m.snapshot.learners.push_back(r.varint());
+    }
   }
   return m;
 }
@@ -143,11 +165,12 @@ Node::Node(Config cfg, InitialState init) : id_(cfg.id), cfg_(std::move(cfg)), r
   applied_ = snap_.index;
   if (!snap_.voters.empty()) voters_.insert(snap_.voters.begin(), snap_.voters.end());
   else voters_.insert(cfg_.voters.begin(), cfg_.voters.end());
+  learners_.insert(snap_.learners.begin(), snap_.learners.end());
   // Membership changes in the log after the snapshot take effect when applied; the
   // driver re-applies committed entries (including conf changes) after a restart.
   prev_hs_ = HardState{term_, vote_, commit_};
   become_follower(term_, 0);
-  recovering_ = cfg_.safe_rejoin && term_ == 0 && last_index() == 0 && voters_.size() > 1;
+  recovering_ = cfg_.safe_rejoin && term_ == 0 && last_index() == 0 && (voters_.size() > 1 || !voters_.contains(id_));
 }
 
 std::uint64_t Node::term_at(std::uint64_t index) const {
@@ -201,15 +224,16 @@ void Node::become_leader() {
   reset(term_);
   role_ = Role::leader;
   leader_ = id_;
-  for (auto v : voters_) {
-    Progress p;
-    p.next = last_index() + 1;
-    p.match = v == id_ ? stable_ : 0;
-    p.recent_active = v == id_;
-    progress_[v] = p;
-  }
-  // A conf change may be pending in the uncommitted log: block new ones until it applies.
-  for (auto i = commit_ + 1; i <= last_index(); ++i)
+  for (auto* set : {&voters_, &learners_})
+    for (auto v : *set) {
+      Progress p;
+      p.next = last_index() + 1;
+      p.match = v == id_ ? stable_ : 0;
+      p.recent_active = v == id_;
+      progress_[v] = p;
+    }
+  // A conf change may be pending in the log: block new ones until it applies.
+  for (auto i = std::max(applied_, snap_.index) + 1; i <= last_index(); ++i)
     if (entry_at(i).type == EntryType::conf_change) pending_conf_index_ = i;
   // Entries from earlier terms commit only through an entry of the current term.
   append_local({Entry{term_, 0, EntryType::noop, {}}});
@@ -247,6 +271,29 @@ std::uint64_t Node::propose(std::string data, EntryType type) {
   if (role_ != Role::leader || transfer_target_) return 0;
   if (type == EntryType::conf_change) {
     if (pending_conf_index_ > applied_) return 0;  // one membership change at a time
+    // Nor before an entry of this term is committed: until then an unfinished change of an
+    // earlier leader may still win, and majorities of the two memberships need not overlap.
+    if (term_at(commit_) != term_) return 0;
+    auto cc = ConfChange::decode(data);
+    if (!cc) return 0;
+    auto voters = voters_, learners = learners_;
+    if (cc->op == ConfChange::Op::add_voter) {
+      // A replica without the data must not count: a majority of such voters could never
+      // elect a leader again.
+      if (learners.contains(cc->node) && !progress_[cc->node].can_vote) return 0;
+      voters.insert(cc->node);
+      learners.erase(cc->node);
+    } else if (cc->op == ConfChange::Op::add_learner) {
+      if (voters.contains(cc->node)) return 0;  // demoting is not supported: remove it first
+      learners.insert(cc->node);
+    } else {
+      voters.erase(cc->node);
+      learners.erase(cc->node);
+      if (voters.empty()) return 0;
+    }
+    cc->voters.assign(voters.begin(), voters.end());
+    cc->learners.assign(learners.begin(), learners.end());
+    data = cc->encode();
   }
   append_local({Entry{term_, 0, type, std::move(data)}});
   if (type == EntryType::conf_change) pending_conf_index_ = last_index();
@@ -266,28 +313,41 @@ void Node::append_local(std::vector<Entry> es) {
 }
 
 void Node::apply_conf_change(const ConfChange& cc) {
-  if (cc.op == ConfChange::Op::add_voter) {
+  if (!cc.voters.empty()) {
+    voters_ = {cc.voters.begin(), cc.voters.end()};
+    learners_ = {cc.learners.begin(), cc.learners.end()};
+  } else if (cc.op == ConfChange::Op::add_voter) {
     voters_.insert(cc.node);
-    if (role_ == Role::leader && !progress_.contains(cc.node)) {
+    learners_.erase(cc.node);
+  } else {
+    voters_.erase(cc.node);
+    learners_.erase(cc.node);
+  }
+  if (role_ != Role::leader) return;
+  if (!voters_.contains(id_)) {
+    become_follower(term_, 0);  // a removed leader steps down
+    return;
+  }
+  sync_progress();
+  if (maybe_commit()) broadcast_append();
+}
+
+void Node::sync_progress() {
+  std::erase_if(progress_, [&](auto& x) { return !voters_.contains(x.first) && !learners_.contains(x.first); });
+  for (auto* set : {&voters_, &learners_})
+    for (auto v : *set) {
+      if (progress_.contains(v)) continue;
       Progress p;
       p.next = last_index() + 1;
       p.recent_active = true;  // give it an election timeout to show up
-      progress_[cc.node] = p;
-      send_append(cc.node);
+      progress_[v] = p;
+      send_append(v);
     }
-  } else {
-    voters_.erase(cc.node);
-    progress_.erase(cc.node);
-    if (cc.node == id_ && role_ == Role::leader) {
-      become_follower(term_, 0);  // a removed leader steps down
-      return;
-    }
-    if (role_ == Role::leader) maybe_commit() ? broadcast_append() : void();
-  }
+  if (transfer_target_ && !voters_.contains(transfer_target_)) transfer_target_ = 0;
 }
 
 void Node::transfer_leadership(NodeId to) {
-  if (role_ != Role::leader || to == id_ || !progress_.contains(to)) return;
+  if (role_ != Role::leader || to == id_ || !voters_.contains(to)) return;
   transfer_target_ = to;
   election_elapsed_ = 0;
   auto& p = progress_[to];
@@ -316,7 +376,7 @@ void Node::tick() {
       std::size_t active = 0;
       for (auto& [id, p] : progress_) {
         if (id != id_ && p.silent_ticks < std::numeric_limits<int>::max()) ++p.silent_ticks;
-        if (id == id_ || p.silent_ticks < cfg_.election_ticks) ++active;
+        if (voters_.contains(id) && (id == id_ || p.silent_ticks < cfg_.election_ticks)) ++active;
       }
       if (active < quorum()) {
         become_follower(term_, 0);  // cannot reach a majority: stop accepting writes
@@ -428,6 +488,7 @@ void Node::step(const Message& m) {
           auto& p = it->second;
           p.recent_active = true;
           p.silent_ticks = 0;
+          p.can_vote = m.commit == 1;
           p.paused = false;
           // A follower whose log is shorter than what it acknowledged (disk lost or
           // replaced) is repaired from its real position (or by a snapshot).
@@ -546,6 +607,7 @@ void Node::handle_append_resp(const Message& m) {
   auto& p = it->second;
   p.recent_active = true;
   p.silent_ticks = 0;
+  p.can_vote = m.commit == 1;
   if (m.reject) {
     if (m.term > term_) return;  // handled by the term check (we stepped down)
     // Stale rejections (for a probe we already moved past) are ignored.
@@ -561,6 +623,9 @@ void Node::handle_append_resp(const Message& m) {
     return;
   }
   bool advanced = m.index > p.match;
+  // The snapshot itself is acknowledged when it is stored, before it is loaded. Only an
+  // entry after it shows that the follower is working again.
+  if (p.copying && m.index > p.pending_snapshot) p.copying = false;
   if (advanced) {
     p.match = m.index;
     p.next = std::max(p.next, m.index + 1);
@@ -617,6 +682,7 @@ void Node::handle_snapshot(const Message& m) {
   applied_ = s.index;
   voters_.clear();
   voters_.insert(s.voters.begin(), s.voters.end());
+  learners_ = {s.learners.begin(), s.learners.end()};
   pending_install_ = s;
   r.index = s.index;
   send(std::move(r));
@@ -647,6 +713,7 @@ bool Node::maybe_commit() {
 void Node::send(Message m) {
   m.from = id_;
   if (m.term == 0 && m.type != MsgType::pre_vote) m.term = term_;
+  if (m.type == MsgType::append_resp || m.type == MsgType::heartbeat_resp) m.commit = recovering_ ? 0 : 1;
   msgs_.push_back(std::move(m));
 }
 
@@ -666,6 +733,7 @@ void Node::send_append(NodeId to, bool allow_empty) {
     m.commit = commit_;  // a recovering follower stays out of elections until it reaches this
     p.state = Progress::State::snapshot;
     p.pending_snapshot = snap_.index;
+    p.copying = p.copying || p.silent_ticks < cfg_.election_ticks;
     p.snapshot_wait = 0;
     send(std::move(m));
     return;
@@ -749,12 +817,36 @@ void Node::advance(const Ready& r) {
   }
 }
 
-void Node::compact(std::uint64_t index, std::string snapshot_data) {
+bool Node::needed(std::uint64_t index) const {
+  if (role_ != Role::leader) return false;
+  return std::ranges::any_of(progress_, [&](auto& x) {
+    auto& [id, p] = x;
+    return id != id_ && p.match < index && (p.copying || p.silent_ticks < cfg_.election_ticks);
+  });
+}
+
+void Node::forget_copying() {
+  for (auto& [_, p] : progress_) p.copying = false;
+}
+
+std::size_t Node::log_bytes() const {
+  std::size_t n = 0;
+  for (auto& e : ents_) n += e.data.size() + sizeof(Entry);
+  return n;
+}
+
+void Node::compact(std::uint64_t index, std::string snapshot_data, const std::vector<NodeId>& voters, const std::vector<NodeId>& learners) {
   if (index <= snap_.index || index > applied_) return;
   Snapshot s;
   s.index = index;
   s.term = term_at(index);
-  s.voters.assign(voters_.begin(), voters_.end());
+  if (voters.empty()) {
+    s.voters.assign(voters_.begin(), voters_.end());
+    s.learners.assign(learners_.begin(), learners_.end());
+  } else {
+    s.voters = voters;
+    s.learners = learners;
+  }
   s.data = std::move(snapshot_data);
   ents_.erase(ents_.begin(), ents_.begin() + static_cast<std::ptrdiff_t>(index - snap_.index));
   snap_ = std::move(s);
@@ -772,8 +864,9 @@ Status Node::status() const {
   s.first_index = snap_.index + 1;
   s.snapshot_index = snap_.index;
   s.voters.assign(voters_.begin(), voters_.end());
+  s.learners.assign(learners_.begin(), learners_.end());
   for (auto& [id, p] : progress_)
-    s.progress.push_back({id, id == id_ ? stable_ : p.match, p.next, id == id_ || p.recent_active,
+    s.progress.push_back({id, id == id_ ? stable_ : p.match, p.next, id == id_ || p.recent_active, id == id_ || p.can_vote,
                           p.state == Progress::State::replicate ? "replicate" : p.state == Progress::State::probe ? "probe" : "snapshot"});
   return s;
 }

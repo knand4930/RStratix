@@ -6,13 +6,12 @@ has the feature-by-feature evidence.
 
 ## Verdict
 
-**Not ready to be the only copy of data you cannot lose.** Three things stand in the way:
+**Not ready to be the only copy of data you cannot lose.** Two things stand in the way:
 
 1. **No long run has passed.** Both 24-hour soaks failed, on 0.6.0. The cause was changed in
    0.7.0, and neither has been repeated ([reliability.md](benchmarks/reliability.md)).
-2. **A cluster's replicas are fixed at start.** Replacing a failed machine works only under
-   the same replica id; the set cannot grow or shrink without a restart.
-3. **Replicated streams have been tested on one host only**, not on separate machines.
+2. **Replicated streams, and changing a cluster's replicas, have been tested on one host
+   only**, not on separate machines.
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
 be produced again or is backed up.
@@ -20,7 +19,7 @@ be produced again or is backed up.
 | Use | Assessment |
 |---|---|
 | Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. Needs a passed soak |
-| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). Needs a passed soak and runtime membership |
+| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). Needs a passed soak |
 | Three nodes, replicated streams | Tested on one host. Needs separate machines, then as above |
 | Kafka clients, single node | Tested with Kafka 4.4's tools and Java client. Other client libraries are untested |
 | Kafka transactions | Single node only; atomic across SIGKILL of the server. Refused in a cluster |
@@ -39,7 +38,7 @@ be produced again or is backed up.
 | Queue replication | Verified | three machines |
 | Stream replication | Lightly tested | not on separate machines |
 | Leader and replica placement per partition | Limited by design | one Raft group per stream: its partitions share a leader and a replica set |
-| Dynamic membership, automatic reassignment | Partial | the Raft core changes members (tested); nothing uses it yet |
+| Adding, removing and replacing replicas | Lightly tested | under load with leader kills, on one host. Replacing a dead machine is a command, not automatic |
 | Kafka protocol | Lightly tested | Java client and tools only; throughput measured only on a busy machine |
 | Kafka SCRAM and PLAIN logins | Verified | unit tests and `tools/kafka-interop.sh` |
 | Transactions, one node | Verified | SIGKILL during commit |
@@ -73,21 +72,18 @@ Ordered by risk to a user's data and service, highest first.
 - **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused; memory
   in the last 6 hours within 5 % of hours 2 to 8.
 
-### G2. Replicas fixed at start
+### G2. Replicas fixed at start: closed on one host
 
-- **Impact:** losing a machine for good leaves a three-node cluster one failure from
-  stopping, until a machine with the same id replaces it.
-- **Cause:** every group takes its voters from `replication_peers`. The Raft core supports
-  one-at-a-time member changes (tests `raft/`, `raft/group: add a fourth voter`), but no
-  command uses them.
-- **Depends on:** nothing.
-- **Plan:** the metadata group owns the replica list; a new replica joins as a non-voter,
-  copies the data with the existing resync, then becomes a voter in one group after another;
-  removal in reverse, moving leaders away first.
-- **Tests:** add and remove under load; kill the leader at each step; refuse a removal that
-  would lose the majority.
+- **Done:** `rsxctl replicas add / remove` ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)).
 - **Accepted when:** 3 to 4 to 3 replicas under load, 20 times, with leader kills: nothing
-  acknowledged lost, and equal copies.
+  acknowledged lost, and equal copies. **Met on 2026-12-23** in 9 of 9 runs
+  ([evidence](#reproducing-the-evidence)).
+- **Found and fixed on the way:**
+  - A replica copying under a high write rate could need one snapshot after another without
+    end, because the leader dropped its log too early. This also affected a plain restart.
+  - A node restarted with an unfinished queue copy, whose known replicas were all gone,
+    blocked for ever and could not be stopped.
+- **Open:** the same on separate machines (with G3).
 
 ### G3. Replicated streams not tested on separate machines
 
@@ -158,7 +154,7 @@ Ordered by risk to a user's data and service, highest first.
 | Order | Work | Gaps | Why here |
 |---|---|---|---|
 | 1 | 24-hour soaks; streams on three machines | G1, G3 | no new code, largest unknown |
-| 2 | Dynamic membership | G2 | the cluster work below needs it |
+| 2 | Dynamic membership: **done** | G2 | the cluster work below needs it |
 | 3 | Tenant memory and delivery quotas, adaptive prefetch | G6 | independent |
 | 4 | Warm tier on a second volume, then object storage | G7 | independent |
 | 5 | Replicated transactions | G4 | needs 2 |
@@ -169,8 +165,9 @@ Ordered by risk to a user's data and service, highest first.
 
 | Check | Command | Result on 2026-12-23 |
 |---|---|---|
-| Unit and integration tests | `ctest --test-dir build -j4` | 257 of 257 |
-| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 257 of 257, nothing reported |
+| Unit and integration tests | `ctest --test-dir build -j4` | 267 of 267 |
+| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 267 of 267, nothing reported |
+| Replacing all replicas under load | `rstratix-repltest --scenario membership --rounds 20` | 9 of 9 runs: 180 replacements, 135 leader kills, 4.1 M messages and 83 k jobs: none lost or doubled, copies equal. Longest pause for a publisher 2.0 to 3.5 s |
 | Kafka's own tools | `KAFKA_HOME=... tools/kafka-interop.sh` | 25 of 25 |
 | Kafka transactions while the server is killed | external Java program, not in the repository | 5 kills, 10,786 transactions: none lost, doubled or partial |
 | Kafka producer, one client, 100-byte records | `kafka-producer-perf-test.sh`, defaults but `linger.ms=5`, `batch.size=65536` | 374k to 430k records/s on a busy machine; indicative only |

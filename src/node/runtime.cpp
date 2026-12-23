@@ -434,6 +434,7 @@ void Runtime::build_listeners() {
     ro.peers = std::move(*peers);
     ro.clients = std::move(*clients);
     ro.dir = (fs::path(cfg_.data_dir) / "raft").string();
+    ro.join = cfg_.replication_join;
     ro.tick_ms = static_cast<int>(cfg_.replication_tick_ms);
     ro.election_ticks = static_cast<int>(cfg_.replication_election_ticks);
     ro.fsync = cfg_.replication_fsync;

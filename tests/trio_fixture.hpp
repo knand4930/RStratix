@@ -1,5 +1,6 @@
 #pragma once
-// Three complete nodes in one process that replicate streams and queues.
+// Three complete nodes in one process that replicate streams and queues; tests of the
+// membership add up to two more (numbers 3 and 4).
 #include <array>
 #include <boost/asio.hpp>
 #include <random>
@@ -32,24 +33,27 @@ inline std::vector<int> free_ports(int n) {
 }
 
 struct Trio {
-  std::array<rtest::TempDir, 3> dirs;
-  std::array<std::unique_ptr<node::Runtime>, 3> rt;
-  std::vector<int> ports = free_ports(9);
+  static constexpr int kMax = 5;
+  std::array<rtest::TempDir, kMax> dirs;
+  std::array<std::unique_ptr<node::Runtime>, kMax> rt;
+  std::vector<int> ports = free_ports(3 * kMax);  // client 0-2, Raft 3-5, Kafka 6-8; then three per added node
+  int port(int i, int kind) const { return ports[i < 3 ? kind * 3 + i : 9 + (i - 3) * 3 + kind]; }
   std::uint32_t snapshot_every;
 
   explicit Trio(std::uint32_t every = 10'000) : snapshot_every(every) {
     for (int i = 0; i < 3; ++i) start(i);
   }
   ~Trio() {
-    for (int i = 0; i < 3; ++i) stop(i);
+    for (int i = 0; i < kMax; ++i) stop(i);
   }
-  std::string client_addr(int i) const { return std::format("127.0.0.1:{}", ports[i]); }
+  std::string client_addr(int i) const { return std::format("127.0.0.1:{}", port(i, 0)); }
+  std::string raft_addr(int i) const { return std::format("127.0.0.1:{}", port(i, 1)); }
   void start(int i) {
     Config c;
     c.node_id = std::format("n{}", i + 1);
     c.data_dir = dirs[i].str();
     c.tcp_host = c.http_host = "127.0.0.1";
-    c.tcp_port = static_cast<std::uint16_t>(ports[i]);
+    c.tcp_port = static_cast<std::uint16_t>(port(i, 0));
     c.http_port = 0;
     c.io_threads = 2;
     c.fsync = FsyncPolicy::never;
@@ -59,13 +63,15 @@ struct Trio {
     c.auth_required = false;
     c.cluster_secret = "test-secret-0123456789";
     c.replication_id = i + 1;
-    c.replication_port = static_cast<std::uint16_t>(ports[3 + i]);
-    for (int k = 0; k < 3; ++k) {
-      c.replication_peers += std::format("{}{}=127.0.0.1:{}", k ? "," : "", k + 1, ports[3 + k]);
-      c.replication_clients += std::format("{}{}=127.0.0.1:{}", k ? "," : "", k + 1, ports[k]);
+    c.replication_port = static_cast<std::uint16_t>(port(i, 1));
+    c.replication_join = i >= 3;
+    for (int k = 0; k < kMax; ++k) {
+      if (k >= 3 && k != i) continue;  // an added node lists itself and the first three
+      c.replication_peers += std::format("{}{}=127.0.0.1:{}", k ? "," : "", k + 1, port(k, 1));
+      c.replication_clients += std::format("{}{}=127.0.0.1:{}", k ? "," : "", k + 1, port(k, 0));
     }
-    c.kafka_port = static_cast<std::uint16_t>(ports[6 + i]);
-    c.kafka_advertised = std::format("1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}", ports[6], ports[7], ports[8]);
+    c.kafka_port = static_cast<std::uint16_t>(port(i, 2));
+    if (i < 3) c.kafka_advertised = std::format("1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}", ports[6], ports[7], ports[8]);
     c.replication_tick_ms = 20;
     c.replication_election_ticks = 10;
     c.replication_fsync = false;
@@ -81,7 +87,7 @@ struct Trio {
   int leader(const std::string& name) {
     int l = -1;
     CHECK(rtest::eventually([&] {
-      for (int i = 0; i < 3; ++i)
+      for (int i = 0; i < kMax; ++i)
         if (auto s = stream(i, name))
           if (auto r = s->replicator(); r && r->leading()) return l = i, true;
       return false;
@@ -90,21 +96,22 @@ struct Trio {
   }
   std::unique_ptr<client::ClusterClient> client() {
     client::ClusterOptions o;
-    for (int i = 0; i < 3; ++i) o.endpoints.push_back(client_addr(i));
+    for (int i = 0; i < kMax; ++i)
+      if (i < 3 || rt[i]) o.endpoints.push_back(client_addr(i));
     o.client.connect_timeout = 1s;
     o.client.request_timeout = 3s;
     return REQUIRE_OK(client::ClusterClient::connect(o));
   }
   std::unique_ptr<client::Client> direct(int i) {
     client::Options o;
-    o.port = static_cast<std::uint16_t>(ports[i]);
+    o.port = static_cast<std::uint16_t>(port(i, 0));
     return REQUIRE_OK(client::Client::connect(o));
   }
-  // Same offsets, ids and payloads everywhere.
+  // Same offsets, ids and payloads on every running node.
   bool converged(const std::string& name) {
     return rtest::eventually([&] {
       std::vector<std::string> sums;
-      for (int i = 0; i < 3; ++i) {
+      for (int i = 0; i < kMax; ++i) {
         if (!rt[i]) continue;
         auto s = stream(i, name);
         if (!s) return false;

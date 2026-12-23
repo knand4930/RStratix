@@ -236,6 +236,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_kafka.cpp
     tests/test_trace.cpp
     tests/test_backup.cpp
+    tests/test_membership.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)

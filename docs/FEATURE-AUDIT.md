@@ -32,7 +32,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 |---|---|---|
 | Replicated queues | **Exists** | `node/replication.cpp`: Raft group per queue, metadata group, failover tested with real processes and on three separate machines ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)) |
 | Replicated stream storage | **Exists** (0.16) | one Raft group per stream (`node/replication.cpp`), test `replicated stream/*`. **Gap:** the partitions of a stream share one leader |
-| Dynamic cluster membership | **Partial** | the Raft core supports conf changes (`raft/raft.cpp`, test `raft/group: add a fourth voter`). **Gap:** not exposed; replicas are fixed by `replication_peers` |
+| Dynamic cluster membership | **Exists** (0.17) | `rsxctl replicas add / remove` ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)): new replicas copy first and vote later, one group at a time, through leader failures; tests `membership/*`, `rstratix-repltest --scenario membership`. **Gap:** tested on one host; every replica holds every queue and stream |
 | Automatic client reconnection and leader discovery | **Exists** (0.16, C++) | `client/cluster_client.cpp`: endpoint list, follows `not_leader`, bounded backoff with jitter, restores subscriptions, consumers and groups. **Gap:** other languages |
 | Automatic failover | **Partial** | broker side: yes (about 0.8 s on one host; 1.1–1.7 s across machines after a leader kill, 2.5 s write pause after power loss of the leader's machine). The client detects a dead server within `dead_peer_timeout` (2 s); `ClusterClient` then reconnects |
 | Chunked snapshot transfer and resync | **Exists** | manifest snapshots plus chunked pull (`Queue::export_range` / `import_range`); safe rejoin after disk loss in the Raft core |
@@ -78,8 +78,8 @@ Each area of the platform checked against the code. "Planned" names the mileston
 | Area | Status | Exists | Gap (planned) |
 |---|---|---|---|
 | Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk | all partitions of a stream have one leader; not measured on separate machines; no subject capture or transactions on replicated streams |
-| Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | stream failover tested on one host only; membership fixed by `replication_peers` (M2) |
-| Partition assignment and rebalancing | **Partial** | consumer-group assignment with cooperative rebalance | no placement controller that moves partitions or leaders between nodes (M2, M3) |
+| Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | stream failover and replica changes tested on one host only |
+| Partition assignment and rebalancing | **Partial** | consumer-group assignment with cooperative rebalance | no placement controller that moves partitions or leaders between nodes (M3) |
 | Multi-region and disaster recovery | **Partial** | federation pull links with exact stream resume | no push mode; no automatic cross-region promotion |
 | Concurrent stream appends | **Exists** | per-partition append locks; since 0.15.0 messages with a `msg_id` no longer take a stream-wide lock (ids claimed in a 16-way sharded dedup window) | append pipeline still one `write` per batch per partition; no `io_uring` |
 | Large payloads | **Partial** | in-place reads, copy-free writes, payloads shared across subscribers (0.7) | no chunked transfer for messages over `max_msg_size`; no `sendfile` from sealed segments; no compression (M15) |
@@ -104,7 +104,7 @@ performance matters, and documentation.
 |---|---|---|---|
 | M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **both still to be rerun** (they failed on 0.6.0 and the cause was changed in 0.7.0) |
 | M1 | Client failover — **done in 0.16 (C++)** | — | `ClusterClient`: endpoint list, reconnect with bounded backoff and jitter, follows `not_leader`, restores subscriptions and consumers, no silent duplicates of non-idempotent requests |
-| M2 | Dynamic membership | M1 | `replication.add_replica` / `remove_replica` through the metadata group, joint move of every queue group, catch-up through the chunked resync before voting |
+| M2 | Dynamic membership — **done in 0.17** | M1 | `replicas.add` / `replicas.remove` through the metadata group; every group moves by itself: copy without a vote, vote, then the old replica leaves |
 | M3 | Replicated streams | M2 | one Raft group per partition, replicated consumer-group offsets, chunked resync of log segments |
 | M4 | Scheduler | M3 (ownership through Raft) | cron with seconds, timezones (IANA), calendars, misfire policies (fire once, skip, catch up), durable schedules, ownership by the metadata leader, cancel and pause |
 | M5 | Worker manager | M1 | worker heartbeats, abandoned-job recovery tied to the worker session, capability matching (worker tags against job requirements), graceful drain, per-job execution trace |

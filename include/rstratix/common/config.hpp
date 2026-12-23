@@ -231,6 +231,9 @@ struct Config {
   std::uint16_t replication_port = 7490;
   std::string replication_peers;           // "1=10.0.0.1:7490,2=10.0.0.2:7490,3=10.0.0.3:7490"
   std::string replication_clients;         // "1=10.0.0.1:7420,2=..." (where clients reach each node)
+  // First start of a replica that is added to a running cluster: it waits to be admitted
+  // (`rsxctl replicas add`) instead of forming a cluster with replication_peers.
+  bool replication_join = false;
   std::uint32_t replication_tick_ms = 100;
   std::uint32_t replication_election_ticks = 10;
   bool replication_fsync = true;           // fdatasync the Raft log before acknowledging

@@ -94,7 +94,8 @@ recognised only within its deduplication window.
 ## In a cluster
 
 - Topics are replicated streams, with a copy on every replica. The replication factor is
-  the cluster's replica count (or -1); any other is refused.
+  the cluster's replica count (or -1); any other is refused. Replicas that are added later
+  get a copy too, and clients see them as brokers.
 - Streams that exist on one node only are not shown to Kafka clients.
 - All partitions of a topic have the same leader.
 - The node leading `__kafka_offsets` coordinates every consumer group. When it fails, the

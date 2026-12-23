@@ -19,6 +19,9 @@ struct ClusterOptions {
   // queue publishes and transactions without a message id could be stored twice, so they report the error
   // unless this is set.
   bool retry_ambiguous = false;
+  // How often the nodes are asked for the cluster's current replicas (also after an error),
+  // so that the client goes on when every endpoint above has been replaced. 0 = never.
+  std::chrono::milliseconds refresh{5'000};
   std::function<void(const std::string& endpoint, bool connected)> on_connection;  // called from internal threads
 };
 
@@ -64,6 +67,7 @@ class ClusterClient {
   Result<T> with(const std::string& resource, bool idempotent, const std::function<Result<T>(Client&)>& fn, std::chrono::milliseconds timeout);
 
   std::uint64_t reconnects() const { return reconnects_; }
+  std::vector<std::string> endpoints() const;  // current replicas, then the configured ones
 
  private:
   explicit ClusterClient(ClusterOptions o);
@@ -74,6 +78,7 @@ class ClusterClient {
   void drop_locked(const std::string& endpoint);
   bool pause(int attempt, std::chrono::steady_clock::time_point deadline, std::stop_token st = {});
   void maintain(std::stop_token st);
+  void refresh_endpoints();
   std::string next_id();
   bool settling(const std::string& resource, const Error& e);
 
@@ -98,9 +103,12 @@ class ClusterClient {
   std::string id_prefix_;
   std::atomic<std::uint64_t> next_msg_{1}, reconnects_{0};
   std::atomic<bool> closed_{false};
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::condition_variable_any cv_;
-  std::vector<std::string> endpoints_;           // configured, then learned from redirects
+  std::vector<std::string> endpoints_;           // configured, and learned from redirects and the replica list
+  std::uint64_t changes_ = 0;                    // how often the replicas had changed in the newest list seen
+  std::chrono::steady_clock::time_point refreshed_{};
+  std::atomic<bool> stale_{true};                // something moved: ask again soon
   std::size_t home_ = 0;                         // where calls without a known leader go
   std::map<std::string, Ptr> conns_;             // endpoint -> open connection
   std::set<std::string> dialing_;                // one attempt per endpoint at a time

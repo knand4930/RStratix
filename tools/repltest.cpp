@@ -16,6 +16,11 @@
 // while leaders are SIGKILLed and restarted one after the other; at the end every copy must
 // hold every acknowledged message exactly once, at the same offsets.
 //
+// --scenario membership: in every round an empty node with a new id joins and the oldest one is
+// removed, so that all the machines the cluster began with are replaced while producers go on
+// publishing to a stream and a queue. Every second round a leader is SIGKILLed in the middle
+// of the change. Then the copies are compared as above, and the queue is drained and checked.
+//
 // One RESULT JSON line on stdout; exit code 0 only if every check passed.
 #include <signal.h>
 #include <sys/wait.h>
@@ -50,12 +55,13 @@ namespace {
 
 struct Args {
   std::string daemon = "rstratixd", data = "rstratix-repltest-data";
-  std::string scenario = "failover";  // failover | resync | stream
+  std::string scenario = "failover";  // failover | resync | stream | membership
   std::uint64_t backlog = 1'000'000;  // resync: jobs published while a follower is down
   bool wipe = false;                  // resync: the follower restarts with an empty disk
   std::uint64_t snapshot_every = 200;
   std::string pki;  // optional: ca.pem + node<N>.pem/.key (CN rstratix-node-N) -> Raft over mutual TLS
   int port = 18620, seconds = 10;
+  int rounds = 20;  // membership
 };
 
 std::uint64_t g_fail = 0;
@@ -69,12 +75,14 @@ struct Node {
   int idx = 0;  // 1..3
   pid_t pid = -1;
   int tcp = 0;
+  std::string peers, clients;  // its configuration, which stays as it was at the first start
+  bool join = false;
 };
 
 class Cluster {
  public:
   explicit Cluster(const Args& a) : a_(a) {
-    for (int i = 1; i <= 3; ++i) nodes_[i] = Node{i, -1, a.port + i};
+    for (int i = 1; i <= 3; ++i) nodes_[i] = Node{i, -1, a.port + i, peers(), clients(), false};
   }
   ~Cluster() {
     for (auto& [i, n] : nodes_) kill(i, SIGKILL);
@@ -84,6 +92,17 @@ class Cluster {
   }
   std::string clients() const {
     return std::format("1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}", a_.port + 1, a_.port + 2, a_.port + 3);
+  }
+  std::string client_addr(int i) const { return std::format("127.0.0.1:{}", a_.port + i); }
+  std::string raft_addr(int i) const { return std::format("127.0.0.1:{}", a_.port + 100 + i); }
+  // A further node, configured with the replicas of the moment and itself.
+  void prepare(int i, const std::vector<int>& now) {
+    Node n{i, -1, a_.port + i, std::format("{}={}", i, raft_addr(i)), std::format("{}={}", i, client_addr(i)), true};
+    for (int k : now) {
+      n.peers += std::format(",{}={}", k, raft_addr(k));
+      n.clients += std::format(",{}={}", k, client_addr(k));
+    }
+    nodes_[i] = std::move(n);
   }
   void start(int i) {
     auto dir = fs::path(a_.data) / std::format("n{}", i);
@@ -104,8 +123,9 @@ class Cluster {
                                        "--cluster_secret=repltest-secret-0123456789",
                                        std::format("--replication_id={}", i),
                                        std::format("--replication_port={}", a_.port + 100 + i),
-                                       "--replication_peers=" + peers(),
-                                       "--replication_clients=" + clients(),
+                                       "--replication_peers=" + nodes_[i].peers,
+                                       "--replication_clients=" + nodes_[i].clients,
+                                       std::format("--replication_join={}", nodes_[i].join),
                                        "--replication_tick_ms=50",
                                        "--replication_election_ticks=10",
                                        std::format("--replication_snapshot_every={}", a_.snapshot_every)};
@@ -371,6 +391,47 @@ int resync_scenario(const Args& a) {
   return g_fail ? 1 : 0;
 }
 
+struct Copies {
+  std::vector<std::vector<std::string>> all;
+  std::uint64_t missing = 0, doubled = 0;
+  bool equal() const { return std::ranges::all_of(all, [&](auto& c) { return c == all.front(); }); }
+};
+// Reads every copy at its own node (follower_reads); `last`: messages each producer wrote.
+Copies read_copies(const Cluster& c, const std::string& name, std::uint32_t parts, const std::vector<int>& nodes,
+                   const std::vector<std::uint64_t>& last) {
+  Copies out;
+  std::uint64_t expected = 0;
+  for (auto x : last) expected += x;
+  for (int i : nodes) {
+    std::vector<std::string> recs;
+    for (auto t = Clock::now(); ms_since(t) < 60000; std::this_thread::sleep_for(200ms)) {
+      recs.clear();
+      auto cl = c.connect(i, 5s);
+      if (!cl) continue;
+      bool ok = true;
+      for (std::uint32_t p = 0; p < parts && ok; ++p)
+        for (std::uint64_t at = 0;;) {
+          auto ms = cl->fetch(name, p, at, 5000, 8 << 20);
+          if (!ms) {
+            ok = false;
+            break;
+          }
+          if (ms->empty()) break;
+          for (auto& m : *ms) recs.push_back(std::format("{}/{}/{}", p, m.offset, m.msg_id));
+          at = ms->back().offset + 1;
+        }
+      if (ok && recs.size() >= expected) break;
+    }
+    std::map<std::string, int> seen;
+    for (auto& r : recs) ++seen[r.substr(r.rfind('/') + 1)];
+    for (std::size_t k = 0; k < last.size(); ++k)
+      for (std::uint64_t n = 1; n <= last[k]; ++n) out.missing += !seen.contains(std::format("p{}:{}", k, n));
+    for (auto& [_, n] : seen) out.doubled += n > 1;
+    out.all.push_back(std::move(recs));
+  }
+  return out;
+}
+
 // Leaders die while producers publish; every copy is then compared record by record.
 int stream_scenario(const Args& a) {
   const std::string name = "events";
@@ -447,37 +508,9 @@ int stream_scenario(const Args& a) {
   for (auto& t : ps) t.join();
   std::uint64_t expected = 0;
   for (auto x : last) expected += x;
-  // Read every copy at its own node (follower_reads).
-  std::vector<std::vector<std::string>> copies;
-  std::uint64_t missing = 0, doubled = 0;
-  for (int i = 1; i <= 3; ++i) {
-    std::vector<std::string> recs;
-    for (auto t = Clock::now(); ms_since(t) < 60000; std::this_thread::sleep_for(200ms)) {
-      recs.clear();
-      auto cl = c.connect(i, 5s);
-      if (!cl) continue;
-      bool ok = true;
-      for (std::uint32_t p = 0; p < kParts && ok; ++p)
-        for (std::uint64_t at = 0;;) {
-          auto ms = cl->fetch(name, p, at, 5000, 8 << 20);
-          if (!ms) {
-            ok = false;
-            break;
-          }
-          if (ms->empty()) break;
-          for (auto& m : *ms) recs.push_back(std::format("{}/{}/{}", p, m.offset, m.msg_id));
-          at = ms->back().offset + 1;
-        }
-      if (ok && recs.size() >= expected) break;
-    }
-    std::map<std::string, int> seen;
-    for (auto& r : recs) ++seen[r.substr(r.rfind('/') + 1)];
-    for (std::size_t k = 0; k < last.size(); ++k)
-      for (std::uint64_t n = 1; n <= last[k]; ++n) missing += !seen.contains(std::format("p{}:{}", k, n));
-    for (auto& [_, n] : seen) doubled += n > 1;
-    copies.push_back(std::move(recs));
-  }
-  bool equal = copies[0] == copies[1] && copies[1] == copies[2];
+  auto copies = read_copies(c, name, kParts, {1, 2, 3}, last);
+  auto missing = copies.missing, doubled = copies.doubled;
+  bool equal = copies.equal();
   if (missing) fail(std::format("{} acknowledged messages missing", missing));
   if (doubled) fail(std::format("{} messages stored twice", doubled));
   if (!equal) fail("the copies differ");
@@ -499,6 +532,205 @@ int stream_scenario(const Args& a) {
   return g_fail ? 1 : 0;
 }
 
+// The whole cluster is exchanged, one machine at a time, while it serves.
+int membership_scenario(const Args& a) {
+  const std::string name = "events", queue = "jobs";
+  constexpr int kParts = 3, kProducers = 4;
+  json::object result{{"scenario", "membership"}, {"rounds", a.rounds}, {"tls", !a.pki.empty()}};
+  Cluster c(a);
+  std::vector<int> now{1, 2, 3};
+  for (int i : now) c.start(i);
+  client::ClusterOptions o;
+  for (int i : now) o.endpoints.push_back(c.client_addr(i));  // these three will all be gone
+  o.client.connect_timeout = 1s;
+  o.client.request_timeout = 3s;
+  auto connect = [&](const std::vector<int>& nodes) {
+    auto x = o;
+    x.endpoints.clear();
+    for (int i : nodes) x.endpoints.push_back(c.client_addr(i));
+    std::unique_ptr<client::ClusterClient> cl;
+    for (auto t = Clock::now(); !cl && ms_since(t) < 20000; std::this_thread::sleep_for(50ms))
+      if (auto r = client::ClusterClient::connect(x)) cl = std::move(*r);
+    return cl;
+  };
+  auto cc = connect(now);
+  if (!cc) return std::cerr << "no node answers\n", 1;
+  if (auto r = cc->admin({{"op", "stream.create"}, {"config", {{"name", name}, {"partitions", kParts}, {"replicas", 3}, {"follower_reads", true}, {"producer_sequences", true}}}}); !r)
+    return std::cerr << "create: " << r.error().message << "\n", 1;
+  if (auto r = cc->admin({{"op", "queue.create"}, {"config", {{"name", queue}, {"durable", true}, {"replicas", 3}, {"dedup_window_ms", 3'600'000}}}}); !r)
+    return std::cerr << "create: " << r.error().message << "\n", 1;
+
+  std::atomic<bool> stop{false};
+  std::atomic<std::uint64_t> errors{0};
+  std::vector<std::uint64_t> last(kProducers, 0);
+  std::uint64_t jobs = 0;
+  std::vector<double> gap(kProducers + 1, 0);
+  std::vector<std::thread> ps;
+  for (int k = 0; k < kProducers; ++k)
+    ps.emplace_back([&, k] {
+      auto me = static_cast<std::size_t>(k);
+      auto prev = Clock::now();
+      for (std::uint64_t seq = 1; !stop; seq += 20) {
+        std::vector<Message> ms;
+        for (std::uint64_t i = 0; i < 20; ++i) {
+          Message m;
+          m.msg_id = std::format("p{}:{}", k, seq + i);
+          m.key = std::format("k{}", (seq + i) % 11);
+          m.payload = std::string(100, 's');
+          ms.push_back(std::move(m));
+        }
+        for (;;) {
+          auto r = cc->publish_batch(name, ms);
+          if (r) break;
+          ++errors;
+          std::cerr << std::format("  producer {} after {:.0f} ms: {}\n", k, ms_since(prev), r.error().message);
+        }
+        gap[me] = std::max(gap[me], ms_since(prev));
+        prev = Clock::now();
+        last[me] = seq + 19;
+        std::this_thread::sleep_for(2ms);
+      }
+    });
+  ps.emplace_back([&] {
+    auto prev = Clock::now();
+    while (!stop) {
+      Message m;
+      m.msg_id = std::format("job-{}", jobs + 1);
+      m.payload = payload(jobs + 1);
+      for (;;) {
+        auto r = cc->publish_queue(queue, m);
+        if (r) break;
+        ++errors;
+        std::cerr << std::format("  queue producer after {:.0f} ms: {}\n", ms_since(prev), r.error().message);
+      }
+      gap.back() = std::max(gap.back(), ms_since(prev));
+      prev = Clock::now();
+      ++jobs;
+      std::this_thread::sleep_for(1ms);
+    }
+  });
+
+  auto t0 = Clock::now();
+  int kills = 0;
+  double slowest = 0;
+  auto lead = [&](bool metadata) {
+    for (auto t = Clock::now(); ms_since(t) < 20000; std::this_thread::sleep_for(20ms))
+      for (int i : now) {
+        auto cl = c.up(i) ? c.connect(i, 1s) : nullptr;
+        if (!cl) continue;
+        if (metadata) {
+          auto r = cl->admin({{"op", "replicas.list"}});
+          if (!r) continue;
+          for (auto& x : r->as_object().at("replicas").as_array())
+            if (x.as_object().at("self").as_bool() && x.as_object().at("metadata_leader").as_bool()) return i;
+        } else if (auto r = cl->admin({{"op", "stream.info"}, {"name", name}})) {
+          auto* rep = r->as_object().if_contains("replication");
+          if (rep && rep->as_object().at("serving").as_bool()) return i;
+        }
+      }
+    return 0;
+  };
+  // The change is complete when the newest replica says so.
+  auto finished = [&](int on, std::size_t n) {
+    json::value seen;
+    for (auto t = Clock::now(); ms_since(t) < 90000; std::this_thread::sleep_for(50ms)) {
+      auto cl = c.connect(on, 1s);
+      if (!cl) continue;
+      auto r = cl->admin({{"op", "replicas.list"}});
+      if (!r) continue;
+      seen = *r;
+      if (r->as_object().at("finished").as_bool() && r->as_object().at("replicas").as_array().size() == n) return true;
+    }
+    std::cerr << json::serialize(seen) << "\n";
+    return false;
+  };
+  for (int round = 0; round < a.rounds && !g_fail; ++round) {
+    auto began = Clock::now();
+    int fresh = 4 + round, oldest = now.front();
+    c.prepare(fresh, now);
+    c.start(fresh);
+    auto change = [&](const json::object& req) {
+      if (auto r = cc->admin(req); !r) fail(std::format("round {}: {}: {}", round, json::serialize(req), r.error().message));
+    };
+    auto crash = [&](bool metadata) {
+      int l = lead(metadata);
+      if (!l) return fail("no leader");
+      c.kill(l, SIGKILL);
+      ++kills;
+      std::this_thread::sleep_for(700ms);
+      c.start(l);
+    };
+    change({{"op", "replicas.add"}, {"id", fresh}, {"raft", c.raft_addr(fresh)}, {"client", c.client_addr(fresh)}});
+    if (round % 4 == 1) crash(false);
+    if (round % 4 == 3) crash(true);
+    if (!finished(fresh, 4)) fail(std::format("round {}: replica {} did not become a member", round, fresh));
+    now.push_back(fresh);
+    change({{"op", "replicas.remove"}, {"id", oldest}});
+    if (round % 4 == 1) crash(true);
+    if (!finished(fresh, 3)) fail(std::format("round {}: replica {} was not removed", round, oldest));
+    now.erase(now.begin());
+    c.kill(oldest, SIGTERM);
+    slowest = std::max(slowest, ms_since(began));
+    std::cerr << std::format("  round {}: replicas {} {} {} after {:.1f} s\n", round + 1, now[0], now[1], now[2], ms_since(began) / 1000);
+  }
+  auto elapsed = ms_since(t0) / 1000;
+  stop = true;
+  for (auto& t : ps) t.join();
+  std::uint64_t expected = 0;
+  for (auto x : last) expected += x;
+  auto copies = read_copies(c, name, kParts, now, last);
+  if (copies.missing) fail(std::format("{} acknowledged messages missing", copies.missing));
+  if (copies.doubled) fail(std::format("{} messages stored twice", copies.doubled));
+  if (!copies.equal()) fail("the copies differ");
+  // Drain the queue through a client that only knows the new machines.
+  std::mutex mu;
+  std::map<std::uint64_t, int> got;
+  auto drain = connect(now);
+  if (!drain) fail("no node answers after the exchange");
+  else {
+    auto sub = drain->consume(queue, 500, [&](client::Delivery d, client::Client& on) {
+      {
+        std::lock_guard lk(mu);
+        ++got[id_of(d.msg.payload)];
+      }
+      on.ack(queue, d.tag);
+    });
+    if (!sub) fail("consume: " + sub.error().message);
+    for (auto t = Clock::now(); ms_since(t) < 60000; std::this_thread::sleep_for(50ms)) {
+      std::lock_guard lk(mu);
+      if (got.size() >= jobs) break;
+    }
+    std::this_thread::sleep_for(500ms);
+  }
+  std::uint64_t lost_jobs = 0, twice = 0;
+  {
+    std::lock_guard lk(mu);
+    for (std::uint64_t n = 1; n <= jobs; ++n) lost_jobs += !got.contains(n);
+    for (auto& [_, n] : got) twice += n > 1;
+  }
+  if (lost_jobs) fail(std::format("{} acknowledged jobs missing", lost_jobs));
+  result["seconds"] = elapsed;
+  result["slowest_round_ms"] = slowest;
+  result["leader_kills"] = kills;
+  result["messages"] = expected;
+  result["jobs"] = jobs;
+  result["publish_errors_after_retries"] = errors.load();
+  result["longest_publish_pause_ms"] = *std::max_element(gap.begin(), gap.end());
+  result["missing"] = copies.missing;
+  result["doubled"] = copies.doubled;
+  result["copies_equal"] = copies.equal();
+  result["jobs_missing"] = lost_jobs;
+  result["jobs_delivered_twice"] = twice;
+  result["ok"] = g_fail == 0;
+  std::cout << "RESULT " << json::serialize(result) << std::endl;
+  drain.reset();
+  cc.reset();
+  for (int i : now) c.kill(i, SIGTERM);
+  std::error_code ec;
+  if (!g_fail) fs::remove_all(a.data, ec);
+  return g_fail ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -506,8 +738,8 @@ int main(int argc, char** argv) {
   Args a;
   auto usage = [](std::ostream& o) {
     o << "usage: rstratix-repltest --daemon PATH --data DIR [--seconds N] [--port N] [--pki DIR]\n"
-         "                         [--scenario replication|resync|stream] [--backlog N] [--wipe 0|1]\n"
-         "                         [--snapshot-every N]\n"
+         "                         [--scenario replication|resync|stream|membership] [--backlog N] [--wipe 0|1]\n"
+         "                         [--snapshot-every N] [--rounds N]\n"
          "Starts three rstratixd processes under DIR (wiped first and removed on success).\n";
   };
   for (int i = 1; i < argc; ++i)
@@ -523,6 +755,7 @@ int main(int argc, char** argv) {
     else if (k == "--scenario") a.scenario = v;
     else if (k == "--backlog") a.backlog = std::stoull(v);
     else if (k == "--wipe") a.wipe = v != "0";
+    else if (k == "--rounds") a.rounds = std::clamp(std::stoi(v), 1, 45);
     else if (k == "--snapshot-every") a.snapshot_every = std::stoull(v);
     else return std::cerr << "unknown option " << k << "\n", usage(std::cerr), 2;
   }
@@ -531,6 +764,7 @@ int main(int argc, char** argv) {
   fs::remove_all(a.data, ec);
   if (a.scenario == "resync") return resync_scenario(a);
   if (a.scenario == "stream") return stream_scenario(a);
+  if (a.scenario == "membership") return membership_scenario(a);
   const std::string q = "jobs";
   json::object result{{"scenario", "replication"}, {"replicas", 3}, {"tls", !a.pki.empty()}};
 

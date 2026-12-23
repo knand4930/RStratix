@@ -9,6 +9,7 @@
 
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/client/client.hpp"
+#include "rstratix/client/cluster_client.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/config.hpp"
 #include "rstratix/common/json_util.hpp"
@@ -146,7 +147,7 @@ json::object parse_json_flag(const Args& a) {
   return v.as_object();
 }
 
-std::unique_ptr<client::Client> connect(const Args& a) {
+client::Options client_options(const Args& a) {
   client::Options o;
   auto server = a.get("server", std::getenv("RSTRATIX_SERVER") ? std::getenv("RSTRATIX_SERVER") : "127.0.0.1:7420");
   auto colon = server.rfind(':');
@@ -163,7 +164,11 @@ std::unique_ptr<client::Client> connect(const Args& a) {
   o.tls_cert = a.get("tls-cert");
   o.tls_key = a.get("tls-key");
   o.tls_verify = !a.has("insecure");
-  return must(client::Client::connect(o));
+  return o;
+}
+
+std::unique_ptr<client::Client> connect(const Args& a) {
+  return must(client::Client::connect(client_options(a)));
 }
 
 void usage() {
@@ -216,6 +221,9 @@ Pipelines (stream processing / mirroring)
 
 Administration
   overview | verify | whoami | strategies | config get | config set <key> <value>
+  replicas [list]                            replicas of the cluster and a change in progress
+  replicas add ID --raft H:P --client H:P    add a node started with replication_join=true
+  replicas remove ID                         take a replica (dead or alive) out of the cluster
   admin '<json request>'                    raw management call
   hash-password <secret>                     produce a hash for the auth file (offline)
 )";
@@ -494,6 +502,29 @@ int main(int argc, char** argv) {
     auto sub = P(1, "config command");
     if (sub == "get") return print(must(c->admin({{"op", "config.get"}}))), 0;
     if (sub == "set") return print(must(c->admin({{"op", "config.set"}, {"key", P(2, "key")}, {"value", P(3, "value")}}))), 0;
+  }
+  if (cmd == "replicas") {
+    auto sub = a.pos.size() > 1 ? a.pos[1] : std::string("list");
+    json::object req{{"op", "replicas." + sub}};
+    if (sub == "add" || sub == "remove") {
+      try {
+        req["id"] = std::stoull(P(2, "replica id"));
+      } catch (const std::logic_error&) {
+        die("the replica id is a number (its replication_id)");
+      }
+      if (sub == "add") {
+        if (!a.has("raft") || !a.has("client")) die("usage: rsxctl replicas add ID --raft HOST:PORT --client HOST:PORT");
+        req["raft"] = a.get("raft");
+        req["client"] = a.get("client");
+      }
+    } else if (sub != "list") {
+      die("usage: rsxctl replicas [list] | add ID --raft HOST:PORT --client HOST:PORT | remove ID");
+    }
+    // changes go to the replica that leads the metadata, whichever was asked
+    client::ClusterOptions co;
+    co.client = client_options(a);
+    co.endpoints = {a.get("server", std::getenv("RSTRATIX_SERVER") ? std::getenv("RSTRATIX_SERVER") : "127.0.0.1:7420")};
+    return print(must(must(client::ClusterClient::connect(co))->admin(req))), 0;
   }
   if (cmd == "overview" || cmd == "verify" || cmd == "whoami") return print(must(c->admin({{"op", cmd}}))), 0;
   if (cmd == "strategies") return print(must(c->admin({{"op", "strategies.list"}}))), 0;

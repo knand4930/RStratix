@@ -123,7 +123,7 @@ Next:
 - Replicated streams on three separate machines (partitions, power loss); a leader per
   partition instead of per stream; subject capture and transactions on replicated streams.
 - Replicated queues: `queue.update` / `queue.purge`; transactions on replicated queues.
-- Replication factors 1/3/5 and runtime membership changes in the configuration;
+- A choice of replicas per queue and stream (now: all of them);
   ack levels `leader` and `quorum`.
 - The full ordered roadmap is in [FEATURE-AUDIT.md](FEATURE-AUDIT.md).
 - Dashboard view of groups and lag.

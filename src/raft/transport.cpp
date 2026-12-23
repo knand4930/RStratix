@@ -655,6 +655,12 @@ void Transport::remove_peer(NodeId id) {
   Impl::close_peer(p);
 }
 
+bool Transport::connected(NodeId id) const {
+  std::lock_guard lk(impl_->mu);
+  auto it = impl_->peers.find(id);
+  return it != impl_->peers.end() && it->second->connected;
+}
+
 bool Transport::has_peer(NodeId id) const {
   std::lock_guard lk(impl_->mu);
   return impl_->peers.contains(id);

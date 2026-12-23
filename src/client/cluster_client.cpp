@@ -147,6 +147,7 @@ ClusterClient::Ptr ClusterClient::pick(const std::string& resource, std::string*
 }
 
 void ClusterClient::note_error(const std::string& resource, const std::string& endpoint, const Ptr& c, const Error& e) {
+  stale_ = true;
   auto to = leader_in(e.message);
   bool lost = !c->connected();
   {
@@ -403,6 +404,43 @@ void ClusterClient::cancel(std::uint64_t id) {
   if (auto c = k->on.lock(); c && c->connected()) (void)c->cancel(k->queue, k->cid);
 }
 
+std::vector<std::string> ClusterClient::endpoints() const {
+  std::lock_guard lk(mu_);
+  return endpoints_;
+}
+
+// Every node with an open connection is asked; one that was removed may hold an old list.
+void ClusterClient::refresh_endpoints() {
+  std::vector<Ptr> nodes;
+  {
+    std::lock_guard lk(mu_);
+    for (auto& [_, c] : conns_)
+      if (c->connected()) nodes.push_back(c);
+  }
+  for (auto& c : nodes) {
+    if (closed_) return;
+    auto r = c->admin({{"op", "replicas.list"}});
+    if (!r || !r->is_object()) continue;  // not replicated, or an older version
+    auto& o = r->as_object();
+    std::vector<std::string> now;
+    if (auto* rs = o.if_contains("replicas"); rs && rs->is_array())
+      for (auto& x : rs->as_array())
+        if (x.is_object())
+          if (auto ep = jsonu::str(x.as_object(), "client"); ep.rfind(':') != std::string::npos) now.push_back(ep);
+    if (now.empty()) continue;
+    std::lock_guard lk(mu_);
+    auto n = jsonu::num<std::uint64_t>(o, "changes", 0);
+    if (n < changes_) continue;
+    changes_ = n;
+    for (auto& e : o_.endpoints)
+      if (std::ranges::find(now, e) == now.end()) now.push_back(e);
+    auto home = endpoints_[home_ % endpoints_.size()];
+    auto at = std::ranges::find(now, home);
+    home_ = at == now.end() ? 0 : static_cast<std::size_t>(at - now.begin());
+    endpoints_ = std::move(now);
+  }
+}
+
 // Restores subscriptions and consumers whose connection was lost or whose queue is led
 // by another node now, and destroys connections nobody uses any more.
 void ClusterClient::maintain(std::stop_token st) {
@@ -465,6 +503,13 @@ void ClusterClient::maintain(std::stop_token st) {
         if (!consumers_.contains(id)) continue;
       }
       if (!attach(k)) failed = true;
+    }
+    if (!gone.empty()) stale_ = true;
+    auto age = Clock::now() - refreshed_;
+    if (o_.refresh.count() > 0 && (age >= o_.refresh || (stale_ && age >= std::min<Clock::duration>(o_.refresh, std::chrono::milliseconds(300))))) {
+      stale_ = false;
+      refresh_endpoints();
+      refreshed_ = Clock::now();
     }
     if (failed) pause(failures++, Clock::time_point::max(), st);
     else failures = 0;

@@ -176,6 +176,9 @@ InitialState DiskStorage::load() {
       snap_.voters.clear();
       for (std::uint64_t i = 0; i < n; ++i) snap_.voters.push_back(r.varint());
       snap_.data = r.str();
+      snap_.learners.clear();
+      if (r.remaining())
+        for (auto k = r.varint(); k > 0; --k) snap_.learners.push_back(r.varint());
       snap_file_bytes_ = file.size();
     }
   }
@@ -274,6 +277,10 @@ void DiskStorage::write_snapshot(const Snapshot& s) {
     w.varint(s.voters.size());
     for (auto v : s.voters) w.varint(v);
     w.str(s.data);
+    if (!s.learners.empty()) {  // older versions ignore it
+      w.varint(s.learners.size());
+      for (auto v : s.learners) w.varint(v);
+    }
   });
   write_file_atomic(dir_, "snapshot", out, fsync_);
   snap_file_bytes_ = out.size();
@@ -317,9 +324,9 @@ void DiskStorage::save(const Ready& r) {
   if (buf.capacity() > (8u << 20)) std::string().swap(buf);
 }
 
-void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<NodeId> voters, std::string data) {
+void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<NodeId> voters, std::vector<NodeId> learners, std::string data) {
   if (index <= snap_.index) return;
-  write_snapshot(Snapshot{index, term, std::move(voters), std::move(data)});
+  write_snapshot(Snapshot{index, term, std::move(voters), std::move(learners), std::move(data)});
 
   // Rewrite the log: reset(base) + hard state + entries after index (copied verbatim).
   auto path = dir_ + "/log";

@@ -27,6 +27,8 @@ persisted for replay and queued for workers.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
 > **Coming in v0.16 (unreleased):** replicated streams, client failover, QUIC and UDP.
+> - **Replicas can be added, removed and replaced** while the cluster serves
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#add-remove-and-replace-replicas)).
 > - **Replicated streams.** A stream created with `"replicas": 3` survives the loss of a
 >   node, with its consumer-group offsets ([docs/REPLICATION.md](docs/REPLICATION.md#replicated-streams)).
 > - **Client failover.** The C++ `ClusterClient` takes a list of nodes, reconnects, finds

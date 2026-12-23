@@ -257,6 +257,7 @@ const std::vector<Field>& fields() {
       num("replication_port", &Config::replication_port, false, "Raft listener port"),
       str("replication_peers", &Config::replication_peers, false, "every replica's Raft address: 1=host:7490,2=host:7490,..."),
       str("replication_clients", &Config::replication_clients, false, "every replica's client address for leader redirects: 1=host:7420,..."),
+      boolean("replication_join", &Config::replication_join, false, "this node joins a running cluster: it waits for `rsxctl replicas add` (matters at its first start only)"),
       num("replication_tick_ms", &Config::replication_tick_ms, false, "Raft heartbeat period"),
       num("replication_election_ticks", &Config::replication_election_ticks, false, "election timeout in ticks"),
       boolean("replication_fsync", &Config::replication_fsync, false, "fdatasync the Raft log before acknowledging writes"),

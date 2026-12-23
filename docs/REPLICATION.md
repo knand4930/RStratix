@@ -37,6 +37,7 @@ tcp_host             = 0.0.0.0
 | `cluster_secret` | authenticates the Raft connections (HMAC). Required |
 | `replication_tick_ms`, `replication_election_ticks` | heartbeat period (default 100 ms) and election timeout in ticks (default 10) |
 | `replication_fsync` | `true` (default): the Raft log is fdatasync'ed before a write is acknowledged |
+| `replication_join` | `true` on a node that is [added to a running cluster](#add-remove-and-replace-replicas). It waits to be added instead of starting a cluster. Only the first start looks at it |
 | `replication_snapshot_every` | Raft entries between snapshots (default 20,000). A replica further behind resynchronizes in chunks |
 | `replication_tls_cert`, `replication_tls_key`, `replication_tls_ca` | mutual TLS between replicas (TLS 1.2+); every node's certificate must be signed by the cluster CA |
 | `replication_tls_cn_prefix` | e.g. `rstratix-node-`: node N must present a certificate with CN `rstratix-node-N`, so one node cannot impersonate another |
@@ -157,7 +158,8 @@ Limits in this release:
 - **Consumers after failover:** a consumer still attached to an old leader that lost
   leadership gets errors on ack, and on `Q_PREFETCH`. It should reconnect to the leader
   named in the error (`ClusterClient` does).
-- **Membership:** the replica set is fixed by configuration (three nodes in the tests).
+- **Placement:** every replica of the cluster keeps a copy of every replicated queue and
+  stream. There is no way to choose a subset.
 
 ## Replicated streams
 
@@ -188,13 +190,77 @@ rsxctl admin '{"op":"replication.transfer","kind":"stream","name":"orders","to":
 
 Limits of replicated streams:
 
-- `replicas` must equal the number of nodes in `replication_peers`, and cannot be changed
-  later. An existing stream cannot be converted: create a new one and copy.
+- `replicas` must equal the cluster's number of replicas when the stream is created. Later
+  the stream follows the cluster: it gets a copy on every replica that is added, and
+  creating it again with the old number is still accepted. An unreplicated stream cannot be converted: create a new one and copy.
 - `storage` must be `file`.
 - They take direct publishes only: no subject capture, no exchange bindings, no
   transactions. Pipelines and federation links can write to them.
 - **Every node must run 0.16 or later before the first replicated stream is created.** Older
   versions do not know the entries.
+
+## Add, remove and replace replicas
+
+Unreleased (0.17). Replicas join and leave while the cluster serves.
+
+> **Upgrade every node first.** Older versions do not understand the entries that a change
+> writes. A cluster whose replicas were never changed stays readable for them.
+
+**Add a replica.** Give the new node an id that was never used, an empty `data_dir`, the
+same `cluster_secret`, and the current replicas plus itself:
+
+```ini
+replication_id       = 4
+replication_join     = true
+replication_port     = 7490
+replication_peers    = 1=10.0.0.1:7490,2=10.0.0.2:7490,3=10.0.0.3:7490,4=10.0.0.4:7490
+replication_clients  = 1=10.0.0.1:7420,2=10.0.0.2:7420,3=10.0.0.3:7420,4=10.0.0.4:7420
+```
+
+Start it, then announce it. Any node can be asked:
+
+```bash
+rsxctl replicas add 4 --raft 10.0.0.4:7490 --client 10.0.0.4:7420
+rsxctl replicas            # "finished": true once node 4 votes in every group
+```
+
+**Remove a replica**, whether it is running or dead:
+
+```bash
+rsxctl replicas remove 1
+rsxctl replicas            # wait for "finished": true, then stop node 1
+```
+
+**Replace a dead machine:** add the new one, then remove the dead one. The writes go on
+throughout, as long as a majority is up.
+
+What happens during a change:
+
+- The new replica first copies the data without a vote, so a slow or absent one never holds
+  up a write. It gets its vote, one group at a time, when it is up to date.
+- An old replica loses its votes only after every wanted replica has them. A leader hands
+  over its leadership first.
+- If a leader fails halfway, its successor goes on. The wanted list is kept in the metadata
+  group, and every group is moved towards it.
+- To cancel a join, remove the new id again.
+
+What to know:
+
+- **The configuration files are only the starting point.** After a change the cluster uses
+  the replicated list, and nodes restart correctly with their old files. Update the files
+  anyway, for whoever reads them next.
+- **Do not use an id again** for another machine while the old one could come back.
+- **Three or five replicas are best.** Four survive one failure, like three.
+- **Refused:** fewer than two replicas, more than nine, an address already in use, and a
+  removal after which no majority of the rest would be up. A machine that has just died
+  counts as up for about one election timeout.
+- **Clients:** `ClusterClient` asks the cluster for its current replicas every 5 s and after
+  an error, so it goes on when every address it was given is gone. A client that starts
+  later needs a current address: update its configuration. `kafka_advertised` needs the new id on every node
+  if you list addresses there.
+- **The control plane is separate:** set `cluster_seeds` on the new node as well
+  ([above](#cluster-membership-and-the-control-plane)).
+- `replicas add` and `replicas remove` need the `cluster.write` capability.
 
 ## Leases and cancellation
 
@@ -203,6 +269,18 @@ replicated queues as on local ones. Cancelling a job (`Q_CANCEL_JOB`) on a repli
 queue settles it on every replica once committed.
 
 ## Measured
+
+### Replacing every machine under load: one busy machine (unreleased 0.17, 2026-12-23)
+
+`rstratix-repltest --scenario membership --rounds 20`: in each round an empty node joins and
+the oldest leaves, while four producers write a stream and one writes a queue. Leaders are
+killed with SIGKILL during half of the changes. Nine runs, three at a time:
+
+| Rounds | Leader kills | Messages / jobs | Lost | Doubled | Copies equal | Longest pause | Slowest round |
+|---|---|---|---|---|---|---|---|
+| 180 | 135 | 4.1 M / 83 k | 0 | 0 | yes | 2.0–3.5 s | 4.8 s |
+
+The amount of data is small, so a round says nothing about how long a large copy takes.
 
 ### Replicated streams: three processes on one busy machine (unreleased 0.16, 2026-12-23)
 

@@ -45,7 +45,9 @@ struct VecSM : StateMachine {
     for (auto& x : v) w.str(x);
     return s;
   }
+  std::chrono::milliseconds restore_time{0};
   void restore(const std::string& d) override {
+    std::this_thread::sleep_for(restore_time);
     std::lock_guard lk(mu);
     v.clear();
     rstratix::Reader r(d);
@@ -87,6 +89,8 @@ struct Cluster {
   std::map<NodeId, NodeId> cert_of;                    // node -> whose certificate it presents
   std::set<NodeId> plain;                              // nodes without TLS
   bool safe_rejoin = false;
+  std::uint64_t keep_entries = 1'000'000;
+  std::chrono::milliseconds restore_time{0};
   std::map<NodeId, TNode> nodes;  // destroyed before the pools
 
   explicit Cluster(int n, std::uint64_t every = 0, std::uint64_t tail = 0) : compact_every(every), compact_tail(tail) {
@@ -123,6 +127,7 @@ struct Cluster {
   void start_group(NodeId id, std::vector<NodeId> voters) {
     auto& nd = nodes[id];
     nd.sm = std::make_unique<VecSM>();
+    nd.sm->restore_time = restore_time;
     GroupOptions o;
     o.group_id = kGroup;
     o.raft.id = id;
@@ -134,6 +139,7 @@ struct Cluster {
     o.tick_ms = 20;
     o.compact_every = compact_every;
     o.compact_tail = compact_tail;
+    o.keep_entries = keep_entries;
     nd.g = std::make_unique<Group>(raft.io.get_executor(), *nd.t, o, *nd.sm);
   }
   void start_all(const std::vector<NodeId>& ids) {
@@ -289,7 +295,7 @@ TEST("raft/group storage: truncate-append, torn tail, compaction and snapshot in
     Ready r;
     r.hard_state = HardState{2, 0, 9};
     s->save(r);
-    s->compact(5, 1, {1, 2, 3}, "snap5");
+    s->compact(5, 1, {1, 2, 3}, {4}, "snap5");
     CHECK_EQ(s->first_index(), 6u);
     CHECK_EQ(s->last_index(), 9u);
   }
@@ -300,13 +306,14 @@ TEST("raft/group storage: truncate-append, torn tail, compaction and snapshot in
     CHECK_EQ(st.snapshot.term, 1u);
     CHECK_EQ(st.snapshot.data, "snap5");
     CHECK_EQ(st.snapshot.voters.size(), 3u);
+    CHECK(st.snapshot.learners == std::vector<NodeId>{4});
     CHECK_EQ(st.entries.size(), 4u);
     CHECK_EQ(st.entries.front().index, 6u);
     CHECK_EQ(st.entries.back().data, "x9");
     CHECK(st.hard_state == (HardState{2, 0, 9}));
     // Snapshot from a leader replaces the log.
     Ready r;
-    r.snapshot = Snapshot{20, 3, {1, 2, 3}, "S20"};
+    r.snapshot = Snapshot{20, 3, {1, 2, 3}, {}, "S20"};
     r.hard_state = HardState{3, 0, 20};
     s->save(r);
     Ready r2;
@@ -568,4 +575,47 @@ TEST("raft/group: a replica that lost its disk stays out of elections and is rep
   c.restart_node(lost);
   CHECK(c.wait_converged(400));  // repaired: heartbeat reports its real log, leader re-probes
   CHECK_EQ(c.nodes[lost].sm->get().front(), "a0");
+}
+
+// Loading a snapshot takes longer here than the log takes to be compacted again. Without the
+// leader's patience the follower would load one snapshot after the other for ever.
+TEST("raft/group: a slow follower catches up while the writes go on; the kept log has a limit") {
+  for (bool limited : {false, true}) {
+    Cluster c(3, 50, 5);
+    if (limited) c.keep_entries = 100;
+    c.restore_time = 400ms;
+    auto l = c.wait_leader();
+    NodeId f = l == 1 ? 2 : 1;
+    if (limited) {  // the options are read at the start of a node
+      for (NodeId id : {1, 2, 3}) c.stop_node(id);
+      for (NodeId id : {1, 2, 3}) c.restart_node(id, {1, 2, 3});
+      l = c.wait_leader();
+      f = l == 1 ? 2 : 1;
+    }
+    c.stop_node(f);
+    CHECK_EQ(c.propose_many(l, "a", 300), 300);
+    std::atomic<bool> stop{false};
+    std::atomic<int> written{300};
+    std::thread w([&] {
+      while (!stop) written += c.propose_many(l, "w", 20);
+    });
+    std::this_thread::sleep_for(100ms);
+    c.restart_node(f, {1, 2, 3});
+    std::uint64_t kept = 0;
+    bool caught_up = rtest::eventually([&] {
+      auto s = c.nodes[l].g->status();
+      kept = std::max(kept, s.applied - s.snapshot_index);
+      return c.nodes[f].sm->get().size() + 200 >= static_cast<std::size_t>(written.load());
+    }, limited ? 3s : 20s);
+    int restores = c.nodes[f].sm->restores;
+    stop = true;
+    w.join();
+    if (limited) {
+      CHECK(kept < 1000);  // writes and the disk are not held up by a follower that is too slow
+    } else {
+      CHECK(caught_up);
+      CHECK(restores <= 2);
+    }
+    CHECK(c.wait_converged(static_cast<std::size_t>(written.load())));
+  }
 }

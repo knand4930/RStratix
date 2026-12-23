@@ -17,7 +17,8 @@
 // leader when it returns), check-quorum (a leader that cannot reach a majority steps
 // down, so a stale leader stops accepting writes within one election timeout),
 // commits only of entries from the current term (no-op appended on election), one
-// membership change at a time (applied when committed), snapshots for followers that
+// membership change at a time (applied when committed, and only once the leader has
+// committed an entry of its own term), learners, snapshots for followers that
 // fell behind a compacted log, leadership transfer, flow control (bounded in-flight
 // appends per follower) and fast log back-tracking on conflicts.
 #include <cstdint>
@@ -47,10 +48,16 @@ struct Entry {
 };
 
 struct ConfChange {
-  enum class Op : std::uint8_t { add_voter = 0, remove_voter = 1 };
+  // A learner receives the log but neither votes nor counts towards a majority: a new
+  // replica copies the data as one, then becomes a voter with add_voter.
+  enum class Op : std::uint8_t { add_voter = 0, remove_voter = 1, add_learner = 2 };  // remove: voter or learner
   Op op = Op::add_voter;
   NodeId node = 0;
   std::string context;  // e.g. the node's replication address
+  // The complete membership after the change, filled in by the leader. A node that replays
+  // the log without knowing the first members (it joined later) must not work out the
+  // membership from single changes: it could take itself for the only voter.
+  std::vector<NodeId> voters, learners;  // empty voters: written by a version before 0.17
   std::string encode() const;
   static std::optional<ConfChange> decode(std::string_view b);
 };
@@ -64,7 +71,7 @@ struct HardState {
 
 struct Snapshot {
   std::uint64_t index = 0, term = 0;
-  std::vector<NodeId> voters;
+  std::vector<NodeId> voters, learners;
   std::string data;  // state-machine snapshot (opaque to Raft)
   bool empty() const { return index == 0; }
 };
@@ -80,7 +87,7 @@ struct Message {
   std::uint64_t term = 0;
   std::uint64_t index = 0;     // append: prev index; resp: match/last index; vote: candidate last index
   std::uint64_t log_term = 0;  // append: prev term; vote: candidate last term
-  std::uint64_t commit = 0;
+  std::uint64_t commit = 0;    // append_resp, heartbeat_resp: 1 = the sender is able to vote (not recovering)
   bool reject = false;
   std::uint64_t reject_hint = 0;
   std::vector<Entry> entries;
@@ -91,7 +98,9 @@ struct Message {
 
 struct Config {
   NodeId id = 0;
-  std::vector<NodeId> voters;  // initial membership (used only when storage has none)
+  // Initial membership (used only when storage has none). Empty: this node joins a cluster
+  // and learns the members from its leader; until then it never campaigns.
+  std::vector<NodeId> voters;
   int election_ticks = 10;     // election timeout = [election_ticks, 2*election_ticks) ticks
   int heartbeat_ticks = 1;
   std::size_t max_inflight = 256;            // append messages in flight per follower
@@ -128,11 +137,11 @@ struct Status {
   NodeId id = 0, leader = 0;
   Role role = Role::follower;
   std::uint64_t term = 0, commit = 0, applied = 0, last_index = 0, first_index = 0, snapshot_index = 0;
-  std::vector<NodeId> voters;
+  std::vector<NodeId> voters, learners;
   struct Peer {
     NodeId id;
     std::uint64_t match, next;
-    bool active;
+    bool active, can_vote;
     std::string state;
   };
   std::vector<Peer> progress;  // leader only
@@ -161,7 +170,13 @@ class Node {
   void apply_conf_change(const ConfChange& cc);
   // Drop log entries up to `index` (must be <= applied); `snapshot_data` is what a
   // follower that fell behind will receive (the state machine at `index`).
-  void compact(std::uint64_t index, std::string snapshot_data);
+  // `voters`, `learners`: the members at `index` (none given: the present ones).
+  void compact(std::uint64_t index, std::string snapshot_data, const std::vector<NodeId>& voters = {}, const std::vector<NodeId>& learners = {});
+  // Leader: a follower that answers, or is loading a snapshot, still needs entries up to
+  // `index`. Without them it would have to start again with the next snapshot.
+  bool needed(std::uint64_t index) const;
+  void forget_copying();  // stop waiting for the followers that are loading a snapshot
+  std::size_t log_bytes() const;
 
   NodeId id() const { return id_; }
   NodeId leader() const { return leader_; }
@@ -170,6 +185,7 @@ class Node {
   std::uint64_t commit() const { return commit_; }
   std::uint64_t last_index() const { return snap_.index + ents_.size(); }
   const std::set<NodeId>& voters() const { return voters_; }
+  const std::set<NodeId>& learners() const { return learners_; }
   Status status() const;
 
  private:
@@ -180,7 +196,9 @@ class Node {
     std::size_t inflight = 0;     // replicate: messages awaiting a response
     bool recent_active = false;   // heard from within the current election period (status)
     int silent_ticks = 0;         // ticks since the last response (check-quorum)
+    bool can_vote = false;        // it said so: it holds what the cluster had committed
     std::uint64_t pending_snapshot = 0;
+    bool copying = false;         // was alive when the snapshot was sent; silent while loading it
     int snapshot_wait = 0;        // ticks spent waiting for a snapshot to be acknowledged
   };
 
@@ -229,7 +247,8 @@ class Node {
   Snapshot snap_;                       // metadata of the log's compaction point (+ data to send)
   std::deque<Entry> ents_;              // entries snap_.index+1 .. last_index()
   std::optional<Snapshot> pending_install_;
-  std::set<NodeId> voters_;
+  void sync_progress();  // leader: exactly one Progress per member
+  std::set<NodeId> voters_, learners_;
   std::map<NodeId, Progress> progress_;
   std::map<NodeId, bool> votes_;
   std::uint64_t pending_conf_index_ = 0;

@@ -15,7 +15,9 @@
 // (so a node restored from a snapshot can reach every voter). A snapshot is taken
 // when `applied` has advanced `compact_every` entries beyond the previous one and the
 // log is compacted up to it once `compact_tail` more entries have been applied (lagging
-// followers within the tail still catch up from the log).
+// followers within the tail still catch up from the log). A leader waits longer, within
+// `keep_entries` and `keep_bytes`, while a follower is loading a snapshot or behind it:
+// under a high write rate the log would otherwise be gone each time the copy is complete.
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/json.hpp>
 #include <array>
@@ -59,6 +61,12 @@ struct GroupOptions {
   int tick_ms = 100;                 // heartbeat every tick; election timeout = raft.election_ticks ticks
   std::uint64_t compact_every = 10000;
   std::uint64_t compact_tail = 1000;
+  // The leader keeps more of the log for a follower that is catching up, up to these sizes.
+  std::uint64_t keep_entries = 1'000'000;
+  std::size_t keep_bytes = 256u << 20;
+  // Membership changes add and remove the transport's peers. Off when several groups share
+  // the transport: a node removed from one of them is still a member of others.
+  bool manage_peers = true;
 };
 
 enum class ProposeStatus : std::uint8_t {
@@ -82,11 +90,11 @@ struct GroupStatus {
   NodeId id = 0, leader = 0;
   Role role = Role::follower;
   std::uint64_t term = 0, commit = 0, applied = 0, last_index = 0, first_index = 0, snapshot_index = 0;
-  std::vector<NodeId> voters;
+  std::vector<NodeId> voters, learners;
   struct Peer {
     NodeId id = 0;
     std::uint64_t match = 0, lag = 0;
-    bool active = false;
+    bool active = false, can_vote = false;
     std::string state;
   };
   std::vector<Peer> peers;  // leader only
