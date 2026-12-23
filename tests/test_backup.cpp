@@ -10,6 +10,7 @@
 using namespace rstratix;
 namespace fs = std::filesystem;
 namespace json = boost::json;
+using namespace std::chrono_literals;
 
 namespace {
 std::unique_ptr<client::Client> connect(node::Runtime& rt) {
@@ -135,4 +136,61 @@ TEST("backup/restored node serves the same streams and queues; damage is found")
   CHECK(!with(escape));
   fs::remove(backup / "MANIFEST");
   CHECK(!ops::verify_backup(backup).has_value());
+}
+
+TEST("backup/segments on a second volume are part of the backup; two nodes cannot share the volume") {
+  rtest::TempDir d;
+  auto conf = [&](Config& c) {
+    c.data_dir = (d.path / "node").string();
+    c.tier_dir = (d.path / "tier").string();
+    c.retention_check_ms = 100;
+  };
+  boost::json::value before;
+  auto read_all = [](TestNode& n) {
+    std::string all;
+    auto s = n.rt->broker().stream("log");
+    for (std::uint64_t at = 0; at < s->end_offset(0);) {
+      auto ms = s->fetch(0, at, 500, 1 << 20);
+      if (!ms || ms->empty()) break;
+      for (auto& m : *ms) all += m.payload.substr(0, 5) + ",";
+      at = ms->back().offset + 1;
+    }
+    return all;
+  };
+  std::string want;
+  {
+    TestNode n(conf);
+    auto& b = n.rt->broker();
+    StreamConfig sc;
+    sc.name = "log";
+    sc.segment_bytes = 8192;
+    sc.tier_after_bytes = 10'000;
+    CHECK(b.create_stream(sc).has_value());
+    for (int i = 0; i < 500; ++i) {
+      Message m;
+      m.payload = std::format("{:05}", i) + std::string(200, 'x');
+      CHECK(b.publish_stream("log", std::move(m), std::nullopt).has_value());
+    }
+    CHECK(rtest::eventually([&] { return b.stream("log")->info().contains("tiered_bytes"); }, 5s));
+    want = read_all(n);
+    CHECK_EQ(want.size(), std::size_t{500 * 6});
+    bool refused = false;
+    try {
+      TestNode other([&](Config& c) { c.tier_dir = (d.path / "tier").string(); });
+    } catch (const std::exception& e) {
+      refused = std::string(e.what()).find("tier_dir") != std::string::npos;
+    }
+    CHECK(refused);
+  }
+  CHECK(ops::create_backup(d.path / "node", d.path / "backup").has_value());
+  CHECK(ops::verify_backup(d.path / "backup", nullptr).has_value());
+  CHECK(ops::restore_backup(d.path / "backup", d.path / "restored").has_value());
+  fs::remove_all(d.path / "tier");
+  TestNode r([&](Config& c) { c.data_dir = (d.path / "restored").string(); });
+  CHECK(read_all(r) == want);
+  // Without a second volume a stream cannot ask for one.
+  StreamConfig sc;
+  sc.name = "other";
+  sc.tier_after_ms = 1000;
+  CHECK(!r.rt->broker().create_stream(sc).has_value());
 }

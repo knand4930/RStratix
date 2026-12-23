@@ -204,6 +204,7 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
 Runtime::~Runtime() {
   stop();
   if (lock_fd_ >= 0) ::close(lock_fd_);  // releases the flock
+  if (tier_lock_fd_ >= 0) ::close(tier_lock_fd_);
 }
 
 // One node per data directory (prevents duplicate instances corrupting the logs), and a
@@ -229,17 +230,28 @@ void Runtime::lock_data_dir() {
   bool empty = fs::file_size(fmt, size_ec) == 0 && !size_ec;
   if (empty)
     log::emit(log::Level::warn, "recovery", "FORMAT is empty after a power failure during the first start; written again", {{"data_dir", cfg_.data_dir}});
+  // An older binary knows nothing of segments on a second volume and would skip them.
+  int version = 0, wanted = cfg_.tier_dir.empty() ? 1 : 2;
   if (!empty && fs::exists(fmt)) {
     std::ifstream in(fmt);
     std::string name;
-    int version = 0;
     in >> name >> version;
     if (name != "rstratix-storage" || version <= 0) throw std::runtime_error("unrecognised FORMAT file in " + cfg_.data_dir);
     if (version > kStorageFormat)
       throw std::runtime_error(std::format("data_dir {} uses storage format {} but this binary supports up to {}: upgrade RStratix "
                                            "or restore the pre-upgrade backup", cfg_.data_dir, version, kStorageFormat));
-  } else {
-    write_durable(fmt, std::format("rstratix-storage {}\n", kStorageFormat));
+  }
+  if (version < wanted) write_durable(fmt, std::format("rstratix-storage {}\n", wanted));
+  if (cfg_.tier_dir.empty()) return;
+  // The second volume belongs to one node, like data_dir.
+  fs::create_directories(cfg_.tier_dir);
+  auto tl = fs::path(cfg_.tier_dir) / ".lock";
+  tier_lock_fd_ = ::open(tl.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (tier_lock_fd_ < 0) throw std::runtime_error("cannot open " + tl.string() + ": " + std::strerror(errno));
+  if (::flock(tier_lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+    ::close(tier_lock_fd_);
+    tier_lock_fd_ = -1;
+    throw std::runtime_error("another RStratix node is already using tier_dir " + cfg_.tier_dir + ": every node needs its own");
   }
 }
 

@@ -217,10 +217,7 @@ void UdpServer::frame(const proto::FrameView& f, const std::string& token, const
   }
   if (!within_rate(ip)) return to->error(f.corr, {Errc::limit_exceeded, "publish rate limit; retry later"});
   if (who.confined) {
-    auto& ts = b_.tenants();
-    if (ts.publish_delay_us(who.tenant, 1)) return to->error(f.corr, {Errc::limit_exceeded, "tenant publish rate limit; retry later"});
-    auto q = ts.check(who.tenant, "message_bytes", m.payload.size(), 0);
-    if (q) q = ts.check(who.tenant, "storage_bytes", ts.usage(who.tenant).storage_bytes, m.approx_bytes());
+    auto q = b_.tenants().admit_publish(who.tenant, 1, m.approx_bytes(), m.payload.size(), f.op != Op::PUB_STREAM);
     if (!q) return to->error(f.corr, q.error());
   }
   // ---- replicated destinations: answered once a majority has it

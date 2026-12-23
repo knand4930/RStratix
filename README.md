@@ -37,6 +37,10 @@ persisted for replay and queued for workers.
 >   after any time; it can also ask what the stream already holds
 >   ([docs/API.md](docs/API.md#configuration-objects)).
 > - **No holes.** `ordered_publish` refuses everything behind a refused publish.
+> - **Tiered storage.** Old segments move to a second, cheaper volume and stay readable
+>   ([docs/OPERATIONS.md](docs/OPERATIONS.md#tiered-storage)).
+> - **Tenant limits** for memory and delivery rate, on every protocol
+>   ([docs/TENANTS.md](docs/TENANTS.md)).
 > - **QUIC and UDP.** The binary protocol over QUIC (`quic_port`, OpenSSL 3.5 or newer), and
 >   publish-only datagrams (`udp_port`) ([docs/PROTOCOL.md](docs/PROTOCOL.md#quic)).
 >

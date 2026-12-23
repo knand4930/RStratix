@@ -270,6 +270,20 @@ queue settles it on every replica once committed.
 
 ## Measured
 
+### Streams and replica changes on separate machines (AWS, unreleased 0.17, 2026-12-23)
+
+Machines in three availability zones, durable disks. Every few seconds the leader is killed
+(SIGKILL), cut off by a firewall, or its machine loses power (reboot without a sync).
+Full report: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md#replicated-streams-and-replica-changes-0170-unreleased).
+
+| Test | Faults | Published | Lost | Doubled | Copies equal |
+|---|---|---|---|---|---|
+| Replicated stream, three machines | 27 | 3,543,280 messages | 0 | 0 | yes |
+| Replicas replaced 12 times, four machines | 9 | 661,580 messages, 11,622 jobs | 0 | 0 | yes |
+
+Pause in acknowledged writes, median / longest: leader killed 1.3 / 1.6 s, cut off
+1.1 / 2.1 s, power lost 2.5 / 3.1 s.
+
 ### Replacing every machine under load: one busy machine (unreleased 0.17, 2026-12-23)
 
 `rstratix-repltest --scenario membership --rounds 20`: in each round an empty node joins and
@@ -293,8 +307,7 @@ for each answer while the stream's leader is killed with SIGKILL every few secon
 | disk (about 6 ms per sync) | 126,640 | 8 | 0 | 0 | yes | 2.3 s | 3.9k messages/s |
 
 The rates only describe this test (few producers, one batch in flight each, a machine busy
-with other work): on a disk each batch waits for its sync. Replicated streams have not
-been measured on separate machines yet.
+with other work): on a disk each batch waits for its sync.
 
 ### Three machines (AWS, 0.14.0, 2026-12-22)
 

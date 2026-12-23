@@ -144,9 +144,14 @@ SyncService::Shard& SyncService::shard_for(const SyncHandle* h) {
 }
 
 void SyncService::request(std::vector<SyncTicket> tickets, Done done) {
-  std::erase_if(tickets, [](const SyncTicket& t) { return !t.handle || t.handle->durable(t.seq); });
-  if (tickets.empty()) {
+  // Counted per write: covered by another connection's sync before this one had to ask.
+  std::erase_if(tickets, [&](const SyncTicket& t) {
+    if (!t.handle) return true;
+    if (!t.handle->durable(t.seq)) return false;
     ++inline_;
+    return true;
+  });
+  if (tickets.empty()) {
     done(0);
     return;
   }

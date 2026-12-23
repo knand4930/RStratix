@@ -283,7 +283,15 @@ Result<json::value> ClusterClient::admin(const json::object& req) {
   else if (!name.empty() && op != "stream.delete" && op.starts_with("stream.")) resource = "s:" + name;
   else if (!name.empty() && op != "queue.delete" && op.starts_with("queue.")) resource = "q:" + name;
   bool reads = op.ends_with(".list") || op.ends_with(".info") || op.ends_with(".status") || op == "stream.producers" || op == "stream.lookup";
-  auto r = with<json::value>(resource, reads || o_.retry_ambiguous, [&](Client& c) { return c.admin(req); }, o_.retry_timeout);
+  // Adding a replica that is there, or removing one that is gone, changes nothing: these are
+  // sent again when the connection broke before the answer.
+  bool again = reads || op == "replicas.add" || op == "replicas.remove";
+  int calls = 0;
+  auto r = with<json::value>(resource, again || o_.retry_ambiguous, [&](Client& c) {
+    auto x = c.admin(req);
+    if (++calls > 1 && op == "replicas.remove" && !x && x.error().code == Errc::not_found) return c.admin({{"op", "replicas.list"}});  // the first request did it
+    return x;
+  }, o_.retry_timeout);
   if (r && (op == "queue.create" || op == "stream.create")) {
     if (auto* cfg = req.if_contains("config"); name.empty() && cfg && cfg->is_object()) name = jsonu::str(cfg->as_object(), "name");
     std::lock_guard lk(mu_);

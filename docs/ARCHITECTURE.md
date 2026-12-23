@@ -126,11 +126,15 @@ the SSE4.2 instruction when the CPU has it.
 - **Compaction (`compact=true`).** Kafka-style: keeps the newest record per key in sealed
   segments. Offsets are preserved, never reused. Segments are rewritten to
   `.log.cleaned`, fsynced and renamed into place.
+- **Tiering (`tier_after_ms`, `tier_after_bytes`).** Full segments are copied to `tier_dir`,
+  synced, read back, recorded in `tiered.json`, and only then deleted locally. Reads of
+  sealed segments do not hold the partition's lock, so a slow second volume does not hold up
+  writers.
 - **Integrity checks.** `verify` (API/CLI) rescans every segment, checks CRCs and offset
   monotonicity, and reports errors.
 - **Pluggable.** Storage sits behind `storage::PartitionStore`. `memory` gives
-  non-persistent streams, and plugins can add backends (for example tiered or object
-  storage).
+  non-persistent streams, and plugins can add backends (for example an object
+  store).
 
 ### 3.2 Durable queues
 
@@ -261,7 +265,7 @@ Status in 0.14:
   plugins) and hot-reloaded on `SIGHUP`.
 - **Authorization.** Role-based: roles grant `publish` / `subscribe` (subject filters)
   and `consume` / `manage` (resource globs); `deny_*` rules always win; `admin` grants
-  everything. Multi-tenancy uses namespace conventions: a tenant role confines a
-  principal to `acme.>` subjects and `acme-*` resources. Per-tenant quotas are planned.
+  everything. A registered tenant confines its principals to its
+  namespace and limits what they use ([TENANTS.md](TENANTS.md)).
 - **Audit.** Every authentication attempt, admin mutation and denial is logged as a
   structured `AUDIT` line (`audit_log`).

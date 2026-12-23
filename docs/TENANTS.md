@@ -35,7 +35,8 @@ rsxctl admin '{"op":"tenant.create","name":"acme","description":"ACME Corp",
   "quotas":{"queues":{"soft":40,"hard":50},"streams":10,"connections":200,
             "storage_bytes":{"soft":8000000000,"hard":10000000000},
             "message_bytes":1048576,"consumers":500,"inflight":{"soft":100000},
-            "publish_rate":20000,"publish_burst":2000}}'
+            "publish_rate":20000,"publish_burst":2000,
+            "delivery_rate":20000,"memory_bytes":{"soft":400000000,"hard":500000000}}}'
 rsxctl admin '{"op":"tenant.update","name":"acme","quotas":{...}}'
 rsxctl admin '{"op":"tenant.info","name":"acme"}'     # quotas and live usage
 rsxctl admin '{"op":"tenant.list"}'
@@ -66,26 +67,49 @@ unlimited.
 | `connections` | login (binary protocol) | live sessions of the tenant |
 | `queues`, `streams` | `queue.create` / `stream.create` in the namespace, by anyone | live resources in the namespace |
 | `consumers` | a consumer attaches | consumers on the tenant's queues |
-| `message_bytes` | every publish path (single, batch, transaction) | payload size |
+| `message_bytes` | every publish path (single, batch, transaction, HTTP, WebSocket, UDP, Kafka) | payload size |
 | `storage_bytes` | every publish path | bytes held by the tenant's queues and streams |
 | `inflight` | soft only (warning) | unacknowledged deliveries |
-| `publish_rate`, `publish_burst` | every publish | per-tenant token bucket (see Fairness) |
+| `memory_bytes` | every publish path | payloads of the tenant's queues held in memory, plus output waiting on its connections (binary protocol) |
+| `publish_rate`, `publish_burst` | every publish | messages per second, one budget per tenant (see Fairness) |
+| `delivery_rate`, `delivery_burst` | queue deliveries, stream reads, Kafka fetches | messages per second, one budget per tenant (see Fairness) |
 
-Usage that comes from data (storage, in-flight, consumers) is refreshed every second.
-Storage enforcement can therefore run up to one second behind a burst.
+Usage that comes from data (storage, memory, in-flight, consumers) is refreshed every
+second. These limits can therefore run up to one second behind a burst.
 
-Not covered by tenant quotas:
+`tenant.info` also reports `memory_bytes`, `delivered` and `deliveries_held_back` (how often
+a delivery had to wait for the tenant's rate).
 
-- **Memory:** protected node-wide by the resource manager (`docs/SCALING.md`).
-- **Consumer delivery rate:** use prefetch and the queue's own limits.
+Limits of these quotas:
+
+- **They hold per node.** On a cluster of three nodes a tenant can use up to three times its
+  rate, if it spreads its connections.
+- **Not counted:** deliveries of plain publish/subscribe (no queue, no stream), and output
+  waiting on Kafka and HTTP connections. The whole node is protected by the resource manager
+  ([SCALING.md](SCALING.md)).
 
 ## Fairness and isolation
 
-- **Publishing.** The publish rate is one token bucket per tenant, shared by all its
-  connections. A tenant above its rate is slowed: its connections stop reading until
-  tokens accrue, so backpressure reaches its producers. Other tenants are not affected.
+- **Publishing.** The publish rate is one budget per tenant, shared by all its connections.
+  A tenant above its rate is slowed down, not refused: its binary and Kafka connections wait,
+  so its producers feel it and others do not. HTTP, WebSocket and UDP publishes cannot wait:
+  over the rate they are refused with `limit_exceeded`.
   Tested: a tenant limited to 2,000 messages/s needed more than 1.2 s for 3,000 messages,
   while another tenant published 3,000 messages in under half that time.
+- **Delivery.** Over `delivery_rate`, queue deliveries and reads wait for the budget. A
+  `pull` may return no messages although the queue has some; ask again. Jobs that wait stay
+  ready and are not counted as delivered.
+- **Bursts.** A budget allows at least a tenth of a second of its rate at once, even with a
+  smaller `*_burst`.
+- **Measured** (8 cores, 60 s, 2026-12-23, `rstratix-scaletest --scenario tenants`). One
+  tenant sends steadily; another one sends as fast as it can.
+
+  | The other tenant | p99 of the steady tenant | Change |
+  |---|---|---|
+  | absent | 0.767 ms | |
+  | limited to 2,000 messages/s | 0.774 ms | +0.9 % |
+  | not limited (249k messages/s) | 4.199 ms | +447 % |
+
 - **Storage and queues.** Queues and streams are separate objects with their own locks and
   stores. A tenant at its storage or queue limit is refused without slowing the others.
 - **Node limits.** Limits such as `max_connections` and resource-pressure protection still
@@ -100,4 +124,5 @@ Not covered by tenant quotas:
   cross-tenant refusal (create, info, delete, purge, listings), tenant info, deletion with
   purge.
 - **Network:** connection quota and slot release, message size, storage limit, cross-tenant
-  data access, publish-rate fairness between two tenants.
+  data access, publish-rate fairness between two tenants, delivery rate, memory limit, and
+  the same limits over HTTP and WebSocket.

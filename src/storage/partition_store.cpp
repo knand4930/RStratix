@@ -27,10 +27,14 @@ class FileStore final : public PartitionStore {
   std::size_t truncate_prefix(std::uint64_t o) override { return log_->truncate_prefix(o); }
   std::size_t compact() override { return log_->compact(); }
   VerifyReport verify() const override { return log_->verify(); }
+  bool move_segment(std::int64_t now) override { return log_->move_segment(now); }
+  void set_tiering(std::int64_t ms, std::uint64_t bytes) override { log_->set_tiering(ms, bytes); }
+  TierInfo tier_info() const override { return log_->tier_info(); }
   void set_retention(std::uint64_t b, std::int64_t ms) override { log_->set_retention(b, ms); }
   bool persistent() const override { return true; }
   void destroy() override {
     auto dir = log_->dir();
+    log_->destroy();
     log_.reset();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

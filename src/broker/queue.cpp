@@ -63,6 +63,7 @@ json::object QueueConfig::to_json() const {
   o["max_lease_ms"] = max_lease_ms;
   o["consumer_timeout_ms"] = consumer_timeout_ms;
   o["prefetch_bytes"] = prefetch_bytes;
+  if (prefetch_target_ms) o["prefetch_target_ms"] = prefetch_target_ms;
   o["schema_subject"] = schema_subject;
   o["shards"] = shards;
   if (!shard_of.empty()) o["shard_of"] = shard_of;
@@ -114,6 +115,7 @@ Result<QueueConfig> QueueConfig::from_json(const json::object& o) {
   c.max_lease_ms = jsonu::num<std::int64_t>(o, "max_lease_ms", 0);
   c.consumer_timeout_ms = jsonu::num<std::int64_t>(o, "consumer_timeout_ms", 0);
   c.prefetch_bytes = jsonu::num<std::uint64_t>(o, "prefetch_bytes", c.prefetch_bytes);
+  c.prefetch_target_ms = jsonu::num<std::uint32_t>(o, "prefetch_target_ms", 0);
   c.schema_subject = jsonu::str(o, "schema_subject");
   c.shards = std::max<std::uint32_t>(1, jsonu::num<std::uint32_t>(o, "shards", 1));
   c.shard_of = jsonu::str(o, "shard_of");
@@ -179,6 +181,7 @@ void Queue::set_admission(std::shared_ptr<Admission> a) {
 }
 
 Queue::~Queue() {
+  set_meter(nullptr);
   if (adm_) {
     Admission::release(adm_->tasks, entries_.size() + backlog_n_);
     Admission::release(adm_->workers, consumers_.size());
@@ -352,9 +355,12 @@ Queue::Entry& Queue::index_locked(Message& m, std::size_t bytes, std::int64_t en
       deliver_at = std::max(deliver_at, rt->second.second);
       pending_retry_.erase(rt);
     }
+  e.memory = sizeof(Entry) + 128 + (cfg_.lazy ? 0 : bytes);  // the entry, its index nodes, the message
   if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
   auto [it, _] = entries_.emplace(e.seq, std::move(e));
   bytes_ += it->second.bytes;
+  memory_ += it->second.memory;
+  if (meter_) meter_->queued.fetch_add(static_cast<std::int64_t>(it->second.memory), std::memory_order_relaxed);
   if (deliver_at > now) make_delayed_locked(it->second, deliver_at);
   else make_ready_locked(it->second);
   return it->second;
@@ -433,6 +439,7 @@ void Queue::release_consumer_slot_locked(Entry& e) {
   for (auto& c : consumers_)
     if (c.id == e.consumer && c.in_flight) {
       --c.in_flight;
+      if (cfg_.prefetch_target_ms && !c.in_flight) c.window.idle(mono_us());
       c.in_flight_bytes -= std::min<std::uint64_t>(c.in_flight_bytes, e.bytes);
       break;
     }
@@ -578,6 +585,8 @@ void Queue::remove_locked(std::uint64_t seq, Effects* fx, const char* reason) {
     }
   }
   bytes_ -= std::min<std::uint64_t>(bytes_, e.bytes);
+  memory_ -= e.memory;
+  if (meter_) meter_->queued.fetch_sub(static_cast<std::int64_t>(e.memory), std::memory_order_relaxed);
   if (replicated_ && reason) removed_out_.push_back(seq);  // decided here: replicate it
   journal_remove_locked(seq);
   entries_.erase(it);
@@ -588,6 +597,18 @@ Queue::Consumer* Queue::consumer_locked(std::uint64_t id) {
   for (auto& c : consumers_)
     if (c.id == id) return &c;
   return nullptr;
+}
+
+std::uint32_t Queue::credit_locked(const Consumer& c) const {
+  return cfg_.prefetch_target_ms ? c.window.limit(c.prefetch) : c.prefetch;
+}
+
+void Queue::set_meter(std::shared_ptr<TenantMeter> m) {
+  std::lock_guard lk(mu_);
+  if (m == meter_) return;
+  if (meter_) meter_->queued.fetch_sub(static_cast<std::int64_t>(memory_), std::memory_order_relaxed);
+  meter_ = std::move(m);
+  if (meter_) meter_->queued.fetch_add(static_cast<std::int64_t>(memory_), std::memory_order_relaxed);
 }
 
 void Queue::credit_ack_locked(const Entry& e, bool ok, bool timeout) {
@@ -601,6 +622,8 @@ void Queue::credit_ack_locked(const Entry& e, bool ok, bool timeout) {
   else if (timeout) m_timeouts.inc();
   else m_nacked.inc();
   if (auto* c = consumer_locked(e.consumer)) {
+    if (cfg_.prefetch_target_ms && !timeout && e.delivered_at_us)
+      c->window.completed(mono_us(), e.delivered_at_us, cfg_.prefetch_target_ms * 1000ll, c->prefetch);
     if (ok) ++c->acked, c->last_ack_at = now_ms();
     else if (timeout) ++c->timeouts;
     else ++c->nacked;
@@ -666,16 +689,34 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
   views.reserve(consumers_.size());
   auto over_bytes = [&](const Consumer& c) { return cfg_.prefetch_bytes && c.in_flight && c.in_flight_bytes >= cfg_.prefetch_bytes; };
   for (auto& c : consumers_)
-    views.push_back(c.paused || over_bytes(c) ? ConsumerView{c.id, 1, 1} : ConsumerView{c.id, c.in_flight, c.prefetch});
+    views.push_back(c.paused || over_bytes(c) ? ConsumerView{c.id, 1, 1} : ConsumerView{c.id, c.in_flight, credit_locked(c)});
   auto any_credit = [&] {
     for (auto& v : views)
       if (v.has_credit()) return true;
     return false;
   };
+  if (meter_ && meter_->output_full()) {  // the tick tries again
+    meter_->held_back.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  // The tenant's delivery rate: a token is taken before a consumer is chosen, and given
+  // back when nothing could be delivered with it.
+  struct Token {
+    TenantMeter* m;
+    bool held = false;
+    bool take() { return held || (held = m->delivery.take()); }
+    ~Token() {
+      if (held) m->delivery.give_back();
+    }
+  } token{meter_ && meter_->delivery.limited() ? meter_.get() : nullptr};
   std::size_t skipped = 0;
   for (auto& [prio, set] : ready_) {
     for (auto it = set.begin(); it != set.end();) {
       if (!any_credit()) return;
+      if (token.m && !token.take()) {
+        token.m->held_back.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
       if (cfg_.dispatch_scan_limit && skipped >= cfg_.dispatch_scan_limit) return;
       auto seq = *it;
       auto& e = entries_.at(seq);
@@ -703,6 +744,9 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       auto& c = consumers_[static_cast<std::size_t>(idx)];
       it = set.erase(it);
       --ready_n_;
+      token.held = false;  // used
+      if (meter_) meter_->delivered.fetch_add(1, std::memory_order_relaxed);
+      if (cfg_.prefetch_target_ms && !c.in_flight) c.window.busy(mono_us());
       e.state = State::inflight;
       e.consumer = c.id;
       e.owner = c.owner;
@@ -1001,6 +1045,11 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
     auto now = now_ms();
     last_activity_ = now;
     if (backlog_n_) refill_locked(now);
+    if (meter_ && meter_->delivery.limited()) {
+      auto left = meter_->delivery.available();
+      if (left < max && ready_n_ > left) meter_->held_back.fetch_add(1, std::memory_order_relaxed);
+      max = static_cast<std::size_t>(std::min<std::uint64_t>(max, left));
+    }
     for (auto& [prio, set] : ready_) {
       for (auto it = set.begin(); it != set.end() && out.size() < max;) {
         auto seq = *it;
@@ -1037,6 +1086,10 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
         out.push_back(Delivery{cfg_.name, seq, 0, e.deliveries, e.deliveries > 1, std::move(msgp)});
       }
       if (out.size() >= max) break;
+    }
+    if (meter_) {
+      meter_->delivery.charge(out.size());
+      meter_->delivered.fetch_add(out.size(), std::memory_order_relaxed);
     }
   }
   run_effects(fx);
@@ -1405,6 +1458,8 @@ void Queue::destroy() {
     Admission::release(adm_->workers, consumers_.size());
     adm_.reset();
   }
+  if (meter_) meter_->queued.fetch_sub(static_cast<std::int64_t>(memory_), std::memory_order_relaxed);
+  memory_ = 0;
   entries_.clear();
   ready_.clear();
   timers_.clear();
@@ -1511,11 +1566,12 @@ json::array Queue::consumers_info() const {
     if (removed) state = "disconnected";
     else if (c.paused) state = "paused";
     else if (c.timeouts + c.nacked >= 5 && (c.timeouts + c.nacked) * 2 > c.delivered) state = "failing";
-    else if (c.prefetch && c.in_flight >= c.prefetch) state = "busy";
+    else if (credit_locked(c) && c.in_flight >= credit_locked(c)) state = "busy";
     else if (c.in_flight > 0) state = "active";
     else state = "idle";
     return json::object{{"queue", cfg_.name},          {"consumer_id", c.id},          {"connection_id", c.owner},
                         {"prefetch", c.prefetch},      {"in_flight", c.in_flight},     {"delivered", c.delivered},
+                        {"prefetch_effective", credit_locked(c)},
                         {"acked", c.acked},            {"nacked", c.nacked},           {"timeouts", c.timeouts},
                         {"created_at", c.created_at},  {"last_delivery_at", c.last_delivery_at},
                         {"last_ack_at", c.last_ack_at}, {"removed_at", c.removed_at},  {"state", state}};

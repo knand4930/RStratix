@@ -17,7 +17,9 @@
 
 #include "rstratix/common/admission.hpp"
 #include "rstratix/storage/sync.hpp"
+#include "rstratix/broker/adaptive_window.hpp"
 #include "rstratix/broker/dedup.hpp"
+#include "rstratix/broker/meter.hpp"
 #include "rstratix/broker/errors.hpp"
 #include "rstratix/broker/schema.hpp"
 #include "rstratix/broker/strategies.hpp"
@@ -66,6 +68,11 @@ struct QueueConfig {
   // payload bytes (one job always fits). Keeps large jobs from overrunning the connection's
   // outbound buffer (max_pending_bytes, 64 MiB). 0 = count-based prefetch only.
   std::uint64_t prefetch_bytes = 16ull << 20;
+  // Adaptive prefetch: how long a delivered job may wait in its consumer before the
+  // consumer starts on it. The jobs in flight then follow what each consumer really
+  // completes, between 1 and its prefetch, so a slow consumer does not sit on jobs that
+  // others could do. 0 = the prefetch is used as it is.
+  std::uint32_t prefetch_target_ms = 0;
   std::string backoff = "fixed";      // retry delay policy (registered BackoffPolicy)
   boost::json::object backoff_params;
   std::uint8_t max_priority = 0;      // 0 = FIFO, else priorities 0..max_priority
@@ -116,6 +123,8 @@ class Queue {
   std::uint64_t add_consumer(std::uint64_t owner, std::uint32_t prefetch, DeliverFn fn);
   // Node-wide admission counters (tasks, workers); set once by the broker.
   void set_admission(std::shared_ptr<Admission> a);
+  // Delivery rate and memory of the tenant owning this queue; null = none.
+  void set_meter(std::shared_ptr<TenantMeter> m);
   bool remove_consumer(std::uint64_t consumer_id);
   void remove_owner(std::uint64_t owner);
   // Detaches every consumer and takes back every job in flight (this copy lost the leadership).
@@ -234,6 +243,7 @@ class Queue {
     std::uint32_t deliveries = 0;
     std::int64_t expires_at = 0;
     std::size_t bytes = 0;
+    std::size_t memory = 0;            // what the entry holds in memory (approximately)
     std::uint64_t consumer = 0, owner = 0;
     std::int64_t delivered_at_us = 0;  // monotonic, for processing-time metrics
     std::int64_t lease_start = 0;      // wall ms of the current delivery (max_lease_ms)
@@ -250,7 +260,9 @@ class Queue {
     std::uint64_t delivered = 0, acked = 0, nacked = 0, timeouts = 0;
     bool paused = false;
     std::uint64_t in_flight_bytes = 0;  // payload bytes of unacknowledged jobs (prefetch_bytes)
+    AdaptiveWindow window;              // prefetch_target_ms
   };
+  std::uint32_t credit_locked(const Consumer& c) const;  // jobs it may hold (0 = no limit)
   Consumer* consumer_locked(std::uint64_t id);
   void credit_ack_locked(const Entry& e, bool ok, bool timeout);
   struct Effects {
@@ -298,6 +310,8 @@ class Queue {
   int ack_fd_ = -1;
   std::shared_ptr<storage::SyncHandle> ack_sync_;
   std::shared_ptr<Admission> adm_;
+  std::shared_ptr<TenantMeter> meter_;
+  std::uint64_t memory_ = 0;  // sum of Entry::memory
   bool journal_batch_ = false;  // ack_batch: journal records collected, written once
   std::string journal_buf_;
   void flush_journal_locked();

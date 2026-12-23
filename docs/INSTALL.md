@@ -294,6 +294,8 @@ Check the installed version with `rstratix version`.
   refuses to open data written by a newer format, so rolling back never corrupts data.
   No storage migration has been needed so far, and destructive migrations will never run
   implicitly.
+  The format is 1. It becomes 2 when the node is started with `tier_dir` (0.17), because
+  older versions would not find the moved segments.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
 

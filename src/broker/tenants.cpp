@@ -17,9 +17,10 @@ namespace rstratix {
 namespace json = boost::json;
 
 namespace {
-const char* kQuotaNames[] = {"connections", "consumers", "queues", "streams", "storage_bytes", "message_bytes", "inflight"};
+const char* kQuotaNames[] = {"connections", "consumers", "queues", "streams", "storage_bytes", "message_bytes", "inflight", "memory_bytes"};
 Quota TenantQuotas::*kQuotaFields[] = {&TenantQuotas::connections, &TenantQuotas::consumers, &TenantQuotas::queues, &TenantQuotas::streams,
-                                       &TenantQuotas::storage_bytes, &TenantQuotas::message_bytes, &TenantQuotas::inflight};
+                                       &TenantQuotas::storage_bytes, &TenantQuotas::message_bytes, &TenantQuotas::inflight,
+                                       &TenantQuotas::memory_bytes};
 }  // namespace
 
 json::object TenantQuotas::to_json() const {
@@ -30,6 +31,8 @@ json::object TenantQuotas::to_json() const {
   }
   o["publish_rate"] = publish_rate;
   o["publish_burst"] = publish_burst;
+  o["delivery_rate"] = delivery_rate;
+  o["delivery_burst"] = delivery_burst;
   return o;
 }
 
@@ -51,6 +54,8 @@ Result<TenantQuotas> TenantQuotas::from_json(const json::object& o) {
   }
   q.publish_rate = jsonu::num<std::uint64_t>(o, "publish_rate", 0);
   q.publish_burst = jsonu::num<std::uint64_t>(o, "publish_burst", 0);
+  q.delivery_rate = jsonu::num<std::uint64_t>(o, "delivery_rate", 0);
+  q.delivery_burst = jsonu::num<std::uint64_t>(o, "delivery_burst", 0);
   return q;
 }
 
@@ -77,8 +82,10 @@ void TenantStore::load() {
     t.description = jsonu::str(o, "description");
     t.created_ms = jsonu::num<std::int64_t>(o, "created_ms", 0);
     if (auto q = TenantQuotas::from_json(jsonu::obj(o, "quotas"))) t.q = *q;
+    apply_quotas(t);
     t_[std::string(kv.key())] = std::move(t);
   }
+  count_ = t_.size();
 }
 
 Result<void> TenantStore::save() const {
@@ -95,6 +102,12 @@ Result<void> TenantStore::save() const {
   return {};
 }
 
+void TenantStore::apply_quotas(Tenant& t) {
+  t.m->publish.configure(t.q.publish_rate, t.q.publish_burst);
+  t.m->delivery.configure(t.q.delivery_rate, t.q.delivery_burst);
+  t.m->memory_hard = t.q.memory_bytes.hard;
+}
+
 TenantStore::Tenant* TenantStore::find_locked(const std::string& n) {
   auto it = t_.find(n);
   return it == t_.end() ? nullptr : &it->second;
@@ -108,7 +121,9 @@ Result<void> TenantStore::create(const std::string& name, TenantQuotas q, std::s
   t.description = std::move(description);
   t.created_ms = now_ms();
   t.q = q;
+  apply_quotas(t);
   t_[name] = std::move(t);
+  count_ = t_.size();
   return save();
 }
 
@@ -117,12 +132,18 @@ Result<void> TenantStore::update(const std::string& name, TenantQuotas q) {
   auto* t = find_locked(name);
   if (!t) return err(Errc::not_found, "unknown tenant " + name);
   t->q = q;
+  apply_quotas(*t);
   return save();
 }
 
 Result<void> TenantStore::remove(const std::string& name) {
   std::lock_guard lk(mu_);
-  if (!t_.erase(name)) return err(Errc::not_found, "unknown tenant " + name);
+  auto* t = find_locked(name);
+  if (!t) return err(Errc::not_found, "unknown tenant " + name);
+  t->q = {};
+  apply_quotas(*t);  // its queues may keep the meter until the next refresh
+  t_.erase(name);
+  count_ = t_.size();
   return save();
 }
 
@@ -169,6 +190,9 @@ json::object TenantStore::info(const std::string& name) const {
                                              {"streams", t.u.streams},
                                              {"storage_bytes", t.u.storage_bytes},
                                              {"inflight", t.u.inflight},
+                                             {"memory_bytes", t.m->memory()},
+                                             {"delivered", t.m->delivered.load()},
+                                             {"deliveries_held_back", t.m->held_back.load()},
                                              {"published", t.u.published},
                                              {"throttled_ms", t.u.throttled_us / 1000},
                                              {"refused", t.u.refused},
@@ -179,7 +203,11 @@ Result<void> TenantStore::check(const std::string& tenant, const char* what, std
   if (tenant.empty()) return {};
   std::lock_guard lk(mu_);
   auto* t = find_locked(tenant);
-  if (!t) return {};
+  return t ? check_locked(tenant, *t, what, current, add) : Result<void>{};
+}
+
+Result<void> TenantStore::check_locked(const std::string& tenant, Tenant& ref, const char* what, std::uint64_t current, std::uint64_t add) {
+  auto* t = &ref;
   const Quota* q = nullptr;
   for (std::size_t i = 0; i < std::size(kQuotaNames); ++i)
     if (std::string_view(kQuotaNames[i]) == what) q = &(t->q.*kQuotaFields[i]);
@@ -201,24 +229,54 @@ Result<void> TenantStore::check(const std::string& tenant, const char* what, std
   return {};
 }
 
+Result<void> TenantStore::check_publish(const std::string& tenant, std::uint64_t bytes, std::uint64_t largest, bool to_queue) {
+  if (tenant.empty()) return {};
+  std::lock_guard lk(mu_);
+  auto* t = find_locked(tenant);
+  if (!t) return {};
+  auto r = check_locked(tenant, *t, "message_bytes", largest, 0);
+  if (r) r = check_locked(tenant, *t, "storage_bytes", t->u.storage_bytes, bytes);
+  if (r && to_queue) r = check_locked(tenant, *t, "memory_bytes", t->m->memory(), bytes);
+  return r;
+}
+
 std::uint64_t TenantStore::publish_delay_us(const std::string& tenant, std::uint64_t n) {
   if (tenant.empty()) return 0;
   std::lock_guard lk(mu_);
   auto* t = find_locked(tenant);
   if (!t) return 0;
   t->u.published += n;
-  if (!t->q.publish_rate) return 0;
-  auto rate = static_cast<double>(t->q.publish_rate);
-  auto burst = static_cast<double>(t->q.publish_burst ? t->q.publish_burst : t->q.publish_rate);
-  auto now = mono_us();
-  if (!t->refill_us) t->tokens = burst, t->refill_us = now;
-  t->tokens = std::min(burst, t->tokens + static_cast<double>(now - t->refill_us) * rate / 1e6);
-  t->refill_us = now;
-  t->tokens -= static_cast<double>(n);
-  if (t->tokens >= 0) return 0;
-  auto wait = static_cast<std::uint64_t>(-t->tokens * 1e6 / rate);
+  auto wait = t->m->publish.charge(n);
   t->u.throttled_us += wait;
   return wait;
+}
+
+Result<void> TenantStore::admit_publish(const std::string& tenant, std::uint64_t n, std::uint64_t bytes, std::uint64_t largest, bool to_queue) {
+  if (tenant.empty()) return {};
+  if (auto r = check_publish(tenant, bytes, largest, to_queue); !r) return r;
+  std::lock_guard lk(mu_);
+  auto* t = find_locked(tenant);
+  if (!t) return {};
+  if (auto debt = t->m->publish.debt_us(); debt || !t->m->publish.available()) {
+    ++t->u.refused;
+    return err(Errc::limit_exceeded, std::format("tenant {}: above its publish rate of {} messages/s; retry in {} ms", tenant, t->q.publish_rate, debt / 1000 + 1));
+  }
+  t->u.published += n;
+  t->m->publish.charge(n);
+  return {};
+}
+
+std::shared_ptr<TenantMeter> TenantStore::meter(const std::string& tenant) const {
+  if (!count_.load(std::memory_order_relaxed)) return nullptr;
+  std::lock_guard lk(mu_);
+  auto it = t_.find(tenant);
+  return it == t_.end() ? nullptr : it->second.m;
+}
+
+std::shared_ptr<TenantMeter> TenantStore::meter_of(std::string_view resource) const {
+  if (!count_.load(std::memory_order_relaxed)) return nullptr;
+  auto dot = resource.find('.');
+  return dot == std::string_view::npos ? nullptr : meter(std::string(resource.substr(0, dot)));
 }
 
 Result<void> TenantStore::on_connect(const std::string& tenant) {
@@ -264,6 +322,7 @@ void TenantStore::set_usage(const std::string& tenant, std::uint64_t queues, std
   };
   warn(t->q.storage_bytes, storage, "storage_bytes");
   warn(t->q.inflight, inflight, "inflight");
+  warn(t->q.memory_bytes, t->m->memory(), "memory_bytes");
 }
 
 TenantUsage TenantStore::usage(const std::string& tenant) const {

@@ -114,6 +114,7 @@ storage::LogConfig Broker::log_defaults() const {
   lc.max_record_bytes = cfg_.max_record_bytes;
   lc.read_chunk_bytes = cfg_.read_chunk_bytes;
   lc.write_ahead_bytes = cfg_.fsync_write_ahead_bytes;
+  lc.tier_dir = cfg_.tier_dir;
   return lc;
 }
 
@@ -273,7 +274,10 @@ void Broker::stop() {
 }
 
 void Broker::run_timers(std::int64_t now) {
-  for (auto& q : queues()) q->tick(now);
+  // A different queue first each time: queues of one tenant share its delivery rate, and
+  // the first one served would always take all of it.
+  auto qs = queues();
+  for (std::size_t i = 0, first = qs.empty() ? 0 : timer_round_++ % qs.size(); i < qs.size(); ++i) qs[(first + i) % qs.size()]->tick(now);
   for (auto& s : streams()) s->tick(now);
   if (now - last_tenant_refresh_ >= 1000) {
     last_tenant_refresh_ = now;
@@ -283,13 +287,15 @@ void Broker::run_timers(std::int64_t now) {
 
 void Broker::refresh_tenant_usage() {
   auto names = tenants_->names();
-  if (names.empty()) return;
+  if (names.empty() && !had_tenants_) return;
+  had_tenants_ = !names.empty();  // one more round after the last is deleted
   struct Acc {
     std::uint64_t queues = 0, streams = 0, storage = 0, inflight = 0, consumers = 0;
   };
   std::map<std::string, Acc> acc;
   for (auto& n : names) acc[n];
   for (auto& q : queues()) {
+    q->set_meter(tenants_->meter_of(q->name()));  // the tenant may be newer than the queue, or gone
     auto i = q->info();
     auto t = tenants_->owner_of(jsonu::str(i["config"].as_object(), "name"));
     if (t.empty()) continue;
@@ -343,6 +349,7 @@ void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {
         if (!upto.empty()) rep->truncate(std::move(upto));
       }
     }
+    s->move_segments(now);  // after retention: what is about to go is not copied first
     s->save_state();
     if (compact_streams) s->compact();  // deferred under resource pressure (CPU/disk heavy, optional)
   }
@@ -578,7 +585,14 @@ Result<void> Broker::open_stream_locked(const StreamConfig& cfg) {
   return {};
 }
 
+Result<void> Broker::check_tier(const StreamConfig& cfg) const {
+  std::lock_guard lk(cfg_mu_);
+  if (cfg.tiered() && cfg_.tier_dir.empty()) return err(Errc::invalid_argument, "tier_after_ms and tier_after_bytes need a second volume: set tier_dir on the node");
+  return {};
+}
+
 Result<void> Broker::create_stream(const StreamConfig& cfg) {
+  if (auto r = check_tier(cfg); !r) return r;
   {
     std::unique_lock lk(mu_);
     if (auto it = streams_.find(cfg.name); it != streams_.end()) {
@@ -611,6 +625,8 @@ Result<void> Broker::update_stream(const StreamConfig& cfg, bool replicated) {
   auto s = stream(cfg.name);
   if (!s) return err(Errc::not_found, "unknown stream " + cfg.name);
   if (s->replicated() && !replicated) return std::unexpected(replicated_only(cfg.name));
+  if (!replicated)
+    if (auto r = check_tier(cfg); !r) return r;
   if (auto r = s->update(cfg); !r) return r;
   {
     std::unique_lock lk(mu_);
@@ -737,6 +753,7 @@ void Broker::on_stream_append(const std::string& name, std::uint32_t p, std::uin
 // ------------------------------------------------------------------ queues
 void Broker::wire_queue(const std::shared_ptr<Queue>& q) {
   q->set_admission(admission_);
+  q->set_meter(tenants_->meter_of(q->name()));
   q->set_dead_letter([this](const QueueConfig& from, Message m, const std::string& reason) {
     dead_letter(from, std::move(m), reason);
   });

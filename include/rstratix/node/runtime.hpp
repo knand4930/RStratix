@@ -292,7 +292,7 @@ class Runtime {
   Result<json::object> restore_config(const std::string& name, const std::string& actor);
   // Re-reads config_file + config_dir: applies changed dynamic keys, reports the rest.
   Result<json::object> reload_config(const std::string& actor);
-  static constexpr int kStorageFormat = 1;
+  static constexpr int kStorageFormat = 2;  // 2 = 1 with segments on a second volume (tier_dir)
 
  private:
   void build_services();
@@ -343,7 +343,7 @@ class Runtime {
   std::condition_variable shutdown_cv_;
   bool shutdown_requested_ = false;
   std::function<void()> shutdown_hook_;
-  int lock_fd_ = -1;
+  int lock_fd_ = -1, tier_lock_fd_ = -1;
   void lock_data_dir();
 };
 

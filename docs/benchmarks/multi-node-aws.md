@@ -281,10 +281,53 @@ The test tool had bugs too:
 
 ## Not covered
 
-- **Membership changes:** the replica set is fixed by configuration.
+- **Membership changes** in the 0.14 runs. Covered [below](#replicated-streams-and-replica-changes-0170-unreleased) since 0.17.
 - **Five nodes across machines:** the account's vCPU quota allowed three nodes.
 - **Larger instances and sustained high load:** the nodes had one vCPU each.
 - **Ubuntu 26.04 nodes:**
   - The test instances ran 24.04. On 26.04, c7i/m7a instances use the `amd64v3` apt
     architecture, and the PPA currently builds only `amd64`, so apt finds no package.
   - Enable `amd64v3` in the PPA's processor list to fix it.
+
+## Replicated streams and replica changes (0.17.0, unreleased)
+
+2026-12-23, `rstratix-repltest --remote`, Ubuntu 24.04, one machine per replica, three
+availability zones in the same region. Three kinds of fault, each aimed at the current leader:
+
+- **kill:** SIGKILL of the server; systemd starts it again.
+- **partition:** a firewall rule cuts the machine off from the other replicas, then is lifted.
+- **power:** the kernel is rebooted at once, without a sync, so the page cache is lost.
+
+**A replicated stream under faults.** Producers wait for each answer; afterwards every copy
+is read back and compared.
+
+| | |
+|---|---|
+| Faults | 27: 9 of each kind |
+| Messages acknowledged | 3,543,280 (8,186/s) |
+| Lost / doubled | 0 / 0 |
+| The three copies | equal |
+
+| Fault | Pause in acknowledged writes, median | Longest |
+|---|---|---|
+| kill | 1.31 s | 1.59 s |
+| partition | 1.06 s | 2.06 s |
+| power | 2.52 s | 3.06 s |
+
+**Replacing replicas under load.** Four machines, three replicas. In each round the spare
+joins empty and the oldest leaves.
+
+| Data copied to each new replica | Rounds | Leader faults | Lost / doubled | Copies | Slowest round | Longest pause |
+|---|---|---|---|---|---|---|
+| 512 MiB | 12 of 12 | 9 | 0 / 0 (661,580 messages, 11,622 jobs) | equal | 16.0 s | 5.6 s |
+| 4 GiB | **stopped after 10 of 30** | | not checked: the run ended early | | 76 s | |
+
+The 4 GiB run stopped because the test's client used a connection to a machine that had just
+lost power, and gave up on `replicas.add`. The servers were healthy. `ClusterClient` now
+repeats `replicas.add` and `replicas.remove`, which is safe because repeating them changes
+nothing. **The 4 GiB run has not been repeated on separate machines yet.**
+
+**Found and fixed:** after a power loss, a node could be left with an empty `FORMAT` file and
+refuse to start. Small state files are now written to a temporary file, synced, renamed, and
+their directory synced. A node that finds an empty `FORMAT` from an older version starts
+with a warning.

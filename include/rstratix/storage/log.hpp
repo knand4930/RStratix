@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 
@@ -28,6 +29,17 @@ struct LogConfig {
   // fsync=always only: zeros written this far ahead of the appends (Segment::zero_ahead),
   // so each group-commit fdatasync flushes data without a file-size journal commit. 0 = off.
   std::size_t write_ahead_bytes = 4 << 20;
+  // Tiered storage: sealed segments move to tier_dir (another volume) once their newest
+  // record is tier_after_ms old, or while the segments kept here hold more than
+  // tier_after_bytes. 0 = not by age / not by size; both 0 = nothing moves.
+  std::filesystem::path tier_dir;
+  std::int64_t tier_after_ms = 0;
+  std::uint64_t tier_after_bytes = 0;
+};
+
+struct TierInfo {
+  std::uint64_t segments = 0, bytes = 0;  // on the second tier
+  std::uint64_t unreachable = 0;          // of those, segments that cannot be read now
 };
 
 struct VerifyReport {
@@ -76,6 +88,15 @@ class Log {
   std::size_t compact();
   VerifyReport verify() const;
 
+  // Moves at most one due segment to the second tier; true if it did. The local file is
+  // deleted after its copy was read back, and after `tiered.json` durably says where it is.
+  // Readers and writers go on meanwhile.
+  bool move_segment(std::int64_t now_ms);
+  void set_tiering(std::int64_t after_ms, std::uint64_t after_bytes);
+  TierInfo tier_info() const;
+  // Deletes everything, the second tier included (the log must not be used afterwards).
+  void destroy();
+
   void set_retention(std::uint64_t bytes, std::int64_t ms);
   const std::filesystem::path& dir() const { return dir_; }
 
@@ -87,7 +108,17 @@ class Log {
   std::filesystem::path dir_;
   LogConfig cfg_;
   mutable std::shared_mutex mu_;
-  std::map<std::uint64_t, std::unique_ptr<Segment>> segs_;
+  // Shared with readers: a sealed segment is read without the lock, and may be removed or
+  // moved meanwhile.
+  std::map<std::uint64_t, std::shared_ptr<Segment>> segs_;
+  std::mutex move_mu_;     // one move at a time
+  std::mutex tiered_mu_;   // tiered_ and its file; taken after mu_ or alone
+  std::map<std::uint64_t, Segment::Moved> tiered_;
+  void save_tiered_locked() const;
+  // Forgets segments of the second tier and deletes their files, in this order.
+  void drop_moved(const std::vector<std::shared_ptr<Segment>>& gone);
+  bool read_segment(const Segment& seg, std::uint64_t from, std::size_t max_msgs, std::size_t max_bytes, std::size_t& bytes,
+                    std::vector<Message>& out) const;
   std::uint64_t start_offset_ = 0;
   std::int64_t last_flush_ms_ = 0;
   bool dirty_ = false;

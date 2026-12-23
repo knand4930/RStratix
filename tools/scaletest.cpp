@@ -12,6 +12,11 @@
 //   rstratix-scaletest --daemon ... --scenario soak [--minutes 1440] [--rate 10000] [--out soak.jsonl]
 //   rstratix-scaletest --daemon ... --scenario concurrency [--producers 1000] [--consumers 1000]
 //                      [--per-producer 1000] [--prefetch 10]
+//   tenants      a steady tenant publishes and consumes at a low rate while another one,
+//                over many connections, asks for far more than its quotas. The noisy tenant
+//                is switched on and off in turn; reports the steady tenant's p99 from
+//                publish to delivery without it, with it, and with it unlimited.
+//   rstratix-scaletest --daemon ... --scenario tenants [--seconds 60] [--rate 500] [--max-rise 20]
 //
 // One JSON line per scenario on stdout (prefixed RESULT); progress on stderr. Memory is
 // the broker's anonymous RSS (heap); mmap'd log pages are page cache, reported apart.
@@ -37,6 +42,7 @@
 
 #include <boost/json.hpp>
 
+#include "rstratix/auth/auth.hpp"
 #include "rstratix/broker/schema.hpp"
 #include "rstratix/client/client.hpp"
 
@@ -52,7 +58,9 @@ struct Args {
   std::string daemon = "rstratixd", data = "rstratix-scaletest-data", scenario = "depth", fsync = "interval";
   std::uint64_t messages = 10'000'000, window = 100'000, size = 256;
   bool lazy = true, single_ack = false;
-  int minutes = 60, rate = 10'000;
+  int minutes = 60, rate = 10'000, seconds = 60;
+  double max_rise = 0;               // tenants: fail when the p99 rises by more than this many percent
+  std::vector<std::string> server;   // more options for the broker
   std::string out;  // soak: per-minute JSON lines
   int port = 18520, producers = 1000, consumers = 1000, per_producer = 1000, prefetch = 10, drain_prefetch = 1000;
 };
@@ -74,6 +82,7 @@ class Server {
       std::vector<std::string> args = {a_.daemon, "--profile=standard", "--data_dir=" + a_.data, "--tcp_port=" + std::to_string(a_.port),
                                        "--http_port=" + std::to_string(a_.port + 60), "--auth_required=false", "--fsync=" + a_.fsync,
                                        "--tcp_host=127.0.0.1", "--http_host=127.0.0.1", "--log_stderr=false"};
+      args.insert(args.end(), a_.server.begin(), a_.server.end());
       std::vector<char*> argv;
       for (auto& s : args) argv.push_back(s.data());
       argv.push_back(nullptr);
@@ -82,11 +91,12 @@ class Server {
       std::_Exit(127);
     }
   }
-  std::unique_ptr<client::Client> connect(std::chrono::milliseconds wait = 600s) const {
+  std::unique_ptr<client::Client> connect(std::chrono::milliseconds wait = 600s, std::string user = {}) const {
     auto end = Clock::now() + wait;
     client::Options o;
     o.port = static_cast<std::uint16_t>(a_.port);
     o.client_id = "scaletest";
+    if (!user.empty()) o.user = o.password = user;
     while (Clock::now() < end) {
       if (auto c = client::Client::connect(o)) return std::move(*c);
       std::this_thread::sleep_for(20ms);
@@ -667,6 +677,148 @@ int schema_scenario(const Args& a) {
 
 // Where the validation time goes (in process, no broker): JSON parse, validation with
 // and without a regex pattern.
+int tenants_scenario(Args a) {
+  std::error_code ec;
+  fs::remove_all(a.data, ec);
+  fs::create_directories(a.data);
+  auto users = fs::path(a.data) / "users.json";
+  {
+    json::object all{{"publish", {">"}}, {"subscribe", {">"}}, {"consume", {"*"}}, {"manage", {"*"}}};
+    json::array us;
+    for (std::string u : {"steady", "noisy", "root"}) {
+      json::object o{{"name", u}, {"password", auth::hash_secret(u, 1000)}, {"roles", {"all"}}};
+      if (u == "root") o["permissions"] = json::object{{"admin", true}};
+      else o["tenant"] = u;
+      us.push_back(std::move(o));
+    }
+    std::ofstream(users) << json::serialize(json::object{{"roles", {{"all", all}}}, {"users", std::move(us)}});
+  }
+  a.server.push_back("--auth_required=true");
+  a.server.push_back("--auth_file=" + users.string());
+  Server srv(a);
+  srv.start();
+  auto root = srv.connect(30s, "root");
+  if (!root) return std::cerr << "broker did not start\n", 2;
+  auto admin = [&](json::object o) {
+    auto r = root->admin(o);
+    if (!r) std::cerr << json::serialize(o) << ": " << r.error().message << "\n";
+    return r ? *r : json::object{};
+  };
+  const json::object quotas{{"publish_rate", 2000}, {"publish_burst", 200}, {"delivery_rate", 2000}, {"delivery_burst", 200}, {"memory_bytes", 32 << 20}};
+  admin({{"op", "tenant.create"}, {"name", "steady"}});
+  admin({{"op", "tenant.create"}, {"name", "noisy"}, {"quotas", quotas}});
+  for (auto q : {"steady.jobs", "noisy.jobs"}) admin({{"op", "queue.create"}, {"config", {{"name", q}}}});
+
+  // ---- the steady tenant: open-loop, one message every 1/rate s; delivery times by phase
+  enum Phase { alone, limited, unlimited, settling };
+  std::atomic<int> phase{settling};
+  std::atomic<bool> stop{false};
+  std::mutex mu;
+  std::vector<std::int64_t> lat[3];
+  auto cons = srv.connect(10s, "steady"), prod = srv.connect(10s, "steady");
+  if (!cons || !prod) return std::cerr << "cannot connect\n", 2;
+  std::atomic<std::uint64_t> sent{0}, received{0}, errors{0};
+  auto sub = cons->consume("steady.jobs", 100, [&](client::Delivery d) {
+    auto us = now_us() - std::stoll(d.msg.payload);
+    ++received;
+    if (auto p = phase.load(); p < settling) {
+      std::lock_guard lk(mu);
+      lat[p].push_back(us);
+    }
+    (void)cons->ack(d.queue, d.tag);
+  });
+  if (!sub) return std::cerr << "consume: " << sub.error().message << "\n", 2;
+  std::jthread steady([&] {
+    auto next = Clock::now();
+    const auto step = std::chrono::nanoseconds(1'000'000'000 / a.rate);
+    while (!stop) {
+      std::this_thread::sleep_until(next += step);
+      Message m;
+      m.payload = std::to_string(now_us());
+      if (prod->publish_queue("steady.jobs", std::move(m))) ++sent;
+      else ++errors;
+    }
+  });
+
+  // ---- the noisy tenant: 8 publishers sending batches without a pause, 8 consumers
+  std::atomic<std::uint64_t> asked{0}, taken{0}, refused{0}, got{0};
+  auto noise = [&](std::atomic<bool>& off) {
+    std::vector<std::jthread> ts;
+    for (int i = 0; i < 8; ++i) {
+      ts.emplace_back([&] {
+        auto c = srv.connect(10s, "noisy");
+        while (c && !off) {
+          std::vector<Message> ms(100);
+          for (auto& m : ms) m.payload = std::string(1024, 'n');
+          asked += 100;
+          if (auto r = c->publish_queue_batch("noisy.jobs", std::move(ms))) taken += 100;
+          else ++refused, std::this_thread::sleep_for(10ms);
+        }
+      });
+      ts.emplace_back([&] {
+        auto c = srv.connect(10s, "noisy");
+        if (!c) return;
+        auto id = c->consume("noisy.jobs", 1000, [&](client::Delivery d) {
+          ++got;
+          (void)c->ack(d.queue, d.tag);
+        });
+        while (!off) std::this_thread::sleep_for(20ms);
+        if (id) (void)c->cancel("noisy.jobs", *id);
+      });
+    }
+  };
+  // Phases in turn, so that a drift of the machine meets all of them alike.
+  const int rounds = 4;
+  const auto part = std::chrono::milliseconds(a.seconds * 1000 / (rounds * 5));
+  double noisy_s[3] = {};
+  std::uint64_t noisy_n[3] = {}, noisy_d[3] = {};
+  auto run = [&](Phase p, std::chrono::milliseconds t) {
+    std::atomic<bool> off{false};
+    std::jthread n;
+    if (p != alone) n = std::jthread([&] { noise(off); });
+    std::this_thread::sleep_for(500ms);  // connections, first burst
+    phase = p;
+    auto n0 = taken.load(), d0 = got.load();
+    auto t0 = Clock::now();
+    std::this_thread::sleep_for(t);
+    phase = settling;
+    noisy_s[p] += secs(Clock::now() - t0), noisy_n[p] += taken - n0, noisy_d[p] += got - d0;
+    off = true;
+    if (n.joinable()) n.join();
+    admin({{"op", "queue.purge"}, {"name", "noisy.jobs"}});
+    std::this_thread::sleep_for(300ms);
+  };
+  for (int r = 0; r < rounds; ++r) {
+    run(r % 2 ? limited : alone, 2 * part);
+    run(r % 2 ? alone : limited, 2 * part);
+  }
+  auto usage = admin({{"op", "tenant.info"}, {"name", "noisy"}});
+  admin({{"op", "tenant.update"}, {"name", "noisy"}, {"quotas", json::object{}}});
+  run(unlimited, rounds * part);
+  stop = true;
+  steady.join();
+  for (auto end = Clock::now() + 5s; received < sent && Clock::now() < end;) std::this_thread::sleep_for(10ms);
+  auto pct = [&](int p, double q) {
+    auto& v = lat[p];
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : static_cast<double>(v[std::min(v.size() - 1, static_cast<std::size_t>(q * static_cast<double>(v.size())))]) / 1000.0;
+  };
+  auto rise = [&](int p, double q) { return (pct(p, q) / std::max(pct(alone, q), 0.001) - 1) * 100; };
+  bool ok = errors == 0 && received == sent && !lat[alone].empty() && !lat[limited].empty() && (a.max_rise <= 0 || rise(limited, 0.99) <= a.max_rise);
+  json::object r{{"scenario", "tenants"}, {"steady_rate", a.rate}, {"steady_sent", sent.load()}, {"steady_received", received.load()}, {"steady_errors", errors.load()}, {"noisy_quotas", quotas}};
+  const char* names[] = {"alone", "noisy_limited", "noisy_unlimited"};
+  for (int p = 0; p < 3; ++p)
+    r[names[p]] = json::object{{"samples", lat[p].size()}, {"p50_ms", pct(p, 0.5)}, {"p99_ms", pct(p, 0.99)}, {"p999_ms", pct(p, 0.999)},
+                               {"noisy_published_per_s", static_cast<double>(noisy_n[p]) / std::max(noisy_s[p], 0.001)},
+                               {"noisy_delivered_per_s", static_cast<double>(noisy_d[p]) / std::max(noisy_s[p], 0.001)}};
+  r["p99_rise_percent"] = rise(limited, 0.99);
+  r["p99_rise_unlimited_percent"] = rise(unlimited, 0.99);
+  if (usage.is_object() && usage.as_object().contains("usage")) r["noisy_usage"] = usage.at("usage");
+  r["ok"] = ok;
+  std::cout << "RESULT " << json::serialize(r) << "\n";
+  return ok ? 0 : 1;
+}
+
 int schema_micro(const Args& a) {
   auto with = R"({"type":"object","properties":{"id":{"type":"integer","minimum":0},"customer":{"type":"string","minLength":1},
     "amount":{"type":"number","exclusiveMinimum":0},"currency":{"enum":["EUR","USD","INR"]},
@@ -705,6 +857,7 @@ int schema_micro(const Args& a) {
 int main(int argc, char** argv) {
   ::signal(SIGPIPE, SIG_IGN);
   Args a;
+  bool rate_set = false;
   for (int i = 1; i < argc; ++i) {
     std::string k = argv[i];
     if (i + 1 >= argc) return std::cerr << "missing value for " << k << "\n", 2;
@@ -725,7 +878,9 @@ int main(int argc, char** argv) {
     else if (k == "--prefetch") a.prefetch = std::stoi(v);
     else if (k == "--drain-prefetch") a.drain_prefetch = std::stoi(v);
     else if (k == "--minutes") a.minutes = std::stoi(v);
-    else if (k == "--rate") a.rate = std::stoi(v);
+    else if (k == "--rate") a.rate = std::stoi(v), rate_set = true;
+    else if (k == "--seconds") a.seconds = std::stoi(v);
+    else if (k == "--max-rise") a.max_rise = std::stod(v);
     else if (k == "--out") a.out = v;
     else return std::cerr << "unknown option " << k << "\n", 2;
   }
@@ -734,7 +889,11 @@ int main(int argc, char** argv) {
   if (a.scenario == "concurrency") return concurrency_scenario(a);
   if (a.scenario == "soak") return soak_scenario(a);
   if (a.scenario == "schema") return schema_scenario(a);
+  if (a.scenario == "tenants") {
+    if (!rate_set) a.rate = 500;
+    return tenants_scenario(a);
+  }
   if (a.scenario == "schema-micro") return schema_micro(a);
-  std::cerr << "scenario must be depth, concurrency, soak or schema\n";
+  std::cerr << "scenario must be depth, concurrency, soak, schema or tenants\n";
   return 2;
 }

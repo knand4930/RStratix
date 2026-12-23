@@ -273,6 +273,22 @@ json::object puback_json(const PublishResult& r) {
 
 }  // namespace
 
+// A fetch within the delivery rate of the tenant owning the stream: refused while the
+// tenant is above it (these requests cannot wait).
+Result<std::vector<Message>> metered_fetch(Broker& b, const std::string& stream, std::uint32_t part, std::uint64_t offset, std::size_t max,
+                                           std::size_t max_bytes) {
+  auto meter = b.tenants().meter_of(stream);
+  if (!meter) return b.fetch(stream, part, offset, max, max_bytes);
+  auto left = meter->delivery.available();
+  if (!left) {
+    meter->held_back.fetch_add(1, std::memory_order_relaxed);
+    return err(Errc::limit_exceeded, "the tenant is above its delivery rate; retry later");
+  }
+  auto r = b.fetch(stream, part, offset, static_cast<std::size_t>(std::min<std::uint64_t>(max, left)), max_bytes);
+  if (r) meter->delivery.charge(r->size()), meter->delivered.fetch_add(r->size(), std::memory_order_relaxed);
+  return r;
+}
+
 // ===================================================================== WebSocket session
 template <class WsStream>
 class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
@@ -405,6 +421,8 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
         b_.admission().publishes_rejected.fetch_add(1, std::memory_order_relaxed);
         return error(o, {Errc::unavailable, "node is under resource pressure: publish refused, retry later"});
       }
+      if (principal_.confined)
+        if (auto q = b_.tenants().admit_publish(principal_.tenant, 1, m.approx_bytes(), m.payload.size(), true); !q) return error(o, q.error());
       storage::DeferScope ds;
       auto r = b_.publish(std::move(m));
       if (!r) return error(o, r.error());
@@ -482,7 +500,7 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     if (op == "fetch") {
       auto st = jsonu::str(o, "stream");
       if (!principal_.can_consume(st)) return error(o, {Errc::forbidden, "consume not permitted"});
-      auto r = b_.fetch(st, jsonu::num<std::uint32_t>(o, "partition", 0), jsonu::num<std::uint64_t>(o, "offset", 0),
+      auto r = metered_fetch(b_, st, jsonu::num<std::uint32_t>(o, "partition", 0), jsonu::num<std::uint64_t>(o, "offset", 0),
                         jsonu::num<std::size_t>(o, "max", 100), jsonu::num<std::size_t>(o, "max_bytes", 1 << 20));
       if (!r) return error(o, r.error());
       json::array a;
@@ -1060,6 +1078,11 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     r.set(bhttp::field::retry_after, "1");
     return r;
   }
+  // A tenant's quotas. A request over HTTP is refused where a session would be slowed down.
+  Result<void> tenant_quota(const auth::Principal& p, const Message& m, bool to_queue) {
+    if (!p.confined) return {};
+    return b_.tenants().admit_publish(p.tenant, 1, m.approx_bytes(), m.payload.size(), to_queue);
+  }
   Response reply_err(const Error& e) {
     return reply_json(status_for(e.code), json::object{{"error", errc_name(e.code)}, {"message", e.message}});
   }
@@ -1192,7 +1215,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
             if (o) offset = *o;
           }
         }
-        auto r = b_.fetch(R[1], part, offset, t.qn("max", 100), t.qn("max_bytes", 1 << 20));
+        auto r = metered_fetch(b_, R[1], part, offset, t.qn("max", 100), t.qn("max_bytes", 1 << 20));
         if (!r) return reply_err(r.error());
         json::array a;
         for (auto& m : *r) a.push_back(message_json(m));
@@ -1201,8 +1224,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       if (method == bhttp::verb::post) {
         if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
       if (auto g = publish_gate()) return std::move(*g);
-        if (auto g = publish_gate()) return std::move(*g);
         auto m = message_from_req(req, body, R[1]);
+        if (auto q = tenant_quota(principal, m, false); !q) return reply_err(q.error());
         std::optional<std::uint32_t> part;
         if (auto p = t.q("partition"); !p.empty()) part = static_cast<std::uint32_t>(t.qn("partition", 0));
         auto r = b_.publish_stream(R[1], std::move(m), part);
@@ -1217,8 +1240,9 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       if (method == bhttp::verb::post) {
         if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
       if (auto g = publish_gate()) return std::move(*g);
-        if (auto g = publish_gate()) return std::move(*g);
-        auto r = b_.publish_queue(R[1], message_from_req(req, body, R[1]));
+        auto m = message_from_req(req, body, R[1]);
+        if (auto q = tenant_quota(principal, m, true); !q) return reply_err(q.error());
+        auto r = b_.publish_queue(R[1], std::move(m));
         if (!r) return reply_err(r.error());
         return reply_json(200, json::object{{"ok", true}, {"seq", *r}});
       }
@@ -1262,9 +1286,9 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       if (R.size() == 3 && R[2] == "publish" && method == bhttp::verb::post) {
         if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
       if (auto g = publish_gate()) return std::move(*g);
-        if (auto g = publish_gate()) return std::move(*g);
         auto m = message_from_req(req, body, t.q("routing_key"));
         if (!t.q("routing_key").empty()) m.subject = t.q("routing_key");
+        if (auto q = tenant_quota(principal, m, true); !q) return reply_err(q.error());
         auto r = b_.publish_exchange(R[1], std::move(m));
         if (!r) return reply_err(r.error());
         return reply_json(200, puback_json(*r));
@@ -1285,7 +1309,9 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     if (R.size() == 2 && R[0] == "publish" && method == bhttp::verb::post) {
       if (!principal.can_publish(R[1])) return reply_err({Errc::forbidden, "publish not permitted"});
       if (auto g = publish_gate()) return std::move(*g);
-      auto r = b_.publish(message_from_req(req, body, R[1]));
+      auto m = message_from_req(req, body, R[1]);
+      if (auto q = tenant_quota(principal, m, true); !q) return reply_err(q.error());
+      auto r = b_.publish(std::move(m));
       if (!r) return reply_err(r.error());
       return reply_json(200, puback_json(*r));
     }

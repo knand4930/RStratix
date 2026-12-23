@@ -147,3 +147,115 @@ TEST("tenants/network: connection and message-size quotas, storage limit, rate f
   a2.reset();
   CHECK(rtest::eventually([&] { return login("acme-app").has_value(); }, 5s));
 }
+
+TEST("tenants/rate meter: the total never passes rate x time + burst, whoever charges it") {
+  rstratix::RateMeter m;
+  CHECK_EQ(m.available(), ~std::uint64_t{0});  // unlimited until configured
+  CHECK(m.take());
+  m.configure(1000, 100);
+  CHECK_EQ(m.available(), std::uint64_t{100});
+  CHECK_EQ(m.charge(100), std::uint64_t{0});
+  CHECK(m.charge(500) > 400'000);  // half a second of debt
+  CHECK(!m.take());
+  CHECK(m.debt_us() > 400'000);
+  m.configure(5000, 500);
+  rstratix::RateMeter n;
+  n.configure(5000, 500);
+  std::atomic<int> got{0};
+  auto start = std::chrono::steady_clock::now();
+  std::vector<std::thread> ts;
+  for (int i = 0; i < 4; ++i)
+    ts.emplace_back([&] {
+      while (std::chrono::steady_clock::now() - start < 400ms)
+        if (n.take()) ++got;
+        else std::this_thread::sleep_for(1ms);
+    });
+  for (auto& t : ts) t.join();
+  auto s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  CHECK(got <= static_cast<int>(500 + 5000 * s) + 1);
+  CHECK(got >= 500 + 1000);  // 2,500 on an idle machine
+}
+
+TEST("tenants/delivery rate and memory: queues, streams and pulls of a tenant share them; others do not") {
+  rtest::TempDir pw;
+  auto authfile = pw.path / "auth.json";
+  {
+    auto h = auth::hash_secret("pw", 1000);
+    std::ofstream f(authfile);
+    f << R"({"roles":{"all":{"publish":[">"],"subscribe":[">"],"consume":["*"],"manage":["*"]}},"users":[)"
+      << R"({"name":"acme-app","password":")" << h << R"(","roles":["all"],"tenant":"acme"},)"
+      << R"({"name":"root","password":")" << h << R"(","roles":["all"],"permissions":{"admin":true}}]})";
+  }
+  TestServer s([&](Config& c) { c.auth_file = authfile.string(); });
+  auto login = [&](const char* user) {
+    client::Options o;
+    o.user = user;
+    o.password = "pw";
+    o.port = s.tcp_port();
+    return client::Client::connect(o);
+  };
+  auto root = REQUIRE_OK(login("root"));
+  auto quotas = [&](boost::json::object q) { return root->admin({{"op", "tenant.update"}, {"name", "acme"}, {"quotas", std::move(q)}}); };
+  REQUIRE_OK(root->admin({{"op", "tenant.create"}, {"name", "acme"}}));
+  auto a = REQUIRE_OK(login("acme-app"));
+  for (auto q : {"acme.one", "acme.two", "other"}) REQUIRE_OK(root->admin({{"op", "queue.create"}, {"config", {{"name", q}}}}));
+  REQUIRE_OK(root->admin({{"op", "stream.create"}, {"config", {{"name", "acme.log"}, {"partitions", 1}}}}));
+  auto fill = [&](const char* q, int n) {
+    std::vector<Message> ms(static_cast<std::size_t>(n));
+    for (auto& m : ms) m.payload = std::string(100, 'x');
+    for (auto& r : REQUIRE_OK(root->publish_queue_batch(q, ms))) CHECK(r.has_value());
+  };
+  for (auto q : {"acme.one", "acme.two", "other"}) fill(q, 1000);
+  for (int i = 0; i < 300; ++i) REQUIRE_OK(root->publish_stream("acme.log", Message{}));
+
+  // 500/s with a burst of 100: two queues with a consumer each together get no more.
+  REQUIRE_OK(quotas({{"delivery_rate", 500}, {"delivery_burst", 100}}));
+  std::atomic<int> one{0}, two{0}, other{0};
+  auto start = std::chrono::steady_clock::now();
+  auto c1 = REQUIRE_OK(a->consume("acme.one", 0, [&](client::Delivery) { ++one; }));
+  auto c2 = REQUIRE_OK(a->consume("acme.two", 0, [&](client::Delivery) { ++two; }));
+  REQUIRE_OK(root->consume("other", 0, [&](client::Delivery) { ++other; }));
+  CHECK(rtest::eventually([&] { return other == 1000; }, 5s));  // no tenant: not slowed
+  std::this_thread::sleep_for(1s);
+  int got = one + two;
+  auto el = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  CHECK(got <= static_cast<int>(100 + 500 * el) + 1);
+  CHECK(got >= 300);
+  CHECK(one > 0 && two > 0);
+  REQUIRE_OK(a->cancel("acme.one", c1));
+  REQUIRE_OK(a->cancel("acme.two", c2));
+
+  // A stream's readers draw on the same rate: the fetch waits and still answers.
+  start = std::chrono::steady_clock::now();
+  std::uint64_t at = 0;
+  while (at < 300) {
+    auto ms = REQUIRE_OK(a->fetch("acme.log", 0, at, 1000));
+    CHECK(!ms.empty());
+    if (ms.empty()) break;
+    at = ms.back().offset + 1;
+  }
+  CHECK(std::chrono::steady_clock::now() - start > 250ms);  // 300 messages, at most 100 of them saved up
+  auto info = REQUIRE_OK(root->admin({{"op", "tenant.info"}, {"name", "acme"}}));
+  auto use = info.at("usage").as_object();
+  CHECK(use.at("delivered").to_number<std::int64_t>() >= 300 + 300);
+  CHECK(use.at("deliveries_held_back").to_number<std::int64_t>() > 0);
+  CHECK(use.at("memory_bytes").to_number<std::int64_t>() > 2000 * 100);  // 2,000 jobs are still queued
+
+  // Memory: publishing to a queue is refused above the quota, and works again below it.
+  REQUIRE_OK(quotas({{"memory_bytes", 400'000}}));
+  Message m;
+  m.payload = std::string(100, 'x');
+  auto refused = a->publish_queue("acme.one", m);
+  CHECK(!refused.has_value() && refused.error().message.find("memory_bytes") != std::string::npos);
+  REQUIRE_OK(a->publish_stream("acme.log", m));  // a stream is not kept in memory
+  REQUIRE_OK(root->admin({{"op", "queue.purge"}, {"name", "acme.one"}}));
+  REQUIRE_OK(root->admin({{"op", "queue.purge"}, {"name", "acme.two"}}));
+  REQUIRE_OK(a->publish_queue("acme.one", m));
+  // Nothing is left behind in the count once the queues are gone.
+  REQUIRE_OK(root->admin({{"op", "queue.delete"}, {"name", "acme.one"}}));
+  REQUIRE_OK(root->admin({{"op", "queue.delete"}, {"name", "acme.two"}}));
+  CHECK(rtest::eventually([&] {
+    auto i = root->admin({{"op", "tenant.info"}, {"name", "acme"}});
+    return i && i->at("usage").at("memory_bytes").to_number<std::int64_t>() < 1000;  // the reply being written
+  }, 5s));
+}

@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <boost/json.hpp>
 #include <chrono>
 #include <cctype>
@@ -598,10 +599,37 @@ bool create_queue(Cluster& c, const std::string& q) {
 }
 
 // ------------------------------------------------------------------ workload + ledger
+// Job ids are consecutive numbers: one bit each, so a day of jobs fits in a few megabytes.
+class IdSet {
+ public:
+  bool insert(std::uint64_t id) {
+    if (id / 64 >= bits_.size()) bits_.resize(std::max<std::size_t>(id / 64 + 1, bits_.size() * 2));
+    auto& w = bits_[id / 64];
+    bool fresh = !(w >> (id % 64) & 1);
+    w |= 1ull << (id % 64);
+    n_ += fresh;
+    return fresh;
+  }
+  void erase(std::uint64_t id) {
+    if (contains(id)) bits_[id / 64] &= ~(1ull << (id % 64)), --n_;
+  }
+  bool contains(std::uint64_t id) const { return id / 64 < bits_.size() && (bits_[id / 64] >> (id % 64) & 1); }
+  std::size_t size() const { return n_; }
+  template <class F>
+  void each(F&& f) const {
+    for (std::size_t w = 0; w < bits_.size(); ++w)
+      for (auto b = bits_[w]; b; b &= b - 1) f(w * 64 + static_cast<std::uint64_t>(std::countr_zero(b)));
+  }
+
+ private:
+  std::vector<std::uint64_t> bits_;
+  std::size_t n_ = 0;
+};
+
 struct Ledger {
   std::mutex mu;
-  std::set<std::uint64_t> published, confirmed_acked, ack_unknown;
-  std::map<std::uint64_t, int> delivered;
+  IdSet published, confirmed_acked, ack_unknown, delivered;
+  std::uint64_t redelivered = 0;
   std::vector<double> pub_lat_ms;  // current minute
   std::vector<std::pair<std::int64_t, int>> ok_at;  // (now_ms, node) of every acknowledged publish
   std::uint64_t publish_errors = 0, nacks = 0;
@@ -701,7 +729,7 @@ class Workload {
           auto id = id_of(d.msg.payload);
           {
             std::lock_guard lk(L_.mu);
-            ++L_.delivered[id];
+            L_.redelivered += !L_.delivered.insert(id);
           }
           if (nack_pct && static_cast<int>(rng() % 100) < nack_pct) {
             if (w->nack(q_, d.tag, true, 0)) {
@@ -748,11 +776,9 @@ void verify(Cluster& c, const std::string& q, Ledger& L, json::object& result) {
       (void)w->ack(q, ds->back().tag, /*multiple=*/true, /*wait=*/true);  // one ack per batch
     }
   std::lock_guard lk(L.mu);
-  std::uint64_t lost = 0, resurrected = 0, redelivered = 0;
-  for (auto id : L.published)
-    if (!L.confirmed_acked.contains(id) && !L.ack_unknown.contains(id) && !remaining.contains(id)) ++lost;
-  for (auto id : L.confirmed_acked) resurrected += remaining.contains(id);
-  for (auto& [id, n] : L.delivered) redelivered += n > 1 ? n - 1 : 0;
+  std::uint64_t lost = 0, resurrected = 0, redelivered = L.redelivered;
+  L.published.each([&](std::uint64_t id) { lost += !L.confirmed_acked.contains(id) && !L.ack_unknown.contains(id) && !remaining.contains(id); });
+  for (auto id : remaining) resurrected += L.confirmed_acked.contains(id);
   result["published_acknowledged"] = L.published.size();
   result["acks_confirmed"] = L.confirmed_acked.size();
   result["remaining"] = remaining.size();
@@ -1027,6 +1053,7 @@ int soak_scenario(Cluster& c, const std::string& q, const Args& a, json::object&
     {
       std::lock_guard lk(L.mu);
       lat.swap(L.pub_lat_ms);
+      L.ok_at.clear();  // not used here
       pub = L.published.size();
       ack = L.confirmed_acked.size();
       errs = L.publish_errors;

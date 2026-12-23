@@ -88,7 +88,8 @@ message header `<Name>: v`.
 ### Configuration objects
 
 **Stream**: `name`, `description`, `subjects[]`, `partitions`, `storage`
-(`file`|`memory`|plugin), `retention_bytes`, `retention_ms`, `max_msgs`,
+(`file`|`memory`|plugin), `tier_after_ms`, `tier_after_bytes` (move old segments to the
+node's `tier_dir`, [OPERATIONS.md](OPERATIONS.md#tiered-storage)), `retention_bytes`, `retention_ms`, `max_msgs`,
 `max_msg_size`, `retention` (`limits`|`interest`), `compact`, `dedup_window_ms`,
 `dedup_max_entries`, `partitioner`, `partitioner_params`, `segment_bytes`, `fsync`,
 `deny_purge`, `sealed`, `producer_sequences`, `max_producers`, `replicas`, `follower_reads`.
@@ -133,7 +134,7 @@ stream answer fetches; its copy may lag behind the leader's.
 **Queue**: `name`, `durable`, `lazy`, `auto_delete`, `subjects[]`, `message_ttl_ms`,
 `expires_ms`, `max_length`, `max_length_bytes`, `overflow`
 (`drop_head`|`reject_publish`|`reject_publish_dlx`), `dead_letter_queue`,
-`dead_letter_exchange`, `dead_letter_routing_key`, `max_deliveries`, `ack_wait_ms`, `max_lease_ms` (cap on lease renewals), `consumer_timeout_ms` (a consumer holding jobs without acting is released, its jobs requeued, and it stays paused until it resumes), `prefetch_bytes` (byte budget per consumer, default 16 MiB, 0 = count only: no more jobs while its unacknowledged jobs hold this many payload bytes; one job always fits), `memory_window` (lazy queues), `replicas`, `shards` (2–64: the queue is split into independent shards for parallel throughput; order holds per shard, and jobs with the same message id or key always go to the same shard),
+`dead_letter_exchange`, `dead_letter_routing_key`, `max_deliveries`, `ack_wait_ms`, `max_lease_ms` (cap on lease renewals), `consumer_timeout_ms` (a consumer holding jobs without acting is released, its jobs requeued, and it stays paused until it resumes), `prefetch_bytes` (byte budget per consumer, default 16 MiB, 0 = count only: no more jobs while its unacknowledged jobs hold this many payload bytes; one job always fits), `prefetch_target_ms` (0 = off: adapts each consumer's prefetch, up to its configured value, so that a job waits about this long at the consumer before it is worked on; `prefetch_effective` in the consumer list shows the current value), `memory_window` (lazy queues), `replicas`, `shards` (2–64: the queue is split into independent shards for parallel throughput; order holds per shard, and jobs with the same message id or key always go to the same shard),
 `backoff`, `backoff_params`, `max_priority`, `dispatch`, `dispatch_params`,
 `dedup_window_ms`, `dispatch_scan_limit`, `segment_bytes`, `fsync`.
 

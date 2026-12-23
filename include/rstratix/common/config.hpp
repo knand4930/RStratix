@@ -45,6 +45,7 @@ struct Config {
   std::string node_id = "node-1";
   std::string region;  // geo identity (e.g. "eu-west"); shown to peers and federation links
   std::string data_dir = "./data";
+  std::string tier_dir;  // second volume for old stream segments (tiered storage); empty = none
   std::string tcp_host = "127.0.0.1";  // secure default: expose explicitly
   std::uint16_t tcp_port = 7420;
   std::uint16_t quic_port = 0;  // UDP port for the binary protocol over QUIC (0 = off; needs tls_cert)

@@ -248,6 +248,10 @@ class Session final : public SessionBase {
     signal_.cancel();
     b_.on_disconnect(owner_);
     if (!tenant_counted_.empty()) b_.tenants().on_disconnect(tenant_counted_), tenant_counted_.clear();
+    {
+      std::lock_guard lk(out_mu_);
+      if (meter_) meter_->buffered.fetch_sub(std::exchange(metered_, 0), std::memory_order_relaxed), meter_.reset();
+    }
     srv_.unregister_session(owner_);
     b_.connections().close(owner_, close_reason_.empty() ? "closed" : close_reason_);
   }
@@ -277,6 +281,12 @@ class Session final : public SessionBase {
   void add_ref_locked(std::shared_ptr<const void> keep, std::string_view bytes) {
     out_refs_.push_back({out_buf_.size(), std::move(keep), bytes});
     out_ref_bytes_ += bytes.size();
+  }
+  // Keeps the tenant's count of unsent bytes in step with this session's.
+  void note_buffered_locked() {
+    if (!meter_) return;
+    auto now = static_cast<std::int64_t>(out_buf_.size() + out_ref_bytes_ + writing_bytes_);
+    if (now != metered_) meter_->buffered.fetch_add(now - std::exchange(metered_, now), std::memory_order_relaxed);
   }
   // A subscriber delivery left more than half of max_pending_bytes waiting to be written:
   // tell the publishing session (if any) to wait for this subscriber before reading on.
@@ -339,6 +349,7 @@ class Session final : public SessionBase {
         }
       }
       if (conn_) conn_->frames_out.fetch_add(sent, std::memory_order_relaxed);
+      note_buffered_locked();
       if (!overflow && op == Op::MSG) note_congestion_locked(max);
       if (!overflow && !write_scheduled_ && !out_buf_.empty()) schedule = write_scheduled_ = true;
     }
@@ -383,6 +394,7 @@ class Session final : public SessionBase {
         overflow = true;
         closed_out_ = true;
       } else {
+        note_buffered_locked();
         if (op == Op::MSG) note_congestion_locked(max);
         if (!write_scheduled_) schedule = write_scheduled_ = true;
       }
@@ -463,6 +475,7 @@ class Session final : public SessionBase {
         std::lock_guard lk(out_mu_);
         writing_ = false;
         writing_bytes_ = 0;
+        note_buffered_locked();
         if (bp_ignored.load(std::memory_order_relaxed)) {  // drained again: publishers wait for it again
           auto max = srv_.limits().max_pending.load(std::memory_order_relaxed);
           if (!max || out_buf_.size() + out_ref_bytes_ <= max / 4) bp_ignored.store(false, std::memory_order_relaxed);
@@ -1018,14 +1031,22 @@ class Session final : public SessionBase {
     co_return true;
   }
 
+  awaitable<void> sleep_us(std::uint64_t us) {
+    asio::steady_timer t(stream_.get_executor());
+    t.expires_after(std::chrono::microseconds(us));
+    co_await t.async_wait(use_awaitable);
+  }
+
   awaitable<void> throttle(std::uint64_t n) {
     // Per-tenant rate (shared by every connection of the tenant): only that tenant waits.
-    if (principal_.confined)
-      if (auto d = b_.tenants().publish_delay_us(principal_.tenant, n)) {
-        asio::steady_timer t(stream_.get_executor());
-        t.expires_after(std::chrono::microseconds(std::min<std::uint64_t>(d, 2'000'000)));
-        co_await t.async_wait(use_awaitable);
-      }
+    if (principal_.confined) {
+      // Never more than two seconds in one go: a session that is closing notices. What is
+      // still owed then is waited for before the next request is admitted, so the rate
+      // holds whatever the size of the batches and the number of connections.
+      auto m = b_.tenants().meter(principal_.tenant);
+      while (m && !closed_ && m->publish.debt_us() > 2'000'000) co_await sleep_us(1'000'000);
+      if (auto d = b_.tenants().publish_delay_us(principal_.tenant, n)) co_await sleep_us(std::min<std::uint64_t>(d, 2'000'000));
+    }
     auto rate = srv_.limits().publish_rate.load(std::memory_order_relaxed);
     if (!rate) co_return;
     auto burst = static_cast<double>(std::max<std::uint64_t>(1, srv_.limits().publish_burst.load()));
@@ -1041,12 +1062,11 @@ class Session final : public SessionBase {
     }
   }
 
-  // Tenant hard limits on message size and stored bytes (false = refused and answered).
-  bool tenant_ok(std::uint32_t corr, std::uint64_t bytes, std::uint64_t largest) {
+  // Tenant hard limits on message size, stored bytes and queue memory (false = refused and
+  // answered).
+  bool tenant_ok(std::uint32_t corr, std::uint64_t bytes, std::uint64_t largest, bool to_queue = false) {
     if (!principal_.confined) return true;
-    auto& ts = b_.tenants();
-    auto r = ts.check(principal_.tenant, "message_bytes", largest, 0);
-    if (r) r = ts.check(principal_.tenant, "storage_bytes", ts.usage(principal_.tenant).storage_bytes, bytes);
+    auto r = b_.tenants().check_publish(principal_.tenant, bytes, largest, to_queue);
     if (r) return true;
     reply_err(corr, r.error());
     return false;
@@ -1220,7 +1240,7 @@ class Session final : public SessionBase {
         co_await throttle(1);
         if (!co_await admit_publish(f.corr)) break;
         auto m = decode_message(r);
-        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
+        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size(), true)) break;
         if (!P->can_publish(m.subject)) {
           deny(f.corr, "publish", m.subject);
           break;
@@ -1248,7 +1268,7 @@ class Session final : public SessionBase {
         if (!co_await admit_publish(f.corr)) break;
         auto ex = r.str();
         auto m = decode_message(r);
-        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
+        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size(), true)) break;
         if (!P->can_publish(ex.empty() ? m.subject : ex)) {
           deny(f.corr, "publish", ex);
           break;
@@ -1280,7 +1300,7 @@ class Session final : public SessionBase {
         if (!co_await admit_publish(f.corr)) break;
         auto qn = r.str();
         auto m = decode_message(r);
-        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
+        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size(), true)) break;
         if (!P->can_publish(qn)) {
           deny(f.corr, "publish", qn);
           break;
@@ -1331,7 +1351,7 @@ class Session final : public SessionBase {
         {
           std::uint64_t total = 0, largest = 0;
           for (auto& m : msgs) total += m.approx_bytes(), largest = std::max<std::uint64_t>(largest, m.payload.size());
-          if (!tenant_ok(f.corr, total, largest)) break;
+          if (!tenant_ok(f.corr, total, largest, true)) break;
         }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
           auto self = std::static_pointer_cast<Session>(shared_from_this());
@@ -1429,7 +1449,7 @@ class Session final : public SessionBase {
           total += msgs[i].approx_bytes(), largest = std::max<std::uint64_t>(largest, msgs[i].payload.size());
           if (!P->can_publish(msgs[i].subject)) denied.push_back(i);
         }
-        if (!tenant_ok(f.corr, total, largest)) break;
+        if (!tenant_ok(f.corr, total, largest, true)) break;
         std::vector<Result<std::uint32_t>> res;
         if (denied.empty()) {
           storage::DeferScope ds;
@@ -1499,7 +1519,7 @@ class Session final : public SessionBase {
         {
           std::uint64_t total = 0, largest = 0;
           for (auto& it : items) total += it.msg.approx_bytes(), largest = std::max<std::uint64_t>(largest, it.msg.payload.size());
-          if (!tenant_ok(f.corr, total, largest)) break;
+          if (!tenant_ok(f.corr, total, largest, true)) break;
         }
         // It waits for the transaction log: not on this thread, which serves other clients.
         Result<std::vector<Broker::TxnAck>> res = err(Errc::unavailable, "");
@@ -2111,6 +2131,10 @@ class Session final : public SessionBase {
         return false;
       }
       tenant_counted_ = res->tenant;
+      std::lock_guard lk(out_mu_);
+      if (meter_) meter_->buffered.fetch_sub(std::exchange(metered_, 0), std::memory_order_relaxed);
+      meter_ = b_.tenants().meter(res->tenant);
+      note_buffered_locked();
     }
     principal_ = *res;
     if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
@@ -2129,6 +2153,15 @@ class Session final : public SessionBase {
 
   awaitable<void> do_fetch(std::uint32_t corr, std::string st, std::uint32_t part, std::uint64_t off,
                            std::uint64_t max, std::uint64_t max_bytes, std::uint64_t wait_ms) {
+    auto meter = b_.tenants().meter_of(st);
+    if (meter && meter->delivery.limited()) {  // the tenant's delivery rate: only this fetch waits
+      bool waited = false;
+      while (!closed_ && !meter->delivery.available()) {
+        if (!std::exchange(waited, true)) meter->held_back.fetch_add(1, std::memory_order_relaxed);
+        co_await sleep_us(std::clamp<std::uint64_t>(meter->delivery.debt_us(), 5'000, 100'000));
+      }
+      max = std::min(max, std::max<std::uint64_t>(1, meter->delivery.available()));
+    }
     auto res = b_.fetch(st, part, off, max, max_bytes);
     if (res && res->empty() && wait_ms > 0) {
       // The broker holds only a weak reference to the timer: a fetch still waiting when the
@@ -2155,6 +2188,10 @@ class Session final : public SessionBase {
     if (!res) {
       reply_err(corr, res.error());
       co_return;
+    }
+    if (meter) {
+      meter->delivery.charge(res->size());
+      meter->delivered.fetch_add(res->size(), std::memory_order_relaxed);
     }
     std::string body;
     Writer w(body);
@@ -2190,6 +2227,8 @@ class Session final : public SessionBase {
   };
   std::vector<OutRef> out_refs_;
   std::size_t out_ref_bytes_ = 0;
+  std::shared_ptr<TenantMeter> meter_;  // set at login of a tenant (under out_mu_)
+  std::int64_t metered_ = 0;            // this session's part of meter_->buffered
   std::size_t writing_bytes_ = 0;  // bytes of the write in progress (under out_mu_)
   bool write_scheduled_ = false, closed_out_ = false, writing_ = false;
   std::vector<std::weak_ptr<SessionBase>> congested_;  // subscribers to wait for (subscriber backpressure)

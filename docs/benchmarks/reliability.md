@@ -9,8 +9,7 @@ reproducing the tests.
 > large-payload handling (0.7.0), subscriber backpressure (0.9.0) and added the cache
 > (0.10.0, 0.11.0). 0.14.0 to 0.16.0 changed Raft
 > link handling, stream appends, transactions and replication (streams), which these runs do
-> not cover. The soaks are the open item: they still count as failed until
-> they are rerun.
+> not cover. The soaks are the open item.
 
 Every test ran against the **release build** of `rstratixd` (0.6.0 code, commit `c036c8d`
 or later), as **real processes over real TCP**. Nothing is mocked. "Pass" means the test's
@@ -351,11 +350,10 @@ memory". The change shipped in **v0.7.0** and is in every release since, includi
 
 | Item | Why |
 |---|---|
-| Membership changes on separate machines | possible since 0.17 and tested on one host ([REPLICATION.md](../REPLICATION.md#add-remove-and-replace-replicas)); not yet measured across machines |
 | Corruption injected into a running broker | covered by unit tests only (torn tails, mid-record corruption, repair) |
 | Power loss of a single node (unsynced page cache lost) | SIGKILL keeps the page cache; on a standalone node `fsync=interval` can lose up to 50 ms of acknowledged writes on power loss, by design. Use `fsync=always` where that is not acceptable. Replicated queues were power-cycled on three machines with no acknowledged loss ([multi-node-aws.md](multi-node-aws.md)) |
 | A long churn soak (broker memory under hours of reconnections) | the 60 s test showed growth from 20 to 71 MiB without leaked descriptors |
-| Interrupted archival / tiered storage | there is no archival tier in this version |
+| Interrupted moves to the second storage tier | tested in-process at each step ([OPERATIONS.md](../OPERATIONS.md#tiered-storage)), not with SIGKILL of a running node |
 | 1,000,000+ connections on several hosts; more than 100,000 queues | beyond this host. Measured limits: 1M idle connections on one host ([connections.md](connections.md)); 4 descriptors per durable queue. Beyond these, nodes must be added; no number is claimed |
 
 ## Reproduce

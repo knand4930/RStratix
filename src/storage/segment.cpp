@@ -12,6 +12,7 @@
 #include <format>
 #include <system_error>
 
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/log.hpp"
@@ -60,6 +61,13 @@ void pwritev_all(int fd, std::span<const iovec> pieces, std::uint64_t pos, const
 }  // namespace
 
 std::string Segment::file_name(std::uint64_t base, const char* ext) { return std::format("{:020}{}", base, ext); }
+
+struct Segment::File {
+  int fd = -1;
+  ~File() {
+    if (fd >= 0) ::close(fd);
+  }
+};
 
 Segment::~Segment() {
   if (map_) ::munmap(const_cast<char*>(map_), map_len_);
@@ -202,7 +210,7 @@ void Segment::seal() {
   trim_zeros();
   flush();
   sealed_ = true;
-  write_index();
+  write_index(dir_);
   map_file();
 }
 
@@ -218,8 +226,6 @@ void Segment::map_file() {
 }
 
 void Segment::remove() {
-  if (map_) ::munmap(const_cast<char*>(map_), map_len_), map_ = nullptr;
-  if (fd_ >= 0) ::close(fd_), fd_ = -1;
   std::error_code ec;
   std::filesystem::remove(path_, ec);
   std::filesystem::remove(dir_ / file_name(base_, ".idx"), ec);
@@ -239,14 +245,21 @@ std::size_t Segment::read_at(std::uint64_t pos, std::size_t len, std::string& ou
     out.append(map_ + pos, len);
     return len;
   }
+  auto file = moved_ ? moved_file() : nullptr;
   auto old = out.size();
   out.resize(old + len);
   std::size_t got = 0;
   while (got < len) {
-    auto r = ::pread(fd_, out.data() + old + got, len - got, static_cast<off_t>(pos + got));
+    auto r = ::pread(file ? file->fd : fd_, out.data() + old + got, len - got, static_cast<off_t>(pos + got));
     if (r < 0) {
       if (errno == EINTR) continue;
+      int e = errno;
       out.resize(old);
+      if (moved_) {  // a volume that was mounted again needs a new file handle
+        std::lock_guard lk(file_mu_);
+        if (file_ == file) file_.reset();
+      }
+      errno = e;
       throw_errno("pread " + path_.string());
     }
     if (r == 0) break;
@@ -256,8 +269,87 @@ std::size_t Segment::read_at(std::uint64_t pos, std::size_t len, std::string& ou
   return got;
 }
 
+std::shared_ptr<Segment::File> Segment::moved_file() const {
+  std::lock_guard lk(file_mu_);
+  if (file_) return file_;
+  auto f = std::make_shared<File>();
+  f->fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+  struct stat st {};
+  if (f->fd < 0 || ::fstat(f->fd, &st) != 0)
+    throw std::runtime_error(std::format("{} was moved to the second storage tier, which cannot be read: {}", path_.string(), std::strerror(errno)));
+  if (static_cast<std::uint64_t>(st.st_size) != size_)
+    throw std::runtime_error(std::format("{} on the second storage tier is damaged: {} bytes instead of {}", path_.string(), st.st_size, size_));
+  return file_ = std::move(f);
+}
+
+bool Segment::reachable() const {
+  if (!moved_) return true;
+  std::error_code ec;
+  auto n = std::filesystem::file_size(path_, ec);
+  return !ec && n == size_;
+}
+
+std::unique_ptr<Segment> Segment::open_moved(const Moved& m, std::size_t max_record) {
+  std::unique_ptr<Segment> s(new Segment());
+  s->dir_ = m.dir;
+  s->path_ = m.dir / file_name(m.base, ".log");
+  s->base_ = m.base;
+  s->size_ = m.size;
+  s->max_record_ = max_record;
+  s->moved_ = true;
+  if (!s->load_index()) s->index_.clear();  // read from the start of the file then
+  s->next_ = m.next;
+  s->count_ = m.count;
+  s->max_ts_ = m.max_ts;
+  s->sealed_ = true;
+  return s;
+}
+
+Segment::Moved Segment::copy_to(const std::filesystem::path& dir) const {
+  std::filesystem::create_directories(dir);
+  auto to = dir / file_name(base_, ".log"), tmp = dir / file_name(base_, ".log.tmp");
+  std::uint32_t crc = 0;
+  {
+    File out;
+    out.fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out.fd < 0) throw_errno("open " + tmp.string());
+    std::string buf;
+    for (std::uint64_t at = 0; at < size_; at += buf.size()) {
+      buf.clear();
+      if (!read_at(at, 1 << 20, buf)) throw std::runtime_error("short read of " + path_.string());
+      crc = crc32c(crc, buf.data(), buf.size());
+      pwrite_all(out.fd, buf.data(), buf.size(), at, "write " + tmp.string());
+    }
+    if (::fsync(out.fd) != 0) throw_errno("fsync " + tmp.string());
+    ::posix_fadvise(out.fd, 0, 0, POSIX_FADV_DONTNEED);  // read back what the device has, not the cache
+  }
+  {
+    File in;
+    in.fd = ::open(tmp.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in.fd < 0) throw_errno("open " + tmp.string());
+    std::string buf(1 << 20, '\0');
+    std::uint32_t back = 0;
+    std::uint64_t n = 0;
+    for (;;) {
+      auto r = ::read(in.fd, buf.data(), buf.size());
+      if (r < 0 && errno == EINTR) continue;
+      if (r < 0) throw_errno("read " + tmp.string());
+      if (r == 0) break;
+      back = crc32c(back, buf.data(), static_cast<std::size_t>(r));
+      n += static_cast<std::uint64_t>(r);
+    }
+    if (n != size_ || back != crc) throw std::runtime_error("the copy " + tmp.string() + " differs from the original");
+  }
+  // The original itself may be damaged: a copy of that must not replace it unnoticed.
+  if (auto r = scan(); r.valid_bytes != size_) throw std::runtime_error(std::format("{}: invalid data at byte {}", path_.string(), r.valid_bytes));
+  std::filesystem::rename(tmp, to);
+  write_index(dir);
+  sync_directory(dir);
+  return {base_, size_, next_, count_, max_ts_, dir};
+}
+
 // Index file: [u64 log_size][u64 next][u64 count][i64 max_ts][u32 n] n*(u64 off,u64 pos) [u32 crc]
-void Segment::write_index() const {
+void Segment::write_index(const std::filesystem::path& dir) const {
   std::string b;
   Writer w(b);
   w.fixed(size_);
@@ -267,13 +359,13 @@ void Segment::write_index() const {
   w.fixed(static_cast<std::uint32_t>(index_.size()));
   for (auto& [o, p] : index_) w.fixed(o), w.fixed(p);
   w.fixed(crc32c(b));
-  auto tmp = dir_ / file_name(base_, ".idx.tmp");
+  auto tmp = dir / file_name(base_, ".idx.tmp");
   int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd < 0) return;
   bool ok = ::write(fd, b.data(), b.size()) == static_cast<ssize_t>(b.size()) && ::fdatasync(fd) == 0;
   ::close(fd);
   std::error_code ec;
-  if (ok) std::filesystem::rename(tmp, dir_ / file_name(base_, ".idx"), ec);
+  if (ok) std::filesystem::rename(tmp, dir / file_name(base_, ".idx"), ec);
 }
 
 bool Segment::load_index() {
@@ -309,7 +401,7 @@ bool Segment::load_index() {
     return false;
   }
   sealed_ = true;
-  map_file();
+  if (!moved_) map_file();
   return true;
 }
 

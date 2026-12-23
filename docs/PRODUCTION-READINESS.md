@@ -6,12 +6,10 @@ has the feature-by-feature evidence.
 
 ## Verdict
 
-**Not ready to be the only copy of data you cannot lose.** Two things stand in the way:
-
-1. **No long run has passed.** Both 24-hour soaks failed, on 0.6.0. The cause was changed in
-   0.7.0, and neither has been repeated ([reliability.md](benchmarks/reliability.md)).
-2. **Replicated streams, and changing a cluster's replicas, have been tested on one host
-   only**, not on separate machines.
+**Not ready to be the only copy of data you cannot lose.** One thing stands in the way: **no
+long run has passed.** Both 24-hour soaks failed on 0.6.0. The cause was changed in 0.7.0. Both
+were started again on separate machines on 2026-12-23 and have not finished
+([reliability.md](benchmarks/reliability.md)).
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
 be produced again or is backed up.
@@ -20,7 +18,7 @@ be produced again or is backed up.
 |---|---|
 | Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. Needs a passed soak |
 | Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). Needs a passed soak |
-| Three nodes, replicated streams | Tested on one host. Needs separate machines, then as above |
+| Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). Needs a passed soak |
 | Kafka clients, single node | Tested with Kafka 4.4's tools and Java client. Other client libraries are untested |
 | Kafka transactions | Single node only; atomic across SIGKILL of the server. Refused in a cluster |
 | Exactly-once processing | Shown for consume-transform-produce with Kafka's Java client on one node. Not claimed for clusters |
@@ -36,26 +34,28 @@ be produced again or is backed up.
 |---|---|---|
 | Streams, queues, exchanges, consumer groups (one node) | Verified | crash, corruption and disk-full tests |
 | Queue replication | Verified | three machines |
-| Stream replication | Lightly tested | not on separate machines |
+| Stream replication | Verified | three machines, 27 leader faults |
 | Leader and replica placement per partition | Limited by design | one Raft group per stream: its partitions share a leader and a replica set |
-| Adding, removing and replacing replicas | Lightly tested | under load with leader kills, on one host. Replacing a dead machine is a command, not automatic |
+| Adding, removing and replacing replicas | Lightly tested | on four machines with 512 MiB per copy; the run with 4 GiB stopped early (G2). Replacing a dead machine is a command, not automatic |
 | Kafka protocol | Lightly tested | Java client and tools only; throughput measured only on a busy machine |
 | Kafka SCRAM and PLAIN logins | Verified | unit tests and `tools/kafka-interop.sh` |
 | Transactions, one node | Verified | SIGKILL during commit |
 | Transactions, cluster | Missing | refused with an error |
 | Overload control: CPU, memory, disk space, descriptors | Verified | |
 | Overload control: disk latency, replica lag | Lightly tested | disk latency tested with injected values; replica lag not tested with a slow replica |
-| Adaptive prefetch, dynamic batching | Missing | fixed prefetch with a byte budget |
-| Tenant quotas | Partial | connections, consumers, storage, message size and publish rate; no memory or delivery-rate quota |
+| Adaptive prefetch | Verified | `prefetch_target_ms`, off by default |
+| Dynamic batching | Missing | |
+| Tenant quotas | Verified | connections, consumers, storage, memory, message size, publish and delivery rate; per node, not per cluster |
 | Metrics, alerts, p50 to p99.99 | Verified | quantiles are bucket bounds, at most 25 % too high |
 | Trace export (OTLP) | Lightly tested | requests and publishes; tested against a stub, not a real collector. No delivery or replication spans |
 | Backup, verify, restore | Verified | node stopped; no online or incremental backup |
-| Tiered storage | Missing | |
+| Tiered storage, second volume | Lightly tested | crash at each step of a move, damaged copy, missing volume; not yet under SIGKILL or on a slow volume |
+| Tiered storage, object store | Missing | |
 | Stream processing | Partial | stateless pipelines; no windows, joins or state |
 | Connector framework | Missing | |
 | Runtime CPU selection | Partial | CRC-32C only |
 | NUMA placement, `io_uring`, `O_DIRECT` | Missing | |
-| Endurance | Missing | no passed 24-hour run |
+| Endurance | Missing | no passed 24-hour run; two are running |
 
 ## Gap report
 
@@ -66,33 +66,34 @@ Ordered by risk to a user's data and service, highest first.
 - **Impact:** slow leaks, fragmentation and disk growth would show first in production.
 - **Cause:** the failed runs shared a machine whose memory other programs used up, and the
   broker then refused publishes. That rule has changed; nobody has repeated the runs.
-- **Depends on:** a machine that is idle for 24 hours.
+- **State:** both runs started on 2026-12-23 on machines used for nothing else.
 - **Plan and tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest soak`,
   with a kill every 10 minutes.
 - **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused; memory
   in the last 6 hours within 5 % of hours 2 to 8.
 
-### G2. Replicas fixed at start: closed on one host
+### G2. Replicas fixed at start: closed, one check open
 
 - **Done:** `rsxctl replicas add / remove` ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)).
 - **Accepted when:** 3 to 4 to 3 replicas under load, 20 times, with leader kills: nothing
-  acknowledged lost, and equal copies. **Met on 2026-12-23** in 9 of 9 runs
+  acknowledged lost, and equal copies. **Met on 2026-12-23** in 9 of 9 runs on one host, and
+  over 12 rounds on four machines, there also with partitions and power loss
   ([evidence](#reproducing-the-evidence)).
 - **Found and fixed on the way:**
   - A replica copying under a high write rate could need one snapshot after another without
     end, because the leader dropped its log too early. This also affected a plain restart.
   - A node restarted with an unfinished queue copy, whose known replicas were all gone,
     blocked for ever and could not be stopped.
-- **Open:** the same on separate machines (with G3).
+- **Open:** on separate machines with 4 GiB per copy, the run stopped after 10 of 30 rounds
+  because of the client, not the servers. The client is fixed; the run must be repeated.
 
-### G3. Replicated streams not tested on separate machines
+### G3. Replicated streams not tested on separate machines: closed
 
-- **Impact:** latency, failover time and partition behaviour are unknown for real networks.
-- **Cause:** the three-machine run predates stream replication.
-- **Depends on:** three machines.
-- **Plan and tests:** `rstratix-chaostest --remote` extended to streams: leader kill,
-  isolated leader, power loss.
 - **Accepted when:** no acknowledged record lost, equal copies, and writes resume within 5 s.
+  **Met on 2026-12-23:** 27 leader faults, 3.5 M messages, none lost or doubled, longest pause
+  3.1 s ([report](benchmarks/multi-node-aws.md#replicated-streams-and-replica-changes-0170-unreleased)).
+- **Found and fixed on the way:** a power loss could leave a node with an empty `FORMAT` file,
+  and it then refused to start.
 
 ### G4. No transactions in a cluster
 
@@ -114,26 +115,23 @@ Ordered by risk to a user's data and service, highest first.
 - **Accepted when:** write throughput of a 12-partition stream on three machines is at least
   twice that of one leader.
 
-### G6. Overload control is incomplete
+### G6. Overload control: closed
 
-- **Impact:** one tenant can still use most of the memory; consumers with a too large
-  prefetch hold work others could do.
-- **Depends on:** nothing.
-- **Plan:** memory and delivery-rate quotas per tenant; prefetch adapted to the time between
-  delivery and acknowledgement.
+- **Done:** tenant quotas for memory and delivery rate, on every protocol; prefetch that
+  adapts to the consumer ([TENANTS.md](TENANTS.md)).
 - **Accepted when:** with one tenant at 10 times its quota, the others' p99 rises by less
-  than 20 %.
+  than 20 %. **Met on 2026-12-23:** +0.9 %, against a tenant sending without pause.
+- **Found and fixed on the way:** publishes over HTTP and WebSocket passed every tenant quota.
+- **Open:** quotas hold per node. A quota for a whole cluster is not planned yet.
 
-### G7. No tiered storage
+### G7. Tiered storage: second volume done, object store missing
 
-- **Impact:** retention is limited by local disks.
-- **Cause:** the storage interface exists, but sealed segments cannot live elsewhere.
-- **Depends on:** nothing on one node; G2 for clusters.
-- **Plan:** move sealed segments to a second directory first (warm), then to an
-  S3-compatible store (cold), with checksums and a read cache.
-- **Tests:** kill during every step of a move; a missing or damaged remote object.
+- **Impact:** retention is limited by what can be mounted as a file system.
+- **Done:** full segments move to `tier_dir` ([OPERATIONS.md](OPERATIONS.md#tiered-storage)).
 - **Accepted when:** every offset stays readable through the moves, and no segment is deleted
-  locally before its copy has been verified.
+  locally before its copy has been verified. **Met for a second volume** by tests that stop at
+  each step of a move, damage the copy and take the volume away.
+- **Plan:** an S3-compatible store as a third tier, with checksums and a read cache.
 
 ### G8. No stateful stream processing, no connectors
 
@@ -153,10 +151,10 @@ Ordered by risk to a user's data and service, highest first.
 
 | Order | Work | Gaps | Why here |
 |---|---|---|---|
-| 1 | 24-hour soaks; streams on three machines | G1, G3 | no new code, largest unknown |
+| 1 | 24-hour soaks: **running**; streams on three machines: **done** | G1, G3 | no new code, largest unknown |
 | 2 | Dynamic membership: **done** | G2 | the cluster work below needs it |
-| 3 | Tenant memory and delivery quotas, adaptive prefetch | G6 | independent |
-| 4 | Warm tier on a second volume, then object storage | G7 | independent |
+| 3 | Tenant memory and delivery quotas, adaptive prefetch: **done** | G6 | independent |
+| 4 | Second volume: **done**; then object storage | G7 | independent |
 | 5 | Replicated transactions | G4 | needs 2 |
 | 6 | Connector interface, stateful processing | G8 | exactly-once state needs 5 |
 | 7 | Leaders per partition range | G5 | needs 2 and 5 |
@@ -165,9 +163,12 @@ Ordered by risk to a user's data and service, highest first.
 
 | Check | Command | Result on 2026-12-23 |
 |---|---|---|
-| Unit and integration tests | `ctest --test-dir build -j4` | 267 of 267 |
-| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 267 of 267, nothing reported |
+| Unit and integration tests | `ctest --test-dir build -j4` | 278 of 278 |
+| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 278 of 278, nothing reported |
 | Replacing all replicas under load | `rstratix-repltest --scenario membership --rounds 20` | 9 of 9 runs: 180 replacements, 135 leader kills, 4.1 M messages and 83 k jobs: none lost or doubled, copies equal. Longest pause for a publisher 2.0 to 3.5 s |
+| Replicated stream, three machines | `rstratix-repltest --scenario stream --remote ... --faults kill,power,partition` | 27 leader faults, 3,543,280 messages: none lost or doubled, copies equal |
+| Replacing replicas, four machines | `rstratix-repltest --scenario membership --remote ... --rounds 12 --preload 512` | 12 of 12 rounds, 9 leader faults: none lost or doubled, copies equal, longest pause 5.6 s |
+| A flooding tenant | `rstratix-scaletest --scenario tenants` | p99 of the other tenant +0.9 % with a limit, +447 % without |
 | Kafka's own tools | `KAFKA_HOME=... tools/kafka-interop.sh` | 25 of 25 |
 | Kafka transactions while the server is killed | external Java program, not in the repository | 5 kills, 10,786 transactions: none lost, doubled or partial |
 | Kafka producer, one client, 100-byte records | `kafka-producer-perf-test.sh`, defaults but `linger.ms=5`, `batch.size=65536` | 374k to 430k records/s on a busy machine; indicative only |

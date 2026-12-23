@@ -181,6 +181,12 @@ TEST("sync/fsync=always over TCP: acks arrive and other clients are not stalled"
   REQUIRE_OK(admin->admin({{"op", "queue.create"}, {"config", {{"name", "jobs"}}}}));
   std::vector<std::unique_ptr<client::Client>> pubs;
   for (int i = 0; i < 6; ++i) pubs.push_back(s.client());
+  // Every durable write either waits for a sync or was covered by another connection's.
+  auto accounted = [] {
+    auto st = storage::SyncService::instance().stats();
+    return json::value_to<std::uint64_t>(st["durable_writes"]) + json::value_to<std::uint64_t>(st["already_durable"]);
+  };
+  auto before = accounted();
   std::atomic<int> acked{0}, failed{0};
   std::vector<std::thread> ts;
   for (auto& c : pubs)
@@ -208,8 +214,7 @@ TEST("sync/fsync=always over TCP: acks arrive and other clients are not stalled"
   auto got = REQUIRE_OK(admin->get("jobs", 1));
   CHECK_EQ(got.size(), 1u);
   REQUIRE_OK(admin->ack("jobs", got.front().tag, false, /*wait=*/true));
-  auto st = storage::SyncService::instance().stats();
-  CHECK(json::value_to<std::uint64_t>(st["durable_writes"]) >= 300);
+  CHECK(accounted() - before >= 302u);  // 300 messages, one job, one ack
 }
 
 TEST("exec/management: heavy HTTP routes run on the pool; stats and live routes via API") {

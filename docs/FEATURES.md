@@ -71,7 +71,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Log compaction | – | ● | ● | ● | – | ✅ | `log` |
 | – | Max-length / overflow policies | ● | – | – | ● | ● | ✅ drop_head / reject_publish / reject_publish_dlx | `queue` |
 | – | Sealed / deny-purge streams | ● | – | – | – | – | ✅ | `stream` |
-| – | Tiered / object storage | ○ | ● | ● | ● | – | ⏳ via `PartitionStore` plugin | |
+| – | Tiered / object storage | ○ | ● | ● | ● | – | 🟡 second volume (0.17); no object store | |
 | – | KV / object store | ● | – | – | – | – | ⏳ (compacted streams cover keyed state today) | |
 
 ## 4. Distribution and scale

@@ -10,7 +10,7 @@ for debug and audit output.
 | Suite | File | Covers |
 |---|---|---|
 | common | `tests/test_common.cpp` | CRC-32C vectors, varint / zig-zag, message codec (including every truncation point), config precedence and validation, metrics exposition |
-| storage | `tests/test_storage.cpp` | multi-segment append/read, reopen, torn-tail truncation, mid-record corruption, size/age retention, prefix truncation, compaction (and recovery of compacted segments), time index, memory backend, metadata journal |
+| storage | `tests/test_storage.cpp` | multi-segment append/read, reopen, torn-tail truncation, mid-record corruption, size/age retention, prefix truncation, compaction (and recovery of compacted segments), time index, memory backend, metadata journal, second storage tier (moves, crash at each step, damaged copy, missing volume) |
 | subject | `tests/test_subject.cpp` | `*` `>` `#` matching, subject mapping, trie with queue groups |
 | queue | `tests/test_queue.cpp` | prefetch / credit, nack → max-deliveries → DLQ, priorities, delays, TTL, ack-wait redelivery with backoff, consumer cancel, overflow policies, key_shared, durable and lazy recovery, dedup |
 | stream | `tests/test_stream.cpp` | key partitioning and order, dedup across restart, batch, limits, sealed, purge, partition growth, memory streams |
@@ -36,7 +36,7 @@ for debug and audit output.
 | exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
 | kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions, restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
 | trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |
-| backup | `tests/test_backup.cpp` | a restored node serves the same data; changed, missing and extra files, a damaged manifest, an unfinished restore, a running node |
+| backup | `tests/test_backup.cpp` | a restored node serves the same data; tiered segments, changed, missing and extra files, a damaged manifest, an unfinished restore, a running node |
 
 **Process-level tools** (installed with `rstratix-cluster-tools`; each prints one
 `RESULT` JSON line and exits non-zero on a failed check):
@@ -44,13 +44,13 @@ for debug and audit output.
 | Tool | Scenarios |
 |---|---|
 | `rstratix-crashtest` | SIGKILL during stream publishing, queue publishing and acking, and disk full (`RLIMIT_FSIZE`): nothing acknowledged lost, no acked job returned |
-| `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours) |
+| `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours), `tenants` (latency of a steady tenant while another one floods the broker, with and without a limit; fails above `--max-rise`) |
 | `rstratix-cachebench` | load generator for the RStratix cache (Redis protocol): threads × connections, pipelining, SET:GET ratio, value size, skewed keys, collection workloads, authentication; reports ops/s, p50/p99/p99.9, GET hit rate and server CPU per request. `bench/cache/run.sh` runs builds side by side, for example the last release against the current one, with optional memory limit and eviction policy ([benchmarks/cache.md](benchmarks/cache.md)) |
 | `rstratix-chaostest` | 3- or 5-node clusters: `partition` (leader isolated, minority split, every link cut, healed), `ack-kill` (leader SIGKILL while acks are confirmed), `soak` (mixed load with periodic kills), `bench` (batched and single publishes, consume + ack), `resync` (wiped follower catches up a backlog), `power-loss` (remote only). Each run checks: nothing acknowledged lost, no confirmed ack returned, identical replica state (jobs held, next sequence). `--remote 1=host1,2=host2,3=host3 --ssh "ssh {host}"` drives installed nodes on separate machines: systemd for start and kill, iptables for partitions, sysrq for power loss. Set `CHAOS_PROBE=1` to print replication status every 200 ms |
-| `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower; `--scenario stream` SIGKILLs stream leaders in turn while producers publish, then compares every copy record by record; `--scenario membership --rounds N` replaces every machine in turn under load, killing leaders during the changes, then compares the copies and drains the queue |
+| `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower; `--scenario stream` SIGKILLs stream leaders in turn while producers publish, then compares every copy record by record; `--scenario membership --rounds N` replaces every machine in turn under load, killing leaders during the changes, then compares the copies and drains the queue. `--preload MIB` makes each copy large. `--remote HOST,...` runs both scenarios against installed nodes, with `--faults kill,power,partition` |
 
-**Separate machines.** `rstratix-chaostest --remote` runs the failure scenarios against
-three installed nodes. The three-machine report used it on AWS, one node per availability
+**Separate machines.** `rstratix-chaostest --remote` and `rstratix-repltest --remote` run the
+failure scenarios against installed nodes. The three-machine report used it on AWS, one node per availability
 zone, together with a script of 19 control-plane checks (membership, token replication,
 forwarding, drain, failure detection, rejoin). The cloud setup scripts are local and not
 part of this repository.
@@ -64,7 +64,7 @@ Results: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md) (three mac
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). All 267 tests passed clean on 2026-12-23.
+detection). All 278 tests passed clean on 2026-12-23.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
 the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.

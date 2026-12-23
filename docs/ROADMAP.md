@@ -23,7 +23,6 @@ replication needs the cluster layer, and transactions need replication.
 - Per-batch compression (zstd, lz4, snappy) negotiated in `CONNECT`, stored compressed.
 - Raw-batch fetch with `sendfile` / `splice` from sealed segments (true zero-copy).
 - `io_uring` file I/O backend; `O_DIRECT` option for segments.
-- Per-tenant quotas (connections, bytes/s, storage) and accounting.
 - OpenTelemetry tracing: spans for publish, route, persist and deliver, with W3C
   context propagation.
 - Schema registry: versioned subjects, JSON Schema / Avro / Protobuf, compatibility
@@ -113,15 +112,20 @@ Done (v0.5):
   - `ordered_publish`: a refused publish cannot leave a hole;
   - the binary protocol over QUIC, and publish-only UDP datagrams
     ([PROTOCOL.md](PROTOCOL.md#quic));
+  - tenant quotas for memory and delivery rate; quotas now also hold for HTTP, WebSocket and
+    UDP publishes, which used to pass unlimited ([TENANTS.md](TENANTS.md));
+  - prefetch that adapts to the consumer (`prefetch_target_ms`);
+  - a second storage tier for old segments ([OPERATIONS.md](OPERATIONS.md#tiered-storage));
+  - replicated streams and replica changes tested on separate machines;
+  - state files survive a power loss at any moment;
   - transactions no longer share one lock and leave no header on messages; stream counters
     survive restarts; `--version`; documentation in the release tarball.
 
 Next:
 
-- Rerun both 24-hour soaks (single node, three nodes), and the broker comparison against
+- Finish both 24-hour soaks (single node, three nodes; started 2026-12-23), and rerun the broker comparison against
   Kafka and NATS, on an idle machine.
-- Replicated streams on three separate machines (partitions, power loss); a leader per
-  partition instead of per stream; subject capture and transactions on replicated streams.
+- A leader per partition instead of per stream; subject capture and transactions on replicated streams.
 - Replicated queues: `queue.update` / `queue.purge`; transactions on replicated queues.
 - A choice of replicas per queue and stream (now: all of them);
   ack levels `leader` and `quorum`.
@@ -169,7 +173,7 @@ Next:
 - Protocol gateways onto the same core: AMQP 0-9-1 and 1.0, NATS
   client protocol, MQTT 3.1.1 / 5, STOMP.
 - Cross-cluster mirrors and sources, active-active geo-replication.
-- Tiered storage backend (S3-compatible) as a `PartitionStore` plugin.
+- S3-compatible store as a third storage tier (a second volume is supported since 0.17).
 - Stateful stream processing: windows, joins, aggregations with changelog streams;
   WASM processors.
 - KV and object-store APIs on compacted streams.

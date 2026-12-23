@@ -1015,7 +1015,11 @@ class Conn final : public net::SessionBase {
   }
   // The rate limits of RStratix's own producers: per tenant, and per connection.
   awaitable<void> throttle(std::uint64_t n) {
-    if (principal_.confined) co_await pause(b_.tenants().publish_delay_us(principal_.tenant, n));
+    if (principal_.confined) {
+      auto m = b_.tenants().meter(principal_.tenant);
+      while (m && !closed_ && m->publish.debt_us() > 2'000'000) co_await pause(1'000'000);  // as in net/tcp_server.cpp
+      co_await pause(b_.tenants().publish_delay_us(principal_.tenant, n));
+    }
     auto rate = static_cast<double>(srv_.limits().publish_rate.load(std::memory_order_relaxed));
     if (rate <= 0) co_return;
     auto burst = static_cast<double>(std::max<std::uint64_t>(1, srv_.limits().publish_burst.load()));
@@ -1227,6 +1231,7 @@ class Conn final : public net::SessionBase {
       if (v >= 7) out_.i16(0), out_.i32(0);
       std::size_t got = 0, records = 0;
       bool error = false;
+      std::uint64_t throttled_us = 0;  // a tenant above its delivery rate held records back
       out_.count(req.size());
       for (auto& [name, ps] : req) {
         bool allowed = who("consumer").can_consume(name) && name != kOffsetsTopic;
@@ -1247,10 +1252,17 @@ class Conn final : public net::SessionBase {
             if (w.offset < start || w.offset > end) code = ec::offset_out_of_range;
           }
           if (!code && w.offset < end && got < max_bytes) {
-            auto r = s->fetch(p, static_cast<std::uint64_t>(w.offset), 100'000,
+            auto meter = b_.tenants().meter_of(name);
+            auto left = meter ? meter->delivery.available() : ~0ull;
+            if (!left) {
+              throttled_us = std::clamp<std::uint64_t>(meter->delivery.debt_us(), 5'000, 100'000);
+              meter->held_back.fetch_add(1, std::memory_order_relaxed);
+            }
+            auto r = !left ? Result<std::vector<Message>>{} : s->fetch(p, static_cast<std::uint64_t>(w.offset), std::min<std::uint64_t>(left, 100'000),
                               std::min<std::size_t>(max_bytes - got, static_cast<std::size_t>(std::max(w.max, 1))));
             if (r) ms = std::move(*r), end = std::max(end, ms.empty() ? end : static_cast<std::int64_t>(ms.back().offset) + 1);
             else code = code_of(r.error());
+            if (meter) meter->delivery.charge(ms.size()), meter->delivered.fetch_add(ms.size(), std::memory_order_relaxed);
           }
           error |= code != 0;
           out_.i32(w.index);
@@ -1273,6 +1285,11 @@ class Conn final : public net::SessionBase {
       if (error || (got && got >= static_cast<std::size_t>(min_bytes)) || now >= deadline || closed_) {
         m_out.inc(records);
         co_return;
+      }
+      if (throttled_us) {
+        auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+        co_await pause(std::min(throttled_us, static_cast<std::uint64_t>(std::max<std::int64_t>(left, 1))));
+        continue;
       }
       co_await wait_for_data(req, got > 0, deadline);
     }

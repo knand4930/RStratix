@@ -5,19 +5,30 @@
 
 #include <charconv>
 #include <system_error>
+#include <algorithm>
 #include <format>
+#include <fstream>
 #include <mutex>
 #include <cstring>
 #include <bit>
 #include <unordered_map>
 
+#include <boost/json.hpp>
+
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/log.hpp"
+#include "rstratix/common/metrics.hpp"
 
 namespace rstratix::storage {
 
 namespace fs = std::filesystem;
+namespace json = boost::json;
+
+namespace {
+constexpr const char* kTieredFile = "tiered.json";
+}
 
 std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
   std::unique_ptr<Log> l(new Log());
@@ -37,6 +48,38 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
     auto [p, ec] = std::from_chars(stem.data(), stem.data() + stem.size(), b);
     if (ec == std::errc{} && p == stem.data() + stem.size()) bases.push_back(b);
   }
+  // Segments on the second tier. A local file that is listed is the rest of a move that
+  // was interrupted after its copy had been verified.
+  if (auto f = dir / kTieredFile; fs::exists(f)) {
+    std::ifstream in(f);
+    std::string body((std::istreambuf_iterator<char>(in)), {});
+    boost::system::error_code ec;
+    auto v = json::parse(body, ec);
+    if (ec || !v.is_object()) throw std::runtime_error(f.string() + " is damaged: it says which segments are on the second storage tier");
+    for (auto& x : v.as_object().at("segments").as_array()) {
+      auto& o = x.as_object();
+      Segment::Moved m{o.at("base").to_number<std::uint64_t>(), o.at("size").to_number<std::uint64_t>(), o.at("next").to_number<std::uint64_t>(),
+                       o.at("count").to_number<std::uint64_t>(), o.at("max_ts").to_number<std::int64_t>(), std::string(o.at("dir").as_string())};
+      std::error_code fe;
+      if (!cfg.tier_dir.empty() && !fs::exists(m.dir / Segment::file_name(m.base, ".log"), fe) &&
+          fs::exists(cfg.tier_dir / Segment::file_name(m.base, ".log"), fe))
+        m.dir = cfg.tier_dir;  // the volume is mounted somewhere else now
+      auto seg = Segment::open_moved(m, cfg.max_record_bytes);
+      bool local = std::ranges::find(bases, m.base) != bases.end();
+      if (!seg->reachable()) {
+        if (local) continue;  // still complete here: it is moved again later
+        log::emit(log::Level::error, "storage", "a segment on the second storage tier cannot be read; its records are unavailable until it can",
+                  {{"segment", seg->path().string()}, {"first_offset", std::to_string(m.base)}, {"next_offset", std::to_string(m.next)}});
+      }
+      if (local) {
+        std::erase(bases, m.base);
+        fs::remove(dir / Segment::file_name(m.base, ".log"));
+        fs::remove(dir / Segment::file_name(m.base, ".idx"));
+      }
+      l->tiered_[m.base] = m;
+      l->segs_.emplace(m.base, std::move(seg));
+    }
+  }
   std::sort(bases.begin(), bases.end());
   for (std::size_t i = 0; i < bases.size(); ++i) {
     bool last = i + 1 == bases.size();
@@ -44,7 +87,11 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
     if (!last && !seg->sealed()) seg->seal();
     l->segs_.emplace(bases[i], std::move(seg));
   }
-  if (l->segs_.empty()) l->segs_.emplace(0, Segment::open(dir, 0, true, cfg.index_interval, cfg.max_record_bytes));
+  // The last segment takes the appends: it is always a local one.
+  if (l->segs_.empty() || l->segs_.rbegin()->second->moved()) {
+    auto base = l->segs_.empty() ? 0 : l->segs_.rbegin()->second->next_offset();
+    l->segs_.emplace(base, Segment::open(dir, base, true, cfg.index_interval, cfg.max_record_bytes));
+  }
   l->start_offset_ = l->segs_.begin()->first;
   l->last_flush_ms_ = now_ms();
   l->sync_ = std::make_shared<SyncHandle>(dir.string());
@@ -177,64 +224,95 @@ void Log::advance_to(std::uint64_t offset) {
 
 std::vector<Message> Log::read(std::uint64_t from, std::size_t max_msgs, std::size_t max_bytes) const {
   std::vector<Message> out;
-  std::shared_lock lk(mu_);
-  if (from < start_offset_) from = start_offset_;
-  auto it = segs_.upper_bound(from);
-  if (it != segs_.begin()) --it;
   std::size_t bytes = 0;
-  std::string buf;
-  for (; it != segs_.end() && out.size() < max_msgs; ++it) {
-    auto& seg = *it->second;
-    if (seg.next_offset() <= from) continue;
-    std::uint64_t pos = seg.lookup(from);
-    while (pos < seg.size_bytes() && out.size() < max_msgs) {
-      buf.clear();
-      std::size_t want = std::max<std::size_t>(cfg_.read_chunk_bytes, 4096);
-      seg.read_at(pos, want, buf);
-      std::size_t p = 0;
-      bool progressed = false;
-      while (p + kRecordHeader <= buf.size() && out.size() < max_msgs) {
-        Reader hr(std::string_view(buf).substr(p, kRecordHeader));
-        auto len = hr.fixed<std::uint32_t>();
-        auto crc = hr.fixed<std::uint32_t>();
-        if (p + kRecordHeader + len > buf.size()) {
-          if (!progressed) {  // single record larger than the chunk
-            buf.clear();
-            seg.read_at(pos, kRecordHeader + len, buf);
-            p = 0;
-            if (buf.size() < kRecordHeader + len) return out;
-            continue;
-          }
-          break;
-        }
-        auto body = std::string_view(buf).substr(p + kRecordHeader, len);
-        if (crc32c(body) != crc) throw std::runtime_error(std::format("crc mismatch in {} at {}", seg.path().string(), pos + p));
-        Reader br(body);
-        auto m = decode_message(br, true);
-        p += kRecordHeader + len;
-        progressed = true;
-        if (m.offset < from) continue;
-        auto sz = m.approx_bytes();
-        if (!out.empty() && bytes + sz > max_bytes) return out;
-        bytes += sz;
-        out.push_back(std::move(m));
+  while (out.size() < max_msgs) {
+    std::shared_ptr<Segment> seg;
+    {
+      std::shared_lock lk(mu_);
+      if (from < start_offset_) from = start_offset_;
+      auto it = segs_.upper_bound(from);
+      if (it != segs_.begin()) --it;
+      while (it != segs_.end() && it->second->next_offset() <= from) ++it;
+      if (it == segs_.end()) return out;
+      seg = it->second;
+      if (!seg->sealed()) {  // still written to
+        read_segment(*seg, from, max_msgs, max_bytes, bytes, out);
+        return out;
       }
-      if (!progressed) break;
-      pos += p;
     }
+    // Sealed: nothing changes any more. A slow disk or tier does not hold up the writers.
+    try {
+      if (!read_segment(*seg, from, max_msgs, max_bytes, bytes, out)) return out;
+    } catch (const std::exception&) {
+      if (out.empty()) throw;
+      return out;  // what was read is good; the next read reports the error
+    }
+    from = seg->next_offset();
   }
   return out;
 }
 
+// Appends the records of `seg` from offset `from` on; false when a limit was reached.
+bool Log::read_segment(const Segment& seg, std::uint64_t from, std::size_t max_msgs, std::size_t max_bytes, std::size_t& bytes,
+                       std::vector<Message>& out) const {
+  std::string buf;
+  std::uint64_t pos = seg.lookup(from);
+  while (pos < seg.size_bytes() && out.size() < max_msgs) {
+    buf.clear();
+    std::size_t want = std::max<std::size_t>(cfg_.read_chunk_bytes, 4096);
+    seg.read_at(pos, want, buf);
+    std::size_t p = 0;
+    bool progressed = false;
+    while (p + kRecordHeader <= buf.size() && out.size() < max_msgs) {
+      Reader hr(std::string_view(buf).substr(p, kRecordHeader));
+      auto len = hr.fixed<std::uint32_t>();
+      auto crc = hr.fixed<std::uint32_t>();
+      if (p + kRecordHeader + len > buf.size()) {
+        if (!progressed) {  // single record larger than the chunk
+          buf.clear();
+          seg.read_at(pos, kRecordHeader + len, buf);
+          p = 0;
+          if (buf.size() < kRecordHeader + len) return false;
+          continue;
+        }
+        break;
+      }
+      auto body = std::string_view(buf).substr(p + kRecordHeader, len);
+      if (crc32c(body) != crc) throw std::runtime_error(std::format("crc mismatch in {} at {}", seg.path().string(), pos + p));
+      Reader br(body);
+      auto m = decode_message(br, true);
+      p += kRecordHeader + len;
+      progressed = true;
+      if (m.offset < from) continue;
+      auto sz = m.approx_bytes();
+      if (!out.empty() && bytes + sz > max_bytes) return false;
+      bytes += sz;
+      out.push_back(std::move(m));
+    }
+    if (!progressed) break;
+    pos += p;
+  }
+  return out.size() < max_msgs;
+}
+
 std::optional<std::uint64_t> Log::offset_for_timestamp(std::int64_t ts) const {
   std::shared_lock lk(mu_);
-  for (auto& [base, seg] : segs_) {
-    if (seg->record_count() == 0 || seg->max_timestamp() < ts) continue;
+  std::vector<std::shared_ptr<Segment>> sealed;
+  for (auto& [base, seg] : segs_)
+    if (seg->record_count() && seg->max_timestamp() >= ts && seg->sealed()) sealed.push_back(seg);
+  auto start = start_offset_;
+  auto find = [&](const Segment& seg) -> std::optional<std::uint64_t> {
     std::vector<RecordInfo> infos;
-    seg->scan(&infos);
+    seg.scan(&infos);
     for (auto& ri : infos)
-      if (ri.timestamp_ms >= ts && ri.offset >= start_offset_) return ri.offset;
-  }
+      if (ri.timestamp_ms >= ts && ri.offset >= start) return ri.offset;
+    return std::nullopt;
+  };
+  lk.unlock();
+  for (auto& seg : sealed)
+    if (auto o = find(*seg)) return o;
+  lk.lock();
+  if (auto& active = *segs_.rbegin()->second; active.record_count() && active.max_timestamp() >= ts) return find(active);
   return std::nullopt;
 }
 
@@ -290,6 +368,7 @@ void Log::set_retention(std::uint64_t bytes, std::int64_t ms) {
 }
 
 std::size_t Log::enforce_retention(std::int64_t now) {
+  std::vector<std::shared_ptr<Segment>> moved;
   std::unique_lock lk(mu_);
   std::uint64_t total = 0;
   for (auto& [_, s] : segs_) total += s->size_bytes();
@@ -300,19 +379,24 @@ std::size_t Log::enforce_retention(std::int64_t now) {
     bool by_age = cfg_.retention_ms && oldest.max_timestamp() < now - cfg_.retention_ms;
     if (!by_size && !by_age) break;
     total -= oldest.size_bytes();
-    oldest.remove();
+    if (oldest.moved()) moved.push_back(segs_.begin()->second);
+    else oldest.remove();
     segs_.erase(segs_.begin());
     ++removed;
   }
   start_offset_ = std::max(start_offset_, segs_.begin()->first);
+  lk.unlock();
+  drop_moved(moved);
   return removed;
 }
 
 std::size_t Log::truncate_prefix(std::uint64_t offset) {
+  std::vector<std::shared_ptr<Segment>> moved;
   std::unique_lock lk(mu_);
   std::size_t removed = 0;
   while (segs_.size() > 1 && segs_.begin()->second->next_offset() <= offset) {
-    segs_.begin()->second->remove();
+    if (auto& oldest = segs_.begin()->second; oldest->moved()) moved.push_back(oldest);
+    else oldest->remove();
     segs_.erase(segs_.begin());
     ++removed;
   }
@@ -337,7 +421,112 @@ std::size_t Log::truncate_prefix(std::uint64_t offset) {
     }
   }
   start_offset_ = std::max(start_offset_, std::min(offset, segs_.rbegin()->second->next_offset()));
+  lk.unlock();
+  drop_moved(moved);
   return removed;
+}
+
+// ------------------------------------------------------------------ second tier
+void Log::set_tiering(std::int64_t after_ms, std::uint64_t after_bytes) {
+  std::unique_lock lk(mu_);
+  cfg_.tier_after_ms = after_ms;
+  cfg_.tier_after_bytes = after_bytes;
+}
+
+TierInfo Log::tier_info() const {
+  std::vector<std::shared_ptr<Segment>> moved;
+  {
+    std::shared_lock lk(mu_);
+    for (auto& [_, s] : segs_)
+      if (s->moved()) moved.push_back(s);
+  }
+  TierInfo t;
+  for (auto& s : moved) ++t.segments, t.bytes += s->size_bytes(), t.unreachable += !s->reachable();
+  return t;
+}
+
+void Log::save_tiered_locked() const {
+  json::array a;
+  for (auto& [_, m] : tiered_)
+    a.push_back(json::object{{"base", m.base}, {"size", m.size}, {"next", m.next}, {"count", m.count}, {"max_ts", m.max_ts}, {"dir", m.dir.string()}});
+  write_durable(dir_ / kTieredFile, json::serialize(json::object{{"segments", std::move(a)}}));
+}
+
+void Log::drop_moved(const std::vector<std::shared_ptr<Segment>>& gone) {
+  if (gone.empty()) return;
+  std::lock_guard lk(tiered_mu_);
+  for (auto& s : gone) tiered_.erase(s->base_offset());
+  try {
+    save_tiered_locked();
+  } catch (const std::exception& e) {
+    // The files stay: after a restart these segments are there again and expire again.
+    log::error("log {}: {}", dir_.string(), e.what());
+    return;
+  }
+  for (auto& s : gone) s->remove();
+}
+
+bool Log::move_segment(std::int64_t now) {
+  std::lock_guard one(move_mu_);
+  std::shared_ptr<Segment> seg;
+  std::filesystem::path to;
+  {
+    std::shared_lock lk(mu_);
+    to = cfg_.tier_dir;
+    if (to.empty() || (cfg_.tier_after_ms <= 0 && !cfg_.tier_after_bytes)) return false;
+    std::uint64_t local = 0;
+    for (auto& [_, s] : segs_)
+      if (!s->moved()) {
+        local += s->size_bytes();
+        if (!seg && s->sealed() && s->size_bytes()) seg = s;  // the oldest one here
+      }
+    if (!seg) return false;
+    bool old = cfg_.tier_after_ms > 0 && seg->max_timestamp() < now - cfg_.tier_after_ms;
+    bool full = cfg_.tier_after_bytes && local > cfg_.tier_after_bytes;
+    if (!old && !full) return false;
+  }
+  auto m = seg->copy_to(to);  // copied, forced to disk, read back
+  {
+    std::lock_guard lk(tiered_mu_);
+    tiered_[m.base] = m;
+    try {
+      save_tiered_locked();
+    } catch (...) {
+      tiered_.erase(m.base);
+      throw;
+    }
+  }
+  std::shared_ptr<Segment> there = Segment::open_moved(m, cfg_.max_record_bytes);
+  bool swapped = false;
+  {
+    std::unique_lock lk(mu_);
+    if (auto it = segs_.find(m.base); it != segs_.end() && it->second == seg) it->second = there, swapped = true;
+  }
+  if (!swapped) {  // removed by retention during the copy
+    drop_moved({there});
+    return true;
+  }
+  seg->remove();
+  static auto& n = metrics::Registry::global().counter("rstratix_tier_moved_segments_total", "", "Log segments moved to the second storage tier");
+  static auto& b = metrics::Registry::global().counter("rstratix_tier_moved_bytes_total", "", "Bytes moved to the second storage tier");
+  n.inc();
+  b.inc(m.size);
+  return true;
+}
+
+void Log::destroy() {
+  std::lock_guard one(move_mu_);
+  std::unique_lock lk(mu_);
+  std::vector<std::shared_ptr<Segment>> moved;
+  for (auto& [_, s] : segs_)
+    if (s->moved()) moved.push_back(s);
+  lk.unlock();
+  for (auto& s : moved) s->remove();
+  std::error_code ec;
+  if (!cfg_.tier_dir.empty()) {  // only what is empty now
+    fs::remove(cfg_.tier_dir, ec);
+    fs::remove(cfg_.tier_dir.parent_path(), ec);
+  }
 }
 
 std::size_t Log::compact() {
@@ -360,7 +549,7 @@ std::size_t Log::compact() {
   std::size_t dropped = 0;
   for (auto it = segs_.begin(); it != segs_.end(); ++it) {
     auto& seg = it->second;
-    if (!seg->sealed()) continue;
+    if (!seg->sealed() || seg->moved()) continue;
     std::vector<RecordInfo> infos;
     seg->scan(&infos);
     std::string out;

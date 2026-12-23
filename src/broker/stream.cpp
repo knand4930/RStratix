@@ -18,6 +18,7 @@
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
+#include "rstratix/common/metrics.hpp"
 
 namespace rstratix {
 
@@ -45,6 +46,8 @@ json::object StreamConfig::to_json() const {
   o["partitioner"] = partitioner;
   o["partitioner_params"] = partitioner_params;
   o["segment_bytes"] = segment_bytes;
+  if (tier_after_ms) o["tier_after_ms"] = tier_after_ms;
+  if (tier_after_bytes) o["tier_after_bytes"] = tier_after_bytes;
   o["fsync"] = fsync;
   o["deny_purge"] = deny_purge;
   o["sealed"] = sealed;
@@ -92,6 +95,11 @@ Result<StreamConfig> StreamConfig::from_json(const json::object& o) {
   c.partitioner = jsonu::str(o, "partitioner", "hash");
   c.partitioner_params = jsonu::obj(o, "partitioner_params");
   c.segment_bytes = jsonu::num<std::size_t>(o, "segment_bytes", 0);
+  c.tier_after_ms = jsonu::num<std::int64_t>(o, "tier_after_ms", 0);
+  c.tier_after_bytes = jsonu::num<std::uint64_t>(o, "tier_after_bytes", 0);
+  if (c.tier_after_ms < 0) return err(Errc::invalid_argument, "tier_after_ms must not be negative");
+  if (c.tiered() && c.storage != "file") return err(Errc::invalid_argument, "tiered storage needs storage=file");
+  if (c.tiered() && c.compact) return err(Errc::invalid_argument, "a compacted stream cannot use tiered storage: moved segments are not rewritten");
   c.fsync = jsonu::str(o, "fsync");
   if (!c.fsync.empty() && c.fsync != "always" && c.fsync != "interval" && c.fsync != "never")
     return err(Errc::invalid_argument, "fsync must be always|interval|never");
@@ -112,7 +120,16 @@ storage::LogConfig Stream::log_config(const StreamConfig& c) const {
   if (c.replicas > 1 && lc.fsync == FsyncPolicy::always) lc.fsync = FsyncPolicy::interval;
   lc.retention_bytes = c.retention_bytes;
   lc.retention_ms = c.retention_ms;
+  lc.tier_after_ms = c.tier_after_ms;
+  lc.tier_after_bytes = c.tier_after_bytes;
   return lc;
+}
+
+std::unique_ptr<storage::PartitionStore> Stream::open_partition(const StreamConfig& c, std::uint32_t p) const {
+  auto lc = log_config(c);
+  auto id = std::to_string(p);
+  if (!lc.tier_dir.empty()) lc.tier_dir = lc.tier_dir / "streams" / dir_.filename() / id;
+  return storage::StorageBackends::instance().create(c.storage, dir_ / id, lc);
 }
 
 Result<std::unique_ptr<Stream>> Stream::open(StreamConfig cfg, const std::filesystem::path& dir,
@@ -126,10 +143,8 @@ Result<std::unique_ptr<Stream>> Stream::open(StreamConfig cfg, const std::filesy
   if (!storage::StorageBackends::instance().contains(cfg.storage))
     return err(Errc::invalid_argument, "unknown storage backend: " + cfg.storage);
   if (cfg.subjects.empty()) cfg.subjects.push_back(cfg.name);
-  auto lc = s->log_config(cfg);
   try {
-    for (std::uint32_t p = 0; p < cfg.partitions; ++p)
-      s->parts_.push_back(storage::StorageBackends::instance().create(cfg.storage, dir / std::to_string(p), lc));
+    for (std::uint32_t p = 0; p < cfg.partitions; ++p) s->parts_.push_back(s->open_partition(cfg, p));
   } catch (const std::exception& e) {
     return err(Errc::internal, std::format("opening stream {}: {}", cfg.name, e.what()));
   }
@@ -142,8 +157,13 @@ Result<std::unique_ptr<Stream>> Stream::open(StreamConfig cfg, const std::filesy
   s->dedup_.configure(cfg.dedup_window_ms, cfg.dedup_max_entries);
   s->replicated_ = cfg.replicas > 1;
   s->cfg_ = std::move(cfg);
-  s->load_state();
-  s->rebuild_dedup();
+  try {
+    s->load_state();
+    s->rebuild_dedup();
+  } catch (const std::exception& e) {
+    // Records on a storage tier that cannot be reached: serve the rest.
+    log::error("stream {}: what it remembers for deduplication is incomplete: {}", s->cfg_.name, e.what());
+  }
   return s;
 }
 
@@ -591,8 +611,12 @@ Result<std::vector<Message>> Stream::fetch(std::uint32_t p, std::uint64_t offset
 Result<std::uint64_t> Stream::offset_for_timestamp(std::uint32_t p, std::int64_t ts) const {
   std::shared_lock lk(mu_);
   if (p >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
-  auto o = parts_[p]->offset_for_timestamp(ts);
-  return o ? *o : parts_[p]->end_offset();
+  try {
+    auto o = parts_[p]->offset_for_timestamp(ts);
+    return o ? *o : parts_[p]->end_offset();
+  } catch (const std::exception& e) {
+    return err(Errc::internal, std::string("read failed: ") + e.what());
+  }
 }
 
 bool Stream::captures(std::string_view subject) const {
@@ -619,17 +643,18 @@ Result<void> Stream::update(const StreamConfig& next) {
     if (!p) return err(Errc::invalid_argument, "unknown partitioner: " + next.partitioner);
     partitioner_ = std::move(p);
   }
-  auto lc = log_config(next);
   try {
-    for (auto p = cfg_.partitions; p < next.partitions; ++p)
-      parts_.push_back(storage::StorageBackends::instance().create(next.storage, dir_ / std::to_string(p), lc));
+    for (auto p = cfg_.partitions; p < next.partitions; ++p) parts_.push_back(open_partition(next, p));
   } catch (const std::exception& e) {
     return err(Errc::internal, e.what());
   }
   while (part_mu_.size() < parts_.size()) part_mu_.push_back(std::make_unique<std::mutex>());
   while (producers_.size() < parts_.size()) producers_.push_back(std::make_unique<Producers>());
   bool learn = next.producer_sequences && !cfg_.producer_sequences;
-  for (auto& part : parts_) part->set_retention(next.retention_bytes, next.retention_ms);
+  for (auto& part : parts_) {
+    part->set_retention(next.retention_bytes, next.retention_ms);
+    part->set_tiering(next.tier_after_ms, next.tier_after_bytes);
+  }
   dedup_.configure(next.dedup_window_ms, next.dedup_max_entries);
   auto subjects = next.subjects.empty() ? std::vector<std::string>{next.name} : next.subjects;
   cfg_ = next;
@@ -798,6 +823,26 @@ void Stream::enforce_retention(std::int64_t now,
   }
 }
 
+std::size_t Stream::move_segments(std::int64_t now) {
+  std::size_t n = 0;
+  for (std::uint32_t p = 0;; ++p) {
+    // The lock is given up between segments: copying one can take seconds.
+    for (int k = 0; k < 16; ++k) {
+      std::shared_lock lk(mu_);
+      if (p >= parts_.size()) return n;
+      try {
+        if (!parts_[p]->move_segment(now)) break;
+        ++n;
+      } catch (const std::exception& e) {
+        static auto& errors = metrics::Registry::global().counter("rstratix_tier_errors_total", "", "Failed moves to the second storage tier (the data stays where it was)");
+        errors.inc();
+        log::error("stream {}: moving a segment to the second storage tier failed, it stays where it is: {}", cfg_.name, e.what());
+        break;
+      }
+    }
+  }
+}
+
 Result<void> Stream::purge(std::optional<std::uint64_t> up_to) {
   std::shared_lock lk(mu_);
   if (cfg_.deny_purge) return err(Errc::forbidden, "stream has deny_purge set");
@@ -831,7 +876,7 @@ json::object Stream::info() const {
   json::object o;
   o["config"] = cfg_.to_json();
   json::array parts;
-  std::uint64_t msgs = 0, bytes = 0, published = 0;
+  std::uint64_t msgs = 0, bytes = 0, published = 0, tiered = 0, unreachable = 0;
   for (std::uint32_t p = 0; p < parts_.size(); ++p) {
     json::object po;
     auto s = parts_[p]->start_offset(), e = parts_[p]->end_offset(), b = parts_[p]->size_bytes();
@@ -839,6 +884,13 @@ json::object Stream::info() const {
     po["start_offset"] = s;
     po["end_offset"] = e;
     po["bytes"] = b;
+    if (auto t = parts_[p]->tier_info(); t.segments) {
+      po["tiered_segments"] = t.segments;
+      po["tiered_bytes"] = t.bytes;
+      po["tiered_unreachable"] = t.unreachable;
+      tiered += t.bytes;
+      unreachable += t.unreachable;
+    }
     msgs += e - s;
     published += e;  // every message ever stored has an offset below the end
     bytes += b;
@@ -847,6 +899,7 @@ json::object Stream::info() const {
   o["partitions"] = std::move(parts);
   o["messages"] = msgs;
   o["bytes"] = bytes;
+  if (tiered) o["tiered_bytes"] = tiered, o["tiered_unreachable"] = unreachable;
   o["published"] = published;
   o["duplicates"] = duplicates_.load();
   o["persistent"] = parts_.empty() ? false : parts_[0]->persistent();

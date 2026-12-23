@@ -51,11 +51,16 @@ struct StreamConfig {
   std::string partitioner = "hash";
   boost::json::object partitioner_params;
   std::size_t segment_bytes = 0;      // 0 = broker default
+  // Tiered storage: sealed segments move to the node's tier_dir once they are this old, or
+  // while a partition keeps more than this many bytes in data_dir. 0 = off.
+  std::int64_t tier_after_ms = 0;
+  std::uint64_t tier_after_bytes = 0;
   std::string fsync;                  // "" = broker default, else always|interval|never
   bool deny_purge = false;
   bool sealed = false;                // read-only (JetStream sealed streams)
   std::string schema_subject;         // validate every message against this registry subject
 
+  bool tiered() const { return tier_after_ms > 0 || tier_after_bytes; }
   boost::json::object to_json() const;
   static Result<StreamConfig> from_json(const boost::json::object& o);
 };
@@ -107,6 +112,8 @@ class Stream {
   // `interest_floor(p)` returns the lowest committed offset of all interested groups
   // (or nullopt when no group consumes the partition).
   void enforce_retention(std::int64_t now, const std::function<std::optional<std::uint64_t>(std::uint32_t)>& interest_floor);
+  // Moves segments that are due to the second storage tier; returns how many.
+  std::size_t move_segments(std::int64_t now);
   Result<void> purge(std::optional<std::uint64_t> up_to = std::nullopt);
   std::size_t compact();
   storage::VerifyReport verify() const;
@@ -162,6 +169,7 @@ class Stream {
  private:
   Stream() = default;
   storage::LogConfig log_config(const StreamConfig& c) const;
+  std::unique_ptr<storage::PartitionStore> open_partition(const StreamConfig& c, std::uint32_t p) const;
   Result<PublishAck> publish_locked(Message& m, std::optional<std::uint32_t> partition);
   Result<void> check_sequence_locked(const Message& m, bool explicit_partition) const;
   void rebuild_dedup();

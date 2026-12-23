@@ -1,7 +1,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <fstream>
+#include <thread>
 
 #include "rstratix/common/clock.hpp"
 #include "rstratix/storage/log.hpp"
@@ -365,4 +367,208 @@ TEST("storage/a fully settled log gives back the space of its active segment") {
   auto r = log->read(100, 10, 1 << 20);
   CHECK_EQ(r.size(), 1u);
   CHECK_EQ(r[0].payload, "after");
+}
+
+// ------------------------------------------------------------------ second tier
+namespace {
+std::vector<std::string> payloads(const Log& log) {
+  std::vector<std::string> out;
+  for (auto at = log.start_offset(); at < log.end_offset();) {
+    auto ms = log.read(at, 100);
+    if (ms.empty()) break;
+    for (auto& m : ms) out.push_back(m.payload);
+    at = ms.back().offset + 1;
+  }
+  return out;
+}
+std::size_t logs_in(const fs::path& d) {
+  std::size_t n = 0;
+  std::error_code ec;
+  for (auto& e : fs::directory_iterator(d, ec)) n += e.path().extension() == ".log";
+  return n;
+}
+}  // namespace
+
+TEST("storage/tier: old segments move, stay readable, survive a restart, and expire") {
+  rtest::TempDir d, t;
+  auto cfg = small();
+  cfg.tier_dir = t.path / "s" / "0";
+  cfg.tier_after_bytes = 10'000;
+  auto log = Log::open(d.path, cfg);
+  for (int i = 0; i < 600; ++i) {
+    auto m = msg(std::to_string(i) + std::string(90, 'x'));
+    m.timestamp_ms = 1000 + i;
+    log->append(m);
+  }
+  auto before = payloads(*log);
+  CHECK_EQ(before.size(), std::size_t{600});
+  auto size = log->size_bytes();
+  auto segments = log->segment_count();
+  while (log->move_segment(now_ms())) {}
+  CHECK(log->tier_info().segments > 5);
+  CHECK_EQ(logs_in(d.path) + logs_in(cfg.tier_dir), segments);
+  CHECK(logs_in(d.path) <= 3);  // 10,000 bytes of 4,096-byte segments
+  CHECK_EQ(log->size_bytes(), size);
+  CHECK(payloads(*log) == before);
+  CHECK(log->verify().ok());
+  CHECK_EQ(*log->offset_for_timestamp(1005), std::uint64_t{5});
+  CHECK_EQ(log->read(7, 1).front().payload, before[7]);
+
+  log.reset();
+  log = Log::open(d.path, cfg);
+  CHECK_EQ(log->start_offset(), std::uint64_t{0});
+  CHECK(payloads(*log) == before);
+  auto more = msg("after");
+  CHECK_EQ(log->append(more), std::uint64_t{600});
+
+  // By age: everything sealed goes, the segment being written stays.
+  log->set_tiering(1, 0);
+  while (log->move_segment(now_ms())) {}
+  CHECK_EQ(logs_in(d.path), std::size_t{1});
+  // Retention removes the oldest, from the tier too.
+  auto held = logs_in(cfg.tier_dir);
+  log->set_retention(size / 2, 0);
+  CHECK(log->enforce_retention(now_ms()) > 0);
+  CHECK(logs_in(cfg.tier_dir) < held);
+  auto start = log->start_offset();
+  CHECK(start > 0);
+  log.reset();
+  log = Log::open(d.path, cfg);
+  CHECK_EQ(log->start_offset(), start);
+  CHECK_EQ(payloads(*log).back(), std::string("after"));
+  CHECK(log->truncate_prefix(log->end_offset()) > 0);
+  CHECK_EQ(logs_in(cfg.tier_dir), std::size_t{0});
+}
+
+TEST("storage/tier: a volume that is missing or damaged gives errors, never a gap, and recovers") {
+  rtest::TempDir d, t;
+  auto cfg = small();
+  cfg.tier_dir = t.path / "tier";
+  cfg.tier_after_bytes = 1;
+  auto log = Log::open(d.path, cfg);
+  for (int i = 0; i < 300; ++i) {
+    auto m = msg(std::to_string(i) + std::string(90, 'x'));
+    log->append(m);
+  }
+  auto before = payloads(*log);
+  while (log->move_segment(now_ms())) {}
+  log.reset();
+  auto throws = [&](std::uint64_t at) {
+    try {
+      (void)log->read(at, 10);
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  fs::rename(cfg.tier_dir, t.path / "elsewhere");  // not mounted
+  log = Log::open(d.path, cfg);
+  CHECK_EQ(log->start_offset(), std::uint64_t{0});  // nothing is passed over silently
+  CHECK_EQ(log->end_offset(), std::uint64_t{300});
+  CHECK(throws(0));
+  CHECK(log->tier_info().unreachable == log->tier_info().segments);
+  auto m = msg("written meanwhile");
+  CHECK_EQ(log->append(m), std::uint64_t{300});
+  CHECK_EQ(log->read(300, 1).front().payload, std::string("written meanwhile"));
+  fs::rename(t.path / "elsewhere", cfg.tier_dir);  // back, without a restart
+  before.push_back("written meanwhile");
+  CHECK(payloads(*log) == before);
+  log.reset();
+  // Mounted under another path: the configured directory is looked at as well.
+  fs::rename(cfg.tier_dir, t.path / "new");
+  cfg.tier_dir = t.path / "new";
+  log = Log::open(d.path, cfg);
+  CHECK(payloads(*log) == before);
+  // One damaged byte: this segment is refused, the others are served.
+  auto victim = cfg.tier_dir / Segment::file_name(0, ".log");
+  {
+    std::fstream f(victim, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(40);
+    f.put('#');
+  }
+  CHECK(throws(0));
+  CHECK(!log->verify().ok());
+  CHECK_EQ(log->read(200, 1).front().payload, before[200]);
+}
+
+TEST("storage/tier: a crash at any step of a move leaves one complete copy") {
+  auto cfg = small();
+  // The states a kill can leave behind, built from a finished move and its beginning.
+  for (int step = 0; step < 4; ++step) {
+    rtest::TempDir d, t, keep;
+    cfg.tier_dir = t.path / "tier";
+    cfg.tier_after_bytes = 1;
+    auto log = Log::open(d.path, cfg);
+    for (int i = 0; i < 100; ++i) {
+      auto m = msg(std::to_string(i) + std::string(90, 'x'));
+      log->append(m);
+    }
+    auto before = payloads(*log);
+    auto name = Segment::file_name(0, ".log"), idx = Segment::file_name(0, ".idx");
+    fs::copy(d.path / name, keep.path / name);
+    fs::copy(d.path / idx, keep.path / idx);
+    CHECK(log->move_segment(now_ms()));
+    log.reset();
+    auto local = [&] { fs::copy(keep.path / name, d.path / name), fs::copy(keep.path / idx, d.path / idx); };
+    if (step == 0) {  // while copying: a part of a temporary file
+      fs::remove_all(cfg.tier_dir), fs::create_directories(cfg.tier_dir);
+      std::ofstream(cfg.tier_dir / (name + ".tmp")) << "part";
+      fs::remove(d.path / "tiered.json");
+      local();
+    } else if (step == 1) {  // copied, not yet listed
+      fs::remove(d.path / "tiered.json");
+      local();
+    } else if (step == 2) {  // listed, the local file still there
+      local();
+    } else {  // the local file gone, its index left
+      fs::copy(keep.path / idx, d.path / idx);
+    }
+    log = Log::open(d.path, cfg);
+    CHECK(payloads(*log) == before);
+    CHECK(log->verify().ok());
+    while (log->move_segment(now_ms())) {}  // carries on
+    CHECK(payloads(*log) == before);
+    CHECK(!fs::exists(d.path / name));
+    CHECK(!fs::exists(cfg.tier_dir / (name + ".tmp")));
+  }
+}
+
+TEST("storage/tier: readers and writers go on while segments move and expire") {
+  rtest::TempDir d, t;
+  auto cfg = small();
+  cfg.tier_dir = t.path / "tier";
+  cfg.tier_after_bytes = 8192;
+  auto log = Log::open(d.path, cfg);
+  std::atomic<bool> stop{false};
+  std::atomic<int> bad{0};
+  std::jthread writer([&] {
+    for (int i = 0; i < 20'000; ++i) {
+      auto m = msg(std::to_string(i) + "/" + std::string(60, 'x'));
+      log->append(m);
+    }
+    stop = true;
+  });
+  std::jthread mover([&] {
+    while (!stop) (void)log->move_segment(now_ms()), log->enforce_retention(now_ms());
+  });
+  std::vector<std::jthread> readers;
+  for (int r = 0; r < 3; ++r)
+    readers.emplace_back([&, r] {
+      while (!stop) {
+        auto at = r == 0 ? log->start_offset() : log->end_offset() / (r + 1);
+        try {
+          for (auto& m : log->read(at, 200)) bad += m.payload.substr(0, m.payload.find('/')) != std::to_string(m.offset);
+        } catch (const std::exception&) {
+          ++bad;
+        }
+      }
+    });
+  log->set_retention(400'000, 0);
+  writer.join();
+  mover.join();
+  readers.clear();
+  CHECK_EQ(bad.load(), 0);
+  while (log->move_segment(now_ms())) {}
+  auto ps = payloads(*log);
+  CHECK_EQ(ps.size(), log->end_offset() - log->start_offset());
 }

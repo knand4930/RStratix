@@ -112,6 +112,7 @@ const std::vector<Field>& fields() {
       str("node_id", &Config::node_id, false, "unique node name"),
       str("region", &Config::region, false, "region / site name of this node (geo replication, federation)"),
       str("data_dir", &Config::data_dir, false, "root directory for logs and metadata"),
+      str("tier_dir", &Config::tier_dir, false, "directory on a second, larger volume for old stream segments (tiered storage); empty = none"),
       str("tcp_host", &Config::tcp_host, false, "binary protocol listen address"),
       num("tcp_port", &Config::tcp_port, false, "binary protocol port"),
       num("quic_port", &Config::quic_port, false, "UDP port serving the binary protocol over QUIC on tcp_host (0 = off; needs tls_cert and OpenSSL 3.5)"),

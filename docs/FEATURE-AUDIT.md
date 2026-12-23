@@ -45,7 +45,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Storage engine abstraction | **Exists** | `storage/partition_store.hpp`: `StorageBackends` registry (`file`, `memory`, plugins via `plugin.hpp`) |
 | Parallel queues (sharding) | **Exists** | `shards` on a queue: independent locks and stores, routing by message id or key, shard-aware tags ([PROTOCOL.md](PROTOCOL.md#sharded-queues)). **Gap:** sharded and replicated together |
 | Efficient large backlogs | **Exists** | lazy queues with a memory window: 100M jobs in 143 MiB of heap (`docs/benchmarks/scale.md`) |
-| Tiered storage (NVMe + object storage) | **Missing** | no offload of sealed segments |
+| Tiered storage (NVMe + object storage) | **Partial** (0.17) | full segments move to a second volume, verified before the local file is deleted ([OPERATIONS.md](OPERATIONS.md#tiered-storage)). **Gap:** S3-compatible stores |
 | Built-in key-value store | **Missing** | compacted streams give last-value-per-key, but there is no KV API |
 | Built-in object storage | **Missing** | — |
 
@@ -68,8 +68,8 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Schema registry, versions, compatibility | **Partial** | JSON Schema: registry with versions, ids, compatibility policies (backward, forward, full, transitive, none), deletion, retention, broker-side and client-side validation ([SCHEMAS.md](SCHEMAS.md)). **Gap:** Protocol Buffers, Avro, cluster replication of the registry |
 | Client SDKs in other languages | **Missing** | C++ client only; the plan is a C ABI library for FFI bindings ([ECOSYSTEM.md](ECOSYSTEM.md)) |
 | Kafka wire compatibility | **Exists** (0.17) | `kafka/`: produce, fetch, groups, administration, idempotence, transactions (one node), PLAIN and SCRAM; tested with Kafka 4.4's tools and Java client ([KAFKA.md](KAFKA.md)). **Gap:** transactions in a cluster, other client libraries |
-| Multi-tenant namespaces and quotas | **Exists** | registered tenants confine principals to `<tenant>.` in every authorization check; soft and hard quotas (connections, consumers, queues, streams, storage, message size, in-flight soft) and a per-tenant publish rate ([TENANTS.md](TENANTS.md)). **Gap:** consumer delivery rate per tenant, tenant memory quota |
-| Adaptive overload control | **Partial** | CPU, memory, disk space, descriptors, and since 0.17 disk latency and replica lag; the delay grows under critical pressure and is released gradually ([SCALING.md](SCALING.md)). **Gap:** adaptive prefetch, dynamic batching |
+| Multi-tenant namespaces and quotas | **Exists** | registered tenants confine principals to `<tenant>.` in every authorization check; soft and hard quotas (connections, consumers, queues, streams, storage, message size, in-flight soft) and a per-tenant publish rate ([TENANTS.md](TENANTS.md)). Since 0.17 also memory and delivery rate, on every protocol. **Gap:** limits hold per node, not per cluster |
+| Adaptive overload control | **Partial** | CPU, memory, disk space, descriptors, and since 0.17 disk latency and replica lag; the delay grows under critical pressure and is released gradually ([SCALING.md](SCALING.md)). Adaptive prefetch since 0.17 (`prefetch_target_ms`). **Gap:** dynamic batching |
 
 ## Gap check by area (2026-12-23, version 0.15.0)
 
@@ -77,20 +77,20 @@ Each area of the platform checked against the code. "Planned" names the mileston
 
 | Area | Status | Exists | Gap (planned) |
 |---|---|---|---|
-| Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk | all partitions of a stream have one leader; not measured on separate machines; no subject capture or transactions on replicated streams |
-| Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | stream failover and replica changes tested on one host only |
+| Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk | all partitions of a stream have one leader; no subject capture or transactions on replicated streams |
+| Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | replacing a dead machine is a command, not automatic |
 | Partition assignment and rebalancing | **Partial** | consumer-group assignment with cooperative rebalance | no placement controller that moves partitions or leaders between nodes (M3) |
 | Multi-region and disaster recovery | **Partial** | federation pull links with exact stream resume | no push mode; no automatic cross-region promotion |
 | Concurrent stream appends | **Exists** | per-partition append locks; since 0.15.0 messages with a `msg_id` no longer take a stream-wide lock (ids claimed in a 16-way sharded dedup window) | append pipeline still one `write` per batch per partition; no `io_uring` |
 | Large payloads | **Partial** | in-place reads, copy-free writes, payloads shared across subscribers (0.7) | no chunked transfer for messages over `max_msg_size`; no `sendfile` from sealed segments; no compression (M15) |
-| Storage and durability | **Partial** | CRC-checked segments, torn-tail and corrupt-record recovery, retention, compaction, disk-pressure refusal | `O_DIRECT` and `io_uring` backends missing; replication factor per stream needs M3; tiered storage (M13) |
+| Storage and durability | **Partial** | CRC-checked segments, torn-tail and corrupt-record recovery, retention, compaction, disk-pressure refusal | `O_DIRECT` and `io_uring` backends missing; replication factor per stream needs M3; tier on object storage (M13) |
 | Distributed cache | **Partial** | Redis protocol RESP2/RESP3, collections, transactions, Pub/Sub, eviction, per-core event loops | memory only and per node by design; no replication, failover, cluster key slots (`CLUSTER SLOTS`) or snapshots for warm restarts |
 | Task queues | **Partial** | leases, cancellation, retries with backoff, DLQ, priorities, delays, dedup, sharding | no cron (M4), worker manager (M5), quarantine API (M8) or DAGs (M11); sharded + replicated together not supported |
-| Memory and resources | **Partial** | resource manager with memory and disk pressure, per-shard cache allocator, tenant quotas, optional pinning of I/O and cache threads (`cpu_affinity`) | no tenant memory quota; no NUMA-aware allocation |
+| Memory and resources | **Partial** | resource manager with memory and disk pressure, per-shard cache allocator, tenant quotas, optional pinning of I/O and cache threads (`cpu_affinity`) | no NUMA-aware allocation |
 | Cluster networking | **Partial** | Raft links with keepalive, `TCP_USER_TIMEOUT`, coalesced writes, mutual TLS | no traffic classes or prioritisation between replication and client traffic |
 | Security and governance | **Partial** | TLS / mTLS, RBAC, tenants, audit log, token rotation (`rotated_from`), HttpOnly dashboard sessions | no encryption at rest, no external secret store (Vault, KMS) |
 | Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent`, OTLP span export for requests and publishes, p99.9 and p99.99 (0.17), alerts, dashboard | no spans for delivery and replication |
-| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0 but the soaks have not been rerun ([reliability.md](benchmarks/reliability.md)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
+| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0; both were started again on 2026-12-23 and have not finished ([reliability.md](benchmarks/reliability.md)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
 | Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran) | no stateful stream processing, no connector framework |
 | Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | no AVX2 / AVX-512 variants chosen at run time |
 
@@ -102,20 +102,20 @@ performance matters, and documentation.
 
 | # | Milestone | Depends on | Contents |
 |---|---|---|---|
-| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **both still to be rerun** (they failed on 0.6.0 and the cause was changed in 0.7.0) |
+| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **running since 2026-12-23** (they failed on 0.6.0 and the cause was changed in 0.7.0) |
 | M1 | Client failover — **done in 0.16 (C++)** | — | `ClusterClient`: endpoint list, reconnect with bounded backoff and jitter, follows `not_leader`, restores subscriptions and consumers, no silent duplicates of non-idempotent requests |
 | M2 | Dynamic membership — **done in 0.17** | M1 | `replicas.add` / `replicas.remove` through the metadata group; every group moves by itself: copy without a vote, vote, then the old replica leaves |
 | M3 | Replicated streams | M2 | one Raft group per partition, replicated consumer-group offsets, chunked resync of log segments |
 | M4 | Scheduler | M3 (ownership through Raft) | cron with seconds, timezones (IANA), calendars, misfire policies (fire once, skip, catch up), durable schedules, ownership by the metadata leader, cancel and pause |
 | M5 | Worker manager | M1 | worker heartbeats, abandoned-job recovery tied to the worker session, capability matching (worker tags against job requirements), graceful drain, per-job execution trace |
-| M6 | Overload controller (**signals and gradual recovery done in 0.17**) | — | Normal, Throttle and Protect states from CPU, memory, disk, I/O latency, backlog and replica lag; producer throttling through the token bucket; adaptive prefetch; per-queue and per-tenant quotas; gradual recovery |
+| M6 | Overload controller (**done in 0.17**, except dynamic batching) | — | Normal, Throttle and Protect states from CPU, memory, disk, I/O latency, backlog and replica lag; producer throttling through the token bucket; adaptive prefetch; per-queue and per-tenant quotas; gradual recovery |
 | M7 | Atomic transaction visibility | M3 | commit markers and `read_committed` consumers for streams; queue jobs released at commit; transactions on replicated queues |
 | M8 | Quarantine and domain rate limits | M5 | quarantine view, inspect and replay API; per-key delivery rate limits in queue dispatch |
 | M9 | ~~Namespaces and quotas~~ | – | done: [TENANTS.md](TENANTS.md) |
 | M10 | Schema registry | – | JSON Schema done; next: Protocol Buffers, registry replication |
 | M11 | Workflow DAG | M4, M5 | workflow definitions, dependency tracking, fan-out and fan-in, failure policies |
 | M12 | KV and object store | M3 | KV on replicated compacted streams (get, put, watch, compare-and-set); objects as chunked streams |
-| M13 | Tiered storage | M3 | sealed segments offloaded to S3-compatible storage, read-through cache, retention by tier |
+| M13 | Tiered storage (**second volume done in 0.17**) | M3 | sealed segments offloaded to S3-compatible storage, read-through cache, retention by tier |
 | M14 | ~~Federation and geo-replication~~ | – | done: pull links with exact stream resume and loop prevention |
 | M15 | Protocol compression | — | LZ4 or Zstandard per batch, negotiated at connect; benchmarked against uncompressed |
 

@@ -11,12 +11,14 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <map>
 #include <set>
 
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
+#include "rstratix/storage/segment.hpp"
 
 namespace rstratix::ops {
 
@@ -197,14 +199,29 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
     fs::create_directory(dest / "data");
 
     std::vector<fs::path> found;
+    // Segments on a second volume (tiered.json, see storage/log.hpp) go into the backup as
+    // ordinary segments: a restored node has all of them in data_dir.
+    std::map<fs::path, fs::path> elsewhere;
     for (auto it = fs::recursive_directory_iterator(data_dir, fs::directory_options::follow_directory_symlink); it != fs::recursive_directory_iterator(); ++it) {
       auto rel = it->path().lexically_relative(data_dir).generic_string();
       if (excluded(rel)) {
         if (it->is_directory()) it.disable_recursion_pending();
         continue;
       }
+      if (it->path().filename() == "tiered.json" && rel.starts_with("streams/")) {
+        std::ifstream in(it->path());
+        std::string body((std::istreambuf_iterator<char>(in)), {});
+        for (auto& x : json::parse(body).as_object().at("segments").as_array()) {
+          auto& o = x.as_object();
+          auto file = storage::Segment::file_name(o.at("base").to_number<std::uint64_t>(), ".log");
+          elsewhere[fs::path(rel).parent_path() / file] = fs::path(std::string(o.at("dir").as_string())) / file;
+        }
+        continue;
+      }
       found.emplace_back(rel);
     }
+    std::erase_if(found, [&](auto& f) { return elsewhere.contains(f); });  // left by an interrupted move
+    for (auto& [rel, _] : elsewhere) found.push_back(rel);
     std::ranges::sort(found);  // a directory comes before what it holds
 
     BackupInfo info;
@@ -215,7 +232,8 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
                                                     {"created_ms", info.created_ms}, {"clean", info.clean}}) + "\n";
     std::vector<fs::path> dirs{dest / "data"};
     for (auto& rel : found) {
-      auto from = data_dir / rel, to = dest / "data" / rel;
+      auto other = elsewhere.find(rel);
+      auto from = other == elsewhere.end() ? data_dir / rel : other->second, to = dest / "data" / rel;
       struct stat st{};
       if (::stat(from.c_str(), &st) != 0) fail_io("cannot read " + from.string());
       json::object o{{"path", rel.generic_string()}, {"mode", st.st_mode & 0777}};

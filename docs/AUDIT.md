@@ -43,7 +43,6 @@ Audience: engineers and reviewers following the platform's maturity.
 - Schema registry.
 - Compression.
 - Trace spans for delivery and replication (requests and publishes are exported).
-- Per-tenant quotas.
 - AMQP, NATS and MQTT protocol gateways.
 - Windows and macOS builds.
 

@@ -207,6 +207,7 @@ class Broker {
   void replay_metadata();
   void persist(const std::string& kind, boost::json::object v);
   storage::LogConfig log_defaults() const;
+  Result<void> check_tier(const StreamConfig& cfg) const;
   Result<void> open_stream_locked(const StreamConfig& cfg);
   Result<void> open_queue_locked(const QueueConfig& cfg);
   void wire_queue(const std::shared_ptr<Queue>& q);
@@ -229,6 +230,8 @@ class Broker {
   std::shared_ptr<SchemaRegistry> schemas_;  // outlives streams and queues
   std::unique_ptr<TenantStore> tenants_;
   std::int64_t last_tenant_refresh_ = 0;
+  std::atomic<bool> had_tenants_{false};
+  std::size_t timer_round_ = 0;
   std::atomic<std::uint64_t> shard_rr_{0};
   mutable std::mutex cfg_mu_;
   Config cfg_;

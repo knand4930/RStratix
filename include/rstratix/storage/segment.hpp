@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,21 @@ class Segment {
                                        bool recover, std::size_t index_interval = 4096,
                                        std::size_t max_record = kDefaultMaxRecord);
 
+  // A sealed segment that was moved to another volume (tiered storage). It is read with
+  // pread, never mapped: a volume that disappears then gives an error, not a SIGBUS.
+  struct Moved {
+    std::uint64_t base = 0, size = 0, next = 0, count = 0;
+    std::int64_t max_ts = 0;
+    std::filesystem::path dir;
+  };
+  // Never fails: while the file cannot be reached, reads throw and are tried again.
+  static std::unique_ptr<Segment> open_moved(const Moved& m, std::size_t max_record = kDefaultMaxRecord);
+  // Copies this sealed segment into `dir`, durably, and reads the copy back from the
+  // device: every record is checked. Throws when anything differs.
+  Moved copy_to(const std::filesystem::path& dir) const;
+  bool moved() const { return moved_; }
+  bool reachable() const;  // moved: the file is there and has its size
+
   // Appends pre-framed records (one write syscall). `infos` describe each record.
   void append(std::string_view framed, const std::vector<RecordInfo>& infos);
   // The same from pieces (pwritev; IOV_MAX pieces per call): large payloads are written
@@ -61,7 +77,7 @@ class Segment {
   // see the zeros (reads stop at size_bytes()); seal() and close trim them.
   void zero_ahead(std::uint64_t upto, std::uint64_t chunk);
   void seal();  // stop accepting writes, persist index, mmap for reads
-  void remove();
+  void remove();  // unlinks the files; readers that still hold the segment can finish
 
   // Returns the file position of the last indexed record with offset <= `offset`.
   std::uint64_t lookup(std::uint64_t offset) const;
@@ -84,7 +100,7 @@ class Segment {
   Segment() = default;
   void index_record(const RecordInfo& ri);
   bool load_index();
-  void write_index() const;
+  void write_index(const std::filesystem::path& dir) const;
   void map_file();
 
   std::filesystem::path dir_, path_;
@@ -102,7 +118,11 @@ class Segment {
   std::size_t max_record_ = 0;
   std::uint64_t bytes_since_index_ = 0;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> index_;  // (offset, position)
-  bool sealed_ = false;
+  bool sealed_ = false, moved_ = false;
+  struct File;  // an open file of a moved segment
+  std::shared_ptr<File> moved_file() const;
+  mutable std::mutex file_mu_;
+  mutable std::shared_ptr<File> file_;
   const char* map_ = nullptr;
   std::size_t map_len_ = 0;
 };

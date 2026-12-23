@@ -166,6 +166,39 @@ memory:
 To keep logs longer, set `log_retention_ms` in a `conf.d` drop-in and restart. For
 example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
 
+## Tiered storage
+
+Unreleased (0.17). Old segments of a stream move to a second, larger and cheaper volume and
+stay readable at the same offsets.
+
+```ini
+tier_dir = /mnt/big/rstratix      # a directory for this node alone; read at start
+```
+
+```bash
+rsxctl admin '{"op":"stream.update","config":{"name":"orders","tier_after_ms":86400000}}'
+```
+
+- **When a segment moves:** when it is full and older than `tier_after_ms`, or when the
+  partition holds more than `tier_after_bytes` on the fast volume. Either is enough. The
+  segment being written never moves.
+- **How:** it is copied, synced, read back and compared. Only then is the local file
+  deleted. A crash at any step leaves at least one complete copy, and the move is repeated.
+- **Retention** covers both volumes: expired segments are deleted from the second one too.
+- **If the second volume is missing**, publishing and recent messages go on. Reads of moved
+  messages fail with an error, never with a silent gap, and work again when the volume is
+  back. `stream.info` shows how many segments are unreachable (`tiered_unreachable`).
+  Failed moves are counted in `rstratix_tier_errors_total`: alert on it.
+- **Backups** (`rstratix backup create`) include moved segments. A restore puts them back on
+  the local volume, so it needs room for all of them.
+- **Not possible:** with `compact`, and with storage other than `file`. An S3-compatible
+  store is not supported yet; a mounted file system is.
+- **Going back:** once `tier_dir` has been set, versions before 0.17 refuse the data
+  directory ([INSTALL.md](INSTALL.md)).
+
+Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`,
+`rstratix_tier_errors_total`.
+
 ## Backup and recovery
 
 - **Consistent cold backup.** Stop the node (SIGTERM flushes everything), then

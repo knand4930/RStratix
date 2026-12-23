@@ -7,8 +7,8 @@
 // (auth::Principal), whatever its roles grant, and holds no control-plane capability.
 //
 // Quotas have a soft limit (warning, metric) and a hard limit (refused with
-// limit_exceeded); 0 = unlimited. Publish rate is a token bucket per tenant shared by all
-// its connections: a tenant above its rate waits, other tenants do not.
+// limit_exceeded); 0 = unlimited. The publish and the delivery rate are token buckets per
+// tenant shared by all its connections: a tenant above its rate waits, others do not.
 #include <boost/json.hpp>
 #include <atomic>
 #include <map>
@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "rstratix/broker/errors.hpp"
+#include "rstratix/broker/meter.hpp"
 
 namespace rstratix {
 
@@ -27,8 +28,9 @@ struct Quota {
 };
 
 struct TenantQuotas {
-  Quota connections, consumers, queues, streams, storage_bytes, message_bytes, inflight;
-  std::uint64_t publish_rate = 0, publish_burst = 0;  // messages/s per tenant (0 = unlimited)
+  Quota connections, consumers, queues, streams, storage_bytes, message_bytes, inflight, memory_bytes;
+  std::uint64_t publish_rate = 0, publish_burst = 0;    // messages/s per tenant (0 = unlimited)
+  std::uint64_t delivery_rate = 0, delivery_burst = 0;  // messages/s leaving its queues and streams
   boost::json::object to_json() const;
   static Result<TenantQuotas> from_json(const boost::json::object& o);
 };
@@ -56,8 +58,17 @@ class TenantStore {
   // ---- enforcement
   // Checks `current + add` against a quota; logs/counts soft excess. Hard -> error.
   Result<void> check(const std::string& tenant, const char* what, std::uint64_t current, std::uint64_t add = 1);
-  // Per-tenant publish token bucket: microseconds the caller should wait (0 = go).
+  // Size, storage and (for a queue) memory limits of one publish request.
+  Result<void> check_publish(const std::string& tenant, std::uint64_t bytes, std::uint64_t largest, bool to_queue);
+  // Counts n published messages against the tenant's rate: microseconds the caller should
+  // wait (0 = go).
   std::uint64_t publish_delay_us(const std::string& tenant, std::uint64_t n);
+  // For callers that cannot wait: check_publish, and limit_exceeded while the tenant is
+  // above its rate. Counts the messages when they are admitted.
+  Result<void> admit_publish(const std::string& tenant, std::uint64_t n, std::uint64_t bytes, std::uint64_t largest, bool to_queue);
+  // The meter of a tenant, or of the tenant owning a queue or stream; null without one.
+  std::shared_ptr<TenantMeter> meter(const std::string& tenant) const;
+  std::shared_ptr<TenantMeter> meter_of(std::string_view resource) const;
   Result<void> on_connect(const std::string& tenant);  // counts; refuses over the hard limit
   void on_disconnect(const std::string& tenant);
   // Periodic usage from the broker (queues, streams, storage, in-flight, consumers).
@@ -71,16 +82,18 @@ class TenantStore {
     std::int64_t created_ms = 0;
     TenantQuotas q;
     TenantUsage u;
-    double tokens = 0;
-    std::int64_t refill_us = 0;
+    std::shared_ptr<TenantMeter> m = std::make_shared<TenantMeter>();
     std::int64_t last_warn_ms = 0;
   };
   Result<void> save() const;
   void load();
   Tenant* find_locked(const std::string& n);
+  Result<void> check_locked(const std::string& name, Tenant& t, const char* what, std::uint64_t current, std::uint64_t add);
+  static void apply_quotas(Tenant& t);
   std::string file_;
   mutable std::mutex mu_;
   std::map<std::string, Tenant> t_;
+  std::atomic<std::size_t> count_{0};  // no tenants: nothing to look up
 };
 
 }  // namespace rstratix

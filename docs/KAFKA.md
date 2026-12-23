@@ -57,6 +57,12 @@ versions 0–2 are refused.
 Record batches must have format v2 (Kafka 0.11 and later). Their CRC-32C is checked.
 gzip, snappy, lz4 and zstd batches are decompressed by RStratix's own decoders.
 
+## Tenant limits
+
+A Kafka client logged in as a tenant is held to the tenant's quotas ([TENANTS.md](TENANTS.md)).
+Over the publish or delivery rate its requests are answered later. The delay is not reported in
+the response (`throttle_time_ms` stays 0).
+
 ## How things map
 
 | Kafka | RStratix |

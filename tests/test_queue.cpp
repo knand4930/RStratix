@@ -1,5 +1,10 @@
+#include <algorithm>
+#include <array>
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <mutex>
+#include <queue>
 #include <set>
 #include <thread>
 
@@ -8,6 +13,7 @@
 #include "test.hpp"
 
 using namespace rstratix;
+using namespace std::chrono_literals;
 
 namespace {
 storage::LogConfig lc() {
@@ -740,4 +746,99 @@ TEST("queue/consumer lifecycle: pause, resume, consumer timeout releases held jo
   for (auto& c : q->consumers_info())
     if (c.as_object().at("consumer_id").to_number<std::uint64_t>() == ca) paused = c.as_object().at("state").as_string() == "paused";
   CHECK(paused);  // the stuck consumer gets nothing new until it resumes
+}
+
+namespace {
+// A consumer with `threads` workers and `service` ms per job, `rtt` ms away from the queue,
+// driven by an AdaptiveWindow. Returns the average window and the jobs done per second in
+// the second half of `total` ms.
+std::pair<double, double> simulate(int threads, double service, double rtt, double target, double total, std::uint32_t prefetch) {
+  AdaptiveWindow w;
+  struct Job {
+    double delivered, done;
+    bool operator<(const Job& o) const { return done > o.done; }
+  };
+  std::priority_queue<Job> flying;
+  std::vector<double> free(static_cast<std::size_t>(threads), 0.0);
+  double now = 1, windows = 0;
+  std::uint64_t acks = 0, half = 0;
+  auto us = [](double ms) { return static_cast<std::int64_t>(ms * 1000); };
+  while (now < total) {
+    while (flying.size() < w.limit(prefetch)) {
+      auto t = std::min_element(free.begin(), free.end());
+      *t = std::max(*t, now + rtt / 2) + service;
+      if (flying.empty()) w.busy(us(now));
+      flying.push({now, *t + rtt / 2});
+    }
+    auto j = flying.top();
+    flying.pop();
+    now = std::max(now, j.done);
+    w.completed(us(now), us(j.delivered), us(target), prefetch);
+    if (flying.empty()) w.idle(us(now));
+    if (++acks; now > total / 2) ++half, windows += w.limit(prefetch);
+  }
+  return {windows / static_cast<double>(half), static_cast<double>(half) / (total / 2) * 1000};
+}
+}  // namespace
+
+TEST("queue/adaptive prefetch finds what a consumer can work on, whatever its speed and threads") {
+  auto [slow, slow_rate] = simulate(1, 1000, 1, 100, 120'000, 1000);
+  CHECK(slow <= 2.1);  // one in work, one next
+  CHECK(slow_rate > 0.95);
+  auto [pool, pool_rate] = simulate(8, 1000, 1, 100, 240'000, 1000);
+  CHECK(pool >= 8);
+  CHECK(pool <= 12);
+  CHECK(pool_rate > 7.2);  // 8 threads are kept busy
+  auto [fast, fast_rate] = simulate(1, 0.05, 2, 20, 60'000, 5000);
+  CHECK(fast_rate > 19'000);  // 20,000 per second: the round trip is hidden
+  CHECK(fast < 700);          // 20,000/s x 22 ms = 440
+  auto [capped, _] = simulate(8, 1000, 1, 100, 60'000, 4);
+  CHECK(capped <= 4);  // never above the prefetch
+}
+
+TEST("queue/adaptive prefetch leaves the work of a slow consumer to a fast one") {
+  auto finish = [](std::uint32_t target) {
+    rtest::TempDir d;
+    QueueConfig c;
+    c.name = "q";
+    c.durable = false;
+    c.prefetch_target_ms = target;
+    auto q = std::move(*Queue::open(c, d.path, {}));
+    std::vector<Message> ms(400);
+    for (auto& m : ms) m.payload = "x";
+    for (auto& r : q->publish_batch(std::move(ms))) CHECK(r.has_value());
+    // The slow one needs 20 ms per job, the fast one 1 ms.
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::uint64_t> work[2];
+    std::atomic<int> done{0};
+    std::array<std::jthread, 2> ws;
+    for (std::size_t k = 0; k < 2; ++k)
+      ws[k] = std::jthread([&, k] {
+        while (done < 400) {
+          std::uint64_t tag;
+          {
+            std::unique_lock lk(mu);
+            if (!cv.wait_for(lk, 5ms, [&] { return !work[k].empty(); })) continue;
+            tag = work[k].front();
+            work[k].pop_front();
+          }
+          std::this_thread::sleep_for(k ? 1ms : 20ms);
+          CHECK(q->ack(tag).has_value());
+          ++done;
+        }
+      });
+    auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t k = 0; k < 2; ++k)
+      q->add_consumer(k + 1, 100, [&, k](Delivery x) {
+        std::lock_guard lk(mu);
+        work[k].push_back(x.tag);
+        cv.notify_all();
+      });
+    for (auto& t : ws) t.join();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+  auto fixed = finish(0), adaptive = finish(50);
+  CHECK(fixed > 1.8);  // the slow consumer took 100 jobs of 20 ms
+  CHECK(adaptive < fixed / 2);
 }
