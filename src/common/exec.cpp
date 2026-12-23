@@ -38,6 +38,8 @@ const std::vector<WorkloadInfo>& workloads() {
       {"log_export", Pool::blocking, "log export"},
       {"config_backup", Pool::blocking, "configuration backup and restore (file I/O, fsync)"},
       {"webhook", Pool::blocking, "outbound alert notifications and channel tests (network I/O)"},
+      {"transaction", Pool::blocking, "atomic publishes to several destinations (wait for the transaction log)"},
+      {"replicated_publish", Pool::blocking, "HTTP publishes to replicated streams (wait for a Raft majority)"},
       {"forward", Pool::blocking, "management calls forwarded to other cluster nodes (synchronous HTTP client)"},
   };
   return w;

@@ -16,11 +16,15 @@ the limits of the measurements themselves.
 | [application.md](application.md) | a real service moved from Kafka + NATS + Redis to RStratix: events, jobs and cache through its own code |
 | [cache.md](cache.md) | the cache, 0.12.0 against 0.11.0: strings, collections, memory limit and eviction, authentication; Redis 8.12 as a one-time reference |
 
+> **Out of date.** The rows against Kafka, NATS and the other brokers were measured with
+> RStratix 0.5.0 and 0.6.0 (2026-12-02/03) and have not been measured again. They are not a
+> statement about the current release. The table below says what each page still describes.
+
 **Latency is deliberately not reported.** No broker is declared the overall winner.
 
 ## Which RStratix version each page measured
 
-The current release is **0.14.0**. Benchmarks are not rerun for every release. Each page
+The table compares with **0.14.0**. 0.15.0 and 0.16.0 have not been benchmarked. Benchmarks are not rerun for every release. Each page
 gives the version it measured; this table collects them.
 
 | Page | RStratix measured | Date | Still describes 0.14.0? |

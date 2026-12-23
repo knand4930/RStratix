@@ -12,19 +12,31 @@ built-in web dashboard.
 | **Queues** (RabbitMQ, task queues) | individual ack/nack/term/in-progress, redelivery with backoff, DLQ, priorities, delays, TTL, max-length, competing consumers with prefetch |
 | **Exchanges** (RabbitMQ) | direct, topic, fanout, headers, consistent-hash, alternate exchanges, exchange-to-exchange bindings |
 | **Pipelines** | continuous stream processing (filter / map / route / mirror), effectively-once output |
-| **Cache** (Redis protocol) | in-memory cache on the broker port: strings, bitmaps, hashes, lists, sets and sorted sets, transactions (`MULTI` / `EXEC` / `WATCH`) and blocking pops; Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([guide](docs/CACHE-GUIDE.md), [reference](docs/CACHE.md)) |
+| **Cache** (Redis protocol) | in-memory cache on the broker port (memory only, separate on each node): strings, bitmaps, hashes, lists, sets and sorted sets, transactions (`MULTI` / `EXEC` / `WATCH`) and blocking pops; Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([guide](docs/CACHE-GUIDE.md), [reference](docs/CACHE.md)) |
 
 One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.15 (latest release).** Queues can be replicated across three nodes with
-> Raft over mutual TLS; streams are still single-copy. Full control plane: tokens, users
+> **Status: v0.15 is the latest release; 0.16 is in development.** Queues and (0.16)
+> streams can be replicated across three nodes with Raft over mutual TLS. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
-> alerting; diagnostics. Native packages with systemd integration. Stream replication
-> and compression are on the roadmap.
+> alerting; diagnostics. Native packages with systemd integration. Compression is on the
+> roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **Coming in v0.16 (unreleased):** replicated streams, client failover, QUIC and UDP.
+> - **Replicated streams.** A stream created with `"replicas": 3` survives the loss of a
+>   node, with its consumer-group offsets ([docs/REPLICATION.md](docs/REPLICATION.md#replicated-streams)).
+> - **Client failover.** The C++ `ClusterClient` takes a list of nodes, reconnects, finds
+>   the leader and restores consumers.
+> - **Exactly-once beyond the window.** With `producer_sequences`, a producer can come back
+>   after any time; it can also ask what the stream already holds
+>   ([docs/API.md](docs/API.md#configuration-objects)).
+> - **No holes.** `ordered_publish` refuses everything behind a refused publish.
+> - **QUIC and UDP.** The binary protocol over QUIC (`quic_port`, OpenSSL 3.5 or newer), and
+>   publish-only datagrams (`udp_port`) ([docs/PROTOCOL.md](docs/PROTOCOL.md#quic)).
 >
 > **New in v0.15:** faster deduplicated stream publishing, and a dedup fix.
 > - **Producers with message ids no longer wait for each other.** Before, every publish
@@ -592,7 +604,7 @@ is used when installed; otherwise it is downloaded automatically.
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/rstratix_tests                      # 89 tests
+ctest --test-dir build -j4                  # all tests, in four parts
 ./build/rstratixd --profile=full --data_dir=./data
 ```
 

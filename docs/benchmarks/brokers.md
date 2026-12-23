@@ -12,6 +12,8 @@ through any particular application. The harness is `brokerbench`
 - RStratix through its C++ client, with automatic batching (`queue_producer`,
   `ack_batcher`).
 
+> **Out of date.** Not measured again since; no statement about the current release.
+>
 > **Version.** This page measured RStratix **0.5.0**. For throughput it is superseded by
 > [comparison.md](comparison.md) (0.6.0, every broker, CPU and memory limits). It is kept
 > because it is the only page that compares **latency** across brokers. RStratix has

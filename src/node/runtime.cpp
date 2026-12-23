@@ -399,6 +399,16 @@ void Runtime::build_listeners() {
   auto blc = cfg_.listener("broker");
   tcp_ = std::make_unique<net::TcpServer>(io_, *broker_, *auth_, blc.tls ? tls_ : nullptr);
   setup_tcp(*tcp_, blc);
+  if (cfg_.quic_port) {
+    net::QuicServerOptions q;
+    q.port = cfg_.quic_port;
+    q.cert = cfg_.tls_cert;
+    q.key = cfg_.tls_key;
+    q.ca = cfg_.tls_ca;
+    q.verify_client = cfg_.tls_verify_client;
+    tcp_->set_quic(std::move(q));
+  }
+  if (cfg_.udp_port) tcp_->set_udp(cfg_.udp_port);
   federation_ = std::make_unique<Federation>(*broker_, fs::path(cfg_.data_dir) / "meta" / "federation.json", node_id_);
   if (cfg_.replication_id) {
     if (cfg_.cluster_secret.empty()) throw std::runtime_error("replication needs cluster_secret (authenticates the Raft transport)");
@@ -793,7 +803,7 @@ void Runtime::build_services() {
       };
       h.details = [this, L] {
         return json::object{{"port", L->tcp->port()}, {"host", L->cfg.host}, {"connections", L->tcp->connections()},
-                            {"draining", L->tcp->draining()}, {"tls", L->tls}, {"surfaces", jsonu::to_array(L->surfaces)},
+                            {"draining", L->tcp->draining()}, {"tls", L->tls}, {"quic_port", L->tcp->quic_port()}, {"udp_port", L->tcp->udp_port()}, {"surfaces", jsonu::to_array(L->surfaces)},
                             {"allow", L->cfg.allow}, {"url", url_for(L->surfaces.front())}};
       };
     } else {

@@ -45,7 +45,12 @@ class Log {
 
   // Assigns consecutive offsets (and timestamps when zero) and appends all messages
   // with a single write. Returns the first assigned offset.
-  std::uint64_t append(std::span<Message> msgs);
+  // keep_offsets: the messages already carry their offsets (a replica copying records
+  // from another one, holes left by compaction included); they must continue the log.
+  std::uint64_t append(std::span<Message> msgs, bool keep_offsets = false);
+  // Makes `offset` the next offset to be assigned (no-op when already there): a replica
+  // copying a log whose beginning or end was removed by retention.
+  void advance_to(std::uint64_t offset);
   std::uint64_t append(Message& m) { return append(std::span<Message>(&m, 1)); }
 
   // Reads messages with offset >= from. Always returns at least one message if one

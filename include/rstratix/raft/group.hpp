@@ -39,6 +39,13 @@ class StateMachine {
   virtual std::string snapshot() = 0;
   // Replaces the whole state with a snapshot image.
   virtual void restore(const std::string& data) = 0;
+  // Called once per process, on the strand: every entry this node knew to be committed
+  // when it started has been applied. What came before was history, not new commands.
+  virtual void on_replay_done() {}
+  // The first entry of a new leader's term is applied here: everything committed in
+  // earlier terms has been applied before it. `leading`: this node is that leader, so
+  // only from now on does its state cover every write acknowledged before.
+  virtual void on_term_start(std::uint64_t term, bool leading) { (void)term, (void)leading; }
   virtual void on_role_change(Role role, NodeId leader, std::uint64_t term) {
     (void)role, (void)leader, (void)term;
   }
@@ -57,7 +64,7 @@ struct GroupOptions {
 enum class ProposeStatus : std::uint8_t {
   ok = 0,
   not_leader,       // this node is not (or no longer) the leader; see Result::leader
-  leadership_lost,  // the entry was overwritten by another leader's entry
+  leadership_lost,  // leadership ended first: the entry may or may not commit
   stopped,          // the group was stopped (or storage failed)
   busy,             // leader cannot accept now (membership change pending, transfer in progress)
 };
@@ -111,8 +118,14 @@ class Group {
   Group& operator=(const Group&) = delete;
 
   // cb runs once the entry is committed AND applied locally (ok), or with an error.
-  void propose(std::string data, Callback cb);
-  // Same semantics; on apply also updates the transport peer map from cc.context.
+  // `admit`, when given, is asked on the strand right before the entry enters the log, after
+  // the callbacks of every earlier proposal that failed: false refuses it (`busy`). It lets
+  // a caller stop a pipeline of writes at the first one that was refused.
+  void propose(std::string data, Callback cb, std::function<bool()> admit = {});
+  // As propose(), for callers that hold a lock the callback takes too: a stopped group
+  // returns false and never calls back, instead of calling back on this thread.
+  [[nodiscard]] bool try_propose(std::string data, Callback cb, std::function<bool()> admit = {});
+  // Same semantics as propose(); on apply also updates the transport peer map from cc.context.
   void propose_conf_change(const ConfChange& cc, Callback cb);
   void transfer_leadership(NodeId to);
   void campaign();

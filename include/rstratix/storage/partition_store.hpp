@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,11 @@ class PartitionStore {
  public:
   virtual ~PartitionStore() = default;
   virtual std::uint64_t append(std::span<Message> msgs) = 0;
+  // For replicas copying another copy's records (see Log). Only backends that support
+  // both can hold replicated streams.
+  virtual bool replicable() const { return false; }
+  virtual void append_at(std::span<Message>) { throw std::logic_error("storage backend cannot hold replicated streams"); }
+  virtual void advance_to(std::uint64_t) { throw std::logic_error("storage backend cannot hold replicated streams"); }
   virtual std::vector<Message> read(std::uint64_t from, std::size_t max_msgs, std::size_t max_bytes) const = 0;
   virtual std::optional<std::uint64_t> offset_for_timestamp(std::int64_t ts) const = 0;
   virtual std::uint64_t start_offset() const = 0;

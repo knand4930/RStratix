@@ -966,6 +966,19 @@ void Queue::remove_owner(std::uint64_t owner) {
   run_effects(fx);
 }
 
+void Queue::release_all() {
+  std::set<std::uint64_t> owners;
+  std::vector<std::uint64_t> ids;
+  {
+    std::lock_guard lk(mu_);
+    for (auto& c : consumers_) ids.push_back(c.id);
+    for (auto& [_, e] : entries_)
+      if (e.state == State::inflight && e.consumer == 0) owners.insert(e.owner);
+  }
+  for (auto id : ids) remove_consumer(id);
+  for (auto o : owners) remove_owner(o);
+}
+
 Result<void> Queue::set_prefetch(std::uint64_t cid, std::uint32_t prefetch) {
   Effects fx;
   {
@@ -1523,7 +1536,6 @@ void Queue::set_replicated(RemovedFn on_removed, RetryFn on_retry) {
 }
 
 bool Queue::replicated() const {
-  std::lock_guard lk(mu_);
   return replicated_;
 }
 

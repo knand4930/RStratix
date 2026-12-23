@@ -6,9 +6,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "rstratix/broker/dedup.hpp"
@@ -37,6 +39,15 @@ struct StreamConfig {
   bool compact = false;               // Kafka cleanup.policy=compact
   std::int64_t dedup_window_ms = 120'000;
   std::size_t dedup_max_entries = 0;
+  // Producer sequences: a msg_id "<producer>:<number>" is a duplicate when its number is
+  // not higher than the highest one stored for that producer in the same partition. No
+  // time window: the state is one entry per producer and partition, kept across restarts
+  // (stream.producers reports it). A producer sends its numbers in increasing order.
+  bool producer_sequences = false;
+  std::size_t max_producers = 10'000;  // remembered per partition; the longest idle go first
+  // 1 = this node only; the cluster's replica count = every node holds a copy (Raft).
+  std::uint32_t replicas = 1;
+  bool follower_reads = false;        // replicated: any replica answers fetches (may lag the leader)
   std::string partitioner = "hash";
   boost::json::object partitioner_params;
   std::size_t segment_bytes = 0;      // 0 = broker default
@@ -58,6 +69,18 @@ struct PublishAck {
 
 class Stream {
  public:
+  // Replicated streams (replicas > 1): the write path of this stream's Raft group.
+  struct Replicator {
+    virtual ~Replicator() = default;
+    // Blocks until committed on a majority (callers off the event loops).
+    virtual Result<std::vector<PublishAck>> publish(std::vector<Message> ms, std::optional<std::uint32_t> partition) = 0;
+    // Leader: removes everything below the given offsets on every replica.
+    virtual void truncate(std::vector<std::pair<std::uint32_t, std::uint64_t>> upto) = 0;
+    virtual bool leading() const = 0;
+    // Why this replica cannot serve reads now (nullopt = it can).
+    virtual std::optional<Error> read_refusal() const = 0;
+    virtual boost::json::object describe() const = 0;  // role, leader, replicas (stream.info)
+  };
   static Result<std::unique_ptr<Stream>> open(StreamConfig cfg, const std::filesystem::path& dir,
                                               const storage::LogConfig& defaults);
   ~Stream();
@@ -90,6 +113,45 @@ class Stream {
   void destroy();
   void flush();
 
+  // What the stream already holds: the highest number per producer and partition
+  // (producer_sequences), optionally of one producer.
+  struct ProducerState {
+    std::string producer;
+    std::uint32_t partition = 0;
+    std::uint64_t sequence = 0, offset = 0;
+    std::int64_t ts = 0;
+  };
+  std::vector<ProducerState> producers(const std::string& only = {}) const;
+  // Where a message id is stored, if it is still in the deduplication window.
+  std::optional<PublishAck> lookup(const std::string& msg_id) const;
+  // "<producer>:<number>" -> both parts (nullopt when the id has another form).
+  static std::optional<std::pair<std::string_view, std::uint64_t>> parse_sequence(std::string_view msg_id);
+  // Writes counters and producer state next to the log when they changed.
+  void save_state();
+
+  // -------- replication (node/replication.cpp). Every replica applies the same entries in
+  // the same order, so offsets agree everywhere; duplicates are decided by the leader
+  // before it proposes.
+  bool replicated() const { return replicated_; }
+  void set_replicator(std::shared_ptr<Replicator> r);
+  std::shared_ptr<Replicator> replicator() const;
+  std::optional<Error> read_refusal() const;  // nullopt = reads are served here
+  // Checks everything that could refuse the messages, stamps them and picks partitions.
+  Result<std::vector<std::uint32_t>> prepare_replicated(std::vector<Message>& ms, std::optional<std::uint32_t> partition) const;
+  // The stored message that makes `m` a duplicate, if any.
+  std::optional<DedupWindow::Hit> stored_duplicate(const Message& m, std::uint32_t partition, std::int64_t now);
+  // Appends messages of one committed entry to one partition; returns the first offset.
+  std::uint64_t apply_publish(std::uint32_t partition, std::span<Message> ms, std::int64_t ts);
+  void note_duplicates(std::uint64_t n);
+  void raise_duplicates(std::uint64_t total);  // the leader's count, carried by its entries
+  void apply_truncate(std::uint32_t partition, std::uint64_t upto);
+  // Resynchronisation from another replica: records keep their offsets.
+  void import_messages(std::uint32_t partition, std::vector<Message> ms);
+  // The next offset becomes `offset`; drop_older: nothing below it is kept.
+  void advance_to(std::uint32_t partition, std::uint64_t offset, bool drop_older);
+  void import_producers(const std::vector<ProducerState>& ps, std::uint64_t duplicates);
+  std::uint64_t duplicates() const { return duplicates_; }
+
   // Invoked after every successful append (partition, new end offset). Must not block.
   void set_append_hook(std::function<void(std::uint32_t, std::uint64_t)> h);
   // Schema validation (schema_subject); the registry outlives the stream.
@@ -100,6 +162,7 @@ class Stream {
   Stream() = default;
   storage::LogConfig log_config(const StreamConfig& c) const;
   Result<PublishAck> publish_locked(Message& m, std::optional<std::uint32_t> partition);
+  Result<void> check_sequence_locked(const Message& m, bool explicit_partition) const;
   void rebuild_dedup();
   // Gives up the dedup claims a failed publish still holds: ids[k] is set to null once
   // that id is committed.
@@ -125,6 +188,27 @@ class Stream {
   std::uint32_t select_locked(const Message& m) const;
   // Appends one partition's messages under that partition's lock (max_msgs applied).
   std::uint64_t append_partition(std::uint32_t p, std::span<Message> msgs);
+  void trim_locked(std::uint32_t p);  // max_msgs; under the partition's append lock
+
+  // Highest number stored per producer in one partition; under that partition's append lock.
+  struct Producers {
+    struct State {
+      std::uint64_t seq = 0, offset = 0;
+      std::int64_t ts = 0;
+    };
+    std::unordered_map<std::string, State> map;
+    std::set<std::pair<std::int64_t, std::string>> by_age;
+    void record(std::string_view name, State s, std::size_t max);
+  };
+  bool sequenced(const Message& m) const { return cfg_.producer_sequences && parse_sequence(m.msg_id).has_value(); }
+  void record_producers(std::uint32_t p, std::span<const Message> ms, std::int64_t ts);
+  void load_state();
+  void rebuild_producers(std::uint32_t p, std::uint64_t from);
+  std::vector<std::unique_ptr<Producers>> producers_;  // one per partition
+  std::atomic<bool> state_dirty_{false};
+  std::mutex state_mu_;  // one writer of the state file
+  std::atomic<bool> replicated_{false};
+  std::shared_ptr<Replicator> replicator_;  // mu_
 
   mutable std::shared_mutex mu_;   // protects cfg_, parts_ vector, partitioner_
   // Producers on different partitions append in parallel: each partition has its own
@@ -133,7 +217,7 @@ class Stream {
   std::vector<std::unique_ptr<std::mutex>> part_mu_;
   mutable std::mutex select_mu_;  // partitioners need not be thread-safe (plugins)
   std::function<void(std::uint32_t, std::uint64_t)> hook_;
-  std::atomic<std::uint64_t> published_{0}, duplicates_{0};
+  std::atomic<std::uint64_t> duplicates_{0};
 };
 
 }  // namespace rstratix

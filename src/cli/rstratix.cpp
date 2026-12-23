@@ -554,6 +554,10 @@ int cmd_logs(Api& api, const Args& a) {
 
 int main(int argc, char** argv) {
   std::signal(SIGINT, [](int) { g_stop = true; });
+  if (argc == 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-V")) {
+    std::cout << "rstratix " << RSTRATIX_VERSION << "\n";
+    return 0;
+  }
   auto a = parse(argc, argv);
   if (a.pos.empty() || a.has("help")) return usage(), a.pos.empty() ? 1 : 0;
   if (a.get("output") == "json") g_color = false;

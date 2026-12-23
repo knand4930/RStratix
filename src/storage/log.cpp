@@ -72,11 +72,17 @@ Segment& Log::roll_if_needed(std::size_t incoming) {
   return *it->second;
 }
 
-std::uint64_t Log::append(std::span<Message> msgs) {
+std::uint64_t Log::append(std::span<Message> msgs, bool keep_offsets) {
   if (msgs.empty()) return end_offset();
   std::unique_lock lk(mu_);
   auto ts = now_ms();
   auto first = segs_.rbegin()->second->next_offset();
+  if (keep_offsets) {  // a replica copying records: offsets must continue the log
+    if (msgs.front().offset < first) throw std::invalid_argument("append: offset below the end of the log");
+    first = msgs.front().offset;
+    for (std::size_t i = 1; i < msgs.size(); ++i)
+      if (msgs[i].offset <= msgs[i - 1].offset) throw std::invalid_argument("append: offsets must increase");
+  }
   scratch_.clear();
   std::vector<RecordInfo> infos;
   infos.reserve(msgs.size());
@@ -92,7 +98,7 @@ std::uint64_t Log::append(std::span<Message> msgs) {
   std::size_t mark = 0, total = 0;
   auto next = first;
   for (auto& m : msgs) {
-    m.offset = next++;
+    if (!keep_offsets) m.offset = next++;
     if (m.timestamp_ms == 0) m.timestamp_ms = ts;
     bool ext = m.payload.size() >= kExternalPayload;
     Writer w(scratch_);
@@ -100,7 +106,7 @@ std::uint64_t Log::append(std::span<Message> msgs) {
     w.fixed<std::uint32_t>(0);  // length and CRC, patched below
     w.fixed<std::uint32_t>(0);
     auto body_at = scratch_.size();
-    encode_message_head(w, m);
+    encode_message_head(w, m, true);
     if (!ext) w.raw(m.payload);
     auto inline_len = scratch_.size() - body_at;
     auto body_len = inline_len + (ext ? m.payload.size() : 0);
@@ -153,6 +159,22 @@ std::uint64_t Log::append(std::span<Message> msgs) {
   return first;
 }
 
+void Log::advance_to(std::uint64_t offset) {
+  std::unique_lock lk(mu_);
+  auto& active = *segs_.rbegin()->second;
+  if (offset <= active.next_offset()) return;
+  auto fresh = Segment::open(dir_, offset, true, cfg_.index_interval, cfg_.max_record_bytes);
+  bool empty = active.record_count() == 0;
+  if (!empty) active.seal();
+  sync_->set_fd(fresh->fd());
+  if (empty) {
+    active.remove();
+    segs_.erase(std::prev(segs_.end()));
+  }
+  segs_.emplace(offset, std::move(fresh));
+  start_offset_ = std::max(start_offset_, segs_.begin()->first);
+}
+
 std::vector<Message> Log::read(std::uint64_t from, std::size_t max_msgs, std::size_t max_bytes) const {
   std::vector<Message> out;
   std::shared_lock lk(mu_);
@@ -188,7 +210,7 @@ std::vector<Message> Log::read(std::uint64_t from, std::size_t max_msgs, std::si
         auto body = std::string_view(buf).substr(p + kRecordHeader, len);
         if (crc32c(body) != crc) throw std::runtime_error(std::format("crc mismatch in {} at {}", seg.path().string(), pos + p));
         Reader br(body);
-        auto m = decode_message(br);
+        auto m = decode_message(br, true);
         p += kRecordHeader + len;
         progressed = true;
         if (m.offset < from) continue;
@@ -330,7 +352,7 @@ std::size_t Log::compact() {
       buf.clear();
       seg->read_at(ri.position + kRecordHeader, ri.size - kRecordHeader, buf);
       Reader r(buf);
-      auto m = decode_message(r);
+      auto m = decode_message(r, true);
       if (!m.key.empty()) latest[m.key] = m.offset;
     }
   }
@@ -347,7 +369,7 @@ std::size_t Log::compact() {
       buf.clear();
       seg->read_at(ri.position, ri.size, buf);
       Reader r(std::string_view(buf).substr(kRecordHeader));
-      auto m = decode_message(r);
+      auto m = decode_message(r, true);
       if (!m.key.empty() && latest[m.key] != m.offset) {
         ++seg_dropped;
         continue;

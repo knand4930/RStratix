@@ -44,7 +44,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 15 | Dead-letter queues | ○ | ○ | ○ | ● | ● | ✅ DLQ or DLX + routing key, `x-death-*` headers | `queue`, `broker` |
 | 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
 | 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
-| 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window, survives restart | `dedup`, `stream`, `queue` |
+| 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window, survives restart; producer sequences without a time limit | `dedup`, `stream`, `queue` |
 | 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; no consume-transform-produce transactions | `dedup`, `pipeline`, `broker` |
 | 20 | At-least-once | ● | ● | ● | ● | ● | ✅ | queues, groups |
 | 21 | At-most-once | ● | ● | ● | ● | ● | ✅ core subjects, fire-and-forget publish | |
@@ -83,9 +83,9 @@ documented feature sets in general terms, not a version-by-version audit.
 | 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ✅ federation links: stream mirror/source, queue shovel, TLS, loop prevention, exact resume ([FEDERATION.md](FEDERATION.md)) | `node/federation` |
 | 30 | Geo-replication | ● | ○ | ● | ● | ○ | ⏳ | |
 | 31 | High availability | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ survive the loss of a whole machine (tested on three AWS VMs in three zones: power loss, partitions, wiped disk; [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)); node failure detection + systemd restart ✅; streams ⏳ | `raft`, `node/cluster` |
-| 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and the cluster metadata | `raft`, `node/replication` |
+| 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and stream and the cluster metadata | `raft`, `node/replication` |
 | 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer rebalancing ✅; replica placement ⏳ | |
-| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (one host: about 0.8 s after SIGKILL of the leader; three machines: 1.1–1.7 s after SIGKILL, 1.6 s after a network partition, 2.5 s write pause when the leader's machine loses power; nothing acknowledged lost; wiped replicas resynchronize in chunks); streams ⏳; clients reconnect manually ⏳ | `raft`, `node/replication` |
+| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (one host: about 0.8 s after SIGKILL of the leader; three machines: 1.1–1.7 s after SIGKILL, 1.6 s after a network partition, 2.5 s write pause when the leader's machine loses power; nothing acknowledged lost; wiped replicas resynchronize in chunks); replicated streams ✅ (one host; not yet measured on separate machines); C++ `ClusterClient` reconnects and follows the leader | `raft`, `node/replication` |
 | 35 | Horizontal scaling | ● | ● | ● | ● | ● | ⏳ (vertical: multi-core I/O pool) | |
 | 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ⏳ | |
 | 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs | `node/cluster`, `control_plane` |

@@ -1,9 +1,9 @@
-# Replicated queues
+# Replicated queues and streams
 
-Audience: operators running RStratix on three nodes who need queues to survive the loss of
-a node.
+Audience: operators running RStratix on three nodes who need queues and streams to survive
+the loss of a node.
 
-A queue created with `"replicas": 3` is kept on every replica of the cluster. Raft decides
+A queue or stream created with `"replicas": 3` is kept on every replica of the cluster. Raft decides
 which node leads it:
 
 - The leader serves the queue: publishes, consumers and acks go to it.
@@ -13,7 +13,7 @@ which node leads it:
 When the leader fails, another replica takes over within about a second. It redelivers
 the jobs that were in flight on the old leader, so delivery is at-least-once.
 
-Streams are not replicated yet.
+Streams work the same way; [what differs](#replicated-streams) is described below.
 
 ## Configure three nodes
 
@@ -98,20 +98,34 @@ rsxctl admin '{"op":"replication.status"}'            # every group: term, commi
 rsxctl admin '{"op":"replication.transfer","name":"jobs","to":3}'   # move leadership (on the leader)
 ```
 
-Send `queue.create` to any node; it is replicated through the cluster's metadata group.
-Producers and consumers connect to the leader. Every other replica answers with an error
+`queue.create`, `stream.create` and the deletes go to the node that leads the cluster's
+metadata group. Any other node answers with an error that names it. Producers and consumers
+connect to the leader of the queue or stream. Every other replica answers with an error
 that names the leader:
 
 ```
 not_leader: queue jobs is served by replica 2 at 10.0.0.2:7420
 ```
 
-Clients retry against the address in that error.
+Clients retry against the address in that error. The C++ `ClusterClient` does it by itself:
+
+```cpp
+rstratix::client::ClusterOptions o;
+o.endpoints = {"10.0.0.1:7420", "10.0.0.2:7420", "10.0.0.3:7420"};
+auto c = rstratix::client::ClusterClient::connect(o);
+(*c)->publish_stream("orders", msg);          // finds the leader, retries through a failover
+(*c)->consume("jobs", 10, [](auto d, auto& on) { on.ack("jobs", d.tag); });   // attached again after one
+```
+
+- It reconnects with growing, randomized pauses, for up to `retry_timeout` (30 s) per call.
+- Stream publishes get a `msg_id` if they have none, so one that is sent again is stored once.
+- A queue publish without a `msg_id` whose outcome is unknown reports an error instead of
+  risking a second copy, unless `retry_ambiguous` is set.
+- Subscriptions, queue consumers and group consumers are restored.
 
 If the leader's machine dies, it sends no TCP reset. The C++ client
 (`rstratix::client::Options`) detects that within `dead_peer_timeout` (default 2 s): it
-uses keepalive and `TCP_USER_TIMEOUT`. Pending requests then fail with "connection lost",
-so the application can reconnect to another replica.
+uses keepalive and `TCP_USER_TIMEOUT`. Pending requests then fail with "connection lost".
 
 - Without `dead_peer_timeout` (`0`), a request waits out `request_timeout` (10 s).
 - `connect_timeout` (5 s) bounds a connect to a machine that does not answer.
@@ -141,8 +155,46 @@ Limits in this release:
 - **Not yet supported:** `queue.update`, `queue.purge`, and transactions on replicated
   queues.
 - **Consumers after failover:** a consumer still attached to an old leader that lost
-  leadership gets errors on ack. It should reconnect to the leader named in the error.
+  leadership gets errors on ack, and on `Q_PREFETCH`. It should reconnect to the leader
+  named in the error (`ClusterClient` does).
 - **Membership:** the replica set is fixed by configuration (three nodes in the tests).
+
+## Replicated streams
+
+```bash
+rsxctl admin '{"op":"stream.create","config":{"name":"orders","partitions":3,"replicas":3}}'
+rsxctl admin '{"op":"stream.info","name":"orders"}'      # "replication": role, leader, in_sync
+rsxctl admin '{"op":"replication.transfer","kind":"stream","name":"orders","to":3}'
+```
+
+- **One Raft group per stream.** One node leads all its partitions. A batch is stored
+  completely or not at all, across partitions, and offsets are the same on every node.
+- **Acknowledged** means a majority has the message in its Raft log. An acknowledged message
+  survives the loss of any one of three nodes.
+- **Duplicates** are recognised after a failover as before it. A new leader first applies
+  everything its predecessor had committed, and answers `not_leader ... retry` until then.
+- **Reads** go to the leader. With `follower_reads: true` every replica answers fetches from
+  its own copy, which may lag.
+- **Consumer groups** are coordinated by the stream's leader and their offsets are
+  replicated. After a failover members join again and go on from the last commit. A group
+  that reads several replicated streams needs them led by the same node; otherwise the join
+  is refused with an explanation. Use one group per stream, or `replication.transfer`.
+- **Also replicated:** `stream.update`, `stream.purge`, `stream.delete`,
+  `group.reset_offset`, `group.delete`, producer sequences, and the truncation done by
+  `interest` retention. Retention by age, size and count runs on each node by itself, so
+  the oldest offset can differ between nodes for a short time.
+- **Catching up.** A node that was down replays the log. One that is too far behind, or has
+  lost its disk, copies the missing records from another replica in chunks.
+
+Limits of replicated streams:
+
+- `replicas` must equal the number of nodes in `replication_peers`, and cannot be changed
+  later. An existing stream cannot be converted: create a new one and copy.
+- `storage` must be `file`.
+- They take direct publishes only: no subject capture, no exchange bindings, no
+  transactions. Pipelines and federation links can write to them.
+- **Every node must run 0.16 or later before the first replicated stream is created.** Older
+  versions do not know the entries.
 
 ## Leases and cancellation
 
@@ -151,6 +203,20 @@ replicated queues as on local ones. Cancelling a job (`Q_CANCEL_JOB`) on a repli
 queue settles it on every replica once committed.
 
 ## Measured
+
+### Replicated streams: three processes on one busy machine (unreleased 0.16, 2026-12-23)
+
+`rstratix-repltest --scenario stream`: producers publish numbered batches of 20 and wait
+for each answer while the stream's leader is killed with SIGKILL every few seconds.
+
+| Data directory | Published | Leader kills | Lost | Doubled | Copies equal | Longest pause | Rate |
+|---|---|---|---|---|---|---|---|
+| memory (tmpfs) | 1,950,700 | 6 | 0 | 0 | yes | 4.5 s | 78k messages/s |
+| disk (about 6 ms per sync) | 126,640 | 8 | 0 | 0 | yes | 2.3 s | 3.9k messages/s |
+
+The rates only describe this test (few producers, one batch in flight each, a machine busy
+with other work): on a disk each batch waits for its sync. Replicated streams have not
+been measured on separate machines yet.
 
 ### Three machines (AWS, 0.14.0, 2026-12-22)
 

@@ -135,20 +135,84 @@ void GroupCoordinator::expire(std::int64_t now) {
   }
 }
 
+Result<void> GroupCoordinator::check_commit_locked(const Group& g, const TopicPartition& tp, std::uint64_t generation,
+                                                   const std::string& member_id) {
+  if (!member_id.empty()) {  // member commit: fenced by current ownership
+    auto m = std::find_if(g.members.begin(), g.members.end(), [&](auto& x) { return x.id == member_id; });
+    if (m == g.members.end()) return err(Errc::conflict, "unknown member (session expired?) - rejoin");
+    if (std::find(m->owned.begin(), m->owned.end(), tp) == m->owned.end())
+      return err(Errc::conflict, "partition is not owned by this member - rejoin");
+  } else if (generation && generation != g.generation) {
+    return err(Errc::conflict, std::format("stale generation {} (current {})", generation, g.generation));
+  }
+  return {};
+}
+
+Result<void> GroupCoordinator::check_commit(const std::string& group, const std::string& stream, std::uint32_t partition,
+                                            std::uint64_t generation, const std::string& member_id) const {
+  std::lock_guard lk(mu_);
+  auto it = groups_.find(group);
+  return check_commit_locked(it == groups_.end() ? Group{} : it->second, {stream, partition}, generation, member_id);
+}
+
+void GroupCoordinator::store_offset(const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset) {
+  std::lock_guard lk(mu_);
+  groups_[group].offsets[{stream, partition}] = offset;
+}
+
+std::vector<GroupCoordinator::StoredOffset> GroupCoordinator::offsets_of(const std::string& stream) const {
+  std::lock_guard lk(mu_);
+  std::vector<StoredOffset> out;
+  for (auto& [name, g] : groups_)
+    for (auto& [tp, off] : g.offsets)
+      if (tp.stream == stream) out.push_back({name, tp.partition, off});
+  return out;
+}
+
+void GroupCoordinator::replace_offsets(const std::string& stream, const std::vector<StoredOffset>& all) {
+  std::lock_guard lk(mu_);
+  for (auto& [_, g] : groups_) std::erase_if(g.offsets, [&](auto& kv) { return kv.first.stream == stream; });
+  for (auto& o : all) groups_[o.group].offsets[{stream, o.partition}] = o.offset;
+  std::erase_if(groups_, [](auto& kv) { return kv.second.members.empty() && kv.second.offsets.empty(); });
+}
+
+void GroupCoordinator::drop_offsets(const std::string& group, const std::string& stream) {
+  std::lock_guard lk(mu_);
+  auto it = groups_.find(group);
+  if (it == groups_.end()) return;
+  std::erase_if(it->second.offsets, [&](auto& kv) { return kv.first.stream == stream; });
+  if (it->second.members.empty() && it->second.offsets.empty()) groups_.erase(it);
+}
+
+void GroupCoordinator::drop_members(const std::string& stream) {
+  std::lock_guard lk(mu_);
+  for (auto& [name, g] : groups_)
+    if (std::erase_if(g.members, [&](auto& m) { return std::find(m.streams.begin(), m.streams.end(), stream) != m.streams.end(); }))
+      rebalance_locked(name, g);
+}
+
+std::vector<std::string> GroupCoordinator::streams_of(const std::string& group) const {
+  std::lock_guard lk(mu_);
+  std::set<std::string> s;
+  if (auto it = groups_.find(group); it != groups_.end()) {
+    for (auto& m : it->second.members) s.insert(m.streams.begin(), m.streams.end());
+    for (auto& [tp, _] : it->second.offsets) s.insert(tp.stream);
+  }
+  return {s.begin(), s.end()};
+}
+
+bool GroupCoordinator::has_members(const std::string& group) const {
+  std::lock_guard lk(mu_);
+  auto it = groups_.find(group);
+  return it != groups_.end() && !it->second.members.empty();
+}
+
 Result<void> GroupCoordinator::commit(const std::string& group, const std::string& stream, std::uint32_t partition,
                                       std::uint64_t offset, std::uint64_t generation, const std::string& member_id) {
   {
     std::lock_guard lk(mu_);
     auto& g = groups_[group];
-    if (!member_id.empty()) {  // member commit: fenced by current ownership
-      auto m = std::find_if(g.members.begin(), g.members.end(), [&](auto& x) { return x.id == member_id; });
-      if (m == g.members.end()) return err(Errc::conflict, "unknown member (session expired?) - rejoin");
-      TopicPartition tp{stream, partition};
-      if (std::find(m->owned.begin(), m->owned.end(), tp) == m->owned.end())
-        return err(Errc::conflict, "partition is not owned by this member - rejoin");
-    } else if (generation && generation != g.generation) {
-      return err(Errc::conflict, std::format("stale generation {} (current {})", generation, g.generation));
-    }
+    if (auto r = check_commit_locked(g, {stream, partition}, generation, member_id); !r) return r;
     g.offsets[{stream, partition}] = offset;
   }
   if (meta_) {

@@ -47,7 +47,7 @@ The same encoding is used on disk, inside CRC-framed records.
 
 | Op | Code | Request body | `OK` reply body |
 |---|---|---|---|
-| CONNECT | 1 | JSON `{user, password, token, client_id, protocol}` | JSON server info `{server, version, protocol, node_id, principal, connection_id, max_payload, tls}` |
+| CONNECT | 1 | JSON `{user, password, token, client_id, protocol, ordered_publish?}` | JSON server info `{server, version, protocol, node_id, principal, connection_id, max_payload, tls, transport}` |
 | PING / PONG | 2 / 3 | – | PONG |
 | PUB | 10 | `msg` | `puback` |
 | PUB_EXCHANGE | 11 | `str exchange, msg` (subject = routing key; `""` = default exchange) | `puback` |
@@ -55,7 +55,8 @@ The same encoding is used on disk, inside CRC-framed records.
 | PUB_QUEUE | 13 | `str queue, msg` | `puback` |
 | PUB_BATCH | 14 | `str stream, varint n, n × msg` | `varint n, n × (varint partition, varint offset, u8 duplicate)` |
 | PUB_QUEUE_BATCH | 15 | `str queue, varint n, n × msg` | `varint n, n × (u8 code, varint seq)`: per message, `code` 0 = enqueued (or a duplicate of `seq`), otherwise an error code (e.g. 4 limit_exceeded, 8 rejected) |
-| PUB_TXN | 16 | `varint n, n × (u8 kind (0 stream, 1 queue), str name, svarint partition (-1 = by key), msg)` | `varint n, n × (varint partition, varint offset, u8 duplicate)`. All or nothing: any invalid item, unknown destination or full queue refuses the whole transaction with ERR. A committed transaction survives a crash. Messages carry an `x-txn` header |
+| PUB_TXN | 16 | `varint n, n × (u8 kind (0 stream, 1 queue), str name, svarint partition (-1 = by key), msg)` | `varint n, n × (varint partition, varint offset, u8 duplicate)`. All or nothing: any invalid item, unknown destination or full queue refuses the whole transaction with ERR. A committed transaction survives a crash. Replicated streams and queues are refused |
+| PUB_RESUME | 18 | `str stream` | – (see [Ordered publishing](#ordered-publishing)) |
 | PUB_MULTI | 17 | `varint n, n × msg` (each message carries its subject) | `varint n, n × (u8 code, varint subscribers)`. Batched subject publishing: each distinct subject is matched once, stream and queue captures get one batched write, subscribers get every message. Subjects the caller may not publish to are refused individually |
 | SUB | 20 | `str filter, str queue_group, varint max_msgs, varint sid` | – |
 | MSG (push) | 21 | – | `varint sid, msg` |
@@ -101,6 +102,34 @@ commits for partitions they no longer own fail with `conflict`.
 - **Ordering.** A partition and a FIFO queue (per priority level) preserve publish
   order. Redelivered messages keep their original position.
 
+### Ordered publishing
+
+A client that pipelines single publishes can see one refused (rate or resource pressure, a
+full tenant, a lost leader) and the next one accepted: the stream then has a hole. With
+`ordered_publish: true` in CONNECT:
+
+1. After a refused `PUB_STREAM` or `PUB_BATCH` to a stream, the server refuses every later
+   publish to that stream on that connection, with `unavailable` and a message starting
+   with `publish_halted`.
+2. The client waits for all outstanding answers.
+3. It sends `PUB_RESUME` for the stream, then sends again from the first refused message.
+
+Other streams on the connection are not affected. A `PUB_BATCH` never has a hole inside:
+it is stored completely or not at all within a partition, and across partitions on a
+replicated stream.
+
+### Leaders and unknown outcomes
+
+Errors about replicated queues and streams have the code `unavailable`:
+
+| Message | Meaning |
+|---|---|
+| `not_leader: stream x is served by replica 2 at 10.0.0.2:7420` | nothing was done; go to that address |
+| `not_leader: stream x has no leader right now ...` | nothing was done; retry |
+| `outcome unknown (...): not_leader: ...` | the write may or may not have been stored. Send it again only with the same `msg_id` |
+
+A connection lost while a publish was in flight also leaves its outcome unknown.
+
 ### Batching
 
 `PUB_QUEUE_BATCH` and `Q_ACK_BATCH` carry many jobs or acks in one frame. The broker
@@ -134,3 +163,40 @@ with its own lock and store.
 - **Consumers:** a consumer attaches to every shard under one consumer id; prefetch
   applies per shard.
 - **Unsharded queues:** tags are plain sequences, as before.
+
+## QUIC
+
+With `quic_port` set, the same protocol runs over QUIC (RFC 9000, TLS 1.3).
+
+- ALPN is `rstratix`. The certificate is `tls_cert`; `tls_verify_client` asks for client
+  certificates as on TLS.
+- The client opens a bidirectional stream and sends what it would send on a TCP
+  connection, starting with `CONNECT`. Every stream is a session of its own, with its own
+  login, subscriptions and consumers.
+- A lost packet delays only the stream it belongs to, so several streams on one QUIC
+  connection do not hold each other up.
+- Closing the stream ends the session. Unidirectional streams are ignored.
+- There is no 0-RTT and no connection migration (OpenSSL's server supports neither): a
+  client whose address changes connects again.
+
+## UDP datagrams
+
+With `udp_port` set, the node accepts publishes as single datagrams, without a connection.
+
+```
+datagram = "RSU" 0x01 | str token ("" = anonymous) | frame...
+answer   = "RSU" 0x01 | frame
+```
+
+- Frames are those above. `PING`, `PUB`, `PUB_STREAM` and `PUB_QUEUE` are served; nothing
+  is delivered over UDP.
+- `corr = 0` asks for no answer. Otherwise the answer (`OK` or `ERR`) comes when the message
+  is stored: on disk with `fsync = always`, on a majority for replicated streams and queues.
+- UDP loses, repeats and reorders datagrams. To have a message stored exactly once, send it
+  again with the same `msg_id` until an answer arrives, to a stream or queue with a
+  deduplication window. A repeated `PUB` reaches plain subscribers twice.
+- The maximum is 65,507 bytes. Above about 1,400 bytes the datagram travels in fragments,
+  and losing one loses all.
+- All answers to a datagram together are at most three times its size. Datagrams that are
+  malformed or come from an address outside `broker_allow` get none.
+- **Nothing is encrypted, the token included.** Use it on trusted networks, or use QUIC.

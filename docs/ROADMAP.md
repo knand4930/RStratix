@@ -104,16 +104,28 @@ Done (v0.5):
     claimed in a 16-way sharded window while their message is written;
   - a message id repeated inside one batch is stored once;
   - next: benchmark it against 0.14.0 on an idle machine.
+- **v0.16 (replicated streams, client failover, QUIC and UDP):**
+  - replicated streams: one Raft group per stream, with offsets, consumer-group offsets and
+    producer state; failover and resynchronization ([REPLICATION.md](REPLICATION.md));
+  - `ClusterClient` in the C++ client: reconnects, finds the leader, restores consumers;
+  - producer sequences and `stream.producers` / `stream.lookup`: exactly-once publishing
+    beyond the deduplication window;
+  - `ordered_publish`: a refused publish cannot leave a hole;
+  - the binary protocol over QUIC, and publish-only UDP datagrams
+    ([PROTOCOL.md](PROTOCOL.md#quic));
+  - transactions no longer share one lock and leave no header on messages; stream counters
+    survive restarts; `--version`; documentation in the release tarball.
 
 Next:
 
-- Streams on Raft: one group per partition, so partitions can have different leaders;
-  replicated segments and committed offsets; consumer-group offsets replicated.
+- Rerun both 24-hour soaks (single node, three nodes), and the broker comparison against
+  Kafka and NATS, on an idle machine.
+- Replicated streams on three separate machines (partitions, power loss); a leader per
+  partition instead of per stream; subject capture and transactions on replicated streams.
 - Replicated queues: `queue.update` / `queue.purge`; transactions on replicated queues.
 - Replication factors 1/3/5 and runtime membership changes in the configuration;
   ack levels `leader` and `quorum`.
-- Automatic leader following in the client SDK (milestone M1 in
-  [FEATURE-AUDIT.md](FEATURE-AUDIT.md), which holds the full ordered roadmap).
+- The full ordered roadmap is in [FEATURE-AUDIT.md](FEATURE-AUDIT.md).
 - Dashboard view of groups and lag.
 - More fault injection: network partitions between processes, disk failure.
 

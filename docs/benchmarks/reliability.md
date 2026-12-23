@@ -4,11 +4,12 @@ Audience: engineers deciding whether RStratix is reliable enough to run, and any
 reproducing the tests.
 
 > **Version.** Measured with RStratix **0.6.0** (commit `c036c8d` or later) on
-> 2026-12-02/03 and not rerun for 0.11.0. The two bugs found here were fixed in 0.6.0. The
+> 2026-12-02/03 and not rerun for any later release. The two bugs found here were fixed in 0.6.0. The
 > admission rule both soaks failed on was changed in 0.7.0. Later releases changed
 > large-payload handling (0.7.0), subscriber backpressure (0.9.0) and added the cache
-> (0.10.0, 0.11.0). They did not change crash recovery, the storage format or Raft, which
-> is what these tests check. The soaks are the open item: they still count as failed until
+> (0.10.0, 0.11.0). 0.14.0 to 0.16.0 changed Raft
+> link handling, stream appends, transactions and replication (streams), which these runs do
+> not cover. The soaks are the open item: they still count as failed until
 > they are rerun.
 
 Every test ran against the **release build** of `rstratixd` (0.6.0 code, commit `c036c8d`

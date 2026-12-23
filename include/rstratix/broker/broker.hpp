@@ -27,6 +27,7 @@
 #include "rstratix/broker/subscription_index.hpp"
 #include "rstratix/common/config.hpp"
 #include "rstratix/storage/meta_store.hpp"
+#include "rstratix/storage/sync.hpp"
 
 namespace rstratix {
 
@@ -91,8 +92,10 @@ class Broker {
 
   // -------- streams
   Result<void> create_stream(const StreamConfig& cfg);
-  Result<void> update_stream(const StreamConfig& cfg);
-  Result<void> delete_stream(const std::string& name);
+  // On a replicated stream these are refused unless they come from the stream's Raft
+  // group (`replicated` = true), which runs them on every replica.
+  Result<void> update_stream(const StreamConfig& cfg, bool replicated = false);
+  Result<void> delete_stream(const std::string& name, bool replicated = false);
   Result<void> purge_stream(const std::string& name);
   std::shared_ptr<Stream> stream(const std::string& name) const;
   std::vector<std::shared_ptr<Stream>> streams() const;
@@ -108,10 +111,13 @@ class Broker {
   // All-or-nothing: every destination and limit is checked before anything is written;
   // the whole transaction is then made durable in the transaction log (fdatasync), which
   // is the commit point, and applied. After a crash, recovery re-applies whatever part
-  // of a committed transaction is missing (messages carry an `x-txn` header), so a
-  // committed transaction is never half applied. Consumers may observe its messages
-  // before all of them are written (no read isolation). Replicated queues are not
-  // supported in transactions.
+  // of a committed transaction is missing (stored records carry a transaction tag that
+  // clients never see), so a committed transaction is never half applied. Consumers may
+  // observe its messages before all of them are written (no read isolation). Replicated
+  // queues and streams are not supported in transactions (a publish_batch to a replicated
+  // stream is atomic by itself).
+  // Concurrent transactions share the log's fdatasync (group commit). Those writing to
+  // the same queue run one after another; streams need no such lock.
   struct TxnItem {
     bool queue = false;  // false = stream
     std::string name;
@@ -227,13 +233,21 @@ class Broker {
   std::map<std::string, std::shared_ptr<Stream>> streams_;
   std::map<std::string, std::shared_ptr<Queue>> queues_;
   // transactions
-  std::mutex txn_mu_;  // serialises transactions and log truncation
+  // txn_mu_ guards the fields below for short moments only; the log is truncated when no
+  // transaction is between its log record and its last applied message.
+  std::mutex txn_mu_;
+  std::condition_variable txn_cv_;
+  std::size_t txn_active_ = 0;
+  bool txn_truncating_ = false;
+  bool txn_keep_ = false;  // a committed item could not be applied: recovery needs the log
+  std::map<std::string, std::shared_ptr<std::mutex>> txn_queue_mu_;
+  std::shared_ptr<storage::SyncHandle> txn_sync_;
   int txn_fd_ = -1;
   std::uint64_t txn_bytes_ = 0, txn_next_ = 0, txn_recovered_ = 0;
   std::set<std::pair<bool, std::string>> txn_touched_;  // destinations since the last truncation
   void open_txn_log();
   void recover_txns(const std::string& data);
-  void truncate_txn_log_locked();
+  void truncate_txn_log();
   mutable std::mutex ext_mu_;
   std::map<std::string, AdminExtension> admin_ext_;
   std::map<std::string, std::shared_ptr<Exchange>> exchanges_;

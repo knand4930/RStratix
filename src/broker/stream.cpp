@@ -1,12 +1,21 @@
 #include "rstratix/broker/stream.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <charconv>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include <algorithm>
 #include <string_view>
 #include <unordered_map>
 
 #include "rstratix/broker/subject.hpp"
+#include "rstratix/common/bytes.hpp"
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 
@@ -29,6 +38,10 @@ json::object StreamConfig::to_json() const {
   o["compact"] = compact;
   o["dedup_window_ms"] = dedup_window_ms;
   o["dedup_max_entries"] = dedup_max_entries;
+  o["producer_sequences"] = producer_sequences;
+  o["max_producers"] = max_producers;
+  o["replicas"] = replicas;
+  o["follower_reads"] = follower_reads;
   o["partitioner"] = partitioner;
   o["partitioner_params"] = partitioner_params;
   o["segment_bytes"] = segment_bytes;
@@ -66,6 +79,16 @@ Result<StreamConfig> StreamConfig::from_json(const json::object& o) {
   c.compact = jsonu::boolean(o, "compact", false);
   c.dedup_window_ms = jsonu::num<std::int64_t>(o, "dedup_window_ms", 120'000);
   c.dedup_max_entries = jsonu::num<std::size_t>(o, "dedup_max_entries", 0);
+  c.producer_sequences = jsonu::boolean(o, "producer_sequences", false);
+  c.max_producers = jsonu::num<std::size_t>(o, "max_producers", 10'000);
+  if (c.producer_sequences && !c.max_producers) return err(Errc::invalid_argument, "max_producers must be >= 1");
+  c.replicas = std::max<std::uint32_t>(1, jsonu::num<std::uint32_t>(o, "replicas", 1));
+  c.follower_reads = jsonu::boolean(o, "follower_reads", false);
+  if (c.replicas > 1) {
+    if (std::any_of(c.subjects.begin(), c.subjects.end(), [&](auto& s) { return s != c.name; }))
+      return err(Errc::invalid_argument, "replicated streams take direct publishes only (no subject capture)");
+    if (c.storage == "memory") return err(Errc::invalid_argument, "replicated streams need persistent storage");
+  }
   c.partitioner = jsonu::str(o, "partitioner", "hash");
   c.partitioner_params = jsonu::obj(o, "partitioner_params");
   c.segment_bytes = jsonu::num<std::size_t>(o, "segment_bytes", 0);
@@ -84,6 +107,9 @@ storage::LogConfig Stream::log_config(const StreamConfig& c) const {
   if (c.fsync == "always") lc.fsync = FsyncPolicy::always;
   else if (c.fsync == "interval") lc.fsync = FsyncPolicy::interval;
   else if (c.fsync == "never") lc.fsync = FsyncPolicy::never;
+  // Replicated: the Raft log is what makes an acknowledged write durable, and the copy
+  // is flushed before that log is compacted.
+  if (c.replicas > 1 && lc.fsync == FsyncPolicy::always) lc.fsync = FsyncPolicy::interval;
   lc.retention_bytes = c.retention_bytes;
   lc.retention_ms = c.retention_ms;
   return lc;
@@ -107,9 +133,16 @@ Result<std::unique_ptr<Stream>> Stream::open(StreamConfig cfg, const std::filesy
   } catch (const std::exception& e) {
     return err(Errc::internal, std::format("opening stream {}: {}", cfg.name, e.what()));
   }
-  for (std::size_t p = 0; p < s->parts_.size(); ++p) s->part_mu_.push_back(std::make_unique<std::mutex>());
+  if (cfg.replicas > 1 && !s->parts_.front()->replicable())
+    return err(Errc::invalid_argument, "storage backend " + cfg.storage + " cannot hold replicated streams");
+  for (std::size_t p = 0; p < s->parts_.size(); ++p) {
+    s->part_mu_.push_back(std::make_unique<std::mutex>());
+    s->producers_.push_back(std::make_unique<Producers>());
+  }
   s->dedup_.configure(cfg.dedup_window_ms, cfg.dedup_max_entries);
+  s->replicated_ = cfg.replicas > 1;
   s->cfg_ = std::move(cfg);
+  s->load_state();
   s->rebuild_dedup();
   return s;
 }
@@ -126,7 +159,7 @@ void Stream::rebuild_dedup() {
       auto batch = parts_[p]->read(off, 4096, 16 << 20);
       if (batch.empty()) break;
       for (auto& m : batch)
-        if (!m.msg_id.empty()) dedup_.record(m.msg_id, p, m.offset, m.timestamp_ms);
+        if (!m.msg_id.empty() && !sequenced(m)) dedup_.record(m.msg_id, p, m.offset, m.timestamp_ms);
       off = batch.back().offset + 1;
     }
   }
@@ -150,9 +183,185 @@ std::uint32_t Stream::select_locked(const Message& m) const {
 std::uint64_t Stream::append_partition(std::uint32_t p, std::span<Message> msgs) {
   std::lock_guard pl(*part_mu_[p]);
   auto first = parts_[p]->append(msgs);
+  trim_locked(p);
+  return first;
+}
+
+void Stream::trim_locked(std::uint32_t p) {
   if (cfg_.max_msgs && parts_[p]->end_offset() - parts_[p]->start_offset() > cfg_.max_msgs)
     parts_[p]->truncate_prefix(parts_[p]->end_offset() - cfg_.max_msgs);
-  return first;
+}
+
+// ------------------------------------------------------------------ producer sequences
+std::optional<std::pair<std::string_view, std::uint64_t>> Stream::parse_sequence(std::string_view id) {
+  auto colon = id.rfind(':');
+  if (colon == std::string_view::npos || colon == 0 || colon + 1 == id.size()) return std::nullopt;
+  std::uint64_t n = 0;
+  auto [end, ec] = std::from_chars(id.data() + colon + 1, id.data() + id.size(), n);
+  if (ec != std::errc{} || end != id.data() + id.size()) return std::nullopt;
+  return std::pair(id.substr(0, colon), n);
+}
+
+void Stream::Producers::record(std::string_view name, State s, std::size_t max) {
+  auto [it, fresh] = map.try_emplace(std::string(name), s);
+  if (!fresh) {
+    by_age.erase({it->second.ts, it->first});
+    s.ts = std::max(s.ts, it->second.ts);
+    if (s.seq < it->second.seq) s.seq = it->second.seq, s.offset = it->second.offset;
+    it->second = s;
+  }
+  by_age.emplace(it->second.ts, it->first);
+  while (map.size() > max) {
+    map.erase(by_age.begin()->second);
+    by_age.erase(by_age.begin());
+  }
+}
+
+// Called under partition p's append lock with stored messages (offsets assigned).
+void Stream::record_producers(std::uint32_t p, std::span<const Message> ms, std::int64_t ts) {
+  if (!cfg_.producer_sequences) return;
+  // the last number of each producer in the batch is the one that counts
+  std::unordered_map<std::string_view, Producers::State> last;
+  for (auto& m : ms)
+    if (auto s = parse_sequence(m.msg_id))
+      if (auto& e = last[s->first]; !e.ts || s->second >= e.seq) e = {s->second, m.offset, ts};
+  for (auto& [name, st] : last) producers_[p]->record(name, st, cfg_.max_producers);
+  if (!last.empty()) state_dirty_ = true;
+}
+
+// A number identifies a message only if a repeat reaches the same partition.
+Result<void> Stream::check_sequence_locked(const Message& m, bool explicit_partition) const {
+  if (parts_.size() == 1 || explicit_partition || !sequenced(m)) return {};
+  if (cfg_.partitioner == "hash" && !m.key.empty()) return {};
+  return err(Errc::invalid_argument,
+             "producer_sequences on several partitions needs a key (hash partitioner) or an explicit partition, so that a repeated message "
+             "reaches the partition that holds it");
+}
+
+// State file: u32 crc32c(body) | body
+// body: u8 version | varint duplicates | varint parts | parts x (varint end offset
+//       | varint n | n x (str producer | varint seq | varint offset | svarint ts))
+// It is written without flushing the log first, so after a power loss it can be ahead of
+// the log: entries pointing past the end are dropped and the partition is read again.
+void Stream::load_state() {
+  if (!parts_.front()->persistent()) return;
+  std::vector<std::optional<std::uint64_t>> upto(parts_.size());
+  std::ifstream in(dir_ / "state", std::ios::binary);
+  std::string data((std::istreambuf_iterator<char>(in)), {});
+  try {
+    if (data.size() > 4) {
+      Reader h(data);
+      auto crc = h.fixed<std::uint32_t>();
+      auto body = std::string_view(data).substr(4);
+      if (crc32c(body) != crc) throw DecodeError("checksum");
+      Reader r(body);
+      if (r.u8() != 1) throw DecodeError("version");
+      duplicates_ = r.varint();
+      auto n = r.varint();
+      for (std::uint64_t p = 0; p < n; ++p) {
+        auto end = r.varint();
+        auto k = r.varint();
+        for (std::uint64_t i = 0; i < k; ++i) {
+          auto name = r.str();
+          Producers::State st;
+          st.seq = r.varint();
+          st.offset = r.varint();
+          st.ts = r.svarint();
+          if (cfg_.producer_sequences && p < parts_.size() && st.offset < parts_[p]->end_offset())
+            producers_[p]->record(name, st, cfg_.max_producers);
+        }
+        if (p < parts_.size() && end <= parts_[p]->end_offset()) upto[p] = end;
+      }
+    }
+  } catch (const DecodeError& e) {
+    log::warn("stream {}: state file unreadable ({}); reading the log instead", cfg_.name, e.what());
+    std::fill(upto.begin(), upto.end(), std::nullopt);
+  }
+  if (cfg_.producer_sequences)
+    for (std::uint32_t p = 0; p < parts_.size(); ++p) rebuild_producers(p, upto[p].value_or(0));
+}
+
+void Stream::rebuild_producers(std::uint32_t p, std::uint64_t from) {
+  for (auto off = std::max(from, parts_[p]->start_offset()); off < parts_[p]->end_offset();) {
+    auto batch = parts_[p]->read(off, 4096, 16 << 20);
+    if (batch.empty()) break;
+    record_producers(p, batch, batch.back().timestamp_ms);
+    off = batch.back().offset + 1;
+  }
+}
+
+void Stream::save_state() {
+  std::lock_guard sl(state_mu_);
+  if (!state_dirty_.exchange(false)) return;
+  std::string body;
+  Writer w(body);
+  std::filesystem::path path;
+  {
+    std::shared_lock lk(mu_);
+    if (parts_.empty() || !parts_.front()->persistent()) return;
+    path = dir_ / "state";
+    w.u8(1);
+    w.varint(duplicates_.load());
+    w.varint(parts_.size());
+    for (std::uint32_t p = 0; p < parts_.size(); ++p) {
+      std::lock_guard pl(*part_mu_[p]);
+      // Without producer sequences nothing vouches for the log: if they are enabled
+      // later, the partition is read from its start.
+      w.varint(cfg_.producer_sequences ? parts_[p]->end_offset() : 0);
+      w.varint(producers_[p]->map.size());
+      for (auto& [name, st] : producers_[p]->map) {
+        w.str(name);
+        w.varint(st.seq);
+        w.varint(st.offset);
+        w.svarint(st.ts);
+      }
+    }
+  }
+  std::string rec;
+  Writer(rec).fixed(crc32c(body));
+  rec += body;
+  auto tmp = path;
+  tmp += ".tmp";
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  bool ok = fd >= 0;
+  for (std::size_t at = 0; ok && at < rec.size();) {
+    auto n = ::write(fd, rec.data() + at, rec.size() - at);
+    if (n <= 0) ok = false;
+    else at += static_cast<std::size_t>(n);
+  }
+  ok = ok && ::fdatasync(fd) == 0;
+  if (fd >= 0) ::close(fd);
+  std::error_code ec;
+  if (ok) std::filesystem::rename(tmp, path, ec);
+  if (!ok || ec) {
+    state_dirty_ = true;  // retried at the next housekeeping round
+    std::filesystem::remove(tmp, ec);
+    log::warn("stream {}: cannot write the state file", path.parent_path().string());
+  }
+}
+
+std::vector<Stream::ProducerState> Stream::producers(const std::string& only) const {
+  std::vector<ProducerState> out;
+  std::shared_lock lk(mu_);
+  for (std::uint32_t p = 0; p < parts_.size(); ++p) {
+    std::lock_guard pl(*part_mu_[p]);
+    auto& m = producers_[p]->map;
+    auto add = [&](const std::string& n, const Producers::State& s) { out.push_back({n, p, s.seq, s.offset, s.ts}); };
+    if (only.empty()) {
+      for (auto& [n, s] : m) add(n, s);
+    } else if (auto it = m.find(only); it != m.end()) {
+      add(it->first, it->second);
+    }
+  }
+  return out;
+}
+
+std::optional<PublishAck> Stream::lookup(const std::string& id) const {
+  std::shared_lock lk(mu_);
+  if (!dedup_.enabled()) return std::nullopt;
+  auto h = const_cast<DedupWindow&>(dedup_).check(id, now_ms());
+  if (!h) return std::nullopt;
+  return PublishAck{cfg_.name, h->partition, h->offset, true};
 }
 
 // Called with mu_ shared.
@@ -161,7 +370,25 @@ Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_
   if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
     return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
   if (partition && *partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
+  if (auto c = check_sequence_locked(m, partition.has_value()); !c) return std::unexpected(c.error());
   auto now = now_ms();
+  if (sequenced(m)) {
+    try {
+      auto p = partition ? *partition : select_locked(m);
+      std::lock_guard pl(*part_mu_[p]);
+      auto s = *parse_sequence(m.msg_id);
+      if (auto it = producers_[p]->map.find(std::string(s.first)); it != producers_[p]->map.end() && s.second <= it->second.seq) {
+        note_duplicates(1);
+        return PublishAck{cfg_.name, p, it->second.offset, true};
+      }
+      auto off = parts_[p]->append(std::span<Message>(&m, 1));
+      record_producers(p, std::span<const Message>(&m, 1), now);
+      trim_locked(p);
+      return PublishAck{cfg_.name, p, off, false};
+    } catch (const std::exception& e) {
+      return err(Errc::internal, std::string("append failed: ") + e.what());
+    }
+  }
   bool dedup = !m.msg_id.empty() && dedup_.enabled();
   const std::string id = dedup ? m.msg_id : std::string();
   const std::string* ids[1] = {&id};
@@ -170,7 +397,7 @@ Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_
     std::vector<std::optional<DedupWindow::Hit>> hits;
     dedup_.acquire(ids, now, hits);
     if (hits[0]) {
-      duplicates_.fetch_add(1, std::memory_order_relaxed);
+      note_duplicates(1);
       return PublishAck{cfg_.name, hits[0]->partition, hits[0]->offset, true};
     }
     claim.ids.push_back(&id);
@@ -188,11 +415,19 @@ Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_
     dedup_.commit(std::span(&c, 1), now);
     claim.ids[0] = nullptr;
   }
-  published_.fetch_add(1, std::memory_order_relaxed);
   return PublishAck{cfg_.name, p, off, false};
 }
 
 Result<PublishAck> Stream::publish(Message m, std::optional<std::uint32_t> partition) {
+  if (replicated_) {
+    auto rep = replicator();
+    if (!rep) return err(Errc::unavailable, "replicated stream: replication is not running on this node (starting, stopping or not configured)");
+    std::vector<Message> one;
+    one.push_back(std::move(m));
+    auto r = rep->publish(std::move(one), partition);
+    if (!r) return std::unexpected(r.error());
+    return std::move(r->front());
+  }
   if (auto v = validate(m); !v) return std::unexpected(v.error());  // outside the publish lock
   Result<PublishAck> r;
   std::function<void(std::uint32_t, std::uint64_t)> hook;
@@ -206,6 +441,11 @@ Result<PublishAck> Stream::publish(Message m, std::optional<std::uint32_t> parti
 }
 
 Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs) {
+  if (replicated_) {
+    auto rep = replicator();
+    if (!rep) return err(Errc::unavailable, "replicated stream: replication is not running on this node (starting, stopping or not configured)");
+    return rep->publish(std::move(msgs), std::nullopt);
+  }
   std::vector<PublishAck> acks(msgs.size());
   for (std::size_t i = 0; i < msgs.size(); ++i)  // outside the publish lock; all or nothing
     if (auto v = validate(msgs[i]); !v) return err(v.error().code, std::format("message {}: {}", i, v.error().message));
@@ -219,7 +459,8 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
     for (auto& m : msgs) {
       if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
         return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
-      dedup |= !m.msg_id.empty();
+      if (auto c = check_sequence_locked(m, false); !c) return std::unexpected(c.error());
+      dedup |= !m.msg_id.empty() && !sequenced(m);
     }
     dedup = dedup && dedup_.enabled();
     // Ids are claimed, not locked: producers with different ids append in parallel. A
@@ -231,7 +472,7 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
     if (dedup) {
       std::unordered_map<std::string_view, std::size_t> first;
       for (std::size_t i = 0; i < msgs.size(); ++i) {
-        if (msgs[i].msg_id.empty()) continue;
+        if (msgs[i].msg_id.empty() || sequenced(msgs[i])) continue;
         auto [it, fresh] = first.try_emplace(msgs[i].msg_id, i);
         if (!fresh) {
           dup_of[i] = static_cast<std::ptrdiff_t>(it->second);
@@ -254,7 +495,7 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
         if (claim_of[i] >= 0)
           if (auto& h = hits[static_cast<std::size_t>(claim_of[i])]) {
             acks[i] = {cfg_.name, h->partition, h->offset, true};
-            duplicates_.fetch_add(1, std::memory_order_relaxed);
+            note_duplicates(1);
             continue;
           }
         groups[select_locked(msgs[i])].push_back(i);
@@ -265,10 +506,48 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
     for (auto& [p, idx] : groups) {
       std::vector<Message> batch;
       batch.reserve(idx.size());
-      for (auto i : idx) batch.push_back(std::move(msgs[i]));
       std::uint64_t first;
       try {
-        first = append_partition(p, batch);
+        if (!cfg_.producer_sequences) {
+          for (auto i : idx) batch.push_back(std::move(msgs[i]));
+          first = append_partition(p, batch);
+        } else {
+          // Checked and appended under the partition's lock: numbers of one producer that
+          // are not above the highest stored (or an earlier one of this batch) are repeats.
+          std::lock_guard pl(*part_mu_[p]);
+          std::unordered_map<std::string, std::uint64_t> high;
+          std::vector<std::size_t> kept, repeats;
+          std::vector<std::string> names;
+          for (auto i : idx) {
+            if (auto s = parse_sequence(msgs[i].msg_id)) {
+              std::string name(s->first);
+              auto h = high.find(name);
+              if (h == high.end())
+                if (auto it = producers_[p]->map.find(name); it != producers_[p]->map.end()) h = high.emplace(name, it->second.seq).first;
+              if (h != high.end() && s->second <= h->second) {
+                repeats.push_back(i);
+                names.push_back(std::move(name));
+                continue;
+              }
+              high[std::move(name)] = s->second;
+            }
+            kept.push_back(i);
+            batch.push_back(std::move(msgs[i]));
+          }
+          first = parts_[p]->end_offset();
+          if (!batch.empty()) {
+            first = parts_[p]->append(batch);
+            record_producers(p, batch, now);
+            trim_locked(p);
+          }
+          for (std::size_t k = 0; k < repeats.size(); ++k) {
+            auto it = producers_[p]->map.find(names[k]);
+            acks[repeats[k]] = {cfg_.name, p, it != producers_[p]->map.end() ? it->second.offset : 0, true};
+          }
+          note_duplicates(repeats.size());
+          idx = std::move(kept);
+          if (idx.empty()) continue;
+        }
       } catch (const std::exception& e) {
         return err(Errc::internal, std::string("append failed: ") + e.what());
       }
@@ -283,13 +562,12 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
       }
       if (!commits.empty()) dedup_.commit(commits, now);
       touched[p] = first + idx.size();
-      published_.fetch_add(idx.size(), std::memory_order_relaxed);
     }
     for (std::size_t i = 0; i < msgs.size(); ++i)
       if (dup_of[i] >= 0) {
         auto& o = acks[static_cast<std::size_t>(dup_of[i])];
         acks[i] = {cfg_.name, o.partition, o.offset, true};
-        duplicates_.fetch_add(1, std::memory_order_relaxed);
+        note_duplicates(1);
       }
     hook = hook_;
   }
@@ -332,6 +610,7 @@ Result<void> Stream::update(const StreamConfig& next) {
   std::unique_lock lk(mu_);
   if (next.name != cfg_.name) return err(Errc::invalid_argument, "stream name cannot change");
   if (next.storage != cfg_.storage) return err(Errc::invalid_argument, "storage backend cannot change");
+  if (next.replicas != cfg_.replicas) return err(Errc::invalid_argument, "replicas cannot change; create a new stream");
   if (next.partitions < cfg_.partitions)
     return err(Errc::invalid_argument, "partition count can only increase (key ordering would break)");
   if (next.partitioner != cfg_.partitioner || next.partitioner_params != cfg_.partitioner_params) {
@@ -347,11 +626,18 @@ Result<void> Stream::update(const StreamConfig& next) {
     return err(Errc::internal, e.what());
   }
   while (part_mu_.size() < parts_.size()) part_mu_.push_back(std::make_unique<std::mutex>());
+  while (producers_.size() < parts_.size()) producers_.push_back(std::make_unique<Producers>());
+  bool learn = next.producer_sequences && !cfg_.producer_sequences;
   for (auto& part : parts_) part->set_retention(next.retention_bytes, next.retention_ms);
   dedup_.configure(next.dedup_window_ms, next.dedup_max_entries);
   auto subjects = next.subjects.empty() ? std::vector<std::string>{next.name} : next.subjects;
   cfg_ = next;
   cfg_.subjects = std::move(subjects);
+  if (!cfg_.producer_sequences)
+    for (auto& t : producers_) *t = {};
+  else if (learn)  // just enabled: learn from what is stored
+    for (std::uint32_t p = 0; p < parts_.size(); ++p) rebuild_producers(p, 0);
+  state_dirty_ = true;
   return {};
 }
 
@@ -376,6 +662,128 @@ void Stream::tick(std::int64_t now) {
 void Stream::flush() {
   std::shared_lock lk(mu_);
   for (auto& p : parts_) p->flush();
+}
+
+// ------------------------------------------------------------------ replication
+void Stream::note_duplicates(std::uint64_t n) {
+  if (!n) return;
+  duplicates_.fetch_add(n, std::memory_order_relaxed);
+  state_dirty_ = true;
+}
+
+void Stream::raise_duplicates(std::uint64_t total) {
+  auto cur = duplicates_.load(std::memory_order_relaxed);
+  while (cur < total && !duplicates_.compare_exchange_weak(cur, total, std::memory_order_relaxed)) {}
+  if (cur < total) state_dirty_ = true;
+}
+
+void Stream::set_replicator(std::shared_ptr<Replicator> r) {
+  std::unique_lock lk(mu_);
+  replicator_ = std::move(r);
+}
+
+std::shared_ptr<Stream::Replicator> Stream::replicator() const {
+  std::shared_lock lk(mu_);
+  return replicator_;
+}
+
+std::optional<Error> Stream::read_refusal() const {
+  if (!replicated_) return std::nullopt;
+  if (auto r = replicator()) return r->read_refusal();
+  return Error{Errc::unavailable, "replicated stream: replication is not running on this node (starting, stopping or not configured)"};
+}
+
+Result<std::vector<std::uint32_t>> Stream::prepare_replicated(std::vector<Message>& ms, std::optional<std::uint32_t> partition) const {
+  for (std::size_t i = 0; i < ms.size(); ++i)
+    if (auto v = validate(ms[i]); !v) return err(v.error().code, std::format("message {}: {}", i, v.error().message));
+  std::shared_lock lk(mu_);
+  if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
+  if (partition && *partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
+  auto now = now_ms();
+  std::vector<std::uint32_t> out;
+  out.reserve(ms.size());
+  try {
+    for (auto& m : ms) {
+      if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size) return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
+      // Checked here because an entry must not fail once it is committed.
+      if (defaults_.max_record_bytes && m.approx_bytes() + 64 > defaults_.max_record_bytes)
+        return err(Errc::limit_exceeded, "message exceeds max_record_bytes");
+      if (auto c = check_sequence_locked(m, partition.has_value()); !c) return std::unexpected(c.error());
+      if (!m.timestamp_ms) m.timestamp_ms = now;
+      out.push_back(partition ? *partition : select_locked(m));
+    }
+  } catch (const std::exception& e) {
+    return err(Errc::internal, std::string("partition selection failed: ") + e.what());
+  }
+  return out;
+}
+
+std::optional<DedupWindow::Hit> Stream::stored_duplicate(const Message& m, std::uint32_t p, std::int64_t now) {
+  if (m.msg_id.empty()) return std::nullopt;
+  std::shared_lock lk(mu_);
+  if (sequenced(m)) {
+    auto s = *parse_sequence(m.msg_id);
+    std::lock_guard pl(*part_mu_.at(p));
+    auto it = producers_[p]->map.find(std::string(s.first));
+    if (it == producers_[p]->map.end() || s.second > it->second.seq) return std::nullopt;
+    return DedupWindow::Hit{p, it->second.offset};
+  }
+  return dedup_.enabled() ? dedup_.check(m.msg_id, now) : std::nullopt;
+}
+
+std::uint64_t Stream::apply_publish(std::uint32_t p, std::span<Message> ms, std::int64_t ts) {
+  std::uint64_t first;
+  std::function<void(std::uint32_t, std::uint64_t)> hook;
+  {
+    std::shared_lock lk(mu_);
+    {
+      std::lock_guard pl(*part_mu_.at(p));
+      first = parts_[p]->append(ms);
+      record_producers(p, ms, ts);
+      trim_locked(p);
+    }
+    if (dedup_.enabled())
+      for (auto& m : ms)
+        if (!m.msg_id.empty() && !sequenced(m)) dedup_.record(m.msg_id, p, m.offset, ts);
+    hook = hook_;
+  }
+  if (hook) hook(p, first + ms.size());
+  return first;
+}
+
+void Stream::apply_truncate(std::uint32_t p, std::uint64_t upto) {
+  std::shared_lock lk(mu_);
+  if (p < parts_.size()) parts_[p]->truncate_prefix(upto);
+}
+
+void Stream::import_messages(std::uint32_t p, std::vector<Message> ms) {
+  if (ms.empty()) return;
+  auto now = now_ms();
+  std::shared_lock lk(mu_);
+  std::lock_guard pl(*part_mu_.at(p));
+  parts_[p]->append_at(ms);
+  record_producers(p, ms, ms.back().timestamp_ms);
+  if (auto w = cfg_.dedup_window_ms; dedup_.enabled())
+    for (auto& m : ms)
+      if (!m.msg_id.empty() && !sequenced(m) && m.timestamp_ms > now - w) dedup_.record(m.msg_id, p, m.offset, m.timestamp_ms);
+}
+
+void Stream::advance_to(std::uint32_t p, std::uint64_t offset, bool drop_older) {
+  std::shared_lock lk(mu_);
+  std::lock_guard pl(*part_mu_.at(p));
+  parts_[p]->advance_to(offset);
+  if (drop_older) parts_[p]->truncate_prefix(offset);
+}
+
+void Stream::import_producers(const std::vector<ProducerState>& ps, std::uint64_t dups) {
+  std::shared_lock lk(mu_);
+  for (auto& s : ps) {
+    if (s.partition >= parts_.size() || !cfg_.producer_sequences) continue;
+    std::lock_guard pl(*part_mu_[s.partition]);
+    producers_[s.partition]->record(s.producer, {s.sequence, s.offset, s.ts}, cfg_.max_producers);
+  }
+  raise_duplicates(dups);
+  state_dirty_ = true;
 }
 
 void Stream::enforce_retention(std::int64_t now,
@@ -422,7 +830,7 @@ json::object Stream::info() const {
   json::object o;
   o["config"] = cfg_.to_json();
   json::array parts;
-  std::uint64_t msgs = 0, bytes = 0;
+  std::uint64_t msgs = 0, bytes = 0, published = 0;
   for (std::uint32_t p = 0; p < parts_.size(); ++p) {
     json::object po;
     auto s = parts_[p]->start_offset(), e = parts_[p]->end_offset(), b = parts_[p]->size_bytes();
@@ -431,15 +839,17 @@ json::object Stream::info() const {
     po["end_offset"] = e;
     po["bytes"] = b;
     msgs += e - s;
+    published += e;  // every message ever stored has an offset below the end
     bytes += b;
     parts.push_back(std::move(po));
   }
   o["partitions"] = std::move(parts);
   o["messages"] = msgs;
   o["bytes"] = bytes;
-  o["published"] = published_.load();
+  o["published"] = published;
   o["duplicates"] = duplicates_.load();
   o["persistent"] = parts_.empty() ? false : parts_[0]->persistent();
+  if (replicator_) o["replication"] = replicator_->describe();
   return o;
 }
 

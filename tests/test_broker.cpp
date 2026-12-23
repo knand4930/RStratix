@@ -279,7 +279,7 @@ TEST("broker/transactions: all or nothing across streams and a queue") {
   CHECK_EQ(stream_total(b, "orders"), 5u);
   // every message carries its transaction tag
   auto got = REQUIRE_OK(b.fetch("audit", 0, 0, 10, 1 << 20));
-  CHECK(got.size() == 5u && got[0].header("x-txn") != nullptr);
+  CHECK(got.size() == 5u && got[0].header("x-txn") == nullptr);
 }
 
 TEST("broker/transactions: recovery re-applies a committed transaction exactly once") {

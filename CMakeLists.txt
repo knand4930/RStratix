@@ -119,6 +119,7 @@ target_compile_definitions(rstratix_core PUBLIC RSTRATIX_VERSION="${PROJECT_VERS
 
 add_library(rstratix_server_lib
   src/net/tcp_server.cpp
+  src/net/udp_server.cpp
   src/node/runtime.cpp
   src/node/sampler.cpp
   src/node/cluster.cpp
@@ -135,7 +136,7 @@ add_library(rstratix_server_lib
 )
 target_link_libraries(rstratix_server_lib PUBLIC rstratix_core rstratix_client OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
 
-add_library(rstratix_client src/client/client.cpp src/net/http_client.cpp)
+add_library(rstratix_client src/client/client.cpp src/client/cluster_client.cpp src/client/udp_publisher.cpp src/net/quic.cpp src/net/http_client.cpp)
 target_link_libraries(rstratix_client PUBLIC rstratix_core OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
 
 add_executable(rstratixd src/server/main.cpp)
@@ -221,12 +222,18 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_federation.cpp
     tests/test_schema.cpp
     tests/test_tenants.cpp
+    tests/test_replicated_stream.cpp
+    tests/test_transports.cpp
+    tests/test_exactly_once.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)
   target_compile_definitions(rstratix_tests PRIVATE RSTRATIX_CLI_PATH="$<TARGET_FILE:rstratix>")
   add_dependencies(rstratix_tests rstratix rstratixd)
-  add_test(NAME rstratix_tests COMMAND rstratix_tests)
+  # Independent parts, so that `ctest -j4` runs them side by side.
+  foreach(shard RANGE 0 3)
+    add_test(NAME rstratix_tests_${shard} COMMAND rstratix_tests --shard=${shard}/4)
+  endforeach()
 endif()
 
 set_target_properties(rstratixd PROPERTIES ENABLE_EXPORTS ON)  # plugins resolve registry symbols
@@ -338,6 +345,7 @@ set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION /etc /usr/lib/systemd /usr/lib
 include(CPack)
 
 # Standalone binary tarball (generic Linux): `cmake --build build-pkg --target binary-tarball`
+file(GLOB RSTRATIX_TARBALL_DOCS ${CMAKE_SOURCE_DIR}/README.md ${CMAKE_SOURCE_DIR}/LICENSE* ${CMAKE_SOURCE_DIR}/NOTICE* ${CMAKE_SOURCE_DIR}/CHANGELOG*)
 add_custom_target(binary-tarball
   COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_BINARY_DIR}/tarball
   COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin
@@ -345,6 +353,9 @@ add_custom_target(binary-tarball
   COMMAND strip ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratixd ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rstratix ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/bin/rsxctl
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/packaging ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/packaging
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/share/dashboard/index.html ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/share/rstratix/dashboard/index.html
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/docs ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/docs
+  COMMAND find ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/docs -name "*.jsonl" -delete  # local output, not in git
+  COMMAND ${CMAKE_COMMAND} -E copy ${RSTRATIX_TARBALL_DOCS} ${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}/
   COMMAND ${CMAKE_COMMAND} -DLIB=${RSTRATIX_JEMALLOC_LIB} -DDEST=${CMAKE_BINARY_DIR}/tarball/rstratix-${PROJECT_VERSION}
           -P ${CMAKE_SOURCE_DIR}/cmake/BundleJemalloc.cmake
   COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_BINARY_DIR}/tarball tar -czf ${CMAKE_BINARY_DIR}/rstratix-${PROJECT_VERSION}-linux-${CMAKE_SYSTEM_PROCESSOR}.tar.gz rstratix-${PROJECT_VERSION}

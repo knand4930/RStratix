@@ -2,6 +2,11 @@
 
 RStratix includes an in-memory key-value cache. It is written from scratch inside RStratix, with no Redis, Dragonfly or other third-party cache code. It speaks the Redis protocol (RESP2 and RESP3), so existing Redis clients and tools work against it unchanged. The same keys are also reachable over the HTTP API.
 
+> **Memory only, and separate on every node.** The cache is never written to disk and never
+> replicated. A restart, a crash or a failover empties it, and each node of a cluster holds
+> different keys. This also applies in a cluster where queues and streams are replicated.
+> Keep only what can be rebuilt from elsewhere; durable data belongs in streams and queues.
+
 It needs no new port:
 
 | Access | Where | Example |

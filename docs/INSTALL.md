@@ -297,6 +297,19 @@ Check the installed version with `rstratix version`.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
 
+### Upgrading to 0.16
+
+- No data migration: data directories and configuration files from 0.15 work unchanged.
+- **Clusters:** upgrade every node before creating the first replicated stream.
+- **Going back to 0.15:** messages stored by a 0.16 transaction carry a mark that older
+  versions do not know. If transactions were used since the upgrade, restore a backup
+  instead of only replacing the binaries.
+- **Transactions** no longer add an `x-txn` header to messages. A consumer that read it
+  needs another way to group them.
+- **QUIC** (`quic_port`) needs a build against OpenSSL 3.5 or newer. Ubuntu 24.04 ships
+  3.0, so its packages do not have it; the configuration check says so. Both `quic_port`
+  and `udp_port` are off by default and use UDP: open the port in the firewall.
+
 ### Upgrading to 0.15
 
 - No data migration: data directories and configuration files from 0.14 work unchanged,

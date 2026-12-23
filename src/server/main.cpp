@@ -11,7 +11,8 @@ using namespace rstratix;
 namespace {
 void print_help() {
   std::cout << "rstratixd - RStratix messaging, task distribution and streaming node\n\n"
-               "usage: rstratixd [--config=FILE] [--key=value ...]\n\n"
+               "usage: rstratixd [--config=FILE] [--key=value ...]\n"
+               "       rstratixd --version | --help | --check-config\n\n"
                "Every setting can also be given as RSTRATIX_<KEY> in the environment.\n"
                "Settings marked * can be changed at runtime (rstratix config set / PUT /api/v1/config/<key>).\n\n";
   for (auto& k : Config::keys()) std::cout << "  --" << k.name << (k.dynamic ? " *" : "") << "\n      " << k.description << "\n";
@@ -19,8 +20,14 @@ void print_help() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  for (int i = 1; i < argc; ++i)
-    if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") return print_help(), 0;
+  for (int i = 1; i < argc; ++i) {
+    std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") return print_help(), 0;
+    if (a == "--version" || a == "-V" || a == "version") {
+      std::cout << "rstratixd " << RSTRATIX_VERSION << "\n";
+      return 0;
+    }
+  }
 
   bool check_only = false;
   std::vector<const char*> args;

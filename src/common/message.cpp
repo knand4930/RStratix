@@ -5,10 +5,11 @@ namespace rstratix {
 namespace {
 enum Flags : std::uint8_t {
   kHasKey = 1, kHasHeaders = 2, kHasReply = 4, kHasMsgId = 8, kHasDeliverAt = 16, kHasExpires = 32, kHasPrio = 64,
+  kHasTxn = 128,  // stored records only
 };
 }
 
-void encode_message_head(Writer& w, const Message& m) {
+void encode_message_head(Writer& w, const Message& m, bool stored) {
   std::uint8_t f = 0;
   if (!m.key.empty()) f |= kHasKey;
   if (!m.headers.empty()) f |= kHasHeaders;
@@ -17,6 +18,7 @@ void encode_message_head(Writer& w, const Message& m) {
   if (m.deliver_at_ms) f |= kHasDeliverAt;
   if (m.expires_at_ms) f |= kHasExpires;
   if (m.priority) f |= kHasPrio;
+  if (stored && m.txn_id) f |= kHasTxn;
   w.u8(f);
   w.varint(m.offset);
   w.svarint(m.timestamp_ms);
@@ -34,6 +36,10 @@ void encode_message_head(Writer& w, const Message& m) {
   if (f & kHasDeliverAt) w.svarint(m.deliver_at_ms);
   if (f & kHasExpires) w.svarint(m.expires_at_ms);
   if (f & kHasPrio) w.u8(m.priority);
+  if (f & kHasTxn) {
+    w.fixed(m.txn_id);
+    w.varint(m.txn_item);
+  }
   w.varint(m.payload.size());
 }
 
@@ -42,9 +48,10 @@ void encode_message(Writer& w, const Message& m) {
   w.raw(m.payload);
 }
 
-Message decode_message(Reader& r) {
+Message decode_message(Reader& r, bool stored) {
   Message m;
   auto f = r.u8();
+  if ((f & kHasTxn) && !stored) throw DecodeError("reserved message flag");
   m.offset = r.varint();
   m.timestamp_ms = r.svarint();
   m.subject = r.str();
@@ -63,6 +70,10 @@ Message decode_message(Reader& r) {
   if (f & kHasDeliverAt) m.deliver_at_ms = r.svarint();
   if (f & kHasExpires) m.expires_at_ms = r.svarint();
   if (f & kHasPrio) m.priority = r.u8();
+  if (f & kHasTxn) {
+    m.txn_id = r.fixed<std::uint64_t>();
+    m.txn_item = static_cast<std::uint32_t>(r.varint());
+  }
   m.payload = r.str();
   return m;
 }

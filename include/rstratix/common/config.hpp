@@ -47,6 +47,8 @@ struct Config {
   std::string data_dir = "./data";
   std::string tcp_host = "127.0.0.1";  // secure default: expose explicitly
   std::uint16_t tcp_port = 7420;
+  std::uint16_t quic_port = 0;  // UDP port for the binary protocol over QUIC (0 = off; needs tls_cert)
+  std::uint16_t udp_port = 0;   // UDP port for publish-only datagrams, not encrypted (0 = off)
   std::string http_host = "127.0.0.1";
   std::uint16_t http_port = 7480;
   bool http_enabled = true;

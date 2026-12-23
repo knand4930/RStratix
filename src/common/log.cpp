@@ -83,11 +83,18 @@ std::string iso(std::int64_t us) {
   return std::format("{:%FT%T}Z", std::chrono::floor<std::chrono::milliseconds>(tp));
 }
 
+// Caller holds file_mu.
 fs::path new_file_path(const std::string& dir) {
-  auto now = std::chrono::system_clock::now();
-  // zero-padded sequence: names sort chronologically even with several rotations per second
-  return fs::path(dir) / std::format("rstratix-{:%Y%m%dT%H%M%S}-{:016}.jsonl",
-                                     std::chrono::floor<std::chrono::seconds>(now), S().seq.load());
+  auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+  // Zero-padded number: names sort chronologically even with several rotations per second.
+  // It grows with every file: the record sequence alone stands still while a burst that was
+  // queued at once is written, and the "new" file would be the full one again.
+  static std::uint64_t last = 0;
+  std::error_code ec;
+  for (last = std::max(last + 1, S().seq.load());; ++last) {
+    auto p = fs::path(dir) / std::format("rstratix-{:%Y%m%dT%H%M%S}-{:016}.jsonl", now, last);
+    if (!fs::exists(p, ec)) return p;
+  }
 }
 
 // Start time encoded in a log file name (rstratix-YYYYmmddTHHMMSS-…), 0 if unparsable.

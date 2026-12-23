@@ -2,8 +2,9 @@
 
 ## Test suites
 
-`./build/rstratix_tests [filter]` runs everything (217 tests). The optional argument is a
-substring filter, for example `./build/rstratix_tests queue`. Set `RSTRATIX_TEST_LOG=1`
+`./build/rstratix_tests [filter]` runs everything (238 tests). The optional argument is a
+substring filter, for example `./build/rstratix_tests queue`. `--shard=i/n` runs every n-th
+test, so that parts can run side by side; `ctest --test-dir build -j4` does so with four. Set `RSTRATIX_TEST_LOG=1`
 for debug and audit output.
 
 | Suite | File | Covers |
@@ -28,8 +29,10 @@ for debug and audit output.
 | cluster | `tests/test_cluster.cpp` | three nodes: membership, coordinator, token replication + revocation, forwarding, node scope, drain, log fan-out, failure detection, removal, forged RPC |
 | auth-policies | `tests/test_auth_policies.cpp` | Argon2id, users + lockout, config validation, per-surface policies, separate listeners, persisted config + restore, `generate --token` menu |
 | install | `tests/test_install.cpp` | data-dir lock, storage format guard, conf.d + reload, minimal profile, `--check-config`, CLI install/component/uninstall |
-
 | raft | `tests/test_raft.cpp`, `tests/test_raft_group.cpp` | deterministic simulation (loss, reordering, partitions, crash/restart) with election and state-machine safety checks; real TCP and disk groups: failover, restart, torn tails, snapshots, membership, mutual TLS (impersonation and plain peers refused), a replica that lost its disk |
+| replicated streams | `tests/test_replicated_stream.cpp` | three complete nodes: publish, dedup and identical copies, leader loss under load, a wiped node, snapshots, group offsets across a leader change, purge / update / delete with a node down, a node stopping under full load; `ClusterClient` consumers through a failover |
+| transports | `tests/test_transports.cpp` | QUIC: publishes, pushes, multi-megabyte messages, parallel producers, certificate checks, mutual TLS identity, allowlist, listener stop; UDP: answers, repeats, fragments, garbage, answer size, permissions |
+| exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
 
 **Process-level tools** (installed with `rstratix-cluster-tools`; each prints one
 `RESULT` JSON line and exits non-zero on a failed check):
@@ -40,7 +43,7 @@ for debug and audit output.
 | `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours) |
 | `rstratix-cachebench` | load generator for the RStratix cache (Redis protocol): threads × connections, pipelining, SET:GET ratio, value size, skewed keys, collection workloads, authentication; reports ops/s, p50/p99/p99.9, GET hit rate and server CPU per request. `bench/cache/run.sh` runs builds side by side, for example the last release against the current one, with optional memory limit and eviction policy ([benchmarks/cache.md](benchmarks/cache.md)) |
 | `rstratix-chaostest` | 3- or 5-node clusters: `partition` (leader isolated, minority split, every link cut, healed), `ack-kill` (leader SIGKILL while acks are confirmed), `soak` (mixed load with periodic kills), `bench` (batched and single publishes, consume + ack), `resync` (wiped follower catches up a backlog), `power-loss` (remote only). Each run checks: nothing acknowledged lost, no confirmed ack returned, identical replica state (jobs held, next sequence). `--remote 1=host1,2=host2,3=host3 --ssh "ssh {host}"` drives installed nodes on separate machines: systemd for start and kill, iptables for partitions, sysrq for power loss. Set `CHAOS_PROBE=1` to print replication status every 200 ms |
-| `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower |
+| `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower; `--scenario stream` SIGKILLs stream leaders in turn while producers publish, then compares every copy record by record |
 
 **Separate machines.** `rstratix-chaostest --remote` runs the failure scenarios against
 three installed nodes. The three-machine report used it on AWS, one node per availability

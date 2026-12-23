@@ -13,6 +13,7 @@
 
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
+#include "rstratix/net/quic.hpp"
 
 namespace rstratix::client {
 
@@ -27,6 +28,8 @@ struct Client::Impl {
   std::unique_ptr<asio::ssl::context> ssl_ctx;
   std::unique_ptr<tcp::socket> plain;
   std::unique_ptr<asio::ssl::stream<tcp::socket>> tls;
+  std::unique_ptr<net::QuicClient> quic_conn;
+  std::unique_ptr<net::QuicStream> quic;
   asio::steady_timer signal{strand};
   std::mutex out_mu;
   std::string out;
@@ -34,6 +37,12 @@ struct Client::Impl {
   std::thread thread;
 
   tcp::socket& lowest() { return tls ? tls->next_layer() : *plain; }
+  void shut() {
+    if (quic) return quic->close();
+    boost::system::error_code ec;
+    lowest().shutdown(tcp::socket::shutdown_both, ec);
+    lowest().close(ec);
+  }
 };
 
 Client::Client(Options o) : opts_(std::move(o)), impl_(std::make_unique<Impl>()) {}
@@ -46,24 +55,31 @@ void Client::close() {
     return;
   }
   asio::post(impl_->strand, [this] {
-    boost::system::error_code ec;
-    impl_->lowest().shutdown(tcp::socket::shutdown_both, ec);
-    impl_->lowest().close(ec);
+    impl_->shut();
     impl_->signal.cancel();
   });
   if (impl_->thread.joinable() && impl_->thread.get_id() != std::this_thread::get_id()) impl_->thread.join();
+  fail_pending("connection closed");
+  cb_thread_.request_stop();
+  cb_cv_.notify_all();
+}
+
+// closed_ is set: every request waiting for a reply gets an error, blocking and
+// asynchronous ones alike. Callbacks run without the lock, they may call back in.
+void Client::fail_pending(const char* why) {
+  std::map<std::uint32_t, ReplyFn> cbs;
   {
     std::lock_guard lk(pend_mu_);
     for (auto& [_, p] : pending_) {
       std::string b;
       Writer w(b);
-      proto::encode_error(w, Errc::unavailable, "connection closed");
+      proto::encode_error(w, Errc::unavailable, why);
       p.set_value({Op::ERR, b});
     }
     pending_.clear();
+    cbs.swap(pending_cb_);
   }
-  cb_thread_.request_stop();
-  cb_cv_.notify_all();
+  for (auto& [_, cb] : cbs) cb(err(Errc::unavailable, why));
 }
 
 namespace {
@@ -118,7 +134,13 @@ Result<std::unique_ptr<Client>> Client::connect(Options opts) {
   std::unique_ptr<Client> c(new Client(std::move(opts)));
   auto& I = *c->impl_;
   I.signal.expires_at(asio::steady_timer::time_point::max());
-  try {
+  if (c->opts_.quic) {
+    auto& o = c->opts_;
+    auto q = net::QuicClient::connect({o.host, o.port, o.tls_ca, o.tls_cert, o.tls_key, o.tls_verify, o.connect_timeout, o.dead_peer_timeout});
+    if (!q) return err(Errc::unavailable, std::format("connect {}:{}: {}", o.host, o.port, q.error().message));
+    I.quic_conn = std::move(*q);
+    I.quic = std::make_unique<net::QuicStream>(I.strand, I.quic_conn->pipe());
+  } else try {
     tcp::resolver res(I.io);
     auto eps = res.resolve(c->opts_.host, std::to_string(c->opts_.port));
     if (c->opts_.tls) {
@@ -153,7 +175,8 @@ Result<std::unique_ptr<Client>> Client::connect(Options opts) {
     char tmp[64 * 1024];
     try {
       for (;;) {
-        std::size_t n = I.tls ? co_await I.tls->async_read_some(asio::buffer(tmp), asio::use_awaitable)
+        std::size_t n = I.quic ? co_await I.quic->async_read_some(asio::buffer(tmp), asio::use_awaitable)
+                        : I.tls ? co_await I.tls->async_read_some(asio::buffer(tmp), asio::use_awaitable)
                               : co_await I.plain->async_read_some(asio::buffer(tmp), asio::use_awaitable);
         in.append(tmp, n);
         std::size_t off = 0;
@@ -169,16 +192,7 @@ Result<std::unique_ptr<Client>> Client::connect(Options opts) {
       }
     } catch (const std::exception&) {
     }
-    if (!self->closed_.exchange(true)) {
-      std::lock_guard lk(self->pend_mu_);
-      for (auto& [_, p] : self->pending_) {
-        std::string b;
-        Writer w(b);
-        proto::encode_error(w, Errc::unavailable, "connection lost");
-        p.set_value({Op::ERR, b});
-      }
-      self->pending_.clear();
-    }
+    if (!self->closed_.exchange(true)) self->fail_pending("connection lost");
     I.signal.cancel();
   }, asio::detached);
   // writer
@@ -197,7 +211,8 @@ Result<std::unique_ptr<Client>> Client::connect(Options opts) {
         continue;
       }
       boost::system::error_code ec;
-      if (I.tls) co_await asio::async_write(*I.tls, asio::buffer(local), asio::redirect_error(asio::use_awaitable, ec));
+      if (I.quic) co_await asio::async_write(*I.quic, asio::buffer(local), asio::redirect_error(asio::use_awaitable, ec));
+      else if (I.tls) co_await asio::async_write(*I.tls, asio::buffer(local), asio::redirect_error(asio::use_awaitable, ec));
       else co_await asio::async_write(*I.plain, asio::buffer(local), asio::redirect_error(asio::use_awaitable, ec));
       if (ec) co_return;
       local.clear();
@@ -208,6 +223,7 @@ Result<std::unique_ptr<Client>> Client::connect(Options opts) {
 
   json::object hello{{"user", c->opts_.user}, {"password", c->opts_.password}, {"token", c->opts_.token},
                      {"client_id", c->opts_.client_id}, {"protocol", proto::kVersion}};
+  if (c->opts_.ordered_publish) hello["ordered_publish"] = true;
   auto r = c->call(Op::CONNECT, json::serialize(hello), c->opts_.connect_timeout);
   if (!r) return std::unexpected(r.error());
   boost::system::error_code ec;
@@ -334,7 +350,11 @@ void Client::call_async(Op op, std::string_view body, ReplyFn done) {
   auto corr = next_corr_.fetch_add(1);
   if (corr == 0) corr = next_corr_.fetch_add(1);
   {
-    std::lock_guard lk(pend_mu_);
+    std::unique_lock lk(pend_mu_);
+    if (closed_) {  // checked under the lock: fail_pending() must not miss this one
+      lk.unlock();
+      return done(err(Errc::unavailable, "connection closed"));
+    }
     pending_cb_[corr] = std::move(done);
   }
   auto& I = *impl_;
@@ -352,7 +372,11 @@ void Client::call_async_framed(Op op, std::string&& frame, ReplyFn done) {
   auto corr = next_corr_.fetch_add(1);
   if (corr == 0) corr = next_corr_.fetch_add(1);
   {
-    std::lock_guard lk(pend_mu_);
+    std::unique_lock lk(pend_mu_);
+    if (closed_) {  // checked under the lock: fail_pending() must not miss this one
+      lk.unlock();
+      return done(err(Errc::unavailable, "connection closed"));
+    }
     pending_cb_[corr] = std::move(done);
   }
   std::string hdr;
@@ -665,6 +689,7 @@ Result<std::string> Client::call(Op op, std::string_view body, std::chrono::mill
   std::future<std::pair<Op, std::string>> fut;
   {
     std::lock_guard lk(pend_mu_);
+    if (closed_) return err(Errc::unavailable, "connection closed");
     fut = pending_[corr].get_future();
   }
   auto& I = *impl_;
@@ -799,6 +824,37 @@ Result<proto::PubAckBody> Client::publish_stream(const std::string& stream, Mess
   w.svarint(partition ? static_cast<std::int64_t>(*partition) : -1);
   encode_message(w, m);
   return parse_puback(call(Op::PUB_STREAM, b, opts_.request_timeout));
+}
+
+Result<void> Client::resume_publish(const std::string& stream) {
+  std::string b;
+  Writer(b).str(stream);
+  auto r = call(Op::PUB_RESUME, b, opts_.request_timeout);
+  if (!r) return std::unexpected(r.error());
+  return {};
+}
+
+Result<std::vector<Client::ProducerState>> Client::producers(const std::string& stream, const std::string& producer) {
+  auto r = admin({{"op", "stream.producers"}, {"name", stream}, {"producer", producer}});
+  if (!r) return std::unexpected(r.error());
+  std::vector<ProducerState> out;
+  for (auto& x : r->as_object()["producers"].as_array()) {
+    auto& o = x.as_object();
+    out.push_back({jsonu::str(o, "producer"), jsonu::num<std::uint32_t>(o, "partition"), jsonu::num<std::uint64_t>(o, "sequence"),
+                   jsonu::num<std::uint64_t>(o, "offset")});
+  }
+  return out;
+}
+
+Result<std::vector<Client::StoredId>> Client::lookup(const std::string& stream, const std::vector<std::string>& ids) {
+  auto r = admin({{"op", "stream.lookup"}, {"name", stream}, {"ids", jsonu::to_array(ids)}});
+  if (!r) return std::unexpected(r.error());
+  std::vector<StoredId> out;
+  for (auto& x : r->as_object()["stored"].as_array()) {
+    auto& o = x.as_object();
+    out.push_back({jsonu::str(o, "id"), jsonu::num<std::uint32_t>(o, "partition"), jsonu::num<std::uint64_t>(o, "offset")});
+  }
+  return out;
 }
 
 Result<std::vector<proto::PubAckBody::StreamAck>> Client::publish_batch(const std::string& stream, std::vector<Message> msgs) {

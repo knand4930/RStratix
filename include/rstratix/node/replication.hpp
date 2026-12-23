@@ -1,14 +1,18 @@
 #pragma once
-// Raft replication of queues across the cluster's replicas.
+// Raft replication of queues and streams across the cluster's replicas.
 //
 // Groups:
-//   group 1 (metadata)  replicates which queues are replicated: queue.create / queue.delete.
-//                       Every replica applies it by opening the queue locally and starting
-//                       the queue's own group.
+//   group 1 (metadata)  replicates which queues and streams are replicated (create, delete).
+//                       Every replica applies it by opening the resource locally and starting
+//                       its own group.
 //   one group per queue replicates its data: publish batches and settlements (acks,
 //                       terms, expiries, dead-lettering). Every replica applies them to its
 //                       own durable copy in the same order, so sequence numbers (delivery
 //                       tags) agree on every node.
+//
+//   one group per stream replicates all its partitions: publish batches, consumer-group
+//                       offsets, truncations and configuration changes. One batch is one
+//                       entry, so it is stored completely or not at all, on every partition.
 //
 // The leader of a queue's group serves it: publishes are checked there (dedup, limits),
 // proposed, and acknowledged once a majority has them; consumers attach there; acks are
@@ -21,11 +25,18 @@
 // apply skips publishes the store already holds (apply is deterministic: a publish entry
 // always adds exactly its message count). A replica that fell behind the leader's
 // compacted log receives a snapshot: the unsettled messages and the next sequence.
+//
+// Streams: duplicates are decided by the leader before it proposes, against what is stored
+// and what is in flight; a new leader serves only once it has applied everything committed
+// before its term, so a message re-sent after a failover is recognised. A stream snapshot
+// is a manifest (end offsets, group offsets, producer state, configuration); a replica
+// that lacks records below those ends copies them from any other replica, in chunks.
 #include <boost/json.hpp>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,7 +77,7 @@ class Replication {
   using Done = std::function<void(Result<void>)>;
   using PublishDone = std::function<void(std::vector<Result<std::uint64_t>>)>;
 
-  bool is_replicated(const std::string& queue) const;
+  bool is_replicated(const std::string& queue) const;  // queues
   // Leader of a replicated queue: is it this node, and where clients reach the leader.
   struct Leader {
     bool local = false;
@@ -81,6 +92,21 @@ class Replication {
   void publish(const std::string& queue, std::vector<Message> ms, PublishDone done);
   // Replicates settlements already applied on the leader (acks); done once committed.
   void settle(const std::string& queue, std::vector<std::uint64_t> seqs, Done done);
+
+  // -------- streams
+  using StreamDone = std::function<void(Result<std::vector<PublishAck>>)>;
+  bool is_replicated_stream(const std::string& stream) const;
+  // Why this node cannot serve the stream's writes and consumer groups (nullopt = it leads).
+  std::optional<Error> stream_refusal(const std::string& stream) const;
+  // All or nothing, across partitions. `admit`: see raft::Group::propose; with it, a
+  // message whose id is still in flight is refused instead of waiting for the outcome
+  // (waiting would let later messages overtake it).
+  void publish_stream(const std::string& stream, std::vector<Message> ms, std::optional<std::uint32_t> partition, StreamDone done,
+                      std::function<bool()> admit = {});
+  void commit_offset(const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset,
+                     std::uint64_t generation, const std::string& member, Done done);
+  // A consumer group is coordinated by the node leading its replicated streams.
+  std::optional<Error> group_refusal(const std::vector<std::string>& streams) const;
 
   boost::json::object status() const;
 

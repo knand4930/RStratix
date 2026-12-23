@@ -37,11 +37,10 @@ C API surface (planned; it mirrors the C++ client):
 - schema register, get and validate;
 - error codes and messages.
 
-**Reconnection and leader discovery** is not implemented in the C++ client yet (milestone
-M1 in [FEATURE-AUDIT.md](FEATURE-AUDIT.md)). The C library will inherit it. The client
-does fail fast: `connect_timeout` bounds a connect, and `dead_peer_timeout` (default 2 s)
-ends a connection to a server whose machine died. The application then reconnects to the
-leader named in the `not_leader` error ([REPLICATION.md](REPLICATION.md)).
+**Reconnection and leader discovery** is in the C++ client since 0.16 (`ClusterClient`,
+[REPLICATION.md](REPLICATION.md#create-and-use-a-replicated-queue)); the C library will
+inherit it. Clients in other languages follow the address in the `not_leader` error
+([PROTOCOL.md](PROTOCOL.md#leaders-and-unknown-outcomes)).
 
 ## Kafka wire-protocol compatibility
 

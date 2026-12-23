@@ -200,7 +200,7 @@ void MetricsSampler::sample() {
   s["cluster"] = json::object{{"members", total}, {"alive", alive}, {"suspect", suspect}, {"dead", dead},
                               {"coordinator", rt_.cluster().coordinator()}};
   s["replication"] = json::object{{"enabled", cfg.replication_id != 0},
-                                  {"note", cfg.replication_id ? "queues with replicas > 1 replicate through Raft (replication.status); streams are single-copy"
+                                  {"note", cfg.replication_id ? "queues and streams with replicas > 1 replicate through Raft (replication.status)"
                                                               : "replication is off on this node (replication_id = 0)"}};
 
   std::lock_guard lk(mu_);

@@ -24,6 +24,10 @@ struct Message {
   std::int64_t expires_at_ms = 0;  // absolute TTL; 0 = never
   std::uint8_t priority = 0;       // 0 (lowest) .. 255
   std::uint64_t offset = 0;        // assigned by the log / queue sequence
+  // Which transaction item wrote this record (0 = none). Kept in the stored record only,
+  // for recovery: never sent to clients and never accepted from them.
+  std::uint64_t txn_id = 0;
+  std::uint32_t txn_item = 0;
 
   const std::string* header(std::string_view name) const {
     for (auto& [k, v] : headers)
@@ -42,7 +46,8 @@ void encode_message(Writer& w, const Message& m);
 // Everything encode_message writes except the payload bytes (it ends with the payload
 // length): encode_message == encode_message_head + raw(payload). Lets a caller send a large
 // payload from where it already is instead of copying it into the encoded record.
-void encode_message_head(Writer& w, const Message& m);
-Message decode_message(Reader& r);
+// `stored` = a record in a log: includes the transaction tag.
+void encode_message_head(Writer& w, const Message& m, bool stored = false);
+Message decode_message(Reader& r, bool stored = false);
 
 }  // namespace rstratix

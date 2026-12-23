@@ -12,11 +12,16 @@
 //
 //   rstratix-repltest --daemon build/rstratixd --data /var/tmp/rsx-repl [--seconds 10] [--port 18620] [--pki DIR]
 //
+// --scenario stream: a replicated stream instead. Producers publish through ClusterClient
+// while leaders are SIGKILLed and restarted one after the other; at the end every copy must
+// hold every acknowledged message exactly once, at the same offsets.
+//
 // One RESULT JSON line on stdout; exit code 0 only if every check passed.
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -33,7 +38,7 @@
 
 #include <boost/json.hpp>
 
-#include "rstratix/client/client.hpp"
+#include "rstratix/client/cluster_client.hpp"
 
 namespace fs = std::filesystem;
 namespace json = boost::json;
@@ -45,7 +50,7 @@ namespace {
 
 struct Args {
   std::string daemon = "rstratixd", data = "rstratix-repltest-data";
-  std::string scenario = "failover";  // failover | resync
+  std::string scenario = "failover";  // failover | resync | stream
   std::uint64_t backlog = 1'000'000;  // resync: jobs published while a follower is down
   bool wipe = false;                  // resync: the follower restarts with an empty disk
   std::uint64_t snapshot_every = 200;
@@ -366,6 +371,134 @@ int resync_scenario(const Args& a) {
   return g_fail ? 1 : 0;
 }
 
+// Leaders die while producers publish; every copy is then compared record by record.
+int stream_scenario(const Args& a) {
+  const std::string name = "events";
+  constexpr int kParts = 3, kProducers = 6;
+  json::object result{{"scenario", "stream"}, {"replicas", 3}, {"tls", !a.pki.empty()}};
+  Cluster c(a);
+  for (int i = 1; i <= 3; ++i) c.start(i);
+  client::ClusterOptions o;
+  for (int i = 1; i <= 3; ++i) o.endpoints.push_back(std::format("127.0.0.1:{}", a.port + i));
+  o.client.connect_timeout = 1s;
+  o.client.request_timeout = 3s;
+  std::unique_ptr<client::ClusterClient> cc;
+  for (auto t = Clock::now(); !cc && ms_since(t) < 20000; std::this_thread::sleep_for(100ms))
+    if (auto r = client::ClusterClient::connect(o)) cc = std::move(*r);
+  if (!cc) return std::cerr << "no node answers\n", 1;
+  json::object cfg{{"name", name}, {"partitions", kParts}, {"replicas", 3}, {"follower_reads", true}, {"producer_sequences", true}};
+  if (auto r = cc->admin({{"op", "stream.create"}, {"config", cfg}}); !r) return std::cerr << "create: " << r.error().message << "\n", 1;
+  auto leader = [&] {
+    for (auto t = Clock::now(); ms_since(t) < 20000; std::this_thread::sleep_for(20ms))
+      for (int i = 1; i <= 3; ++i) {
+        if (!c.up(i)) continue;
+        auto cl = c.connect(i, 1s);
+        if (!cl) continue;
+        auto r = cl->admin({{"op", "stream.info"}, {"name", name}});
+        if (!r) continue;
+        auto* rep = r->as_object().if_contains("replication");
+        if (rep && rep->as_object().at("serving").as_bool()) return i;
+      }
+    return 0;
+  };
+  // Every producer writes its own numbered batches; an unknown outcome is sent again as is.
+  std::atomic<bool> stop{false};
+  std::atomic<std::uint64_t> batches{0}, errors{0};
+  std::vector<std::uint64_t> last(kProducers, 0);
+  std::vector<double> gap(kProducers, 0);
+  std::vector<std::thread> ps;
+  for (int k = 0; k < kProducers; ++k)
+    ps.emplace_back([&, k] {
+      auto prev = Clock::now();
+      for (std::uint64_t seq = 1; !stop;) {
+        std::vector<Message> ms;
+        for (int i = 0; i < 20; ++i) {
+          Message m;
+          m.msg_id = std::format("p{}:{}", k, seq + static_cast<std::uint64_t>(i));
+          m.key = std::format("k{}", (seq + static_cast<std::uint64_t>(i)) % 11);
+          m.payload = std::string(100, 's');
+          ms.push_back(std::move(m));
+        }
+        while (!cc->publish_batch(name, ms)) ++errors;
+        gap[static_cast<std::size_t>(k)] = std::max(gap[static_cast<std::size_t>(k)], ms_since(prev));
+        prev = Clock::now();
+        seq += 20;
+        last[static_cast<std::size_t>(k)] = seq - 1;
+        ++batches;
+      }
+    });
+  auto t0 = Clock::now();
+  int kills = 0;
+  while (ms_since(t0) < a.seconds * 1000.0) {
+    std::this_thread::sleep_for(1500ms);
+    int l = leader();
+    if (!l) {
+      fail("no leader");
+      break;
+    }
+    c.kill(l, SIGKILL);
+    ++kills;
+    std::this_thread::sleep_for(1500ms);
+    c.start(l);
+    std::this_thread::sleep_for(1000ms);
+  }
+  auto elapsed = ms_since(t0) / 1000;
+  stop = true;
+  for (auto& t : ps) t.join();
+  std::uint64_t expected = 0;
+  for (auto x : last) expected += x;
+  // Read every copy at its own node (follower_reads).
+  std::vector<std::vector<std::string>> copies;
+  std::uint64_t missing = 0, doubled = 0;
+  for (int i = 1; i <= 3; ++i) {
+    std::vector<std::string> recs;
+    for (auto t = Clock::now(); ms_since(t) < 60000; std::this_thread::sleep_for(200ms)) {
+      recs.clear();
+      auto cl = c.connect(i, 5s);
+      if (!cl) continue;
+      bool ok = true;
+      for (std::uint32_t p = 0; p < kParts && ok; ++p)
+        for (std::uint64_t at = 0;;) {
+          auto ms = cl->fetch(name, p, at, 5000, 8 << 20);
+          if (!ms) {
+            ok = false;
+            break;
+          }
+          if (ms->empty()) break;
+          for (auto& m : *ms) recs.push_back(std::format("{}/{}/{}", p, m.offset, m.msg_id));
+          at = ms->back().offset + 1;
+        }
+      if (ok && recs.size() >= expected) break;
+    }
+    std::map<std::string, int> seen;
+    for (auto& r : recs) ++seen[r.substr(r.rfind('/') + 1)];
+    for (std::size_t k = 0; k < last.size(); ++k)
+      for (std::uint64_t n = 1; n <= last[k]; ++n) missing += !seen.contains(std::format("p{}:{}", k, n));
+    for (auto& [_, n] : seen) doubled += n > 1;
+    copies.push_back(std::move(recs));
+  }
+  bool equal = copies[0] == copies[1] && copies[1] == copies[2];
+  if (missing) fail(std::format("{} acknowledged messages missing", missing));
+  if (doubled) fail(std::format("{} messages stored twice", doubled));
+  if (!equal) fail("the copies differ");
+  result["seconds"] = elapsed;
+  result["leader_kills"] = kills;
+  result["messages"] = expected;
+  result["messages_per_s"] = static_cast<double>(expected) / elapsed;
+  result["publish_errors_after_retries"] = errors.load();
+  result["longest_publish_pause_ms"] = *std::max_element(gap.begin(), gap.end());
+  result["missing"] = missing;
+  result["doubled"] = doubled;
+  result["copies_equal"] = equal;
+  result["ok"] = g_fail == 0;
+  std::cout << "RESULT " << json::serialize(result) << std::endl;
+  cc.reset();
+  for (int i = 1; i <= 3; ++i) c.kill(i, SIGTERM);
+  std::error_code ec;
+  if (!g_fail) fs::remove_all(a.data, ec);
+  return g_fail ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -373,7 +506,7 @@ int main(int argc, char** argv) {
   Args a;
   auto usage = [](std::ostream& o) {
     o << "usage: rstratix-repltest --daemon PATH --data DIR [--seconds N] [--port N] [--pki DIR]\n"
-         "                         [--scenario replication|resync] [--backlog N] [--wipe 0|1]\n"
+         "                         [--scenario replication|resync|stream] [--backlog N] [--wipe 0|1]\n"
          "                         [--snapshot-every N]\n"
          "Starts three rstratixd processes under DIR (wiped first and removed on success).\n";
   };
@@ -397,6 +530,7 @@ int main(int argc, char** argv) {
   std::error_code ec;
   fs::remove_all(a.data, ec);
   if (a.scenario == "resync") return resync_scenario(a);
+  if (a.scenario == "stream") return stream_scenario(a);
   const std::string q = "jobs";
   json::object result{{"scenario", "replication"}, {"replicas", 3}, {"tls", !a.pki.empty()}};
 

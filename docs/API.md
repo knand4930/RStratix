@@ -91,7 +91,7 @@ message header `<Name>: v`.
 (`file`|`memory`|plugin), `retention_bytes`, `retention_ms`, `max_msgs`,
 `max_msg_size`, `retention` (`limits`|`interest`), `compact`, `dedup_window_ms`,
 `dedup_max_entries`, `partitioner`, `partitioner_params`, `segment_bytes`, `fsync`,
-`deny_purge`, `sealed`.
+`deny_purge`, `sealed`, `producer_sequences`, `max_producers`, `replicas`, `follower_reads`.
 
 Stream deduplication: a message with a `msg_id` seen within `dedup_window_ms` is not stored
 again, and its result carries `duplicate: true` with the original partition and offset. This
@@ -99,6 +99,36 @@ also applies to a `msg_id` repeated inside one batch. Producers with different i
 parallel; only producers of the same id wait for each other. `dedup_max_entries` caps the ids
 kept. The cap is enforced in 16 shards of `ceil(dedup_max_entries / 16)` ids each (oldest
 first within a shard), so the total stays within 15 of the setting.
+
+The window is 120 s by default, because every id in it costs memory. A producer that may be
+away for longer has two ways to stay exactly-once:
+
+- **Producer sequences** (`producer_sequences: true`). A `msg_id` of the form
+  `<producer>:<number>` is a duplicate when its number is not higher than the highest one
+  stored for that producer **in the same partition**. There is no time limit: the broker
+  keeps one entry per producer and partition (at most `max_producers` per partition,
+  default 10,000, the longest idle go first), and it survives restarts.
+  - The producer sends its numbers in increasing order. Gaps are fine (a log position works).
+  - With several partitions, a message must go to the same partition when it is sent again:
+    use a key with the default partitioner, or name the partition. Do not add partitions
+    while a producer has unconfirmed messages.
+  - Ids of any other form still use the time window.
+- **Ask first.** `stream.producers` returns the highest number stored per producer and
+  partition; `stream.lookup` returns which of a list of ids are stored (within the window).
+
+```bash
+rsxctl admin '{"op":"stream.producers","name":"changes","producer":"sink-7"}'
+#   {"producers":[{"producer":"sink-7","partition":0,"sequence":48210,"offset":9120,"timestamp_ms":...}]}
+rsxctl admin '{"op":"stream.lookup","name":"changes","ids":["a-1","a-2"]}'
+#   {"window_ms":120000,"stored":[{"id":"a-1","partition":0,"offset":17}]}
+```
+
+`published` (the sum of the partitions' end offsets) and `duplicates` in `stream.info`
+continue across restarts. After a crash, `duplicates` may miss the last few seconds.
+
+`replicas` is 1 (this node only) or the cluster's replica count
+([REPLICATION.md](REPLICATION.md)). `follower_reads` lets every replica of a replicated
+stream answer fetches; its copy may lag behind the leader's.
 
 **Queue**: `name`, `durable`, `lazy`, `auto_delete`, `subjects[]`, `message_ttl_ms`,
 `expires_ms`, `max_length`, `max_length_bytes`, `overflow`

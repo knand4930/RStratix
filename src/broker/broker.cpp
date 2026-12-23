@@ -258,6 +258,7 @@ void Broker::stop() {
   for (auto& s : streams()) {
     try {
       s->flush();
+      s->save_state();
     } catch (const std::exception& e) {
       log::error("flush failed: {}", e.what());
     }
@@ -323,13 +324,26 @@ void Broker::run_housekeeping(std::int64_t now, bool compact_streams) {
   {
     // Before retention and compaction: once the destinations are flushed, no
     // transaction needs re-applying, and none can then point at removed data.
-    std::lock_guard lk(txn_mu_);
-    truncate_txn_log_locked();
+    truncate_txn_log();
   }
   groups_->expire(now);
   for (auto& s : streams()) {
     auto name = s->config().name;
-    s->enforce_retention(now, [&](std::uint32_t p) { return groups_->min_committed(name, p); });
+    if (!s->replicated()) {
+      s->enforce_retention(now, [&](std::uint32_t p) { return groups_->min_committed(name, p); });
+    } else {
+      // Age and size limits apply to each copy by itself. Interest depends on the group
+      // members, which only the leader knows: it decides, through the stream's Raft group.
+      s->enforce_retention(now, nullptr);
+      auto rep = s->replicator();
+      if (rep && rep->leading() && s->config().retention == StreamRetention::interest) {
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> upto;
+        for (std::uint32_t p = 0; p < s->partition_count(); ++p)
+          if (auto floor = groups_->min_committed(name, p); floor && *floor > s->start_offset(p)) upto.emplace_back(p, *floor);
+        if (!upto.empty()) rep->truncate(std::move(upto));
+      }
+    }
+    s->save_state();
     if (compact_streams) s->compact();  // deferred under resource pressure (CPU/disk heavy, optional)
   }
   std::vector<std::string> doomed;
@@ -559,7 +573,7 @@ Result<void> Broker::open_stream_locked(const StreamConfig& cfg) {
   sp->set_schema_registry(schemas_);
   auto name = cfg.name;
   sp->set_append_hook([this, name](std::uint32_t p, std::uint64_t end) { on_stream_append(name, p, end); });
-  add_capture_locked("s:" + name, sp->config().subjects);
+  if (!sp->replicated()) add_capture_locked("s:" + name, sp->config().subjects);
   streams_[name] = std::move(sp);
   return {};
 }
@@ -587,27 +601,35 @@ Result<void> Broker::create_stream(const StreamConfig& cfg) {
   return {};
 }
 
-Result<void> Broker::update_stream(const StreamConfig& cfg) {
+namespace {
+Error replicated_only(const std::string& name) {
+  return {Errc::unavailable, "stream " + name + " is replicated: this change goes through its leader, and replication is not running on this node"};
+}
+}  // namespace
+
+Result<void> Broker::update_stream(const StreamConfig& cfg, bool replicated) {
   auto s = stream(cfg.name);
   if (!s) return err(Errc::not_found, "unknown stream " + cfg.name);
+  if (s->replicated() && !replicated) return std::unexpected(replicated_only(cfg.name));
   if (auto r = s->update(cfg); !r) return r;
   {
     std::unique_lock lk(mu_);
     remove_capture_locked("s:" + cfg.name);
-    add_capture_locked("s:" + cfg.name, s->config().subjects);
+    if (!s->replicated()) add_capture_locked("s:" + cfg.name, s->config().subjects);
   }
   persist("stream.put", s->config().to_json());
   groups_->on_stream_changed(cfg.name);
   return {};
 }
 
-Result<void> Broker::delete_stream(const std::string& name) {
+Result<void> Broker::delete_stream(const std::string& name, bool replicated) {
   std::shared_ptr<Stream> s;
   {
     std::unique_lock lk(mu_);
     auto it = streams_.find(name);
     if (it == streams_.end()) return err(Errc::not_found, "unknown stream " + name);
     s = it->second;
+    if (s->replicated() && !replicated) return std::unexpected(replicated_only(name));
     streams_.erase(it);
     remove_capture_locked("s:" + name);
     for (auto& [_, ex] : exchanges_) ex->remove_destination(DestKind::stream, name);
@@ -622,6 +644,7 @@ Result<void> Broker::delete_stream(const std::string& name) {
 Result<void> Broker::purge_stream(const std::string& name) {
   auto s = stream(name);
   if (!s) return err(Errc::not_found, "unknown stream " + name);
+  if (s->replicated()) return std::unexpected(replicated_only(name));
   return s->purge();
 }
 
@@ -656,6 +679,7 @@ Result<std::vector<Message>> Broker::fetch(const std::string& name, std::uint32_
                                            std::size_t max_msgs, std::size_t max_bytes) const {
   auto s = stream(name);
   if (!s) return err(Errc::not_found, "unknown stream " + name);
+  if (auto e = s->read_refusal()) return std::unexpected(std::move(*e));
   return s->fetch(p, offset, max_msgs, max_bytes);
 }
 
@@ -1015,6 +1039,8 @@ Result<void> Broker::bind(const std::string& exchange_name, const Binding& b) {
                 : b.kind == DestKind::stream   ? stream(b.destination) != nullptr
                                                : exchange(b.destination) != nullptr;
   if (!exists) return err(Errc::not_found, std::format("unknown {} {}", to_string(b.kind), b.destination));
+  if (b.kind == DestKind::stream && stream(b.destination)->replicated())
+    return err(Errc::invalid_argument, "stream " + b.destination + " is replicated: publish to it directly, through its leader");
   if (auto r = ex->bind(b); !r) return r;
   if (ex->config().durable) persist("binding.add", json::object{{"exchange", exchange_name}, {"binding", b.to_json()}});
   return {};
@@ -1092,7 +1118,11 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
         break;
       case DestKind::stream:
         if (auto s = stream(b.destination)) {
-          auto a = s->publish(m);
+          // never waits for a Raft majority on an event loop (a stream of that name may
+          // have been re-created as replicated after the binding)
+          auto a = s->replicated() ? Result<PublishAck>(err(Errc::invalid_argument, "stream " + b.destination +
+                                                                " is replicated: publish to it directly, through its leader"))
+                                   : s->publish(m);
           if (a) r.stream_acks.push_back(*a);
           else r.errors.push_back(a.error());
         }
@@ -1377,9 +1407,11 @@ void Broker::open_txn_log() {
   if (txn_fd_ < 0) throw std::system_error(errno, std::generic_category(), "open " + path.string());
   std::random_device rd;
   txn_next_ = (static_cast<std::uint64_t>(rd()) << 32 | rd()) & 0x7fffffffffff0000ull;
+  txn_sync_ = std::make_shared<storage::SyncHandle>(path.string());
+  txn_sync_->set_fd(txn_fd_);
+  txn_bytes_ = data.size();
   if (!data.empty()) recover_txns(data);
-  std::lock_guard lk(txn_mu_);
-  truncate_txn_log_locked();
+  truncate_txn_log();
 }
 
 // Record: u32 magic | u32 len | u32 crc32c(body) | body
@@ -1429,7 +1461,8 @@ void Broker::recover_txns(const std::string& data) {
     auto& [isq, name, p] = key;
     auto collect = [&](std::vector<Message>&& ms) {
       for (auto& m : ms)
-        if (auto* t = m.header("x-txn")) present.insert(name + "\n" + *t);
+        if (m.txn_id) present.insert(name + "\n" + txn_tag(m.txn_id, m.txn_item));
+        else if (auto* t = m.header("x-txn")) present.insert(name + "\n" + *t);  // written by 0.15 or earlier
     };
     if (isq) {
       auto q = queue(name);
@@ -1457,6 +1490,8 @@ void Broker::recover_txns(const std::string& data) {
       auto& it = t.items[i];
       auto tag = txn_tag(t.id, i);
       if (present.contains(it.name + "\n" + tag)) continue;
+      it.msg.txn_id = t.id;
+      it.msg.txn_item = static_cast<std::uint32_t>(i);
       if (it.queue) {
         if (auto q = queue(it.name)) {
           std::vector<Message> one;
@@ -1476,24 +1511,64 @@ void Broker::recover_txns(const std::string& data) {
               {{"transactions", std::to_string(txns.size())}, {"messages_reapplied", std::to_string(reapplied)}});
 }
 
-void Broker::truncate_txn_log_locked() {
-  if (txn_fd_ < 0 || (!txn_bytes_ && txn_touched_.empty())) return;
-  for (auto& [isq, name] : txn_touched_) {
-    if (isq) {
-      if (auto q = queue(name)) q->flush();
-    } else if (auto s = stream(name)) {
-      s->flush();
+void Broker::truncate_txn_log() {
+  std::unique_lock lk(txn_mu_);
+  if (txn_fd_ < 0 || txn_keep_ || (!txn_bytes_ && txn_touched_.empty())) return;
+  txn_truncating_ = true;  // new transactions wait, so this cannot be starved
+  txn_cv_.wait(lk, [&] { return txn_active_ == 0; });
+  try {
+    for (auto& [isq, name] : txn_touched_) {
+      if (isq) {
+        if (auto q = queue(name)) q->flush();
+      } else if (auto s = stream(name)) {
+        s->flush();
+      }
     }
+    txn_touched_.clear();
+    if (::ftruncate(txn_fd_, 0) == 0) txn_bytes_ = 0;
+    (void)::fdatasync(txn_fd_);
+  } catch (const std::exception& e) {  // the log stays: recovery can still re-apply it
+    log::error("transaction log kept: flushing its destinations failed: {}", e.what());
   }
-  txn_touched_.clear();
-  if (::ftruncate(txn_fd_, 0) == 0) txn_bytes_ = 0;
-  (void)::fdatasync(txn_fd_);
+  std::erase_if(txn_queue_mu_, [&](auto& kv) { return !queue(kv.first); });
+  txn_truncating_ = false;
+  lk.unlock();
+  txn_cv_.notify_all();
 }
 
 Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> items) {
   if (items.empty()) return std::vector<TxnAck>{};
-  std::lock_guard lk(txn_mu_);
-  if (txn_fd_ < 0) return err(Errc::unavailable, "transactions are not available on this node");
+  std::uint64_t id;
+  std::vector<std::shared_ptr<std::mutex>> queue_mus;  // by queue name: one order for everyone
+  {
+    std::set<std::string> names;
+    for (auto& it : items)
+      if (it.queue) names.insert(it.name);
+    std::unique_lock lk(txn_mu_);
+    if (txn_fd_ < 0) return err(Errc::unavailable, "transactions are not available on this node");
+    txn_cv_.wait(lk, [&] { return !txn_truncating_; });
+    ++txn_active_;
+    id = ++txn_next_;
+    for (auto& n : names) {
+      auto& m = txn_queue_mu_[n];
+      if (!m) m = std::make_shared<std::mutex>();
+      queue_mus.push_back(m);
+    }
+  }
+  struct Active {
+    Broker& b;
+    ~Active() {
+      {
+        std::lock_guard lk(b.txn_mu_);
+        --b.txn_active_;
+      }
+      b.txn_cv_.notify_all();
+    }
+  } active{*this};
+  // A queue's limits and deduplication are checked now and must still hold when the
+  // messages are applied: one transaction at a time per queue.
+  std::vector<std::unique_lock<std::mutex>> queue_locks;
+  for (auto& m : queue_mus) queue_locks.emplace_back(*m);
   std::size_t max_payload;
   {
     std::lock_guard cl(cfg_mu_);
@@ -1513,6 +1588,9 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
     } else {
       auto s = stream(it.name);
       if (!s) return err(Errc::not_found, std::format("item {}: unknown stream {}", i, it.name));
+      if (s->replicated())
+        return err(Errc::invalid_argument, std::format("item {}: stream {} is replicated; transactions cover local streams only (a batch "
+                                                       "published to a replicated stream is atomic by itself)", i, it.name));
       auto c = s->config();
       if (c.sealed) return err(Errc::rejected, std::format("item {}: stream {} is sealed", i, it.name));
       if (c.max_msg_size && it.msg.payload.size() > c.max_msg_size)
@@ -1543,8 +1621,10 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
       skip[idx[k]] = true;
     }
   }
-  auto id = ++txn_next_;
-  for (std::size_t i = 0; i < items.size(); ++i) items[i].msg.headers.emplace_back("x-txn", txn_tag(id, i));
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    items[i].msg.txn_id = id;
+    items[i].msg.txn_item = static_cast<std::uint32_t>(i);
+  }
   // 2. commit point: the whole transaction, durable
   std::string body;
   Writer w(body);
@@ -1571,10 +1651,30 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
   hw.fixed(static_cast<std::uint32_t>(body.size()));
   hw.fixed(crc32c(0, body.data(), body.size()));
   rec += body;
-  if (::write(txn_fd_, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size()) || ::fdatasync(txn_fd_) != 0)
-    return err(Errc::internal, std::string("transaction log write failed: ") + std::strerror(errno));
-  txn_bytes_ += rec.size();
-  // 3. apply (cannot be refused: everything was checked above)
+  std::uint64_t ticket;
+  {
+    std::lock_guard lk(txn_mu_);
+    auto n = ::write(txn_fd_, rec.data(), rec.size());
+    if (n != static_cast<ssize_t>(rec.size())) {
+      int e = n < 0 ? errno : ENOSPC;
+      // a torn record would hide every later one from recovery
+      if (n > 0 && ::ftruncate(txn_fd_, static_cast<off_t>(txn_bytes_)) != 0) {
+        ::close(txn_fd_);
+        txn_fd_ = -1;  // no transactions until a restart
+      }
+      return err(Errc::internal, std::string("transaction log write failed: ") + std::strerror(e));
+    }
+    txn_bytes_ += rec.size();
+    ticket = txn_sync_->note_write();
+    for (auto& [isq, name, p] : dests) txn_touched_.emplace(isq, name);
+  }
+  // one fdatasync covers every transaction written before it starts
+  if (int e = storage::SyncService::instance().wait({txn_sync_, ticket}))
+    return err(Errc::internal, std::string("transaction log write failed: ") + std::strerror(e));
+  // 3. apply (cannot be refused: everything was checked above). The log record is what
+  // makes the transaction durable until the destinations are flushed, so with
+  // fsync=always there is nothing more to wait for: the tickets are dropped.
+  storage::DeferScope deferred;
   for (auto& [name, q] : qs) {
     std::vector<std::size_t> idx;
     std::vector<Message> ms;
@@ -1583,7 +1683,6 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
     if (ms.empty()) continue;
     auto first = q->apply_publish(std::move(ms));
     for (std::size_t k = 0; k < idx.size(); ++k) acks[idx[k]] = TxnAck{0, first + k, false};
-    txn_touched_.emplace(true, name);
   }
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto& it = items[i];
@@ -1591,11 +1690,14 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
     auto r = ss[it.name]->publish(std::move(it.msg), it.partition);
     if (!r) {
       // only an I/O failure gets here; the transaction log re-applies it at recovery
+      {
+        std::lock_guard lk(txn_mu_);
+        txn_keep_ = true;
+      }
       log::emit(log::Level::error, "storage", "transaction item not applied; recovery will retry", {{"stream", it.name}, {"error", r.error().message}});
       return err(Errc::internal, std::format("item {}: {} (committed; re-applied at recovery)", i, r.error().message));
     }
     acks[i] = TxnAck{r->partition, r->offset, r->duplicate};
-    txn_touched_.emplace(false, it.name);
   }
   m_published.inc(items.size());
   return acks;

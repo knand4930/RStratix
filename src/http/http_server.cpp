@@ -607,7 +607,9 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
           return r;
         };
         try {
-          res = co_await exec::offload(exec::http_workload(req.method_string(), req.target()), std::move(handle_req));
+          auto wl = exec::http_workload(req.method_string(), req.target());
+          if (wl.empty() && waits_for_majority(req)) wl = "replicated_publish";
+          res = co_await exec::offload(std::move(wl), std::move(handle_req));
         } catch (const exec::Overloaded& e) {
           res = reply_err({Errc::unavailable, e.what()});
           res.set(bhttp::field::retry_after, "1");
@@ -1055,6 +1057,15 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     auto r = srv_.admin(p, req, ctx_);
     if (!r) return reply_err(r.error());
     return reply_json(200, *r);
+  }
+
+  // A publish to a replicated stream blocks until a majority has it: never on this loop.
+  bool waits_for_majority(const Request& req) const {
+    if (req.method() != bhttp::verb::post) return false;
+    auto P = parse_target(req.target()).parts;
+    if (P.size() != 5 || P[2] != "streams" || P[4] != "messages") return false;
+    auto s = b_.stream(P[3]);
+    return s && s->replicated();
   }
 
   Response route(const Request& req) {

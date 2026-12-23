@@ -117,6 +117,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
   // ---- strand state
   bool stopped = false;
   std::uint64_t applied = 0, applied_term = 0, snap_index = 0, replay_upto = 0;
+  bool replayed = false;
   std::string snap_data;  // wrapped state at snap_index (fills outgoing snapshot messages)
   struct PendingSnap {
     std::uint64_t index, term;
@@ -142,6 +143,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     EntryType type;
     Callback cb;
     std::int64_t start_us;
+    std::function<bool()> admit;
   };
   std::mutex in_mu;
   std::vector<Message> in_msgs;
@@ -206,16 +208,16 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     schedule_locked();
   }
 
-  void enqueue(std::string data, EntryType type, Callback cb) {
-    {
-      std::lock_guard lk(in_mu);
-      if (!closed) {
-        in_props.push_back(Prop{std::move(data), type, std::move(cb), mono_us()});
-        schedule_locked();
-        return;
-      }
-    }
-    finish(cb, Result{ProposeStatus::stopped, 0, 0, 0});
+  // Leaves cb untouched when the group is stopped.
+  bool try_enqueue(std::string data, EntryType type, Callback& cb, std::function<bool()> admit) {
+    std::lock_guard lk(in_mu);
+    if (closed) return false;
+    in_props.push_back(Prop{std::move(data), type, std::move(cb), mono_us(), std::move(admit)});
+    schedule_locked();
+    return true;
+  }
+  void enqueue(std::string data, EntryType type, Callback cb, std::function<bool()> admit = {}) {
+    if (!try_enqueue(std::move(data), type, cb, std::move(admit))) finish(cb, Result{ProposeStatus::stopped, 0, 0, 0});
   }
 
   void post_op(std::function<void(Impl&)> fn) {
@@ -242,6 +244,11 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     for (auto& m : msgs) node->step(m);
     for (auto& p : props) {
       ++metrics.proposals;
+      if (p.admit && !p.admit()) {
+        ++metrics.proposals_failed;
+        finish(p.cb, Result{ProposeStatus::busy, node->leader(), 0, 0});
+        continue;
+      }
       auto idx = node->propose(std::move(p.data), p.type);
       if (!idx) {
         ++metrics.proposals_failed;
@@ -291,8 +298,10 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
         if (r.snapshot) install_snapshot(*r.snapshot);  // 3. apply
         for (auto& e : r.committed) apply_entry(e);
         node->advance(r);  // 4. advance
+        note_replayed();
         check_role();
       }
+      note_replayed();
       check_role();
       maybe_compact();
     } catch (const std::exception& ex) {
@@ -306,6 +315,12 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
       return;
     }
     publish_status();
+  }
+
+  void note_replayed() {
+    if (replayed || applied < replay_upto) return;
+    replayed = true;
+    sm.on_replay_done();
   }
 
   void install_snapshot(const Snapshot& s) {
@@ -328,6 +343,8 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     applied_term = e.term;
     if (e.type == EntryType::normal) {
       sm.apply(e);
+    } else if (e.type == EntryType::noop) {
+      sm.on_term_start(e.term, node->role() == Role::leader && node->term() == e.term);
     } else if (e.type == EntryType::conf_change) {
       if (auto cc = ConfChange::decode(e.data)) {
         node->apply_conf_change(*cc);
@@ -372,7 +389,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     if (last_role == Role::leader && role != Role::leader) {
       auto ws = std::move(waiters);
       waiters.clear();
-      for (auto& [idx, w] : ws) fail(w, ProposeStatus::not_leader, leader);
+      for (auto& [idx, w] : ws) fail(w, ProposeStatus::leadership_lost, leader);
     }
     bool campaigning = role == Role::pre_candidate || role == Role::candidate;
     bool was_campaigning = last_role == Role::pre_candidate || last_role == Role::candidate;
@@ -510,7 +527,13 @@ Group::Group(asio::any_io_executor raft_exec, Transport& transport, GroupOptions
 
 Group::~Group() { stop(); }
 
-void Group::propose(std::string data, Callback cb) { impl_->enqueue(std::move(data), EntryType::normal, std::move(cb)); }
+void Group::propose(std::string data, Callback cb, std::function<bool()> admit) {
+  impl_->enqueue(std::move(data), EntryType::normal, std::move(cb), std::move(admit));
+}
+
+bool Group::try_propose(std::string data, Callback cb, std::function<bool()> admit) {
+  return impl_->try_enqueue(std::move(data), EntryType::normal, cb, std::move(admit));
+}
 
 void Group::propose_conf_change(const ConfChange& cc, Callback cb) {
   impl_->enqueue(cc.encode(), EntryType::conf_change, std::move(cb));

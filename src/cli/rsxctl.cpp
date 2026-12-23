@@ -40,7 +40,7 @@ struct Args {
   }
 };
 
-const std::set<std::string> kBoolFlags = {"tls", "insecure", "compact", "follow", "no-ack", "nack", "durable", "transient",
+const std::set<std::string> kBoolFlags = {"tls", "quic", "producer-sequences", "insecure", "compact", "follow", "no-ack", "nack", "durable", "transient",
                                           "lazy", "auto-delete", "exclusive", "internal", "multiple", "help", "raw",
                                           "deny-purge", "sealed"};
 
@@ -158,6 +158,7 @@ std::unique_ptr<client::Client> connect(const Args& a) {
   o.token = a.get("token", env("RSTRATIX_TOKEN"));
   o.client_id = a.get("client-id", "rsxctl");
   o.tls = a.has("tls");
+  o.quic = a.has("quic");
   o.tls_ca = a.get("tls-ca");
   o.tls_cert = a.get("tls-cert");
   o.tls_key = a.get("tls-key");
@@ -170,6 +171,7 @@ void usage() {
 
 Global flags: --server host:port (env RSTRATIX_SERVER)  --user/--password/--token
               --tls --tls-ca FILE --tls-cert FILE --tls-key FILE --insecure
+              --quic (server = host:quic_port; takes the --tls-* files)
 
 Messaging
   pub <subject> <data> [--key K --header k=v --msg-id ID --count N]
@@ -181,6 +183,7 @@ Streams (Kafka / Redpanda / Pulsar / JetStream style logs)
   stream create <name> [--subjects a.>,b] [--partitions N] [--storage file|memory]
                 [--retention-ms MS] [--retention-bytes B] [--max-msgs N] [--retention limits|interest]
                 [--compact] [--dedup-window-ms MS] [--partitioner hash|round_robin|random|header]
+                [--replicas N (all nodes of the replica set)] [--producer-sequences]
                 [--json '{...full config...}']
   stream update <name> --json '{...}'      stream ls | info <name> | rm <name> | purge <name>
   stream pub <name> <data> [--key K --partition P --msg-id ID --count N]
@@ -222,6 +225,10 @@ Administration
 
 int main(int argc, char** argv) {
   std::signal(SIGINT, [](int) { g_stop = true; });
+  if (argc == 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-V")) {
+    std::cout << "rsxctl " << RSTRATIX_VERSION << "\n";
+    return 0;
+  }
   auto a = parse(argc, argv);
   if (a.pos.empty() || a.has("help")) return usage(), a.pos.empty() ? 1 : 0;
   auto cmd = a.pos[0];
@@ -298,6 +305,8 @@ int main(int argc, char** argv) {
       if (a.has("compact")) cfg["compact"] = true;
       if (a.has("deny-purge")) cfg["deny_purge"] = true;
       if (a.has("sealed")) cfg["sealed"] = true;
+      if (a.has("replicas")) cfg["replicas"] = a.num("replicas", 1);
+      if (a.has("producer-sequences")) cfg["producer_sequences"] = true;
       if (a.has("dedup-window-ms")) cfg["dedup_window_ms"] = a.num("dedup-window-ms", 0);
       if (a.has("partitioner")) cfg["partitioner"] = a.get("partitioner");
       if (sub == "update" && !a.has("json")) {  // merge onto current config

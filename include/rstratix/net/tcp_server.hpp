@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 
+#include "rstratix/net/quic.hpp"
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/broker/admin.hpp"
 #include "rstratix/broker/broker.hpp"
@@ -21,6 +22,8 @@ class Replication;
 }
 
 namespace rstratix::net {
+
+class UdpServer;
 
 namespace asio = boost::asio;
 
@@ -102,10 +105,19 @@ class TcpServer {
     local_epoch_.fetch_add(1);
   }
   bool serves(const std::string& cls) const;
+  bool address_allowed(const std::string& ip) const;
   void set_allowlist(std::vector<std::string> cidrs) {
     std::lock_guard lk(mu_);
     allow_ = std::move(cidrs);
   }
+
+  // Further transports of this listener, started and stopped with it: QUIC (same protocol
+  // and sessions over UDP, encrypted) and plain UDP datagrams (publish only). Same host,
+  // allowlist and policies. Call before start(); start() throws when one cannot listen.
+  void set_quic(QuicServerOptions o) { quic_cfg_ = std::move(o); }
+  void set_udp(std::uint16_t port) { udp_cfg_ = port; }
+  std::uint16_t quic_port() const;  // 0 = not listening
+  std::uint16_t udp_port() const;
 
   // internal (used by sessions)
   Broker& broker() { return broker_; }
@@ -129,11 +141,20 @@ class TcpServer {
   asio::awaitable<void> accept_loop(std::shared_ptr<asio::ip::tcp::acceptor> acc);
   asio::awaitable<void> refresh_loop();
 
+  // Why a new connection is refused now (nullopt = admitted).
+  std::optional<std::string> refuse_connection();
+  void accept_quic(std::shared_ptr<quic::Pipe> p);
+
   asio::io_context& io_;
   Broker& broker_;
   auth::AuthProvider& auth_;
   std::shared_ptr<asio::ssl::context> tls_;
   std::shared_ptr<asio::ip::tcp::acceptor> acceptor_;
+  std::optional<QuicServerOptions> quic_cfg_;
+  std::optional<std::uint16_t> udp_cfg_;
+  std::uint16_t quic_port_ = 0, udp_port_ = 0;  // last bound
+  std::shared_ptr<QuicServer> quic_;  // both under mu_
+  std::shared_ptr<UdpServer> udp_;
   asio::steady_timer refresh_timer_;
   std::uint16_t port_ = 0;
   std::string host_;

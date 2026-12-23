@@ -29,6 +29,9 @@ struct Options {
   bool tls = false;
   std::string tls_ca, tls_cert, tls_key;  // cert/key for mutual TLS
   bool tls_verify = true;
+  // Over QUIC instead of TCP (the node's quic_port). Always encrypted: tls_ca, tls_cert,
+  // tls_key and tls_verify apply, `tls` is ignored.
+  bool quic = false;
   std::chrono::milliseconds connect_timeout{5000};  // TCP connect + handshake
   std::chrono::milliseconds request_timeout{10000};
   // A server whose host crashed or became unreachable sends no reset: without this the
@@ -37,6 +40,10 @@ struct Options {
   // when idle (keepalive probes), and every pending request gets "connection lost" so
   // the application can reconnect to another replica. 0 = operating-system defaults.
   std::chrono::milliseconds dead_peer_timeout{2000};
+  // Stream publishes from this connection never leave a hole: once one is refused, those
+  // already sent behind it are refused too ("publish_halted"), until resume_publish().
+  // Wait for the outstanding answers, call it, then send again from the first refused one.
+  bool ordered_publish = false;
 };
 
 struct Delivery {
@@ -88,6 +95,22 @@ class Client {
   Result<proto::PubAckBody> publish_stream(const std::string& stream, Message m,
                                            std::optional<std::uint32_t> partition = std::nullopt);
   Result<std::vector<proto::PubAckBody::StreamAck>> publish_batch(const std::string& stream, std::vector<Message> msgs);
+  Result<void> resume_publish(const std::string& stream);  // see Options::ordered_publish
+  // What the stream already holds, so that a producer that was away can go on after it.
+  struct ProducerState {
+    std::string producer;
+    std::uint32_t partition = 0;
+    std::uint64_t sequence = 0, offset = 0;  // highest number stored, and where
+  };
+  // Streams with producer_sequences. producer = "" lists all of them.
+  Result<std::vector<ProducerState>> producers(const std::string& stream, const std::string& producer = {});
+  // Which of these message ids are stored (within the stream's dedup window).
+  struct StoredId {
+    std::string id;
+    std::uint32_t partition = 0;
+    std::uint64_t offset = 0;
+  };
+  Result<std::vector<StoredId>> lookup(const std::string& stream, const std::vector<std::string>& ids);
   // Transaction: publishes to several streams and queues atomically (all or nothing;
   // a committed transaction survives a broker crash). One result per item, in order.
   struct TxnItem {
@@ -187,6 +210,7 @@ class Client {
   explicit Client(Options o);
   Result<std::string> call(proto::Op op, std::string_view body, std::chrono::milliseconds timeout);
   void send_nowait(proto::Op op, std::string_view body);
+  void fail_pending(const char* why);
   void on_frame(proto::Op op, std::uint32_t corr, std::string_view body);
   void flush_deliveries();             // I/O thread: hand deliveries parsed from one read to callbacks
   void post_io(std::function<void()> fn);

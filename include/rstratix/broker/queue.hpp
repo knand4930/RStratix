@@ -118,6 +118,8 @@ class Queue {
   void set_admission(std::shared_ptr<Admission> a);
   bool remove_consumer(std::uint64_t consumer_id);
   void remove_owner(std::uint64_t owner);
+  // Detaches every consumer and takes back every job in flight (this copy lost the leadership).
+  void release_all();
   Result<void> set_prefetch(std::uint64_t consumer_id, std::uint32_t prefetch);
   // Per-consumer statistics, including consumers removed in the last 10 minutes
   // (state "disconnected"). State: active | busy | idle | failing | disconnected.

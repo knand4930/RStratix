@@ -13,6 +13,9 @@ class FileStore final : public PartitionStore {
  public:
   explicit FileStore(std::unique_ptr<Log> l) : log_(std::move(l)) {}
   std::uint64_t append(std::span<Message> m) override { return log_->append(m); }
+  bool replicable() const override { return true; }
+  void append_at(std::span<Message> m) override { log_->append(m, true); }
+  void advance_to(std::uint64_t o) override { log_->advance_to(o); }
   std::vector<Message> read(std::uint64_t f, std::size_t n, std::size_t b) const override { return log_->read(f, n, b); }
   std::optional<std::uint64_t> offset_for_timestamp(std::int64_t ts) const override { return log_->offset_for_timestamp(ts); }
   std::uint64_t start_offset() const override { return log_->start_offset(); }

@@ -114,6 +114,8 @@ const std::vector<Field>& fields() {
       str("data_dir", &Config::data_dir, false, "root directory for logs and metadata"),
       str("tcp_host", &Config::tcp_host, false, "binary protocol listen address"),
       num("tcp_port", &Config::tcp_port, false, "binary protocol port"),
+      num("quic_port", &Config::quic_port, false, "UDP port serving the binary protocol over QUIC on tcp_host (0 = off; needs tls_cert and OpenSSL 3.5)"),
+      num("udp_port", &Config::udp_port, false, "UDP port for publish-only datagrams on tcp_host, not encrypted (0 = off)"),
       boolean("tcp_enabled", &Config::tcp_enabled, false, "enable binary protocol listener"),
       str("http_host", &Config::http_host, false, "HTTP/WebSocket listen address"),
       num("http_port", &Config::http_port, false, "HTTP/WebSocket port"),

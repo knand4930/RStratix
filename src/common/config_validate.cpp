@@ -5,6 +5,8 @@
 #include <map>
 #include <set>
 
+#include <openssl/opensslv.h>
+
 #include "rstratix/compute/engine.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/exec.hpp"
@@ -168,6 +170,24 @@ ConfigReport Config::validate() const {
         if (allow_unauthenticated_exposure) warn(msg + " (allowed by allow_unauthenticated_exposure)");
         else err(msg + ": bind to 127.0.0.1, set " + l.surfaces.front() + "_allow, enable mTLS, require auth, or set allow_unauthenticated_exposure=true");
       }
+    }
+  }
+  if (quic_port || udp_port) {
+    auto b = listener("broker");
+    if (!b.enabled) err("quic_port and udp_port belong to the broker listener: they need tcp_enabled=true");
+    if (quic_port && quic_port == udp_port) err("quic_port and udp_port are both UDP ports: they must differ");
+    if (quic_port && (tls_cert.empty() || tls_key.empty())) err("quic_port needs tls_cert and tls_key (QUIC is always encrypted)");
+#if OPENSSL_VERSION_NUMBER < 0x30500000L || defined(OPENSSL_NO_QUIC)
+    if (quic_port) err("quic_port: this build has no QUIC support (it needs OpenSSL 3.5 or newer)");
+#endif
+    ip::address a;
+    if (udp_port && parse_addr(b.host, a) && !a.is_loopback()) {
+      warn("udp_port: datagrams are not encrypted, tokens included; use it on trusted networks only, or quic_port");
+      // Mutual TLS protects the TCP listener, not this one.
+      if (trim(b.allow).empty() && !allow_unauthenticated_exposure)
+        for (auto* c : {"producer", "task"})
+          if (auto mode = auth_mode(c); mode != "required")
+            err(std::format("auth_{}={} but udp_port listens on {} without an allowlist: set broker_allow or require auth", c, mode, b.host));
     }
   }
   if (!tls_cert.empty() && tls_key.empty()) err("tls_cert is set but tls_key is missing");

@@ -271,7 +271,8 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
     for (auto& l : listeners_)
       listeners.push_back(json::object{{"service", l.service}, {"protocol", l.protocol}, {"surfaces", jsonu::to_array(l.surfaces)},
                                        {"host", l.cfg.host}, {"port", l.port()}, {"tls", l.tls}, {"allow", l.cfg.allow},
-                                       {"running", l.running()}, {"url", url_for(l.surfaces.front())}});
+                                       {"running", l.running()}, {"url", url_for(l.surfaces.front())},
+                                       {"quic_port", l.tcp ? l.tcp->quic_port() : 0}, {"udp_port", l.tcp ? l.tcp->udp_port() : 0}});
     if (op == "endpoints.list") return json::value(json::object{{"node", node_id_}, {"listeners", std::move(listeners)}});
     json::array surfaces;
     for (auto& sf : auth_surfaces()) {
@@ -292,7 +293,7 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
       std::string mode = !rc.replication_id ? "disabled" : rc.replication_tls_cert.empty() ? "hmac (not encrypted)" : "mutual tls + hmac";
       surfaces.push_back(json::object{{"surface", "replication"}, {"mode", mode},
                                       {"methods", json::array{"hmac-sha256", "mtls"}},
-                                      {"note", "Raft between replicas (replication_id, replication_peers); queues with replicas > 1 are replicated, streams are single-copy"}});
+                                      {"note", "Raft between replicas (replication_id, replication_peers); queues and streams with replicas > 1 are replicated"}});
     }
     std::size_t active = 0, users_active = 0, users_disabled = 0, users_locked = 0;
     for (auto& t : tokens_->list()) active += t.active(now_ms());
@@ -788,6 +789,14 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
         po["leader"] = node_id_;
         po["replicas"] = json::array{json::string(node_id_)};
         po["in_sync_replicas"] = json::array{json::string(node_id_)};
+        if (auto* rp = info.if_contains("replication"); rp && rp->is_object()) {
+          // replica ids of the stream's Raft group; the leader alone knows who is in sync
+          auto& ro = rp->as_object();
+          for (auto [to, from] : {std::pair{"leader", "leader"}, {"leader_client", "leader_client"}, {"replicas", "replicas"}})
+            if (auto* v = ro.if_contains(from)) po[to] = *v;
+          auto* is = ro.if_contains("in_sync");
+          po["in_sync_replicas"] = is ? *is : json::value(nullptr);
+        }
         po["messages"] = jsonu::num<std::uint64_t>(po, "end_offset") - jsonu::num<std::uint64_t>(po, "start_offset");
         json::array lags;
         for (auto& g : broker_->groups().list()) {
@@ -815,7 +824,7 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
       json::object o{{"name", c.name}, {"subjects", jsonu::to_array(c.subjects)}, {"partitions", s->partition_count()},
                      {"messages", i["messages"]}, {"bytes", i["bytes"]}, {"retention", c.retention == StreamRetention::interest ? "interest" : "limits"},
                      {"retention_ms", c.retention_ms}, {"retention_bytes", c.retention_bytes}, {"compact", c.compact},
-                     {"storage", c.storage}, {"replication_factor", 1}};
+                     {"storage", c.storage}, {"replication_factor", c.replicas}};
       if (op == "topic.inspect") {
         o["detail"] = std::move(i);
         json::array groups;

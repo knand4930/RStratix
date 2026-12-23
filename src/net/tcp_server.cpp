@@ -1,6 +1,7 @@
 #include "rstratix/common/exec.hpp"
 #include "rstratix/storage/sync.hpp"
 #include "rstratix/net/tcp_server.hpp"
+#include "rstratix/net/udp_server.hpp"
 #include "rstratix/node/replication.hpp"
 
 #include <openssl/x509.h>
@@ -130,6 +131,10 @@ struct CongestionScope {
 
 template <class Stream>
 class Session final : public SessionBase {
+  static constexpr bool kPlain = std::is_same_v<Stream, tcp::socket>;
+  static constexpr bool kQuic = std::is_same_v<Stream, QuicStream>;
+  static constexpr const char* kChannel = kPlain ? "tcp" : kQuic ? "quic" : "tls";
+
  public:
   Session(TcpServer& srv, Stream s)
       : srv_(srv), b_(srv.broker()), stream_(std::move(s)), signal_(stream_.get_executor()),
@@ -155,10 +160,14 @@ class Session final : public SessionBase {
 
   void start() {
     if (!adopted_) {
-      boost::system::error_code ec;
-      auto ep = lowest().remote_endpoint(ec);
-      peer_ = ec ? std::string("?") : ep.address().to_string();
-      conn_ = b_.connections().open(owner_, std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls", peer_);
+      if constexpr (kQuic) {
+        peer_ = stream_.peer_ip();
+      } else {
+        boost::system::error_code ec;
+        auto ep = lowest().remote_endpoint(ec);
+        peer_ = ec ? std::string("?") : ep.address().to_string();
+      }
+      conn_ = b_.connections().open(owner_, kChannel, peer_);
       m_conn_total.inc();
     }
     srv_.register_session(owner_, weak_from_this());
@@ -203,7 +212,9 @@ class Session final : public SessionBase {
   awaitable<void> run() {
     auto self = std::static_pointer_cast<Session>(shared_from_this());
     try {
-      if constexpr (!std::is_same_v<Stream, tcp::socket>) {
+      if constexpr (kQuic) {
+        tls_subject_ = stream_.tls_subject();
+      } else if constexpr (!kPlain) {
         co_await stream_.async_handshake(asio::ssl::stream_base::server, use_awaitable);
         tls_subject_ = peer_subject(stream_.native_handle());
       }
@@ -232,9 +243,13 @@ class Session final : public SessionBase {
       signal_.cancel();
       return;
     }
-    boost::system::error_code ec;
-    lowest().shutdown(tcp::socket::shutdown_both, ec);
-    lowest().close(ec);
+    if constexpr (kQuic) {
+      stream_.close();
+    } else {
+      boost::system::error_code ec;
+      lowest().shutdown(tcp::socket::shutdown_both, ec);
+      lowest().close(ec);
+    }
     signal_.cancel();
     b_.on_disconnect(owner_);
     if (!tenant_counted_.empty()) b_.tenants().on_disconnect(tenant_counted_), tenant_counted_.clear();
@@ -256,7 +271,7 @@ class Session final : public SessionBase {
     }
   }
 
-  tcp::socket::lowest_layer_type& lowest() {
+  auto& lowest() {
     if constexpr (std::is_same_v<Stream, tcp::socket>) return stream_;
     else return stream_.lowest_layer();
   }
@@ -933,9 +948,11 @@ class Session final : public SessionBase {
       boost::system::error_code ec;
       co_await timer->async_wait(asio::redirect_error(use_awaitable, ec));
       if (closed_) co_return false;
-      char c;  // the client hung up while blocked?
-      auto r = ::recv(stream_.lowest_layer().native_handle(), &c, 1, MSG_PEEK | MSG_DONTWAIT);
-      if (r == 0) {
+      [[maybe_unused]] char c;  // the client hung up while blocked?
+      bool gone;
+      if constexpr (kQuic) gone = stream_.at_eof();
+      else gone = ::recv(stream_.lowest_layer().native_handle(), &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+      if (gone) {
         close_reason_ = "client closed while blocked";
         co_return false;
       }
@@ -1059,6 +1076,93 @@ class Session final : public SessionBase {
     });
   }
 
+  void send_stream_acks(std::uint32_t corr, std::vector<PublishAck> acks, bool batch) {
+    if (!batch) {
+      PublishResult pr;
+      pr.stream_acks = std::move(acks);
+      return send_puback(corr, pr);
+    }
+    std::string body;
+    Writer w(body);
+    w.varint(acks.size());
+    for (auto& a : acks) {
+      w.varint(a.partition);
+      w.varint(a.offset);
+      w.u8(a.duplicate);
+    }
+    reply_ok(corr, body);
+  }
+
+  // PUB_STREAM and PUB_BATCH. With ordered_publish, a refused publish closes the stream's
+  // gate: everything the client had already sent behind it is refused too, so what is
+  // stored never has a hole. PUB_RESUME opens it again.
+  awaitable<void> publish_to_stream(std::uint32_t corr, const auth::Principal& P, std::string st, std::vector<Message> ms,
+                                    std::optional<std::uint32_t> part, bool batch) {
+    Gate gate;
+    if (ordered_) {
+      auto& g = order_[st];
+      if (!g) g = std::make_shared<std::atomic<bool>>(false);
+      gate = g;
+      if (gate->load()) {
+        reply_err(corr, {Errc::unavailable, "publish_halted: an earlier publish to " + st + " on this connection was refused; send PUB_RESUME to go on"});
+        co_return;
+      }
+    }
+    struct Closer {  // any way out but success closes the gate
+      Gate g;
+      ~Closer() {
+        if (g) g->store(true);
+      }
+    } closer{gate};
+    co_await throttle(ms.size());
+    if (!co_await admit_publish(corr)) co_return;
+    std::uint64_t total = 0, largest = 0;
+    for (auto& m : ms) total += m.approx_bytes(), largest = std::max<std::uint64_t>(largest, m.payload.size());
+    if (!tenant_ok(corr, total, largest)) co_return;
+    if (!P.can_publish(st)) {
+      deny(corr, "publish", st);
+      co_return;
+    }
+    if (auto* R = srv_.replication(); R && R->is_replicated_stream(st)) {
+      auto self = std::static_pointer_cast<Session>(shared_from_this());
+      std::function<bool()> admit;
+      if (gate) admit = [gate] { return !gate->load(); };
+      closer.g = nullptr;
+      R->publish_stream(st, std::move(ms), part, [self, corr, batch, gate](Result<std::vector<PublishAck>> res) {
+        if (res) return self->send_stream_acks(corr, std::move(*res), batch);
+        // Runs in log order: closed before the entries behind this one are looked at.
+        if (gate) gate->store(true);
+        self->reply_err(corr, res.error());
+      }, std::move(admit));
+      co_return;
+    }
+    storage::DeferScope ds;
+    CongestionScope cg(congested_);
+    std::vector<PublishAck> acks;
+    if (batch) {
+      auto s = b_.stream(st);
+      if (!s) {
+        reply_err(corr, {Errc::not_found, "unknown stream " + st});
+        co_return;
+      }
+      auto res = s->publish_batch(std::move(ms));
+      if (!res) {
+        reply_err(corr, res.error());
+        co_return;
+      }
+      acks = std::move(*res);
+    } else {
+      auto res = b_.publish_stream(st, std::move(ms.front()), part);
+      if (!res) {
+        reply_err(corr, res.error());
+        co_return;
+      }
+      acks.push_back(std::move(*res));
+    }
+    closer.g = nullptr;
+    after_durable(ds.take(), corr, [this, corr, batch, acks = std::move(acks)]() mutable { send_stream_acks(corr, std::move(acks), batch); });
+  }
+
   void send_puback(std::uint32_t corr, const PublishResult& r) {
     if (!corr) return;
     // Encoded straight into the output buffer (same format as proto::PubAckBody).
@@ -1152,27 +1256,18 @@ class Session final : public SessionBase {
         break;
       }
       case Op::PUB_STREAM: {
-        co_await throttle(1);
-        if (!co_await admit_publish(f.corr)) break;
         auto st = r.str();
         auto part = r.svarint();
-        auto m = decode_message(r);
-        if (!tenant_ok(f.corr, m.approx_bytes(), m.payload.size())) break;
-        if (!P->can_publish(st)) {
-          deny(f.corr, "publish", st);
-          break;
-        }
-        storage::DeferScope ds;
-        CongestionScope cg(congested_);
-        auto res = b_.publish_stream(st, std::move(m),
-                                     part < 0 ? std::nullopt : std::optional<std::uint32_t>(static_cast<std::uint32_t>(part)));
-        if (!res) {
-          reply_err(f.corr, res.error());
-          break;
-        }
-        PublishResult pr;
-        pr.stream_acks.push_back(*res);
-        after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(pr)] { send_puback(corr, pr); });
+        std::vector<Message> one;
+        one.push_back(decode_message(r));
+        co_await publish_to_stream(f.corr, *P, std::move(st), std::move(one),
+                                   part < 0 ? std::nullopt : std::optional<std::uint32_t>(static_cast<std::uint32_t>(part)), false);
+        break;
+      }
+      case Op::PUB_RESUME: {
+        // str stream: publishes to it are accepted again (CONNECT option ordered_publish)
+        if (auto it = order_.find(r.str()); it != order_.end()) it->second->store(false);
+        reply_ok(f.corr);
         break;
       }
       case Op::PUB_QUEUE: {
@@ -1390,8 +1485,13 @@ class Session final : public SessionBase {
           for (auto& it : items) total += it.msg.approx_bytes(), largest = std::max<std::uint64_t>(largest, it.msg.payload.size());
           if (!tenant_ok(f.corr, total, largest)) break;
         }
-        CongestionScope cg(congested_);
-        auto res = b_.publish_txn(std::move(items));
+        // It waits for the transaction log: not on this thread, which serves other clients.
+        Result<std::vector<Broker::TxnAck>> res = err(Errc::unavailable, "");
+        try {
+          res = co_await exec::offload("transaction", [this, items = std::move(items)]() mutable { return b_.publish_txn(std::move(items)); });
+        } catch (const exec::Overloaded& e) {
+          res = err(Errc::unavailable, e.what());
+        }
         if (!res) {
           reply_err(f.corr, res.error());
           break;
@@ -1410,44 +1510,13 @@ class Session final : public SessionBase {
       case Op::PUB_BATCH: {
         auto st = r.str();
         auto n = r.varint();
-        co_await throttle(n);
-        if (!co_await admit_publish(f.corr)) break;
-        if (!P->can_publish(st)) {
-          deny(f.corr, "publish", st);
-          break;
-        }
-        auto s = b_.stream(st);
-        if (!s) {
-          reply_err(f.corr, {Errc::not_found, "unknown stream " + st});
-          break;
-        }
         std::vector<Message> msgs;
         msgs.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) {
           msgs.push_back(decode_message(r));
           if (msgs.back().subject.empty()) msgs.back().subject = st;
         }
-        {
-          std::uint64_t total = 0, largest = 0;
-          for (auto& m : msgs) total += m.approx_bytes(), largest = std::max<std::uint64_t>(largest, m.payload.size());
-          if (!tenant_ok(f.corr, total, largest)) break;
-        }
-        storage::DeferScope ds;
-        CongestionScope cg(congested_);
-        auto res = s->publish_batch(std::move(msgs));
-        if (!res) {
-          reply_err(f.corr, res.error());
-          break;
-        }
-        std::string body;
-        Writer w(body);
-        w.varint(res->size());
-        for (auto& a : *res) {
-          w.varint(a.partition);
-          w.varint(a.offset);
-          w.u8(a.duplicate);
-        }
-        after_durable(ds.take(), f.corr, [this, corr = f.corr, body = std::move(body)] { reply_ok(corr, body); });
+        co_await publish_to_stream(f.corr, *P, std::move(st), std::move(msgs), std::nullopt, true);
         break;
       }
 
@@ -1537,6 +1606,10 @@ class Session final : public SessionBase {
         auto s = b_.stream(st);
         if (!s || part >= s->partition_count()) {
           reply_err(f.corr, {Errc::not_found, "unknown stream/partition"});
+          break;
+        }
+        if (auto no = s->read_refusal()) {
+          reply_err(f.corr, *no);
           break;
         }
         std::uint64_t at = ts == -1 ? s->start_offset(part) : ts == -2 ? s->end_offset(part) : *s->offset_for_timestamp(part, ts);
@@ -1750,6 +1823,11 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
+        // Clients also use this to find out that their consumer must move to a new leader.
+        if (auto* R = srv_.replication(); R && R->is_replicated(qn) && !R->leader(qn).local) {
+          reply_err(f.corr, R->not_leader(qn));
+          break;
+        }
         if (!q->owns_consumer(cid, owner_)) {
           reply_err(f.corr, {Errc::forbidden, std::format("consumer {} belongs to another connection", cid)});
           break;
@@ -1869,6 +1947,11 @@ class Session final : public SessionBase {
             deny(f.corr, "consume", "streams");
             break;
           }
+          if (auto* R = srv_.replication())
+            if (auto no = R->group_refusal(j.streams)) {
+              reply_err(f.corr, *no);
+              break;
+            }
           st = b_.groups().join(j);
         } else if (f.op == Op::G_HEARTBEAT) {
           st = b_.groups().heartbeat(group, jsonu::str(o, "member_id"));
@@ -1899,6 +1982,14 @@ class Session final : public SessionBase {
           deny(f.corr, "consume", group);
           break;
         }
+        if (auto* R = srv_.replication(); R && R->is_replicated_stream(st)) {
+          auto self = std::static_pointer_cast<Session>(shared_from_this());
+          R->commit_offset(group, st, part, off, gen, member, [self, corr = f.corr](Result<void> res) {
+            if (!res) self->reply_err(corr, res.error());
+            else self->reply_ok(corr);
+          });
+          break;
+        }
         if (auto res = b_.groups().commit(group, st, part, off, gen, member); !res) reply_err(f.corr, res.error());
         else reply_ok(f.corr);
         break;
@@ -1911,6 +2002,11 @@ class Session final : public SessionBase {
           deny(f.corr, "consume", group);
           break;
         }
+        if (auto* R = srv_.replication())
+          if (auto no = R->stream_refusal(st)) {
+            reply_err(f.corr, *no);
+            break;
+          }
         auto off = b_.groups().committed(group, st, part);
         std::string body;
         Writer w(body);
@@ -1922,7 +2018,7 @@ class Session final : public SessionBase {
 
       case Op::ADMIN: {
         auto o = parse_json(f.body);
-        AdminContext ctx{random_hex(16), random_hex(8), peer_, std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls"};
+        AdminContext ctx{random_hex(16), random_hex(8), peer_, kChannel};
         if (auto tp = jsonu::str(o, "traceparent"); !tp.empty())
           if (auto id = trace_id_from_traceparent(tp); !id.empty()) ctx.trace_id = id;
         if (auto rid = jsonu::str(o, "request_id"); !rid.empty() && rid.size() <= 128) ctx.request_id = rid;
@@ -1958,8 +2054,9 @@ class Session final : public SessionBase {
     c.token = jsonu::str(o, "token");
     c.tls_subject = tls_subject_;
     c.peer_ip = peer_;
-    c.channel = std::is_same_v<Stream, tcp::socket> ? "tcp" : "tls";
+    c.channel = kChannel;
     client_id_ = jsonu::str(o, "client_id");
+    ordered_ = jsonu::boolean(o, "ordered_publish", false);
     c.surface = "broker";
     bool has_creds = !c.user.empty() || !c.token.empty() || !c.tls_subject.empty();
     const auto& pol = pols().policy("broker");
@@ -2011,20 +2108,32 @@ class Session final : public SessionBase {
   json::object server_info() const {
     return json::object{{"server", "rstratix"}, {"version", RSTRATIX_VERSION}, {"protocol", proto::kVersion},
                         {"node_id", b_.node_id()}, {"principal", principal_.name}, {"connection_id", owner_},
-                        {"max_payload", srv_.limits().max_payload.load()}, {"tls", !tls_subject_.empty()}};
+                        {"max_payload", srv_.limits().max_payload.load()}, {"tls", !tls_subject_.empty()}, {"transport", kChannel}};
   }
 
   awaitable<void> do_fetch(std::uint32_t corr, std::string st, std::uint32_t part, std::uint64_t off,
                            std::uint64_t max, std::uint64_t max_bytes, std::uint64_t wait_ms) {
     auto res = b_.fetch(st, part, off, max, max_bytes);
     if (res && res->empty() && wait_ms > 0) {
+      // The broker holds only a weak reference to the timer: a fetch still waiting when the
+      // node stops must not leave one behind that outlives the event loop.
+      struct Unreg {
+        Broker& b;
+        std::uint64_t id = 0;
+        ~Unreg() {
+          if (id) b.cancel_waiter(id);
+        }
+      } waiter{b_};
       auto timer = std::make_shared<asio::steady_timer>(stream_.get_executor());
       timer->expires_after(std::chrono::milliseconds(wait_ms));
       auto ex = stream_.get_executor();
-      auto wid = b_.add_waiter(st, part, off, [timer, ex] { asio::post(ex, [timer] { timer->cancel(); }); });
+      waiter.id = b_.add_waiter(st, part, off, [wt = std::weak_ptr(timer), ex] {
+        asio::post(ex, [wt] {
+          if (auto t = wt.lock()) t->cancel();
+        });
+      });
       boost::system::error_code ec;
       co_await timer->async_wait(asio::redirect_error(use_awaitable, ec));
-      if (wid) b_.cancel_waiter(wid);
       res = b_.fetch(st, part, off, max, max_bytes);
     }
     if (!res) {
@@ -2042,6 +2151,9 @@ class Session final : public SessionBase {
   Broker& b_;
   Stream stream_;
   asio::steady_timer signal_;
+  using Gate = std::shared_ptr<std::atomic<bool>>;
+  bool ordered_ = false;               // CONNECT option ordered_publish
+  std::map<std::string, Gate> order_;  // stream -> true while publishes to it are refused
   std::string tenant_counted_;  // tenant whose connection count includes this session
   std::map<std::pair<std::string, std::uint64_t>, std::vector<std::uint64_t>> shard_consumers_;  // (queue, id) -> id per shard
   std::uint64_t get_rr_ = 0;
@@ -2122,10 +2234,30 @@ void TcpServer::start(const std::string& host, std::uint16_t port, int backlog) 
   acc->set_option(asio::detail::socket_option::boolean<SOL_SOCKET, SO_REUSEPORT>(true));
   acc->bind(ep);
   acc->listen(backlog);
-  port_ = acc->local_endpoint().port();
+  auto bound = acc->local_endpoint().port();
+  std::shared_ptr<QuicServer> quic;
+  std::shared_ptr<UdpServer> udp;
+  if (quic_cfg_) {
+    auto o = *quic_cfg_;
+    o.host = host;
+    if (!o.port) o.port = quic_port_;  // a restart keeps an ephemeral port
+    o.allow = [this](const std::string& ip) { return address_allowed(ip); };
+    o.on_stream = [this](std::shared_ptr<quic::Pipe> p) { accept_quic(std::move(p)); };
+    auto q = QuicServer::start(std::move(o));
+    if (!q) throw std::runtime_error(q.error().message);
+    quic = std::move(*q);
+    quic_port_ = quic->port();
+  }
+  if (udp_cfg_) {
+    udp = std::make_shared<UdpServer>(*this, host, *udp_cfg_ ? *udp_cfg_ : udp_port_);
+    udp_port_ = udp->port();
+  }
+  port_ = bound;
   {
     std::lock_guard lk(mu_);
     acceptor_ = acc;
+    quic_ = quic;
+    udp_ = udp;
   }
   running_ = true;
   asio::co_spawn(acc->get_executor(), accept_loop(acc), asio::detached);
@@ -2133,6 +2265,35 @@ void TcpServer::start(const std::string& host, std::uint16_t port, int backlog) 
   started_at_ = now_ms();
   log::emit(log::Level::info, "listener", std::format("binary protocol listening on {}:{}{}", host, port_, tls_ ? " (TLS)" : ""),
             {{"port", std::to_string(port_)}});
+  if (quic) log::emit(log::Level::info, "listener", std::format("QUIC listening on {}:{}", host, quic->port()), {{"port", std::to_string(quic->port())}});
+  if (udp) log::emit(log::Level::info, "listener", std::format("UDP publish listener on {}:{} (not encrypted)", host, udp->port()), {{"port", std::to_string(udp->port())}});
+}
+
+std::uint16_t TcpServer::quic_port() const {
+  std::lock_guard lk(mu_);
+  return quic_ ? quic_->port() : 0;
+}
+std::uint16_t TcpServer::udp_port() const {
+  std::lock_guard lk(mu_);
+  return udp_ ? udp_->port() : 0;
+}
+
+bool TcpServer::address_allowed(const std::string& ip) const {
+  std::lock_guard lk(mu_);
+  return allow_.empty() || auth::ip_allowed(allow_, ip);
+}
+
+void TcpServer::accept_quic(std::shared_ptr<quic::Pipe> p) {
+  QuicStream s(asio::make_strand(io_), p);
+  if (auto why = refuse_connection()) {
+    std::string f, frame;
+    Writer w(f);
+    proto::encode_error(w, Errc::unavailable, *why);
+    proto::append_frame(frame, Op::ERR, 0, f);
+    p->write(asio::buffer(frame), [](boost::system::error_code, std::size_t) {});
+    return;  // `s` closes the stream once this is sent
+  }
+  std::make_shared<Session<QuicStream>>(*this, std::move(s))->start();
 }
 
 void TcpServer::restart() {
@@ -2142,11 +2303,16 @@ void TcpServer::restart() {
 
 void TcpServer::stop(bool close_sessions) {
   std::shared_ptr<tcp::acceptor> acc;
+  std::shared_ptr<QuicServer> quic;  // destroyed at the end: sessions may say goodbye first
+  std::shared_ptr<UdpServer> udp;
   {
     std::lock_guard lk(mu_);
     acc = std::move(acceptor_);
+    quic = std::move(quic_);
+    udp = std::move(udp_);
   }
   running_ = false;
+  udp.reset();  // joins its thread; what it already accepted is still answered
   if (acc) asio::post(acc->get_executor(), [acc] {
       boost::system::error_code ec;
       acc->close(ec);
@@ -2308,6 +2474,30 @@ awaitable<void> TcpServer::refresh_loop() {
   }
 }
 
+std::optional<std::string> TcpServer::refuse_connection() {
+  if (draining_) {
+    broker_.connections().reject("node draining");
+    return "node " + broker_.node_id() + " is draining; connect to another node";
+  }
+  // Admission: the listener's own limit, then the node-wide gate (effective
+  // max_connections and resource pressure, maintained by the resource manager).
+  auto& adm = broker_.admission();
+  bool listener_full = limits_.max_connections.load() && connections() >= limits_.max_connections.load();
+  if (listener_full) adm.connections_rejected.fetch_add(1, std::memory_order_relaxed);
+  if (!listener_full && adm.admit_connection(broker_.connections().active())) return std::nullopt;
+  auto max = listener_full ? limits_.max_connections.load() : adm.max_connections.load();
+  std::string why = adm.connections_closed.load() && !listener_full
+                        ? "node " + broker_.node_id() + " is under resource pressure and not accepting new connections; retry later or connect to another node"
+                        : std::format("node {} is at its connection limit ({}); retry later or connect to another node", broker_.node_id(), max);
+  broker_.connections().reject(listener_full || !adm.connections_closed.load() ? "max_connections" : "resource pressure");
+  static std::atomic<std::int64_t> last_log{0};
+  if (auto now = now_ms(); now - last_log.load() >= 1000) {  // at most one line per second during a storm
+    last_log = now;
+    log::emit(log::Level::warn, "listener", "connection rejected", {{"reason", why}, {"open", std::to_string(broker_.connections().active())}});
+  }
+  return why;
+}
+
 awaitable<void> TcpServer::accept_loop(std::shared_ptr<tcp::acceptor> acc) {
   for (;;) {
     tcp::socket sock(asio::make_strand(io_));
@@ -2334,36 +2524,10 @@ awaitable<void> TcpServer::accept_loop(std::shared_ptr<tcp::acceptor> acc) {
         continue;
       }
     }
-    if (draining_) {
-      broker_.connections().reject("node draining");
+    if (auto why = refuse_connection()) {
       std::string f;
       Writer w(f);
-      proto::encode_error(w, Errc::unavailable, "node " + broker_.node_id() + " is draining; connect to another node");
-      std::string frame;
-      proto::append_frame(frame, Op::ERR, 0, f);
-      asio::write(sock, asio::buffer(frame), ec);
-      sock.close(ec);
-      continue;
-    }
-    // Admission: the listener's own limit, then the node-wide gate (effective
-    // max_connections and resource pressure, maintained by the resource manager).
-    auto& adm = broker_.admission();
-    bool listener_full = limits_.max_connections.load() && connections() >= limits_.max_connections.load();
-    if (listener_full) adm.connections_rejected.fetch_add(1, std::memory_order_relaxed);
-    if (listener_full || !adm.admit_connection(broker_.connections().active())) {
-      auto max = listener_full ? limits_.max_connections.load() : adm.max_connections.load();
-      std::string why = adm.connections_closed.load() && !listener_full
-                            ? "node " + broker_.node_id() + " is under resource pressure and not accepting new connections; retry later or connect to another node"
-                            : std::format("node {} is at its connection limit ({}); retry later or connect to another node", broker_.node_id(), max);
-      broker_.connections().reject(listener_full || !adm.connections_closed.load() ? "max_connections" : "resource pressure");
-      static std::atomic<std::int64_t> last_log{0};
-      if (auto now = now_ms(); now - last_log.load() >= 1000) {  // at most one line per second during a storm
-        last_log = now;
-        log::emit(log::Level::warn, "listener", "connection rejected", {{"reason", why}, {"open", std::to_string(broker_.connections().active())}});
-      }
-      std::string f;
-      Writer w(f);
-      proto::encode_error(w, Errc::unavailable, why);
+      proto::encode_error(w, Errc::unavailable, *why);
       std::string frame;
       proto::append_frame(frame, Op::ERR, 0, f);
       sock.non_blocking(true, ec);

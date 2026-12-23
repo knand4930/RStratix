@@ -53,6 +53,26 @@ class GroupCoordinator {
   // generation 0 skips fencing (admin tools / standalone consumers).
   Result<void> commit(const std::string& group, const std::string& stream, std::uint32_t partition,
                       std::uint64_t offset, std::uint64_t generation = 0, const std::string& member_id = {});
+  // Offsets of replicated streams: the leader checks, the commit goes through Raft, and
+  // every replica stores it (no journal: the stream's Raft state holds the offsets).
+  Result<void> check_commit(const std::string& group, const std::string& stream, std::uint32_t partition,
+                            std::uint64_t generation, const std::string& member_id) const;
+  void store_offset(const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset);
+  struct StoredOffset {
+    std::string group;
+    std::uint32_t partition = 0;
+    std::uint64_t offset = 0;
+  };
+  std::vector<StoredOffset> offsets_of(const std::string& stream) const;
+  void replace_offsets(const std::string& stream, const std::vector<StoredOffset>& all);
+  // Forgets a group's offsets on one stream, and the group once nothing is left of it.
+  void drop_offsets(const std::string& group, const std::string& stream);
+  // Leadership of `stream` moved away: its members have to join at the new leader.
+  void drop_members(const std::string& stream);
+  // Streams a group reads or has offsets on.
+  std::vector<std::string> streams_of(const std::string& group) const;
+  bool has_members(const std::string& group) const;
+
   std::optional<std::uint64_t> committed(const std::string& group, const std::string& stream,
                                          std::uint32_t partition) const;
   std::optional<std::uint64_t> min_committed(const std::string& stream, std::uint32_t partition) const;
@@ -83,6 +103,8 @@ class GroupCoordinator {
     std::vector<Member> members;  // join order
     std::map<TopicPartition, std::uint64_t> offsets;
   };
+  static Result<void> check_commit_locked(const Group& g, const TopicPartition& tp, std::uint64_t generation,
+                                          const std::string& member_id);
   void rebalance_locked(const std::string& name, Group& g);
   // Computes the member's currently-available partitions (target minus partitions still
   // owned by someone else), records them as owned and returns the state.

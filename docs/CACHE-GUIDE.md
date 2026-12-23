@@ -10,6 +10,11 @@ It speaks the Redis protocol, so Redis clients, libraries and `redis-cli` work w
 unchanged. It listens on the broker port (default **7420**), so there is no extra port,
 service or process to run.
 
+> **Memory only, and separate on every node.** The cache is never written to disk and never
+> replicated. A restart, a crash or a failover empties it, and each node of a cluster holds
+> different keys. This also applies in a cluster where queues and streams are replicated.
+> Keep only what can be rebuilt from elsewhere; durable data belongs in streams and queues.
+
 Contents:
 
 1. [Quick start](#1-quick-start)

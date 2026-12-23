@@ -177,10 +177,10 @@ struct Cluster {
 
   // Proposes `n` entries "<prefix><i>" on node `on` (all in flight at once); returns
   // how many succeeded once every callback has run.
-  int propose_many(NodeId on, const std::string& prefix, int n) {
+  int propose_many(NodeId on, const std::string& prefix, int n, int first = 0) {
     std::atomic<int> ok{0}, done{0};
     for (int i = 0; i < n; ++i)
-      nodes[on].g->propose(prefix + std::to_string(i), [&](const Result& r) {
+      nodes[on].g->propose(prefix + std::to_string(first + i), [&](const Result& r) {
         if (r.ok()) ++ok;
         ++done;
       });
@@ -449,7 +449,9 @@ TEST("raft/group: a node that missed compacted entries catches up via snapshot")
   CHECK(l != 0);
   NodeId f = l == 1 ? 2 : 1;
   c.stop_node(f);
-  CHECK_EQ(c.propose_many(l, "s", 300), 300);
+  // In rounds: a snapshot becomes the start of the log only once compact_tail further
+  // entries are applied, which never happens when all 300 are applied in one go.
+  for (int i = 0; i < 300; i += 20) CHECK_EQ(c.propose_many(l, "s", 20, i), 20);
   CHECK(rtest::eventually([&] { return c.nodes[l].g->status().snapshot_index >= 50; }, 10s));
   c.restart_node(f);
   if (!c.wait_converged(300)) {
@@ -468,6 +470,18 @@ TEST("raft/group: a node that missed compacted entries catches up via snapshot")
   l = c.wait_leader();
   CHECK_EQ(c.propose_many(l, "t", 20), 20);
   CHECK(c.wait_converged(320));
+}
+
+TEST("raft/group: a stopped group refuses without calling back under the caller's lock") {
+  Cluster c(1);
+  auto l = c.wait_leader();
+  auto& g = *c.nodes[l].g;
+  g.stop();
+  int called = 0;
+  CHECK(!g.try_propose("x", [&](const Result&) { ++called; }));
+  CHECK_EQ(called, 0);
+  g.propose("x", [&](const Result& r) { called += r.status == ProposeStatus::stopped; });
+  CHECK_EQ(called, 1);
 }
 
 TEST("raft/group: add a fourth voter at runtime") {

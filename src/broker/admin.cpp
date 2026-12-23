@@ -53,6 +53,9 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
   if (op == "queue.create" && jsonu::num<std::uint32_t>(cfg, "replicas", 1) > 1)
     return err(Errc::invalid_argument, "replicated queues need replication enabled on this node (replication_id, replication_peers)");
 
+  if (op == "stream.create" && jsonu::num<std::uint32_t>(cfg, "replicas", 1) > 1)
+    return err(Errc::invalid_argument, "replicated streams need replication enabled on this node (replication_id, replication_peers)");
+
   // ----- read-only, any authenticated principal
   if (op == "ping") return json::value(json::object{{"ok", true}, {"node_id", b.node_id()}, {"region", b.config().region}});
   if (op == "whoami")
@@ -195,6 +198,25 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
     auto s = b.stream(name);
     if (!s) return err(Errc::not_found, "unknown stream " + name);
     return json::value(s->info());
+  }
+  // What does the stream already hold? A producer that was away asks before it re-sends.
+  if (op == "stream.producers" || op == "stream.lookup") {
+    if (!who.can_publish(name) && !who.can_consume(name) && !who.can_manage(name) && !who.has(auth::cap::messaging_read))
+      return err(Errc::forbidden, "not permitted");
+    auto s = b.stream(name);
+    if (!s) return err(Errc::not_found, "unknown stream " + name);
+    json::array a;
+    if (op == "stream.producers") {
+      if (!s->config().producer_sequences)
+        return err(Errc::invalid_argument, "stream " + name + " does not track producers (set producer_sequences)");
+      for (auto& p : s->producers(jsonu::str(req, "producer")))
+        a.push_back(json::object{{"producer", p.producer}, {"partition", p.partition}, {"sequence", p.sequence}, {"offset", p.offset},
+                                 {"timestamp_ms", p.ts}});
+      return json::value(json::object{{"producers", std::move(a)}});
+    }
+    for (auto& id : jsonu::strs(req, "ids"))
+      if (auto h = s->lookup(id)) a.push_back(json::object{{"id", id}, {"partition", h->partition}, {"offset", h->offset}});
+    return json::value(json::object{{"window_ms", s->config().dedup_window_ms}, {"stored", std::move(a)}});
   }
   if (op == "stream.list") {
     json::array a;

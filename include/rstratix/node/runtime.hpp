@@ -232,6 +232,7 @@ class Runtime {
   void wait_for_shutdown();
 
   Broker& broker() { return *broker_; }
+  Replication* replication() { return repl_.get(); }  // null = off
   ops::ServiceManager& services() { return services_; }
   auth::TokenStore& tokens() { return *tokens_; }
   auth::CompositeAuth& auth() { return *auth_; }
