@@ -1,7 +1,8 @@
 # Feature audit and implementation roadmap
 
 Audience: RStratix engineers planning the next milestones. Every status below comes from
-reading the code on `main` (2026-12-02, updated after the lease and cancellation work), not from the documentation. File paths are
+reading the code on `main` (2026-12-02, updated after the lease and cancellation work, and
+checked again on 2026-12-23 for version 0.15.0), not from the documentation. File paths are
 relative to `src/` or `include/rstratix/`.
 
 Status: **Exists** (implemented and tested), **Partial** (part of the feature is
@@ -27,7 +28,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Feature | Status | Evidence / gap |
 |---|---|---|
 | Replicated queues | **Exists** | `node/replication.cpp`: Raft group per queue, metadata group, failover tested with real processes and on three separate machines ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)) |
-| Replicated stream storage | **Missing** | streams are single-copy (`broker/stream.cpp`) |
+| Replicated stream storage | **Missing** | streams are single-copy (`broker/stream.cpp`); planned as M3 |
 | Dynamic cluster membership | **Partial** | the Raft core supports conf changes (`raft/raft.cpp`, test `raft/group: add a fourth voter`). **Gap:** not exposed; replicas are fixed by `replication_peers` |
 | Automatic client reconnection and leader discovery | **Missing** | `client/client.cpp` has no reconnect logic and no multi-endpoint list; `not_leader` errors carry the leader address, but nothing acts on it |
 | Automatic failover | **Partial** | broker side: yes (about 0.8 s on one host; 1.1–1.7 s across machines after a leader kill, 2.5 s write pause after power loss of the leader's machine). The client detects a dead server within `dead_peer_timeout` (2 s), but must reconnect itself (see above) |
@@ -67,6 +68,29 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Multi-tenant namespaces and quotas | **Exists** | registered tenants confine principals to `<tenant>.` in every authorization check; soft and hard quotas (connections, consumers, queues, streams, storage, message size, in-flight soft) and a per-tenant publish rate ([TENANTS.md](TENANTS.md)). **Gap:** consumer delivery rate per tenant, tenant memory quota |
 | Adaptive overload control | **Partial** | resource manager sets limits and refuses new work under critical memory or disk pressure; per-connection publish token bucket. **Gap:** throttling based on replica lag and I/O latency; adaptive prefetch; gradual recovery |
 
+## Gap check by area (2026-12-23, version 0.15.0)
+
+Each area of the platform checked against the code. "Planned" names the milestone below.
+
+| Area | Status | Exists | Gap (planned) |
+|---|---|---|---|
+| Stream replication | **Missing** | queues replicate through Raft, one group per queue | streams are single-copy; one Raft group per partition, replicated offsets (M3) |
+| Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | client has no reconnect or endpoint list (M1); membership fixed by `replication_peers` (M2) |
+| Partition assignment and rebalancing | **Partial** | consumer-group assignment with cooperative rebalance | no placement controller that moves partitions or leaders between nodes (M2, M3) |
+| Multi-region and disaster recovery | **Partial** | federation pull links with exact stream resume | no push mode; no automatic cross-region promotion |
+| Concurrent stream appends | **Exists** | per-partition append locks; since 0.15.0 messages with a `msg_id` no longer take a stream-wide lock (ids claimed in a 16-way sharded dedup window) | append pipeline still one `write` per batch per partition; no `io_uring` |
+| Large payloads | **Partial** | in-place reads, copy-free writes, payloads shared across subscribers (0.7) | no chunked transfer for messages over `max_msg_size`; no `sendfile` from sealed segments; no compression (M15) |
+| Storage and durability | **Partial** | CRC-checked segments, torn-tail and corrupt-record recovery, retention, compaction, disk-pressure refusal | `O_DIRECT` and `io_uring` backends missing; replication factor per stream needs M3; tiered storage (M13) |
+| Distributed cache | **Partial** | Redis protocol RESP2/RESP3, collections, transactions, Pub/Sub, eviction, per-core event loops | no replication, failover, cluster key slots (`CLUSTER SLOTS`) or snapshots for warm restarts |
+| Task queues | **Partial** | leases, cancellation, retries with backoff, DLQ, priorities, delays, dedup, sharding | no cron (M4), worker manager (M5), quarantine API (M8) or DAGs (M11); sharded + replicated together not supported |
+| Memory and resources | **Partial** | resource manager with memory and disk pressure, per-shard cache allocator, tenant quotas, optional pinning of I/O and cache threads (`cpu_affinity`) | no tenant memory quota; no NUMA-aware allocation; no throttling from replica lag or I/O latency (M6) |
+| Cluster networking | **Partial** | Raft links with keepalive, `TCP_USER_TIMEOUT`, coalesced writes, mutual TLS | no traffic classes or prioritisation between replication and client traffic |
+| Security and governance | **Partial** | TLS / mTLS, RBAC, tenants, audit log, token rotation (`rotated_from`), HttpOnly dashboard sessions | no encryption at rest, no external secret store (Vault, KMS) |
+| Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent` propagated and logged, alerts, dashboard | no OpenTelemetry span export (OTLP); p99.99 is not reported |
+| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0 but the soaks have not been rerun ([reliability.md](benchmarks/reliability.md)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
+| Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran) | no native stream-processing engine, no connector framework, no Kafka wire protocol |
+| Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | no AVX2 / AVX-512 variants chosen at run time |
+
 ## Roadmap
 
 Milestones in dependency order. The project builds and the full test suite passes after
@@ -101,4 +125,6 @@ Already done in this cycle (no milestone needed):
 - transactions with crash recovery;
 - the disk-backed queue window;
 - lease ownership enforcement, `max_lease_ms`, job cancellation, consumer pause, resume,
-  drain and timeout.
+  drain and timeout;
+- stream deduplication without a stream-wide lock: producers with different message ids append
+  in parallel, and a repeated id inside one batch is stored once (0.15.0).

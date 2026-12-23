@@ -18,13 +18,22 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.14 (latest release).** Queues can be replicated across three nodes with
+> **Status: v0.15 (latest release).** Queues can be replicated across three nodes with
 > Raft over mutual TLS; streams are still single-copy. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration. Stream replication
 > and compression are on the roadmap.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **New in v0.15:** faster deduplicated stream publishing, and a dedup fix.
+> - **Producers with message ids no longer wait for each other.** Before, every publish
+>   with a `msg_id` on a stream with deduplication (the default) took one lock for the
+>   whole stream, held across the append. Now each id is claimed only while its own
+>   message is written, so producers with different ids append to different
+>   partitions in parallel.
+> - **Fix: a `msg_id` repeated inside one batch** was stored twice. It is now stored once,
+>   and the repeats are answered as duplicates of the first, as queues already did.
 >
 > **New in v0.14:** replicated queues proven on separate machines, and faster recovery.
 > - **Tested on three machines in three AWS zones.** Network partitions, power loss of a
@@ -306,37 +315,37 @@ There are three ways to get RStratix:
   `apt upgrade` then brings new releases.
 - **Any release, by version:** the
   [Releases page](https://github.com/knand4930/RStratix/releases). Each release has a
-  tag (`v0.14.0`), its notes and its files. The newest is always at
+  tag (`v0.15.0`), its notes and its files. The newest is always at
   [releases/latest](https://github.com/knand4930/RStratix/releases/latest).
-- **The current release, from this repository:** [`dist/v0.14.0/`](dist/v0.14.0/), the
+- **The current release, from this repository:** [`dist/v0.15.0/`](dist/v0.15.0/), the
   same files.
 
 Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.14.0_amd64.deb`](dist/v0.14.0/rstratix_0.14.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.14.0-linux-x86_64.tar.gz`](dist/v0.14.0/rstratix-0.14.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.14.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.15.0_amd64.deb`](dist/v0.15.0/rstratix_0.15.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.15.0-linux-x86_64.tar.gz`](dist/v0.15.0/rstratix-0.15.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.15.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.14.0_all.deb`](dist/v0.14.0/rstratix-monitoring_0.14.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.14.0_all.deb`](dist/v0.14.0/rstratix-logging_0.14.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.14.0_amd64.deb`](dist/v0.14.0/rstratix-cluster-tools_0.14.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
-| [`rstratix-docker_0.14.0_all.deb`](dist/v0.14.0/rstratix-docker_0.14.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.14.0_all.deb`](dist/v0.14.0/rstratix-kubernetes_0.14.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.15.0_all.deb`](dist/v0.15.0/rstratix-monitoring_0.15.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.15.0_all.deb`](dist/v0.15.0/rstratix-logging_0.15.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.15.0_amd64.deb`](dist/v0.15.0/rstratix-cluster-tools_0.15.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
+| [`rstratix-docker_0.15.0_all.deb`](dist/v0.15.0/rstratix-docker_0.15.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.15.0_all.deb`](dist/v0.15.0/rstratix-kubernetes_0.15.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
 cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.14.0
-curl -LO $BASE/rstratix_0.14.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.15.0
+curl -LO $BASE/rstratix_0.15.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.14.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.15.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -359,7 +368,7 @@ files as the `.deb` below.
 ### Debian / Ubuntu (downloaded package)
 
 ```bash
-sudo apt install ./rstratix_0.14.0_amd64.deb
+sudo apt install ./rstratix_0.15.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -368,8 +377,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.14.0-linux-x86_64.tar.gz
-cd rstratix-0.14.0
+tar xzf rstratix-0.15.0-linux-x86_64.tar.gz
+cd rstratix-0.15.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start

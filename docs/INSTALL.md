@@ -13,7 +13,7 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.14.0**. Its files are in [`dist/v0.14.0/`](../dist/v0.14.0/) and on
+Current release: **0.15.0**. Its files are in [`dist/v0.15.0/`](../dist/v0.15.0/) and on
 the [Releases page](https://github.com/knand4930/RStratix/releases), which also keeps
 every earlier tagged release. Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
@@ -31,10 +31,10 @@ Otherwise:
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.14.0/rstratix_0.14.0_amd64.deb
-sudo apt install ./rstratix_0.14.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.15.0/rstratix_0.15.0_amd64.deb
+sudo apt install ./rstratix_0.15.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.14.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.15.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -194,12 +194,12 @@ One-time setup:
 Each release:
 
 ```bash
-# CMakeLists.txt: project(rstratix VERSION 0.14.0 ...)
-# debian/changelog: a new first entry "rstratix (0.14.0)" with the release notes
+# CMakeLists.txt: project(rstratix VERSION 0.15.0 ...)
+# debian/changelog: a new first entry "rstratix (0.15.0)" with the release notes
 # README.md, docs/INSTALL.md, deploy/, packaging/arch/PKGBUILD: the new version
-# dist/v0.14.0/: the release packages, the tarball and SHA256SUMS (see "Building")
-git commit -am "release: version 0.14.0" && git push       # 1. tests, then the PPA upload
-git tag -a v0.14.0 -m "RStratix 0.14.0" && git push origin v0.14.0   # 2. the GitHub Release
+# dist/v0.15.0/: the release packages, the tarball and SHA256SUMS (see "Building")
+git commit -am "release: version 0.15.0" && git push       # 1. tests, then the PPA upload
+git tag -a v0.15.0 -m "RStratix 0.15.0" && git push origin v0.15.0   # 2. the GitHub Release
 ```
 
 Push the commit first and the tag once its run has uploaded. Then the tag's run finds the
@@ -207,7 +207,7 @@ version in the PPA and skips the upload.
 
 On the tag, the workflow first builds the packages on every listed Ubuntu release,
 installs them and runs the test suite. Only then does it upload one signed source package
-per release, versioned `0.14.0~noble1`, `0.14.0~resolute1`, `0.14.0~stonking1`, with the
+per release, versioned `0.15.0~noble1`, `0.15.0~resolute1`, `0.15.0~stonking1`, with the
 notes of the matching `debian/changelog` entry (without one, a link to the tagged source).
 Launchpad mails the result and builds within minutes to hours. The upload is refused if
 the tag and the CMake version differ.
@@ -296,6 +296,18 @@ Check the installed version with `rstratix version`.
   implicitly.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.15
+
+- No data migration: data directories and configuration files from 0.14 work unchanged,
+  and the wire and replication protocols are unchanged. Upgrade a cluster one node at a
+  time.
+- **Fixed: a `msg_id` repeated inside one stream batch** was stored twice; it is now
+  stored once and the repeats come back with `duplicate: true` and the first copy's
+  partition and offset.
+- **`dedup_max_entries`** on streams is now enforced in 16 shards of
+  `ceil(dedup_max_entries / 16)` ids each, so the number of ids kept can exceed the
+  setting by up to 15. Windows set by time (`dedup_window_ms`) behave as before.
 
 ### Upgrading to 0.14
 

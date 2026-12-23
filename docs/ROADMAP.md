@@ -99,6 +99,11 @@ Done (v0.5):
   - the config check warns about a cluster node with HTTP on loopback;
   - `rstratix-chaostest --remote` with the power-loss, bench and resync scenarios;
   - version tags with a GitHub Release per version.
+- **v0.15 (stream append concurrency):**
+  - deduplicated stream publishes no longer take a stream-wide lock: message ids are
+    claimed in a 16-way sharded window while their message is written;
+  - a message id repeated inside one batch is stored once;
+  - next: benchmark it against 0.14.0 on an idle machine.
 
 Next:
 

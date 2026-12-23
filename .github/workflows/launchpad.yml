@@ -3,10 +3,10 @@
 #   1. test:   on every push to main, pull request, version tag or manual run: builds
 #              the Debian packages from source on every Ubuntu release listed in
 #              PPA_SERIES, installs them and runs the full test suite;
-#   2. upload: on a push to main, a version tag (v0.14.0), or a manual run with "upload"
+#   2. upload: on a push to main, a version tag (v0.15.0), or a manual run with "upload"
 #              on, once the tests pass: builds one signed source package per release and
 #              uploads it with dput. Launchpad then compiles it for that release and
-#              publishes it in the PPA. A release whose version (0.14.0~noble1) the PPA
+#              publishes it in the PPA. A release whose version (0.15.0~noble1) the PPA
 #              already holds is skipped, so a push that does not raise the version in
 #              CMakeLists.txt uploads nothing; raise "revision" in a manual run to
 #              re-upload the same version.
@@ -216,7 +216,7 @@ jobs:
           dir="dist/v$ver"
           test -f "$dir/SHA256SUMS" || { echo "$dir holds no release files: build them and commit them before tagging" >&2; exit 1; }
           (cd "$dir" && sha256sum --check SHA256SUMS)
-          anchor=$(printf '%s' "${ver%.*}" | tr -d .)   # "### Upgrading to 0.14" -> upgrading-to-014
+          anchor=$(printf '%s' "${ver%.*}" | tr -d .)   # "### Upgrading to 0.15" -> upgrading-to-015
           # Notes: the bullets of this version's debian/changelog entry, then how to install
           { echo "## Changes"
             echo
@@ -241,7 +241,22 @@ jobs:
             echo "sudo apt install ./rstratix_${ver}_amd64.deb"
             echo '```'
             echo
+            if ls "$dir"/rstratix-"$ver"-*.x86_64.rpm >/dev/null 2>&1; then
+              rpm=$(basename "$(ls "$dir"/rstratix-"$ver"-*.x86_64.rpm | head -1)")
+              echo
+              echo "Fedora, RHEL, Rocky, Alma (x86-64):"
+              echo
+              echo '```bash'
+              echo "cd /tmp && curl -LO https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/$rpm"
+              echo "sudo dnf install ./$rpm"
+              echo '```'
+              echo
+            fi
+            echo "Arch Linux: \`makepkg -si\` in \`packaging/arch\` of the tagged source."
+            echo
             echo "Any other Linux x86-64: \`rstratix-${ver}-linux-x86_64.tar.gz\`. Check downloads with \`SHA256SUMS\`."
+            echo
+            echo "Every file of this release (all packages for all supported systems) is attached below."
             echo "Upgrade notes: [docs/INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/$TAG/docs/INSTALL.md#upgrading-to-$anchor)."
           } > "$RUNNER_TEMP/notes.md"
           if gh release view "$TAG" >/dev/null 2>&1; then

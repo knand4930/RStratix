@@ -2,6 +2,8 @@
 
 #include <format>
 #include <map>
+#include <string_view>
+#include <unordered_map>
 
 #include "rstratix/broker/subject.hpp"
 #include "rstratix/common/clock.hpp"
@@ -161,22 +163,31 @@ Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_
   if (partition && *partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
   auto now = now_ms();
   bool dedup = !m.msg_id.empty() && dedup_.enabled();
-  std::unique_lock dl(publish_mu_, std::defer_lock);
+  const std::string id = dedup ? m.msg_id : std::string();
+  const std::string* ids[1] = {&id};
+  ClaimGuard claim(dedup_);
   if (dedup) {
-    dl.lock();
-    if (auto hit = dedup_.check(m.msg_id, now)) {
+    std::vector<std::optional<DedupWindow::Hit>> hits;
+    dedup_.acquire(ids, now, hits);
+    if (hits[0]) {
       duplicates_.fetch_add(1, std::memory_order_relaxed);
-      return PublishAck{cfg_.name, hit->partition, hit->offset, true};
+      return PublishAck{cfg_.name, hits[0]->partition, hits[0]->offset, true};
     }
+    claim.ids.push_back(&id);
   }
-  std::uint32_t p = partition ? *partition : select_locked(m);
   std::uint64_t off;
+  std::uint32_t p;
   try {
+    p = partition ? *partition : select_locked(m);
     off = append_partition(p, std::span<Message>(&m, 1));
   } catch (const std::exception& e) {
     return err(Errc::internal, std::string("append failed: ") + e.what());
   }
-  if (dedup) dedup_.record(m.msg_id, p, off, now);
+  if (dedup) {
+    DedupWindow::Commit c{&id, p, off};
+    dedup_.commit(std::span(&c, 1), now);
+    claim.ids[0] = nullptr;
+  }
   published_.fetch_add(1, std::memory_order_relaxed);
   return PublishAck{cfg_.name, p, off, false};
 }
@@ -211,19 +222,45 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
       dedup |= !m.msg_id.empty();
     }
     dedup = dedup && dedup_.enabled();
-    // Batches with message ids hold the dedup lock across check, append and record.
-    std::unique_lock dl(publish_mu_, std::defer_lock);
-    if (dedup) dl.lock();
-    std::map<std::uint32_t, std::vector<std::size_t>> groups;
-    for (std::size_t i = 0; i < msgs.size(); ++i) {
-      auto& m = msgs[i];
-      if (dedup && !m.msg_id.empty())
-        if (auto hit = dedup_.check(m.msg_id, now)) {
-          acks[i] = {cfg_.name, hit->partition, hit->offset, true};
-          duplicates_.fetch_add(1, std::memory_order_relaxed);
+    // Ids are claimed, not locked: producers with different ids append in parallel. A
+    // repeated id inside the batch is a duplicate of its first occurrence.
+    std::vector<std::string> ids;               // distinct ids, owned (messages are moved below)
+    std::vector<std::ptrdiff_t> claim_of(msgs.size(), -1), dup_of(msgs.size(), -1);
+    std::vector<std::optional<DedupWindow::Hit>> hits;
+    ClaimGuard claim(dedup_);
+    if (dedup) {
+      std::unordered_map<std::string_view, std::size_t> first;
+      for (std::size_t i = 0; i < msgs.size(); ++i) {
+        if (msgs[i].msg_id.empty()) continue;
+        auto [it, fresh] = first.try_emplace(msgs[i].msg_id, i);
+        if (!fresh) {
+          dup_of[i] = static_cast<std::ptrdiff_t>(it->second);
           continue;
         }
-      groups[select_locked(m)].push_back(i);
+        claim_of[i] = static_cast<std::ptrdiff_t>(ids.size());
+        ids.push_back(msgs[i].msg_id);
+      }
+      std::vector<const std::string*> ptrs;
+      ptrs.reserve(ids.size());
+      for (auto& id : ids) ptrs.push_back(&id);
+      dedup_.acquire(ptrs, now, hits);
+      for (std::size_t k = 0; k < ids.size(); ++k) claim.ids.push_back(hits[k] ? nullptr : &ids[k]);
+    }
+    std::map<std::uint32_t, std::vector<std::size_t>> groups;
+    std::vector<DedupWindow::Commit> commits;
+    try {
+      for (std::size_t i = 0; i < msgs.size(); ++i) {
+        if (dup_of[i] >= 0) continue;  // answered once its first occurrence is placed
+        if (claim_of[i] >= 0)
+          if (auto& h = hits[static_cast<std::size_t>(claim_of[i])]) {
+            acks[i] = {cfg_.name, h->partition, h->offset, true};
+            duplicates_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+        groups[select_locked(msgs[i])].push_back(i);
+      }
+    } catch (const std::exception& e) {
+      return err(Errc::internal, std::string("partition selection failed: ") + e.what());
     }
     for (auto& [p, idx] : groups) {
       std::vector<Message> batch;
@@ -235,13 +272,25 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
       } catch (const std::exception& e) {
         return err(Errc::internal, std::string("append failed: ") + e.what());
       }
+      commits.clear();
       for (std::size_t k = 0; k < idx.size(); ++k) {
         acks[idx[k]] = {cfg_.name, p, first + k, false};
-        if (dedup && !batch[k].msg_id.empty()) dedup_.record(batch[k].msg_id, p, first + k, now);
+        if (auto c = claim_of[idx[k]]; c >= 0) {
+          auto u = static_cast<std::size_t>(c);
+          commits.push_back({&ids[u], p, first + k});
+          claim.ids[u] = nullptr;
+        }
       }
+      if (!commits.empty()) dedup_.commit(commits, now);
       touched[p] = first + idx.size();
       published_.fetch_add(idx.size(), std::memory_order_relaxed);
     }
+    for (std::size_t i = 0; i < msgs.size(); ++i)
+      if (dup_of[i] >= 0) {
+        auto& o = acks[static_cast<std::size_t>(dup_of[i])];
+        acks[i] = {cfg_.name, o.partition, o.offset, true};
+        duplicates_.fetch_add(1, std::memory_order_relaxed);
+      }
     hook = hook_;
   }
   if (hook)

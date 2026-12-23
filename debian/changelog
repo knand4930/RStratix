@@ -1,3 +1,17 @@
+rstratix (0.15.0) UNRELEASED; urgency=medium
+
+  * Streams: producers with different message ids append in parallel; while
+    deduplicating, an id is claimed only for the write of its own message
+    instead of a lock on the whole stream.
+  * Fixes a message id repeated inside one stream batch being stored twice: it
+    is stored once and the repeats are answered as duplicates of the first.
+  * dedup_max_entries is enforced in 16 shards (the total may exceed it by up
+    to 15).
+  * GitHub Release notes list the install steps for Arch, and for Fedora/RHEL
+    when RPMs are attached.
+
+ -- Nand Kishore <knand4930@gmail.com>  Wed, 23 Dec 2026 15:00:00 +0530
+
 rstratix (0.14.0) UNRELEASED; urgency=medium
 
   * RStratix 0.14.0: replicated queues tested on three separate machines (AWS,

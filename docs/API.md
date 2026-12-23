@@ -93,6 +93,13 @@ message header `<Name>: v`.
 `dedup_max_entries`, `partitioner`, `partitioner_params`, `segment_bytes`, `fsync`,
 `deny_purge`, `sealed`.
 
+Stream deduplication: a message with a `msg_id` seen within `dedup_window_ms` is not stored
+again, and its result carries `duplicate: true` with the original partition and offset. This
+also applies to a `msg_id` repeated inside one batch. Producers with different ids append in
+parallel; only producers of the same id wait for each other. `dedup_max_entries` caps the ids
+kept. The cap is enforced in 16 shards of `ceil(dedup_max_entries / 16)` ids each (oldest
+first within a shard), so the total stays within 15 of the setting.
+
 **Queue**: `name`, `durable`, `lazy`, `auto_delete`, `subjects[]`, `message_ttl_ms`,
 `expires_ms`, `max_length`, `max_length_bytes`, `overflow`
 (`drop_head`|`reject_publish`|`reject_publish_dlx`), `dead_letter_queue`,

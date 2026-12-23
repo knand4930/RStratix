@@ -101,6 +101,19 @@ class Stream {
   storage::LogConfig log_config(const StreamConfig& c) const;
   Result<PublishAck> publish_locked(Message& m, std::optional<std::uint32_t> partition);
   void rebuild_dedup();
+  // Gives up the dedup claims a failed publish still holds: ids[k] is set to null once
+  // that id is committed.
+  struct ClaimGuard {
+    DedupWindow& w;
+    std::vector<const std::string*> ids;
+    explicit ClaimGuard(DedupWindow& d) : w(d) {}
+    ClaimGuard(const ClaimGuard&) = delete;
+    ClaimGuard& operator=(const ClaimGuard&) = delete;
+    ~ClaimGuard() {
+      std::erase(ids, nullptr);
+      if (!ids.empty()) w.release(ids);
+    }
+  };
 
   StreamConfig cfg_;
   std::filesystem::path dir_;
@@ -115,10 +128,9 @@ class Stream {
 
   mutable std::shared_mutex mu_;   // protects cfg_, parts_ vector, partitioner_
   // Producers on different partitions append in parallel: each partition has its own
-  // append lock. publish_mu_ is taken only for messages with a msg_id while
-  // deduplication is on (check + append + record must not interleave between duplicates).
+  // append lock. With deduplication on, a msg_id is claimed in dedup_ for the duration of
+  // its append (no stream-wide lock), so only producers of the same id wait for each other.
   std::vector<std::unique_ptr<std::mutex>> part_mu_;
-  mutable std::mutex publish_mu_;
   mutable std::mutex select_mu_;  // partitioners need not be thread-safe (plugins)
   std::function<void(std::uint32_t, std::uint64_t)> hook_;
   std::atomic<std::uint64_t> published_{0}, duplicates_{0};

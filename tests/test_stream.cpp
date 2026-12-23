@@ -1,9 +1,12 @@
+#include "rstratix/broker/dedup.hpp"
 #include "rstratix/broker/stream.hpp"
 #include "rstratix/common/clock.hpp"
 #include <map>
 #include <set>
 #include <atomic>
 #include <format>
+#include <chrono>
+#include <optional>
 #include <thread>
 
 #include "test.hpp"
@@ -97,6 +100,98 @@ TEST("stream/concurrent producers: parallel partitions, contiguous offsets, dedu
   for (int i = 0; i < kPer; i += 4) CHECK_EQ(seen["id-" + std::to_string(i)], 1);
   s.reset();  // reopened: the same records recovered
   CHECK_EQ(REQUIRE_OK(Stream::open(c, d.path, lc()))->info()["messages"].as_uint64(), total);
+}
+
+TEST("stream/batch: a repeated msg_id inside one batch is stored once") {
+  rtest::TempDir d;
+  StreamConfig c;
+  c.name = "inbatch";
+  c.partitions = 3;
+  c.partitioner = "round_robin";
+  auto s = REQUIRE_OK(Stream::open(c, d.path, lc()));
+  std::vector<Message> b;
+  for (auto id : {"a", "b", "a", "", "b", "a"}) {
+    auto x = m(std::string("p-") + id);
+    x.msg_id = id;
+    b.push_back(std::move(x));
+  }
+  auto acks = REQUIRE_OK(s->publish_batch(std::move(b)));
+  CHECK(!acks[0].duplicate && !acks[1].duplicate && !acks[3].duplicate);
+  CHECK(acks[2].duplicate && acks[4].duplicate && acks[5].duplicate);
+  CHECK(acks[2].partition == acks[0].partition && acks[2].offset == acks[0].offset);
+  CHECK(acks[5].partition == acks[0].partition && acks[5].offset == acks[0].offset);
+  CHECK(acks[4].partition == acks[1].partition && acks[4].offset == acks[1].offset);
+  std::uint64_t total = 0;
+  for (std::uint32_t p = 0; p < 3; ++p) total += s->end_offset(p);
+  CHECK_EQ(total, 3u);
+  CHECK_EQ(s->info()["duplicates"].as_uint64(), 3u);
+}
+
+TEST("stream/concurrent batches with overlapping msg_ids: no deadlock, each id stored once") {
+  // Each batch claims all of its ids at once; batches in reverse order would deadlock
+  // with per-id locks taken one at a time.
+  rtest::TempDir d;
+  StreamConfig c;
+  c.name = "overlap";
+  c.partitions = 4;
+  auto s = REQUIRE_OK(Stream::open(c, d.path, lc()));
+  constexpr int kThreads = 8, kRounds = 200, kIds = 32;
+  std::vector<std::thread> ts;
+  for (int t = 0; t < kThreads; ++t)
+    ts.emplace_back([&, t] {
+      for (int r = 0; r < kRounds; ++r) {
+        std::vector<Message> b;
+        for (int k = 0; k < kIds; ++k) {
+          int i = (t % 2) ? kIds - 1 - k : k;  // half the threads in reverse order
+          auto x = m(std::format("r{}-{}", r, i), std::format("k{}", i));
+          x.msg_id = std::format("r{}-{}", r, i);
+          b.push_back(std::move(x));
+        }
+        auto a = s->publish_batch(std::move(b));
+        CHECK(a.has_value());
+      }
+    });
+  for (auto& t : ts) t.join();
+  std::uint64_t total = 0;
+  for (std::uint32_t p = 0; p < 4; ++p) total += s->end_offset(p);
+  CHECK_EQ(total, static_cast<std::uint64_t>(kRounds * kIds));
+  CHECK_EQ(s->info()["duplicates"].as_uint64(), static_cast<std::uint64_t>((kThreads - 1) * kRounds * kIds));
+}
+
+TEST("dedup/claims: a second producer of the same id waits; release lets it claim; capacity") {
+  DedupWindow w(60'000);
+  std::string a = "a", b = "b";
+  const std::string* ia[1] = {&a};
+  const std::string* ib[1] = {&b};
+  std::vector<std::optional<DedupWindow::Hit>> h;
+  w.acquire(ia, 1000, h);
+  CHECK(!h[0]);
+  w.acquire(ib, 1000, h);  // another id does not wait
+  CHECK(!h[0]);
+  std::atomic<int> stage{0};
+  std::thread t([&] {
+    std::vector<std::optional<DedupWindow::Hit>> h2;
+    w.acquire(ia, 1000, h2);  // waits for the commit below
+    CHECK(h2[0].has_value() && h2[0]->offset == 7u);
+    stage = 1;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK_EQ(stage.load(), 0);
+  DedupWindow::Commit c{&a, 2, 7};
+  w.commit(std::span(&c, 1), 1000);
+  t.join();
+  CHECK_EQ(stage.load(), 1);
+  w.release(ib);  // given up: claimable again and not stored
+  w.acquire(ib, 1000, h);
+  CHECK(!h[0]);
+  w.release(ib);
+  CHECK_EQ(w.size(), 1u);
+
+  DedupWindow capped(60'000, 64);  // per shard ceil(64 / 16) = 4
+  for (int i = 0; i < 10'000; ++i) capped.record(std::to_string(i), 0, static_cast<std::uint64_t>(i), 1000);
+  CHECK(capped.size() <= 64u);
+  CHECK(capped.size() >= 48u);
+  CHECK(capped.check("9999", 1000).has_value());  // the newest survive
 }
 
 TEST("stream/deduplication survives restart") {
