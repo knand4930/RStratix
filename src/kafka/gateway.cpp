@@ -16,6 +16,8 @@
 #include "rstratix/kafka/groups.hpp"
 #include "rstratix/kafka/protocol.hpp"
 #include "rstratix/kafka/transactions.hpp"
+#include "rstratix/kafka/async.hpp"
+#include "rstratix/kafka/cluster_transactions.hpp"
 #include "rstratix/net/session.hpp"
 #include "rstratix/net/tcp_server.hpp"
 #include "rstratix/node/replication.hpp"
@@ -45,20 +47,7 @@ constexpr std::size_t kMaxFetch = 50 << 20;
 constexpr std::string_view kOffsetsTopic = "__kafka_offsets";  // clusters: committed offsets
 constexpr std::int32_t kNoAuthorizedOps = std::numeric_limits<std::int32_t>::min();
 
-// Suspends the coroutine until `start` 's callback runs (once, on any thread).
-template <class T, class Start>
-awaitable<T> await_callback(Start start) {
-  co_return co_await asio::async_initiate<decltype(use_awaitable), void(T)>(
-      [&](auto handler) {
-        auto ex = asio::get_associated_executor(handler);
-        auto h = std::make_shared<decltype(handler)>(std::move(handler));
-        start([h, ex](T v) {
-          asio::post(ex, [h, v = std::move(v)]() mutable { std::move (*h)(std::move(v)); });
-        });
-      },
-      use_awaitable);
-}
-
+bool internal(std::string_view topic) { return topic == kOffsetsTopic || topic == kTransactionsTopic; }
 bool legal_topic(std::string_view n) {
   return !n.empty() && n.size() <= 249 && n != "." && n != ".." &&
          std::ranges::all_of(n, [](unsigned char c) { return std::isalnum(c) || c == '.' || c == '_' || c == '-'; });
@@ -255,7 +244,9 @@ struct Gateway::Core : std::enable_shared_from_this<Gateway::Core> {
   std::atomic<bool> stopped{false};
   Groups groups;
   Sequences seqs;
-  Transactions txns;
+  Transactions txns;                         // one node
+  std::shared_ptr<ClusterTransactions> ctxns;  // a cluster (made by the gateway)
+  std::atomic<bool> ctxn_tick{false};
   std::map<std::uint64_t, Endpoint> advertised;  // broker id -> address (parsed option)
 
   // ---- brokers
@@ -394,6 +385,41 @@ struct Gateway::Core : std::enable_shared_from_this<Gateway::Core> {
     co_return code_of(r.error()) == ec::not_leader ? ec::not_coordinator : ec::coordinator_not_available;
   }
 
+  void create_transactions_topic() {
+    auto* R = srv.replication();
+    if (!R || !R->metadata_leader().local || b.stream(std::string(kTransactionsTopic))) return;
+    json::object cfg{{"name", kTransactionsTopic}, {"partitions", 1}, {"replicas", R->clients().size()}, {"segment_bytes", 16 << 20},
+                     {"dedup_window_ms", 0}, {"description", "transactions of Kafka clients"}};
+    auto r = srv.admin(auth::Principal::allow_all("kafka-gateway"), {{"op", "stream.create"}, {"config", std::move(cfg)}}, {"", "", "", "kafka"});
+    if (!r && r.error().code != Errc::already_exists)
+      log::emit(log::Level::warn, "kafka", "cannot create the transactions stream yet", {{"error", r.error().message}});
+  }
+  // Offsets of a transaction that passed the generation check here and are on their way to
+  // the transaction coordinator, per group.
+  std::mutex sending_mu;
+  std::map<std::string, int> sending;
+  struct Sending {
+    Core& c;
+    std::string group;
+    Sending(Core& k, std::string g) : c(k), group(std::move(g)) {
+      std::lock_guard lk(c.sending_mu);
+      ++c.sending[group];
+    }
+    ~Sending() {
+      std::lock_guard lk(c.sending_mu);
+      if (--c.sending[group] == 0) c.sending.erase(group);
+    }
+  };
+  // none when no transaction can still change the group's offsets.
+  awaitable<std::int16_t> group_settled(const std::string& group) {
+    if (!srv.replication()) co_return txns.offsets_pending(group) ? ec::unstable_offset_commit : ec::none;
+    {
+      std::lock_guard lk(sending_mu);
+      if (sending.contains(group)) co_return ec::unstable_offset_commit;
+    }
+    co_return co_await ctxns->group_settled(group);
+  }
+
   void create_offsets_topic() {
     auto* R = srv.replication();
     if (!R || !R->metadata_leader().local || b.stream(std::string(kOffsetsTopic))) return;
@@ -414,6 +440,8 @@ struct Gateway::Core : std::enable_shared_from_this<Gateway::Core> {
       groups.tick();
       try {
         if (n % 10 == 0) co_await exec::offload("kafka", [self = shared_from_this()] { self->txns.tick(); });
+        if (n % 10 == 0 && srv.replication() && !ctxn_tick.exchange(true))  // on its own: it may wait for other replicas
+          asio::co_spawn(co_await asio::this_coro::executor, ctxns->tick(), [self = shared_from_this()](std::exception_ptr) { self->ctxn_tick = false; });
         if (n % 10 == 0 && srv.replication() && !b.stream(std::string(kOffsetsTopic)))
           co_await exec::offload("kafka", [self = shared_from_this()] { self->create_offsets_topic(); });
       } catch (const std::exception& x) {
@@ -618,9 +646,6 @@ class Conn final : public net::SessionBase {
       if (static_cast<std::int16_t>(a.key) == key) return &a;
     return nullptr;
   }
-  bool transactional_api(Api a) const {
-    return a == Api::add_partitions_to_txn || a == Api::add_offsets_to_txn || a == Api::end_txn || a == Api::txn_offset_commit;
-  }
 
   // Fills out_ (after its 4 length bytes). false = no answer (acks=0, raw SASL).
   awaitable<bool> handle(std::string_view frame) {
@@ -646,7 +671,7 @@ class Conn final : public net::SessionBase {
     }
     // The answer's layout depends on the version, so there is none to give: Kafka brokers
     // close the connection as well.
-    if (!api || v < api->min || v > api->max || (srv_.replication() && transactional_api(api->key)))
+    if (!api || v < api->min || v > api->max)
       throw DecodeError(std::format("UNSUPPORTED_VERSION: api {} version {}", key, v));
     bool sasl = api->key == Api::sasl_handshake || api->key == Api::sasl_authenticate;
     if (!sasl && needs_login()) throw DecodeError("credentials required: use SASL");
@@ -657,7 +682,7 @@ class Conn final : public net::SessionBase {
       case Api::produce: co_return co_await produce(in, v);
       case Api::fetch: co_await fetch(in, v); break;
       case Api::list_offsets: list_offsets(in, v); break;
-      case Api::find_coordinator: find_coordinator(in, v); break;
+      case Api::find_coordinator: co_await find_coordinator(in, v); break;
       case Api::join_group: co_await join_group(in, v); break;
       case Api::sync_group: co_await sync_group(in, v); break;
       case Api::heartbeat: co_await heartbeat(in, v); break;
@@ -672,10 +697,10 @@ class Conn final : public net::SessionBase {
       case Api::create_partitions: co_await create_partitions(in); break;
       case Api::describe_configs: describe_configs(in, v); break;
       case Api::init_producer_id: co_await init_producer_id(in); break;
-      case Api::add_partitions_to_txn: add_partitions_to_txn(in); break;
-      case Api::add_offsets_to_txn: add_offsets_to_txn(in); break;
+      case Api::add_partitions_to_txn: co_await add_partitions_to_txn(in); break;
+      case Api::add_offsets_to_txn: co_await add_offsets_to_txn(in); break;
       case Api::end_txn: co_await end_txn(in); break;
-      case Api::txn_offset_commit: txn_offset_commit(in, v); break;
+      case Api::txn_offset_commit: co_await txn_offset_commit(in, v); break;
       default: throw DecodeError("unexpected request");
     }
     co_return true;
@@ -687,7 +712,7 @@ class Conn final : public net::SessionBase {
     out_.i16(known ? ec::none : ec::unsupported_version);
     std::vector<const ApiRange*> l;
     for (auto& a : supported_apis())
-      if (!(srv_.replication() && transactional_api(a.key))) l.push_back(&a);
+      l.push_back(&a);
     if (v == 3) out_.uvarint(l.size() + 1);
     else out_.count(l.size());
     for (auto* a : l) {
@@ -801,7 +826,7 @@ class Conn final : public net::SessionBase {
       std::int16_t code = !legal_topic(nm) ? ec::invalid_topic : !can_see(nm) ? ec::topic_authorization_failed : !s ? ec::unknown_topic : ec::none;
       out_.i16(code);
       out_.str(nm);
-      if (v >= 1) out_.boolean(nm == kOffsetsTopic);
+      if (v >= 1) out_.boolean(internal(nm));
       std::uint32_t parts = code ? 0 : s->partition_count();
       std::int32_t leader = c_->self_id();
       if (!code && R) leader = static_cast<std::int32_t>(R->stream_leader(nm).id);
@@ -895,7 +920,7 @@ class Conn final : public net::SessionBase {
     std::vector<std::pair<std::string, std::int16_t>> ts;
     for (auto n = in.count(); n > 0; --n) ts.emplace_back(in.str(), 0);
     for (auto& [name, code] : ts) {
-      if (!who("management").can_manage(name) || name == kOffsetsTopic) code = ec::topic_authorization_failed;
+      if (!who("management").can_manage(name) || internal(name)) code = ec::topic_authorization_failed;
       else if (!topic(name)) code = ec::unknown_topic;
       else if (auto e = admin_error(co_await admin({{"op", "stream.delete"}, {"name", name}}))) code = admin_code(*e);
     }
@@ -924,7 +949,7 @@ class Conn final : public net::SessionBase {
     for (auto& t : ts) {
       auto s = topic(t.name);
       auto fail = [&](std::int16_t c, std::string w) { t.code = c, t.why = std::move(w); };
-      if (!who("management").can_manage(t.name) || t.name == kOffsetsTopic) fail(ec::topic_authorization_failed, "not permitted");
+      if (!who("management").can_manage(t.name) || internal(t.name)) fail(ec::topic_authorization_failed, "not permitted");
       else if (!s) fail(ec::unknown_topic, "unknown topic");
       else if (t.count <= static_cast<std::int32_t>(s->partition_count()) || t.count > 10'000)
         fail(ec::invalid_partitions, std::format("the topic has {} partitions; the number can only grow", s->partition_count()));
@@ -1095,7 +1120,7 @@ class Conn final : public net::SessionBase {
   awaitable<void> produce_one(const std::string& name, Slot& slot, const std::optional<std::string>& tid, std::int16_t acks,
                               std::vector<storage::SyncTicket>& durable) {
     if (acks != 0 && acks != 1 && acks != -1) co_return slot.fail(ec::invalid_required_acks, "acks must be 0, 1 or all");
-    if (!who("producer").can_publish(name) || name == kOffsetsTopic) co_return slot.fail(ec::topic_authorization_failed, "not permitted");
+    if (!who("producer").can_publish(name) || internal(name)) co_return slot.fail(ec::topic_authorization_failed, "not permitted");
     auto s = topic(name);
     if (!s || slot.index < 0 || static_cast<std::uint32_t>(slot.index) >= s->partition_count())
       co_return slot.fail(ec::unknown_topic, "unknown topic or partition");
@@ -1131,8 +1156,15 @@ class Conn final : public net::SessionBase {
     for (auto& b : batches) {
       if (closed_) co_return slot.fail(ec::unknown, "closed");
       if (b.transactional) {
-        if (!tid || srv_.replication()) co_return slot.fail(ec::invalid_txn_state, "transactions are not available here");
-        if (auto e = c_->txns.add_records(scoped(*tid), name, part, std::move(b))) co_return slot.fail(e, "refused by the transaction");
+        if (!tid) co_return slot.fail(ec::invalid_txn_state, "a transactional batch without a transactional id");
+        std::int16_t e;
+        if (srv_.replication()) {
+          if (auto why = refuses_txn(*s, b, part)) co_return slot.fail(why->first, why->second);
+          e = co_await c_->ctxns->add_records(scoped(*tid), name, part, std::move(b));
+        } else {
+          e = c_->txns.add_records(scoped(*tid), name, part, std::move(b));
+        }
+        if (e) co_return slot.fail(e, "refused by the transaction");
         continue;  // no offset before the commit
       }
       co_await store(s, name, part, std::move(b), slot, durable);
@@ -1140,6 +1172,20 @@ class Conn final : public net::SessionBase {
     }
     slot.start = static_cast<std::int64_t>(s->start_offset(part));
     m_in.inc(count);
+  }
+
+  // What the stream would refuse has to be found now: after the commit is decided it is too late.
+  static std::optional<std::pair<std::int16_t, std::string>> refuses_txn(rstratix::Stream& s, const Batch& b, std::uint32_t part) {
+    if (auto no = s.read_refusal(); no || !s.replicator() || !s.replicator()->leading()) return {{ec::not_leader, "another replica leads this topic"}};
+    if (!s.config().producer_sequences)
+      return {{ec::invalid_txn_state, "transactions on a cluster need a topic with producer_sequences (topics created by Kafka clients have it)"}};
+    auto ms = b.messages;
+    for (std::size_t i = 0; i < ms.size(); ++i) {
+      ms[i].msg_id = sequence_id(b.producer_id, b.producer_epoch, b.base_sequence + static_cast<std::int64_t>(i));
+      if (ms[i].subject.empty()) ms[i].subject = s.config().name;
+    }
+    if (auto r = s.prepare_replicated(ms, part); !r) return {{code_of(r.error()), r.error().message}};
+    return std::nullopt;
   }
 
   awaitable<void> store(const std::shared_ptr<rstratix::Stream>& s, const std::string& name, std::uint32_t part, Batch b, Slot& slot,
@@ -1234,7 +1280,7 @@ class Conn final : public net::SessionBase {
       std::uint64_t throttled_us = 0;  // a tenant above its delivery rate held records back
       out_.count(req.size());
       for (auto& [name, ps] : req) {
-        bool allowed = who("consumer").can_consume(name) && name != kOffsetsTopic;
+        bool allowed = who("consumer").can_consume(name) && !internal(name);
         auto s = allowed ? topic(name) : nullptr;
         out_.str(name);
         out_.count(ps.size());
@@ -1362,15 +1408,16 @@ class Conn final : public net::SessionBase {
   }
 
   // ------------------------------------------------------------- consumer groups
-  void find_coordinator(In& in, std::int16_t v) {
+  awaitable<void> find_coordinator(In& in, std::int16_t v) {
     in.str();
     auto type = v >= 1 ? in.i8() : 0;
     std::int16_t code = ec::none;
     std::int32_t id = c_->self_id();
     std::string why;
     if (auto* R = srv_.replication()) {
-      if (type == 1) code = ec::invalid_request, why = "transactions are not available on a replicated cluster";
-      else if (id = static_cast<std::int32_t>(R->stream_leader(std::string(kOffsetsTopic)).id); id <= 0) code = ec::coordinator_not_available;
+      if (type == 1) {
+        if (id = static_cast<std::int32_t>(co_await c_->ctxns->coordinator()); id <= 0) code = ec::coordinator_not_available;
+      } else if (id = static_cast<std::int32_t>(R->stream_leader(std::string(kOffsetsTopic)).id); id <= 0) code = ec::coordinator_not_available;
     }
     if (v >= 1) out_.i32(0);
     out_.i16(code);
@@ -1523,7 +1570,15 @@ class Conn final : public net::SessionBase {
       ts.push_back(std::move(t));
     }
     auto e = co_await group_check(group);
-    if (!e) {
+    // Offsets that a transaction is about to replace would make the reader process its
+    // input twice: it asks again.
+    std::int16_t moving = ec::none;
+    if (!e) moving = co_await c_->group_settled(group);
+    if (!e && moving != ec::none) {
+      if (moving != ec::unstable_offset_commit || n < 0) e = ec::coordinator_loading;
+      for (auto& t : ts)
+        for (auto& [p, o, err] : t.parts) err = moving;
+    } else if (!e && !(e = co_await c_->coordinator())) {  // what was committed until now
       auto have = c_->committed(group);
       if (n < 0)
         for (auto& [k, o] : have) {
@@ -1646,18 +1701,22 @@ class Conn final : public net::SessionBase {
     Transactions::Ids ids{ec::none, -1, -1};
     if (who("producer").perms.publish.empty() && !who("producer").is_admin()) ids.error = ec::cluster_authorization_failed;
     else if (!tid) ids.pid = new_producer_id(), ids.epoch = 0;
-    else if (srv_.replication()) ids.error = ec::invalid_request;
     else if (tid->empty()) ids.error = ec::invalid_request;
+    else if (srv_.replication()) ids = co_await c_->ctxns->init(scoped(*tid), timeout);
     else ids = co_await exec::offload("transaction", [c = c_, t = scoped(*tid), timeout] { return c->txns.init(t, timeout); });
     out_.i32(0);
     out_.i16(ids.error);
     out_.i64(ids.pid);
     out_.i16(ids.epoch);
   }
+  awaitable<std::int16_t> txn_touch(const std::string& tid, std::int64_t pid, std::int16_t epoch) {
+    if (srv_.replication()) co_return co_await c_->ctxns->touch(tid, pid, epoch);
+    co_return c_->txns.touch(tid, pid, epoch);
+  }
   // Transactional ids of different tenants never meet.
   std::string scoped(const std::string& tid) const { return principal_.confined ? principal_.tenant + "/" + tid : tid; }
 
-  void add_partitions_to_txn(In& in) {
+  awaitable<void> add_partitions_to_txn(In& in) {
     auto tid = scoped(in.str());
     auto pid = in.i64();
     auto epoch = in.i16();
@@ -1677,16 +1736,17 @@ class Conn final : public net::SessionBase {
       ts.push_back(std::move(t));
     }
     if (e) refuse(ts, 55);  // OPERATION_NOT_ATTEMPTED: another partition of the request failed
-    else if ((e = c_->txns.touch(tid, pid, epoch))) refuse(ts, e);
+    else if ((e = co_await txn_touch(tid, pid, epoch))) refuse(ts, e);
     out_.i32(0);
     write_offsets(ts);
   }
-  void add_offsets_to_txn(In& in) {
+  awaitable<void> add_offsets_to_txn(In& in) {
     auto tid = scoped(in.str());
     auto pid = in.i64();
     auto epoch = in.i16();
     auto group = in.str();
-    auto e = who("consumer").can_consume(group) ? c_->txns.touch(tid, pid, epoch) : ec::group_authorization_failed;
+    std::int16_t e = ec::group_authorization_failed;
+    if (who("consumer").can_consume(group)) e = co_await txn_touch(tid, pid, epoch);
     out_.i32(0);
     out_.i16(e);
   }
@@ -1695,11 +1755,13 @@ class Conn final : public net::SessionBase {
     auto pid = in.i64();
     auto epoch = in.i16();
     bool commit = in.boolean();
-    auto e = co_await exec::offload("transaction", [c = c_, tid, pid, epoch, commit] { return c->txns.end(tid, pid, epoch, commit, nullptr); });
+    std::int16_t e;
+    if (srv_.replication()) e = co_await c_->ctxns->end(tid, pid, epoch, commit);
+    else e = co_await exec::offload("transaction", [c = c_, tid, pid, epoch, commit] { return c->txns.end(tid, pid, epoch, commit, nullptr); });
     out_.i32(0);
     out_.i16(e);
   }
-  void txn_offset_commit(In& in, std::int16_t v) {
+  awaitable<void> txn_offset_commit(In& in, std::int16_t v) {
     bool flex = v >= 3;  // the compact encoding: lengths + 1 as varints, tagged fields
     auto tags = [&] {
       if (!flex) return;
@@ -1746,17 +1808,26 @@ class Conn final : public net::SessionBase {
       ts.push_back(std::move(t));
     }
     std::int16_t e = who("consumer").can_consume(group) ? ec::none : ec::group_authorization_failed;
+    std::optional<typename Core::Sending> sending;
+    if (!e && srv_.replication()) {
+      e = co_await c_->coordinator();
+      if (!e) sending.emplace(*c_, group);
+    }
     // Fences a member that lost its partitions; without a generation there is nothing to check.
     if (!e && gen >= 0) e = c_->groups.check_commit(group, gen, member);
     if (!e) {
       std::vector<Broker::TxnOffset> os;
       for (auto& c : committable(ts)) os.push_back({group, c.stream, c.partition, c.offset});
-      e = c_->txns.add_offsets(tid, pid, epoch, std::move(os));
+      if (srv_.replication()) e = co_await c_->ctxns->add_offsets(tid, pid, epoch, std::move(os));
+      else e = c_->txns.add_offsets(tid, pid, epoch, std::move(os));
+      // Another node may have become the group's coordinator meanwhile, with members of a
+      // newer generation: then the producer has to ask there.
+      if (!e && srv_.replication()) e = co_await c_->coordinator();
     }
     if (e) refuse(ts, e);
     if (!flex) {
       out_.i32(0);
-      return write_offsets(ts);
+      co_return write_offsets(ts);
     }
     out_.i8(0);  // tagged fields of the response header
     out_.i32(0);
@@ -1822,6 +1893,23 @@ awaitable<void> Gateway::Core::accept() {
 Gateway::Gateway(asio::io_context& io, net::TcpServer& srv, std::shared_ptr<asio::ssl::context> tls, const std::string& host, GatewayOptions o)
     : core_(std::make_shared<Core>(io, srv, std::move(tls), std::move(o))) {
   auto& c = *core_;
+  std::weak_ptr<Core> weak = core_;
+  c.ctxns = std::make_shared<ClusterTransactions>(
+      io, c.b,
+      ClusterTransactions::Hooks{[weak]() -> Replication* {
+                                   auto k = weak.lock();
+                                   return k && !k->stopped ? k->srv.replication() : nullptr;
+                                 },
+                                 [weak] {
+                                   if (auto k = weak.lock()) k->create_transactions_topic();
+                                 },
+                                 std::string(kOffsetsTopic),
+                                 [](const Broker::TxnOffset& o) { return Core::offset_record(o.group, o.stream, o.partition, o.offset); }},
+      ClusterTransactions::Options{{c.o.max_txn_bytes, c.o.max_txn_bytes * 8, 900'000}});
+  if (auto* R = srv.replication())
+    R->set_request_handler([weak](std::string request, std::function<void(std::string)> reply) {
+      if (auto k = weak.lock(); k && !k->stopped) k->ctxns->handle(std::move(request), std::move(reply));
+    });
   if (auto& a = c.o.advertised; !a.empty()) {
     if (a.find('=') == std::string::npos) {
       auto e = parse_endpoint(a);
@@ -1861,7 +1949,7 @@ Gateway::~Gateway() {
 std::uint16_t Gateway::port() const { return core_->port; }
 
 json::object Gateway::stats() const {
-  return {{"port", core_->port}, {"groups", core_->groups.list().size()}, {"open_transactions", core_->txns.open_count()}};
+  return {{"port", core_->port}, {"groups", core_->groups.list().size()}, {"open_transactions", core_->txns.open_count() + core_->ctxns->open_count()}};
 }
 
 }  // namespace rstratix::kafka

@@ -20,8 +20,8 @@ be produced again or is backed up.
 | Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). Needs a passed soak |
 | Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). Needs a passed soak |
 | Kafka clients, single node | Tested with Kafka 4.4's tools and Java client. Other client libraries are untested |
-| Kafka transactions | Single node only; atomic across SIGKILL of the server. Refused in a cluster |
-| Exactly-once processing | Shown for consume-transform-produce with Kafka's Java client on one node. Not claimed for clusters |
+| Kafka transactions | Tested with SIGKILL of servers, on one node and on three (one machine). Three separate machines are untested |
+| Exactly-once processing | Shown for consume-transform-produce with Kafka's Java client, on one node and on three nodes on one machine, while servers are killed. Kafka Streams is untested |
 
 ## Classification
 
@@ -40,7 +40,8 @@ be produced again or is backed up.
 | Kafka protocol | Lightly tested | Java client and tools only; throughput measured only on a busy machine |
 | Kafka SCRAM and PLAIN logins | Verified | unit tests and `tools/kafka-interop.sh` |
 | Transactions, one node | Verified | SIGKILL during commit |
-| Transactions, cluster | Missing | refused with an error |
+| Kafka transactions, cluster | Lightly tested | servers killed at every step; not on separate machines |
+| RStratix's own transactions, cluster | Missing | refused with an error |
 | Overload control: CPU, memory, disk space, descriptors | Verified | |
 | Overload control: disk latency, replica lag | Lightly tested | disk latency tested with injected values; replica lag not tested with a slow replica |
 | Adaptive prefetch | Verified | `prefetch_target_ms`, off by default |
@@ -69,7 +70,8 @@ Ordered by risk to a user's data and service, highest first.
 - **State:** both runs started on 2026-12-23 on machines used for nothing else.
 - **Plan and tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest soak`,
   with a kill every 10 minutes.
-- **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused; memory
+- **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused
+  (requests in flight when a leader is killed may fail); memory
   in the last 6 hours within 5 % of hours 2 to 8.
 
 ### G2. Replicas fixed at start: closed, one check open
@@ -95,16 +97,23 @@ Ordered by risk to a user's data and service, highest first.
 - **Found and fixed on the way:** a power loss could leave a node with an empty `FORMAT` file,
   and it then refused to start.
 
-### G4. No transactions in a cluster
+### G4. Transactions in a cluster: done for Kafka clients
 
-- **Impact:** exactly-once pipelines cannot survive the loss of a machine.
-- **Cause:** a transaction is one log record on one node; streams on different Raft groups
-  have no common commit.
-- **Depends on:** G2, for a movable coordinator.
-- **Plan:** coordinator state in a replicated stream, commit markers in every group, and
-  `read_committed` readers that stop at the oldest open transaction.
-- **Tests:** kill the coordinator, a participant and the client between every two steps.
+- **Done:** Kafka transactions on replicated topics, with consumer offsets
+  ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)). Records of an open transaction and the
+  commit decision are in one replicated stream; its leader applies commits, and its successor
+  goes on where it stopped.
 - **Accepted when:** the crash test used for one node passes on three with leader kills.
+  **Met on 2026-12-23**, with three server processes on one machine
+  ([evidence](#reproducing-the-evidence)). The unit tests also stop the transaction
+  coordinator, the group coordinator and a topic's leader between every two steps.
+- **Found and fixed on the way:** a consumer that took over from another one could read the
+  group's offsets while the other one's transaction was still open, and then process the same
+  input again. This also affected a single node.
+- **Open:**
+  - The same on separate machines, with partitions and power loss.
+  - RStratix's own transactions (`publish_txn`) still cover streams and queues of one node only.
+  - Throughput has not been measured. All transactions pass through one node.
 
 ### G5. One leader for all partitions of a stream
 
@@ -155,7 +164,7 @@ Ordered by risk to a user's data and service, highest first.
 | 2 | Dynamic membership: **done** | G2 | the cluster work below needs it |
 | 3 | Tenant memory and delivery quotas, adaptive prefetch: **done** | G6 | independent |
 | 4 | Second volume: **done**; then object storage | G7 | independent |
-| 5 | Replicated transactions | G4 | needs 2 |
+| 5 | Replicated transactions: **done for Kafka clients** | G4 | needs 2 |
 | 6 | Connector interface, stateful processing | G8 | exactly-once state needs 5 |
 | 7 | Leaders per partition range | G5 | needs 2 and 5 |
 
@@ -163,14 +172,15 @@ Ordered by risk to a user's data and service, highest first.
 
 | Check | Command | Result on 2026-12-23 |
 |---|---|---|
-| Unit and integration tests | `ctest --test-dir build -j4` | 278 of 278 |
-| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 278 of 278, nothing reported |
+| Unit and integration tests | `ctest --test-dir build -j4` | 282 of 282 |
+| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 282 of 282, nothing reported |
 | Replacing all replicas under load | `rstratix-repltest --scenario membership --rounds 20` | 9 of 9 runs: 180 replacements, 135 leader kills, 4.1 M messages and 83 k jobs: none lost or doubled, copies equal. Longest pause for a publisher 2.0 to 3.5 s |
 | Replicated stream, three machines | `rstratix-repltest --scenario stream --remote ... --faults kill,power,partition` | 27 leader faults, 3,543,280 messages: none lost or doubled, copies equal |
 | Replacing replicas, four machines | `rstratix-repltest --scenario membership --remote ... --rounds 12 --preload 512` | 12 of 12 rounds, 9 leader faults: none lost or doubled, copies equal, longest pause 5.6 s |
 | A flooding tenant | `rstratix-scaletest --scenario tenants` | p99 of the other tenant +0.9 % with a limit, +447 % without |
 | Kafka's own tools | `KAFKA_HOME=... tools/kafka-interop.sh` | 25 of 25 |
 | Kafka transactions while the server is killed | external Java program, not in the repository | 5 kills, 10,786 transactions: none lost, doubled or partial |
+| Exactly-once on three nodes while a random one is killed every 4 to 6 s | the same program: consume, write to two topics, commit offsets; every 7th transaction aborted | 3 runs, 24 kills, 148,703 records in 2,998 commits: none lost, doubled, partial or left over |
 | Kafka producer, one client, 100-byte records | `kafka-producer-perf-test.sh`, defaults but `linger.ms=5`, `batch.size=65536` | 374k to 430k records/s on a busy machine; indicative only |
 
 Deployment, upgrades and recovery: [INSTALL.md](INSTALL.md), [OPERATIONS.md](OPERATIONS.md).

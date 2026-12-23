@@ -118,6 +118,8 @@ Done (v0.5):
   - a second storage tier for old segments ([OPERATIONS.md](OPERATIONS.md#tiered-storage));
   - replicated streams and replica changes tested on separate machines;
   - state files survive a power loss at any moment;
+  - Kafka transactions on a cluster ([KAFKA.md](KAFKA.md#transactions-in-a-cluster));
+  - fix: a consumer could start from offsets that an open transaction was about to replace;
   - transactions no longer share one lock and leave no header on messages; stream counters
     survive restarts; `--version`; documentation in the release tarball.
 
@@ -125,7 +127,7 @@ Next:
 
 - Finish both 24-hour soaks (single node, three nodes; started 2026-12-23), and rerun the broker comparison against
   Kafka and NATS, on an idle machine.
-- A leader per partition instead of per stream; subject capture and transactions on replicated streams.
+- A leader per partition instead of per stream; subject capture and `publish_txn` on replicated streams.
 - Replicated queues: `queue.update` / `queue.purge`; transactions on replicated queues.
 - A choice of replicas per queue and stream (now: all of them);
   ack levels `leader` and `quorum`.
@@ -164,9 +166,9 @@ Next:
 - Done (v0.5): atomic publish to several streams and queues (`publish_txn`), crash-safe
   through a transaction log; recovery re-applies the missing part of a committed
   transaction.
-- Transaction coordinator; transactional producers with epochs; commit / abort
-  markers; `read_committed` consumers.
-- Atomic consume-transform-produce (offset commit inside the transaction).
+- Done (v0.17): Kafka transactions with epochs and consumer offsets, on one node and on a
+  cluster (replicated coordinator).
+- Next: `publish_txn` on replicated streams and queues.
 
 ## Phase 6: interoperability and ecosystem
 - Done: Kafka wire protocol ([KAFKA.md](KAFKA.md)).

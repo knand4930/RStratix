@@ -148,7 +148,7 @@ std::int16_t Transactions::end(const std::string& tid, std::int64_t pid, std::in
     }
     t->ending = true;
     items = std::move(t->items);
-    offsets = std::move(t->offsets);
+    offsets = t->offsets;  // kept for offsets_pending
   }
   auto r = broker_.publish_txn(std::move(items), std::move(offsets));
   std::lock_guard lk(mu_);
@@ -185,6 +185,13 @@ void Transactions::tick() {
     }
     log::emit(log::Level::warn, "kafka", "transaction aborted: it was open for longer than its timeout", {{"transactional_id", tid}});
   }
+}
+
+bool Transactions::offsets_pending(const std::string& group) const {
+  std::lock_guard lk(mu_);
+  return std::ranges::any_of(txns_, [&](auto& kv) {
+    return std::ranges::any_of(kv.second.offsets, [&](auto& o) { return o.group == group; });
+  });
 }
 
 std::size_t Transactions::open_count() const {

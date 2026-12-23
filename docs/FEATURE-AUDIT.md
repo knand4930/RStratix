@@ -56,7 +56,8 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Atomic multi-destination publish | **Exists** | `Broker::publish_txn`, op `PUB_TXN` (16) |
 | Transaction recovery after a crash | **Exists** | transaction log replay, test `broker/transactions: recovery…` |
 | Atomic transaction visibility | **Missing** | consumers can see part of a transaction before the rest is written |
-| Transactions on replicated queues | **Missing** | refused explicitly |
+| Kafka transactions on replicated streams | **Exists** (0.17) | `kafka/cluster_transactions.cpp`: replicated coordinator, epochs, offsets, applied by the next coordinator after a failure ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)) |
+| `publish_txn` on replicated streams and queues | **Missing** | refused explicitly |
 | Idempotent publishing / duplicate detection | **Exists** | `broker/dedup.cpp`: message-id window, survives restarts, replicated; producer sequences without a time limit (0.16) |
 | Replication ack semantics | **Exists** | majority commit before the reply; quorum loss refuses writes (tested) |
 
@@ -67,7 +68,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Binary protocol | **Exists** | length-prefixed binary frames with varints (`net/codec.cpp`); batch ops. **Gap:** no compression |
 | Schema registry, versions, compatibility | **Partial** | JSON Schema: registry with versions, ids, compatibility policies (backward, forward, full, transitive, none), deletion, retention, broker-side and client-side validation ([SCHEMAS.md](SCHEMAS.md)). **Gap:** Protocol Buffers, Avro, cluster replication of the registry |
 | Client SDKs in other languages | **Missing** | C++ client only; the plan is a C ABI library for FFI bindings ([ECOSYSTEM.md](ECOSYSTEM.md)) |
-| Kafka wire compatibility | **Exists** (0.17) | `kafka/`: produce, fetch, groups, administration, idempotence, transactions (one node), PLAIN and SCRAM; tested with Kafka 4.4's tools and Java client ([KAFKA.md](KAFKA.md)). **Gap:** transactions in a cluster, other client libraries |
+| Kafka wire compatibility | **Exists** (0.17) | `kafka/`: produce, fetch, groups, administration, idempotence, transactions (one node and cluster), PLAIN and SCRAM; tested with Kafka 4.4's tools and Java client ([KAFKA.md](KAFKA.md)). **Gap:** other client libraries are untested |
 | Multi-tenant namespaces and quotas | **Exists** | registered tenants confine principals to `<tenant>.` in every authorization check; soft and hard quotas (connections, consumers, queues, streams, storage, message size, in-flight soft) and a per-tenant publish rate ([TENANTS.md](TENANTS.md)). Since 0.17 also memory and delivery rate, on every protocol. **Gap:** limits hold per node, not per cluster |
 | Adaptive overload control | **Partial** | CPU, memory, disk space, descriptors, and since 0.17 disk latency and replica lag; the delay grows under critical pressure and is released gradually ([SCALING.md](SCALING.md)). Adaptive prefetch since 0.17 (`prefetch_target_ms`). **Gap:** dynamic batching |
 
@@ -77,7 +78,7 @@ Each area of the platform checked against the code. "Planned" names the mileston
 
 | Area | Status | Exists | Gap (planned) |
 |---|---|---|---|
-| Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk | all partitions of a stream have one leader; no subject capture or transactions on replicated streams |
+| Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk | all partitions of a stream have one leader; no subject capture or `publish_txn` on replicated streams |
 | Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | replacing a dead machine is a command, not automatic |
 | Partition assignment and rebalancing | **Partial** | consumer-group assignment with cooperative rebalance | no placement controller that moves partitions or leaders between nodes (M3) |
 | Multi-region and disaster recovery | **Partial** | federation pull links with exact stream resume | no push mode; no automatic cross-region promotion |

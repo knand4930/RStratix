@@ -54,6 +54,8 @@ class Transactions {
   std::int16_t end(const std::string& tid, std::int64_t pid, std::int16_t epoch, bool commit, std::string* why);  // blocks on the disk
   void tick();  // aborts transactions past their timeout and fences their producer
   std::size_t open_count() const;
+  // A transaction that is still open may commit offsets of the group.
+  bool offsets_pending(const std::string& group) const;
 
  private:
   struct Txn {

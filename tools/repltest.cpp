@@ -161,7 +161,9 @@ class Cluster {
   }
   // Removes what a node that left the cluster has stored.
   void erase(int i) {
+    std::error_code ec;
     if (is_remote()) ssh(i, std::format("rm -rf {}/n{}", a_.data, i));
+    else fs::remove_all(fs::path(a_.data) / std::format("n{}", i), ec);  // many rounds with much data fill a disk
   }
   // A further node, configured with the replicas of the moment and itself.
   void prepare(int i, const std::vector<int>& now) {

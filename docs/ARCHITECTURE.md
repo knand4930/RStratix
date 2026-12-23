@@ -249,13 +249,18 @@ Status in 0.14:
 - **Active-active geo-replication** (Pulsar-style): per-namespace replication policies
   with origin-cluster headers to prevent loops.
 
-### 6.5 Transactions (design)
-- Kafka-style transactional producers: a transaction coordinator (a Raft-replicated
-  partition of transaction state), `begin` → buffered appends tagged with a producer
-  epoch → two-phase commit markers written to every touched partition.
-- `read_committed` consumers filter aborted batches using the markers.
-- Cross-model transactions (stream append + queue publish + offset commit) use the same
-  markers.
+### 6.5 Transactions
+- **One node** (`publish_txn`, and Kafka transactions): one record in the transaction log is
+  the commit; recovery applies what is missing.
+- **Kafka transactions on a cluster:** the replicated stream `__kafka_transactions` holds the
+  records of open transactions, producer epochs and decisions. Its leader coordinates. Every
+  coordinator derives its state by replaying the stream, and a request counts only if the
+  replay accepts its record, so an outdated coordinator cannot decide anything.
+- After the commit record the coordinator publishes to the topics and commits the offsets,
+  then marks the transaction finished. Repeats are recognised by producer sequence numbers.
+  No markers are written to the topics, and readers need no filter.
+- Checkpoints of the state let the stream be cut off behind them.
+- `publish_txn` across replicated streams and queues is not available yet.
 
 ## 7. Security (implemented)
 

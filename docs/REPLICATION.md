@@ -195,7 +195,8 @@ Limits of replicated streams:
   creating it again with the old number is still accepted. An unreplicated stream cannot be converted: create a new one and copy.
 - `storage` must be `file`.
 - They take direct publishes only: no subject capture, no exchange bindings, no
-  transactions. Pipelines and federation links can write to them.
+  `publish_txn`. Kafka clients can use transactions on them
+  ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)). Pipelines and federation links can write to them.
 - **Every node must run 0.16 or later before the first replicated stream is created.** Older
   versions do not know the entries.
 

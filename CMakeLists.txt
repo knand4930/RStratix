@@ -127,6 +127,7 @@ add_library(rstratix_server_lib
   src/kafka/record_batch.cpp
   src/kafka/groups.cpp
   src/kafka/transactions.cpp
+  src/kafka/cluster_transactions.cpp
   src/kafka/gateway.cpp
   src/node/runtime.cpp
   src/ops/trace.cpp

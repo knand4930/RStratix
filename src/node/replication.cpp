@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <algorithm>
@@ -75,7 +76,7 @@ enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3 };
 enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5 };  // stream groups
 constexpr std::uint8_t kStreamManifest = 1;
 constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
-constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5;  // transport side channels
+constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7;  // transport side channels
 constexpr std::uint64_t kCaughtUp = 2'000;  // entries a replica may be behind and still count as up to date
 constexpr std::size_t kMaxReplicas = 9;
 constexpr std::size_t kChunkBytes = 4u << 20, kChunkItems = 100'000;
@@ -623,6 +624,39 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   std::atomic<int> patience{30};  // tenths of a second to wait for a chunk
   std::atomic<std::uint64_t> chunks_served{0}, bytes_served{0};
 
+  // Requests of other services (Replication::ask), waiting for their answers.
+  std::map<std::uint64_t, std::function<void(std::optional<std::string>)>> asked;  // fetch_mu
+  std::shared_ptr<Replication::Request> asked_here;  // fetch_mu
+  // Gives up after the timeout, and early when the link is down: requests and answers are
+  // lost with it.
+  void watch(std::uint64_t id, std::uint64_t replica, std::shared_ptr<asio::steady_timer> timer, std::chrono::steady_clock::time_point began,
+             std::chrono::milliseconds timeout) {
+    timer->expires_after(std::min<std::chrono::milliseconds>(timeout, std::chrono::milliseconds(200)));
+    timer->async_wait([weak = weak_from_this(), id, replica, timer, began, timeout](boost::system::error_code) {
+      auto self = weak.lock();
+      if (!self) return;
+      {
+        std::lock_guard lk(self->fetch_mu);
+        if (!self->asked.contains(id)) return;
+      }
+      auto waited = std::chrono::steady_clock::now() - began;
+      bool down = waited > std::chrono::milliseconds(500) && self->transport && !self->transport->connected(replica);
+      if (!self->running || waited >= timeout || down) return self->answered(id, std::nullopt);
+      self->watch(id, replica, timer, began, timeout);
+    });
+  }
+  void answered(std::uint64_t id, std::optional<std::string> a) {
+    std::function<void(std::optional<std::string>)> cb;
+    {
+      std::lock_guard lk(fetch_mu);
+      auto it = asked.find(id);
+      if (it == asked.end()) return;
+      cb = std::move(it->second);
+      asked.erase(it);
+    }
+    cb(std::move(a));  // its timer finds nothing to do (cancelling it from here would be a race)
+  }
+
   // One request on a side channel; the reply body, or nullopt on failure or timeout.
   std::optional<std::string> request(std::uint64_t peer, std::uint64_t channel, const std::function<void(Writer&)>& body, int tenths = 0) {
     // Requests and answers are lost with a connection. A chunk normally takes milliseconds,
@@ -801,6 +835,27 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       return;
     }
     if (channel == kAddress) return learn_address(from, bytes);
+    if (channel == kAskReq || channel == kAskResp) {
+      if (bytes.size() < 8) return;
+      std::uint64_t id;
+      std::memcpy(&id, bytes.data(), 8);
+      std::string body(bytes.substr(8));
+      if (channel == kAskResp) return answered(id, std::move(body));
+      std::shared_ptr<Replication::Request> h;
+      {
+        std::lock_guard lk(fetch_mu);
+        h = asked_here;
+      }
+      if (h && *h)
+        (*h)(std::move(body), [weak = weak_from_this(), from, id](std::string a) {
+          auto self = weak.lock();
+          if (!self || !self->running || !self->transport) return;
+          std::string out;
+          Writer(out).fixed(id);
+          self->transport->send_raw(from, kAskResp, out + a);
+        });
+      return;
+    }
     if ((channel != kFetchReq && channel != kStreamFetchReq && channel != kStateReq) || !serve) return;
     asio::post(serve->io, [self = shared_from_this(), from, channel, req = std::string(bytes)] {
       std::string out;
@@ -1637,6 +1692,15 @@ void Replication::stop() {
   }
   for (auto& [_, rep] : qs) rep->group->stop();
   for (auto& [_, rep] : ss) rep->group->stop();
+  {  // nobody will answer these any more
+    std::vector<std::uint64_t> ids;
+    {
+      std::lock_guard lk(I.fetch_mu);
+      I.asked_here.reset();
+      for (auto& [id, _] : I.asked) ids.push_back(id);
+    }
+    for (auto id : ids) I.answered(id, std::nullopt);
+  }
   if (I.transport) I.transport->stop();
   if (I.serve) I.serve->stop();
   // The stopped groups stay in place: a request thread may be about to propose on one and
@@ -2269,6 +2333,39 @@ void Replication::commit_offset(const std::string& group, const std::string& str
   w.varint(partition);
   w.varint(offset);
   impl_->propose_stream(rep, std::move(d), std::move(done));
+}
+
+void Replication::truncate_stream(const std::string& stream, std::uint32_t partition, std::uint64_t upto, Done done) {
+  auto rep = impl_->find_stream(stream);
+  if (!rep) return done(err(Errc::not_found, "unknown replicated stream " + stream));
+  std::string d;
+  Writer w(d);
+  w.u8(kSTruncate);
+  w.varint(1);
+  w.varint(partition);
+  w.varint(upto);
+  impl_->propose_stream(rep, std::move(d), std::move(done));
+}
+
+void Replication::set_request_handler(Request h) {
+  std::lock_guard lk(impl_->fetch_mu);
+  impl_->asked_here = std::make_shared<Request>(std::move(h));
+}
+
+void Replication::ask(std::uint64_t replica, std::string request, std::chrono::milliseconds timeout,
+                      std::function<void(std::optional<std::string>)> cb) {
+  auto& I = *impl_;
+  if (!I.running || !I.net || !I.transport) return cb(std::nullopt);
+  auto id = I.next_fetch.fetch_add(1);
+  auto timer = std::make_shared<asio::steady_timer>(I.net->io);
+  {
+    std::lock_guard lk(I.fetch_mu);
+    I.asked[id] = std::move(cb);
+  }
+  I.watch(id, replica, timer, std::chrono::steady_clock::now(), timeout);
+  std::string out;
+  Writer(out).fixed(id);
+  if (!I.transport->send_raw(replica, kAskReq, out + request) || !I.running) I.answered(id, std::nullopt);
 }
 
 std::uint64_t Replication::max_follower_lag() const {

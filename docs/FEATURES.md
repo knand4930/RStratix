@@ -45,11 +45,11 @@ documented feature sets in general terms, not a version-by-version audit.
 | 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
 | 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
 | 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window, survives restart; producer sequences without a time limit | `dedup`, `stream`, `queue` |
-| 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; no consume-transform-produce transactions | `dedup`, `pipeline`, `broker` |
+| 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; consume-transform-produce transactions for Kafka clients, also on a cluster (0.17) | `dedup`, `pipeline`, `broker` |
 | 20 | At-least-once | ● | ● | ● | ● | ● | ✅ | queues, groups |
 | 21 | At-most-once | ● | ● | ● | ● | ● | ✅ core subjects, fire-and-forget publish | |
 | 47 | Transactional messaging | – | ● | ● | ● | ○ | ✅ atomic publish to several streams and queues (`publish_txn`, op 16): all-or-nothing, crash-safe through a transaction log. No read isolation; local queues only | `broker` |
-| 48 | Distributed transactions | – | ● | ● | ● | – | ⏳ | |
+| 48 | Distributed transactions | – | ● | ● | ● | – | 🟡 Kafka clients on replicated topics (0.17, [KAFKA.md](KAFKA.md#transactions-in-a-cluster)); not for `publish_txn` | `kafka/cluster_transactions` |
 | – | Publisher confirms | ● | ● | ● | ● | ● | ✅ per-publish ack with offsets | `tcp_server` |
 
 ## 3. Storage and data lifecycle

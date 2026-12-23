@@ -10,6 +10,7 @@
 #include "rstratix/auth/scram.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/decompress.hpp"
+#include "rstratix/kafka/cluster_transactions.hpp"
 #include "rstratix/kafka/groups.hpp"
 #include "rstratix/kafka/protocol.hpp"
 #include "rstratix/kafka/transactions.hpp"
@@ -193,20 +194,36 @@ class Kc {  // one connection
     return in.i16();
   }
   std::int16_t txn_offset(const std::string& tid, Producer p, const std::string& group, const std::string& t, std::int64_t off) {
+    if (auto e = add_offsets(tid, p, group)) return e;
+    return txn_offset_commit(tid, p, group, t, off);
+  }
+  std::int16_t add_offsets(const std::string& tid, Producer p, const std::string& group) {
     Out a;
     a.str(tid), a.i64(p.pid), a.i16(p.epoch), a.str(group);
     auto r = call(Api::add_offsets_to_txn, 1, a);
     In ai(r);
     ai.i32();
-    if (auto e = ai.i16()) return e;
+    return ai.i16();
+  }
+  std::int16_t txn_offset_commit(const std::string& tid, Producer p, const std::string& group, const std::string& t, std::int64_t off) {
     Out o;  // v3: the compact encoding
     auto s = [&](std::string_view x) { o.uvarint(x.size() + 1), o.b += x; };
     s(tid), s(group), o.i64(p.pid), o.i16(p.epoch), o.i32(-1), s(""), o.uvarint(0);
     o.uvarint(2), s(t), o.uvarint(2), o.i32(0), o.i64(off), o.i32(-1), o.uvarint(0), o.i8(0), o.i8(0), o.i8(0);
-    r = call(Api::txn_offset_commit, 3, o, true);
+    auto r = call(Api::txn_offset_commit, 3, o, true);
     In in(r);
     in.i8(), in.i32(), in.uvarint(), in.raw(in.uvarint() - 1), in.uvarint(), in.i32();
     return in.i16();
+  }
+  std::pair<std::int16_t, std::int64_t> fetch_offset(const std::string& group, const std::string& t) {
+    Out o;
+    o.str(group), o.count(1), o.str(t), o.count(1), o.i32(0);
+    auto r = call(Api::offset_fetch, 5, o);
+    In in(r);
+    in.i32(), in.count(), in.str(), in.count(), in.i32();
+    auto at = in.i64();
+    in.i32(), in.str();
+    return {in.i16(), at};
   }
   std::int64_t committed(const std::string& group, const std::string& t) {
     Out o;
@@ -568,7 +585,8 @@ TEST("kafka/transactions: invisible before the commit, abort, fencing, offsets, 
     CHECK_EQ(c.produce("b", 0, batch(recs("y", 1), with(0)), "tx").code, 0);
     CHECK_EQ(c.txn_offset("tx", p, "g", "in", 7), 0);
     CHECK_EQ(c.fetch("a", 0, 0).end, 0);
-    CHECK_EQ(c.committed("g", "in"), -1);
+    CHECK_EQ(c.fetch_offset("g", "in").first, ec::unstable_offset_commit);  // the transaction may still change it
+    CHECK_EQ(c.fetch_offset("other", "in").first, 0);
     CHECK_EQ(c.end("tx", p, true), 0);
     CHECK_EQ(c.end("tx", p, true), 0);  // repeated request
     CHECK_EQ(c.fetch("a", 0, 0).values(), "x0,x1");
@@ -676,10 +694,6 @@ TEST("kafka/cluster: producers, groups and offsets survive the loss of a leader"
     return false;
   }, 20s));
   CHECK_EQ(conn(0)->create("one", 1, 1), ec::invalid_replication_factor);
-  std::int16_t code = 0;
-  conn(0)->init("tx", &code);
-  CHECK_EQ(code, ec::invalid_request);
-  CHECK(conn(0)->closed_after(Api::end_txn, 1, {}));
 
   int l = t.leader("t");
   auto c = conn(l);
@@ -711,6 +725,282 @@ TEST("kafka/cluster: producers, groups and offsets survive the loss of a leader"
   t.start(l);
   CHECK(t.converged("t"));
   CHECK(t.converged("__kafka_offsets"));
+}
+
+namespace {
+// Drives transactions against whichever nodes are up, asking again as Kafka's clients do.
+struct TxClient {
+  trio::Trio& t;
+  std::string tid;
+  Producer p{};
+  std::map<std::string, std::int32_t> seq;  // per topic, partition 0
+  TxClient(trio::Trio& x, std::string id) : t(x), tid(std::move(id)) {}
+
+  static bool again(std::int16_t e) {
+    return e == ec::not_coordinator || e == ec::coordinator_not_available || e == ec::coordinator_loading || e == ec::concurrent_transactions ||
+           e == ec::not_leader || e == ec::not_enough_replicas || e == ec::request_timed_out || e == ec::unstable_offset_commit || e == ec::unknown_topic;
+  }
+  // fn on the first node that does not send the client elsewhere.
+  template <class F>
+  std::int16_t any(F fn) {
+    std::int16_t last = -1;
+    rtest::eventually([&] {
+      for (int i = 0; i < 3; ++i) {
+        if (!t.rt[i]) continue;
+        try {
+          Kc c(static_cast<std::uint16_t>(t.ports[6 + i]));
+          last = fn(c);
+        } catch (const std::exception&) {
+          continue;
+        }
+        if (!again(last)) return true;
+      }
+      return false;
+    }, 30s);
+    return last;
+  }
+  void init() {
+    std::int16_t e = 0;
+    // Finding the coordinator creates the stream on first use.
+    any([&](Kc& c) {
+      Out o;
+      o.str(tid), o.i8(1);
+      auto r = c.call(Api::find_coordinator, 1, o);
+      In in(r);
+      in.i32();
+      return in.i16();
+    });
+    e = any([&](Kc& c) {
+      std::int16_t code = 0;
+      std::tie(p.pid, p.epoch) = c.init(tid, &code);
+      return code;
+    });
+    CHECK_EQ(e, 0);
+    p.txn = true;
+    seq.clear();
+  }
+  std::int16_t send(const std::string& topic, const std::string& prefix, int n) {
+    auto q = p;
+    q.seq = seq[topic];
+    if (auto e = any([&](Kc& c) { return c.add_partition(tid, p, topic, 0); })) return e;
+    auto e = any([&](Kc& c) { return c.produce(topic, 0, batch(recs(prefix, n), q), tid).code; });
+    if (!e) seq[topic] += n;
+    return e;
+  }
+  std::int16_t offset(const std::string& group, const std::string& topic, std::int64_t at) {
+    // The coordinators of the transaction and of the group may be different nodes.
+    if (auto e = any([&](Kc& c) { return c.add_offsets(tid, p, group); })) return e;
+    return any([&](Kc& c) { return c.txn_offset_commit(tid, p, group, topic, at); });
+  }
+  std::int16_t end(bool commit) {
+    return any([&](Kc& c) { return c.end(tid, p, commit); });
+  }
+};
+std::string values(trio::Trio& t, const std::string& topic) {
+  TxClient x(t, "");
+  std::string v;
+  CHECK_EQ(x.any([&](Kc& c) {
+    auto g = c.fetch(topic, 0, 0);
+    v = g.values();
+    return g.code;
+  }), 0);
+  return v;
+}
+void make_topics(trio::Trio& t, std::initializer_list<std::string> names) {
+  TxClient x(t, "");
+  t.leader("__kafka_offsets");
+  for (auto& n : names)
+    CHECK(rtest::eventually([&] {
+      for (int i = 0; i < 3; ++i)
+        if (auto e = Kc(static_cast<std::uint16_t>(t.ports[6 + i])).create(n, 1, 3); e == 0 || e == ec::topic_already_exists) return true;
+      return false;
+    }, 20s));
+  for (auto& n : names) t.leader(n);
+}
+std::int64_t offset_of(trio::Trio& t, const std::string& group, const std::string& topic) {
+  TxClient x(t, "");
+  std::int64_t at = -1;
+  x.any([&](Kc& c) {
+    auto [e, x] = c.fetch_offset(group, topic);
+    at = x;
+    return e;
+  });
+  return at;
+}
+}  // namespace
+
+TEST("kafka/cluster transactions: commit, abort, fencing, repeats, offsets") {
+  trio::Trio t;
+  make_topics(t, {"in", "a", "b"});
+  TxClient x(t, "tx");
+  x.init();
+  CHECK_EQ(x.send("a", "x", 2), 0);
+  CHECK_EQ(x.send("b", "y", 1), 0);
+  {  // the same batch again
+    auto q = x.p;
+    q.seq = 0;
+    CHECK_EQ(x.any([&](Kc& c) { return c.produce("a", 0, batch(recs("x", 2), q), "tx").code; }), 0);
+    q.seq = 5;  // a gap
+    CHECK_EQ(x.any([&](Kc& c) { return c.produce("a", 0, batch(recs("x", 1), q), "tx").code; }), ec::out_of_order_sequence);
+  }
+  CHECK_EQ(x.offset("g", "in", 7), 0);
+  CHECK_EQ(values(t, "a"), "");
+  // Nobody may start from offsets that the open transaction is about to replace.
+  int l = t.leader("__kafka_offsets");
+  {
+    Kc c(static_cast<std::uint16_t>(t.ports[6 + l]));
+    CHECK_EQ(c.fetch_offset("g", "in").first, ec::unstable_offset_commit);
+  }
+  CHECK_EQ(offset_of(t, "other", "in"), -1);
+  CHECK_EQ(x.end(true), 0);
+  CHECK_EQ(x.end(true), 0);  // a repeat
+  CHECK_EQ(values(t, "a"), "x0,x1");
+  CHECK_EQ(values(t, "b"), "y0");
+  CHECK_EQ(offset_of(t, "g", "in"), 7);
+
+  CHECK_EQ(x.send("a", "gone", 3), 0);
+  CHECK_EQ(x.offset("g", "in", 9), 0);
+  CHECK_EQ(x.end(false), 0);
+  CHECK_EQ(x.send("a", "z", 1), 0);  // the sequence numbers go on
+  CHECK_EQ(x.end(true), 0);
+  CHECK_EQ(values(t, "a"), "x0,x1,z0");
+  CHECK_EQ(offset_of(t, "g", "in"), 7);
+
+  CHECK_EQ(x.send("a", "fenced", 1), 0);
+  TxClient y(t, "tx");
+  y.init();  // a new instance takes over
+  CHECK_EQ(y.p.pid, x.p.pid);
+  CHECK(y.p.epoch > x.p.epoch);
+  CHECK_EQ(x.end(true), ec::invalid_producer_epoch);
+  CHECK_EQ(x.send("a", "late", 1), ec::invalid_producer_epoch);
+  CHECK_EQ(values(t, "a"), "x0,x1,z0");
+  CHECK(Kc(static_cast<std::uint16_t>(t.ports[6])).fetch("__kafka_transactions", 0, 0).code != 0);
+  // A stream that cannot recognise repeats is refused before anything is written.
+  REQUIRE_OK(t.client()->admin({{"op", "stream.create"}, {"config", {{"name", "plain"}, {"replicas", 3}}}}));
+  t.leader("plain");
+  CHECK_EQ(y.send("plain", "n", 1), ec::invalid_txn_state);
+}
+
+TEST("kafka/cluster transactions: any node may stop between any two steps") {
+  trio::Trio t;
+  make_topics(t, {"in", "a", "b"});
+  TxClient x(t, "tx");
+  x.init();
+  std::string want_a, want_b;
+  std::int64_t at = 0;
+  auto bounce = [&](const std::string& stream) {
+    int l = t.leader(stream);
+    t.stop(l);
+    return l;
+  };
+  // The coordinator, then the leader of a topic, then the group coordinator; at each step.
+  for (std::string victim : {"__kafka_transactions", "a", "__kafka_offsets"})
+    for (int when = 0; when < 4; ++when) {
+      int down = -1;
+      auto step = [&](int i) {
+        if (when == i) down = bounce(victim);
+      };
+      auto tag = std::format("{}{}", victim.back(), when);
+      step(0);
+      CHECK_EQ(x.send("a", tag, 2), 0);
+      step(1);
+      CHECK_EQ(x.send("b", tag, 1), 0);
+      CHECK_EQ(x.offset("g", "in", ++at), 0);
+      step(2);
+      CHECK_EQ(x.end(true), 0);
+      step(3);
+      want_a += std::format("{}{}0,{}1", want_a.empty() ? "" : ",", tag, tag);
+      want_b += std::format("{}{}0", want_b.empty() ? "" : ",", tag);
+      CHECK_EQ(offset_of(t, "g", "in"), at);
+      CHECK_EQ(values(t, "a"), want_a);
+      CHECK_EQ(values(t, "b"), want_b);
+      if (down >= 0) t.start(down);
+    }
+  CHECK(t.converged("a"));
+  CHECK(t.converged("b"));
+  CHECK(t.converged("__kafka_transactions"));
+}
+
+TEST("kafka/cluster transactions: a decided commit is applied by the next coordinator") {
+  trio::Trio t;
+  make_topics(t, {"a"});
+  TxClient x(t, "tx");
+  x.init();
+  CHECK_EQ(x.send("a", "v", 3), 0);
+  int l = t.leader("__kafka_transactions");
+  // The decision alone, as a coordinator leaves it that dies right after writing it.
+  Message m;
+  m.key = "tx";
+  Writer w(m.payload);
+  w.u8(4);
+  w.svarint(x.p.pid);
+  w.svarint(x.p.epoch);
+  std::promise<bool> done;
+  t.rt[l]->replication()->publish_stream("__kafka_transactions", {m}, 0u, [&](auto r) { done.set_value(r.has_value()); });
+  CHECK(done.get_future().get());
+  t.stop(l);
+  CHECK(rtest::eventually([&] { return values(t, "a") == "v0,v1,v2"; }, 20s));
+  CHECK_EQ(x.send("a", "w", 1), 0);
+  CHECK_EQ(x.end(true), 0);
+  CHECK_EQ(values(t, "a"), "v0,v1,v2,w0");
+}
+
+TEST("kafka/cluster transactions: checkpoints cut the stream and keep the state; timeouts abort") {
+  trio::Trio t;
+  make_topics(t, {"a"});
+  t.client();
+  TxClient x(t, "tx");
+  x.init();
+  CHECK_EQ(x.send("a", "v", 1), 0);
+  CHECK_EQ(x.end(true), 0);
+  int l = t.leader("__kafka_transactions");
+  auto& b = t.rt[l]->broker();
+  boost::asio::io_context io;
+  auto* R = t.rt[l]->replication();
+  auto c = std::make_shared<ClusterTransactions>(
+      io, b,
+      ClusterTransactions::Hooks{[R] { return R; }, [] {}, "__kafka_offsets", [](const Broker::TxnOffset&) { return Message{}; }},
+      ClusterTransactions::Options{{}, /*checkpoint_bytes=*/1, 1'000'000'000});
+  auto run = [&](auto aw) {
+    auto f = boost::asio::co_spawn(io, std::move(aw), boost::asio::use_future);
+    io.restart();
+    io.run();
+    return f.get();
+  };
+  auto s = b.stream("__kafka_transactions");
+  auto before = s->end_offset(0);
+  run(c->tick());  // writes a checkpoint
+  CHECK_EQ(s->end_offset(0), before + 1);
+  run(c->tick());  // cuts the stream at the previous one
+  CHECK(rtest::eventually([&] { return s->start_offset(0) >= before; }));
+  // Another node that takes over knows the producer, its epoch and its sequence numbers.
+  t.stop(l);
+  auto q = x.p;
+  q.seq = 0;
+  CHECK_EQ(x.any([&](Kc& k) { return k.produce("a", 0, batch(recs("v", 1), q), "tx").code; }), 0);  // a late repeat
+  CHECK_EQ(x.send("a", "w", 1), 0);
+  CHECK_EQ(x.end(true), 0);
+  CHECK_EQ(values(t, "a"), "v0,w0");
+  // A transaction nobody ends.
+  TxClient y(t, "slow");
+  y.init();
+  auto o = y.p;
+  CHECK_EQ(y.any([&](Kc& k) {
+    Out r;
+    r.nstr("slow"), r.i32(300);
+    auto a = k.call(Api::init_producer_id, 1, r);
+    In in(a);
+    in.i32();
+    auto e = in.i16();
+    y.p.pid = in.i64();
+    y.p.epoch = in.i16();
+    return e;
+  }), 0);
+  CHECK(y.p.epoch > o.epoch);
+  CHECK_EQ(y.send("a", "never", 1), 0);
+  CHECK(rtest::eventually([&] { return y.any([&](Kc& k) { return k.add_partition("slow", y.p, "a", 0); }) == ec::invalid_producer_epoch; }, 10s));
+  CHECK_EQ(y.end(true), ec::invalid_producer_epoch);
+  CHECK_EQ(values(t, "a"), "v0,w0");
 }
 
 TEST("auth/SCRAM: the exchange of RFC 7677, wrong passwords, unknown users, tampering") {

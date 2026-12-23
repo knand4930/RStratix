@@ -39,6 +39,7 @@
 // is a manifest (end offsets, group offsets, producer state, configuration); a replica
 // that lacks records below those ends copies them from any other replica, in chunks.
 #include <boost/json.hpp>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -119,8 +120,17 @@ class Replication {
                       std::function<bool()> admit = {});
   void commit_offset(const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset,
                      std::uint64_t generation, const std::string& member, Done done);
+  // Removes everything below `upto`, on every replica.
+  void truncate_stream(const std::string& stream, std::uint32_t partition, std::uint64_t upto, Done done);
   // A consumer group is coordinated by the node leading its replicated streams.
   std::optional<Error> group_refusal(const std::vector<std::string>& streams) const;
+
+  // -------- requests between services of the replicas (over the replication links)
+  using Request = std::function<void(std::string request, std::function<void(std::string)> reply)>;  // on a transport thread: must not block
+  void set_request_handler(Request h);
+  // `cb` gets the answer, or nullopt when none came in time (the request may have been
+  // carried out). It runs once, on any thread.
+  void ask(std::uint64_t replica, std::string request, std::chrono::milliseconds timeout, std::function<void(std::optional<std::string>)> cb);
 
   boost::json::object status() const;
   // Raft entries the slowest live follower is behind, over the groups this node leads.

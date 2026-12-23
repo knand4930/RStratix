@@ -34,7 +34,7 @@ for debug and audit output.
 | membership | `tests/test_membership.cpp` | three to five complete nodes: growing and shrinking under load, replacing a dead machine, leaders stopped during a change, refused requests, a cancelled join, a client whose addresses are all replaced, a node that missed every change |
 | transports | `tests/test_transports.cpp` | QUIC: publishes, pushes, multi-megabyte messages, parallel producers, certificate checks, mutual TLS identity, allowlist, listener stop; UDP: answers, repeats, fragments, garbage, answer size, permissions |
 | exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
-| kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions, restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
+| kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions on one node and on three (every coordinator and leader stopped between any two steps, checkpoints, timeouts), restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
 | trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |
 | backup | `tests/test_backup.cpp` | a restored node serves the same data; tiered segments, changed, missing and extra files, a damaged manifest, an unfinished restore, a running node |
 
@@ -64,7 +64,7 @@ Results: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md) (three mac
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). All 278 tests passed clean on 2026-12-23.
+detection). All 282 tests passed clean on 2026-12-23.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
 the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.

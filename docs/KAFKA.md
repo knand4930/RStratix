@@ -86,7 +86,7 @@ recognised only within its deduplication window.
 - **Idempotent producers** (`enable.idempotence=true`): a repeated batch is not stored
   again and gets its first offset back; a gap is refused. This holds across a restart and
   a change of leader.
-- **Transactions** (single node): records are held in memory and written to the partitions
+- **Transactions, one node:** records are held in memory and written to the partitions
   only by the commit, together with the consumer offsets, through one record in the
   transaction log. No consumer, not even `read_uncommitted`, sees a record of an open or
   aborted transaction. A new instance with the same `transactional.id` fences the old one,
@@ -96,6 +96,12 @@ recognised only within its deduplication window.
 - After a commit whose answer was lost **because the broker crashed**, the transaction is
   either complete or absent, but the producer is not told which: it gets a fatal error, as
   when it is fenced, and must continue from the committed offsets.
+- **Transactions, cluster:** see [below](#transactions-in-a-cluster).
+- **Reading offsets while a transaction is open:** a consumer that asks for its group's
+  offsets, while an open transaction may still change them, is told to ask again
+  (`UNSTABLE_OFFSET_COMMIT`). So a consumer that takes over from a dead one waits until the
+  dead one's transaction ends, at the latest at its timeout. Kafka does this only for
+  clients that ask for it; here it holds for all. Very old clients may not know the error.
 
 ## In a cluster
 
@@ -106,7 +112,29 @@ recognised only within its deduplication window.
 - All partitions of a topic have the same leader.
 - The node leading `__kafka_offsets` coordinates every consumer group. When it fails, the
   committed offsets are on the others; members join again.
-- Transactions are not available.
+
+### Transactions in a cluster
+
+A transaction can write to any topics and commit offsets, and survives the loss of a node at
+any point.
+
+- **How it works.** The records and offsets of an open transaction are kept in a replicated
+  stream of their own, `__kafka_transactions`. The node leading it coordinates all
+  transactions. The commit is one record in it. After that the coordinator writes the records
+  to their topics. If it fails, the next one goes on; topics recognise what they have by the
+  producer's sequence numbers.
+- **No consumer sees a record of an open or aborted transaction**, not even with
+  `read_uncommitted`. After a commit, partitions become readable one after another. If the
+  coordinator fails right after a commit, the rest follows when the next one has taken over.
+- **Topics need `producer_sequences`**, which topics created by Kafka clients have. Others are
+  refused with `INVALID_TXN_STATE`.
+- **Size:** `kafka_max_txn_bytes` for one transaction, eight times that for all open ones
+  together. They are held in the coordinator's memory.
+- **Cost:** every record is replicated twice, and all transactions go through one node. Use
+  them where they are needed, not for every topic.
+- **A transactional id that nobody uses for seven days is forgotten.**
+- **Upgrade every node first.** Older versions do not answer the coordinator's requests, and
+  transactions then wait.
 
 ## Authentication
 
@@ -145,7 +173,9 @@ Kafka 4.4's own tools and Java client, as external test programs:
 5,000 records with each codec, runs an idempotent and a transactional producer, reads with
 two group members, inspects, resets and deletes a group, and logs in with PLAIN and SCRAM. The unit tests
 (`rstratix_tests kafka/`) cover the protocol without Java, including damaged input,
-restarts and the loss of a leader. Other clients (librdkafka and what builds on it) are
+restarts, the loss of a leader, and transactions on three nodes. Exactly-once processing was
+tested with the Java client on three nodes on one machine, while a random one was killed
+every few seconds ([evidence](PRODUCTION-READINESS.md#reproducing-the-evidence)). Other clients (librdkafka and what builds on it) are
 expected to work, but have not been tested.
 
 ## Watching it

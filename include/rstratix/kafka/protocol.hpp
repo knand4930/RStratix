@@ -43,7 +43,7 @@ inline constexpr std::int16_t unknown = -1, none = 0, offset_out_of_range = 1, c
                               invalid_producer_id_mapping = 49, invalid_transaction_timeout = 50, concurrent_transactions = 51,
                               txn_id_authorization_failed = 53, storage_error = 56, sasl_authentication_failed = 58,
                               non_empty_group = 68, group_id_not_found = 69, unsupported_compression = 76,
-                              member_id_required = 79, invalid_record = 87;
+                              member_id_required = 79, invalid_record = 87, unstable_offset_commit = 88;
 }
 
 class In {

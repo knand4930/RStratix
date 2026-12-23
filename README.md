@@ -41,6 +41,8 @@ persisted for replay and queued for workers.
 >   ([docs/OPERATIONS.md](docs/OPERATIONS.md#tiered-storage)).
 > - **Tenant limits** for memory and delivery rate, on every protocol
 >   ([docs/TENANTS.md](docs/TENANTS.md)).
+> - **Kafka transactions on a cluster**, with consumer offsets
+>   ([docs/KAFKA.md](docs/KAFKA.md#transactions-in-a-cluster)).
 > - **QUIC and UDP.** The binary protocol over QUIC (`quic_port`, OpenSSL 3.5 or newer), and
 >   publish-only datagrams (`udp_port`) ([docs/PROTOCOL.md](docs/PROTOCOL.md#quic)).
 >
