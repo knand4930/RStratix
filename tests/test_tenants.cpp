@@ -104,7 +104,7 @@ TEST("tenants/network: connection and message-size quotas, storage limit, rate f
   };
   auto root = REQUIRE_OK(login("root"));
   REQUIRE_OK(root->admin({{"op", "tenant.create"}, {"name", "acme"},
-                          {"quotas", {{"connections", 2}, {"message_bytes", 100}, {"storage_bytes", 20000}, {"publish_rate", 2000}, {"publish_burst", 100}}}}));
+                          {"quotas", {{"connections", 2}, {"message_bytes", 100}, {"storage_bytes", 10000}, {"publish_rate", 100}, {"publish_burst", 100}}}}));
   REQUIRE_OK(root->admin({{"op", "tenant.create"}, {"name", "globex"}}));
   auto a1 = REQUIRE_OK(login("acme-app"));
   auto a2 = REQUIRE_OK(login("acme-app"));
@@ -121,23 +121,24 @@ TEST("tenants/network: connection and message-size quotas, storage limit, rate f
   big.payload = std::string(200, 'x');
   CHECK(!a1->publish_queue("acme.jobs", big).has_value());  // message_bytes
   CHECK(!a1->publish_queue("globex.jobs", small).has_value());
-  // fairness: acme is limited to 2,000 msg/s; globex is not slowed by it
+  // fairness: acme is limited to 100 msg/s, far below what even a sanitizer build on
+  // a busy machine reaches, and globex is not slowed by it
   std::atomic<bool> acme_done{false};
   std::chrono::steady_clock::time_point acme_end;
   auto start = std::chrono::steady_clock::now();
   std::thread acme_load([&] {
-    for (int i = 0; i < 3000; ++i) (void)a1->publish_queue("acme.jobs", small);
+    for (int i = 0; i < 300; ++i) (void)a1->publish_queue("acme.jobs", small);
     acme_end = std::chrono::steady_clock::now();
     acme_done = true;
   });
   auto gstart = std::chrono::steady_clock::now();
-  for (int i = 0; i < 3000; ++i) REQUIRE_OK(g->publish_queue("globex.jobs", small));
+  for (int i = 0; i < 300; ++i) REQUIRE_OK(g->publish_queue("globex.jobs", small));
   auto globex_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - gstart).count();
   acme_load.join();
   auto acme_s = std::chrono::duration<double>(acme_end - start).count();
-  CHECK(acme_s >= 1.2);         // 3,000 at 2,000/s with a burst of 100
+  CHECK(acme_s >= 1.8);         // 300 at 100/s with a burst of 100
   CHECK(globex_s < acme_s / 2);  // the other tenant ran at full speed meanwhile
-  // storage: once usage is refreshed, publishes beyond 20 kB are refused
+  // storage: once usage is refreshed, publishes beyond 10 kB are refused
   s.broker->refresh_tenant_usage();
   auto over = a1->publish_queue("acme.jobs", small);
   CHECK(!over.has_value() && over.error().message.find("storage_bytes") != std::string::npos);

@@ -116,6 +116,10 @@ const std::vector<Field>& fields() {
       num("tcp_port", &Config::tcp_port, false, "binary protocol port"),
       num("quic_port", &Config::quic_port, false, "UDP port serving the binary protocol over QUIC on tcp_host (0 = off; needs tls_cert and OpenSSL 3.5)"),
       num("udp_port", &Config::udp_port, false, "UDP port for publish-only datagrams on tcp_host, not encrypted (0 = off)"),
+      num("kafka_port", &Config::kafka_port, false, "TCP port for Kafka clients on tcp_host, TLS like the broker listener (0 = off)"),
+      str("kafka_advertised", &Config::kafka_advertised, false, "address given to Kafka clients: host:port, in a cluster 1=host:port,2=... (empty = automatic)"),
+      num("kafka_auto_create_partitions", &Config::kafka_auto_create_partitions, false, "partitions of topics created on first use by Kafka clients (0 = do not create)"),
+      num("kafka_max_txn_bytes", &Config::kafka_max_txn_bytes, false, "largest open Kafka transaction, held in memory until its commit"),
       boolean("tcp_enabled", &Config::tcp_enabled, false, "enable binary protocol listener"),
       str("http_host", &Config::http_host, false, "HTTP/WebSocket listen address"),
       num("http_port", &Config::http_port, false, "HTTP/WebSocket port"),
@@ -158,6 +162,11 @@ const std::vector<Field>& fields() {
       num("connections_high_pct", &Config::connections_high_pct, true, "connection pressure: elevated at this % of the effective limit"),
       str("overload_policy", &Config::overload_policy, true, "backpressure (delay producers, refuse when critical) | reject (refuse only when critical)"),
       num("backpressure_delay_ms", &Config::backpressure_delay_ms, true, "pause per publish while pressure is elevated"),
+      num("backpressure_max_delay_ms", &Config::backpressure_max_delay_ms, true, "under critical pressure the pause per publish doubles every interval up to this; it halves once pressure is over"),
+      num("disk_latency_high_ms", &Config::disk_latency_high_ms, true, "disk latency pressure: elevated when durable writes take this long (p90, smoothed; 0 = off)"),
+      num("disk_latency_critical_ms", &Config::disk_latency_critical_ms, true, "disk latency pressure: critical when durable writes take this long"),
+      num("replica_lag_high", &Config::replica_lag_high, true, "replica lag pressure: elevated when a live follower is this many Raft entries behind (0 = off)"),
+      num("replica_lag_critical", &Config::replica_lag_critical, true, "replica lag pressure: critical when a live follower is this many Raft entries behind"),
       num("consumers_min", &Config::consumers_min, true, "lower bound for consumer-scaling recommendations"),
       num("consumers_max", &Config::consumers_max, true, "upper bound for consumer-scaling recommendations (0 = partitions / no bound)"),
       num("max_payload", &Config::max_payload, true, "max message payload bytes (0 = unlimited)"),
@@ -263,6 +272,11 @@ const std::vector<Field>& fields() {
       num("auth_lockout_ms", &Config::auth_lockout_ms, true, "how long a locked user stays locked"),
       num("password_memory_kib", &Config::password_memory_kib, true, "Argon2id memory cost for new password hashes"),
       num("password_iterations", &Config::password_iterations, true, "Argon2id time cost for new password hashes"),
+      num("auth_scram_iterations", &Config::auth_scram_iterations, false, "SCRAM-SHA-256/512 logins for Kafka clients: rounds of the stored verifiers, 4096 or more (0 = off)"),
+      str("trace_endpoint", &Config::trace_endpoint, false, "OTLP/HTTP collector for trace spans, e.g. http://127.0.0.1:4318/v1/traces (empty = off)"),
+      str("trace_headers", &Config::trace_headers, false, "extra request headers for the trace collector: name=value,name=value"),
+      str("trace_ca", &Config::trace_ca, false, "CA bundle for an https trace collector (empty = system)"),
+      num("trace_sample_per_million", &Config::trace_sample_per_million, false, "of a million requests without a trace context, how many start a trace"),
       str("profile", &Config::profile, false, "deployment profile applied first: standalone|cluster|production|management|custom"),
       str("enabled_services", &Config::enabled_services, false, "comma list of services to start (empty = all)"),
   };
@@ -393,6 +407,7 @@ std::map<std::string, std::string> Config::dump() const {
   for (auto& f : fields()) m[f.info.name] = f.get(*this);
   m.erase("tls_key");
   if (!cluster_secret.empty()) m["cluster_secret"] = "********";
+  if (!trace_headers.empty()) m["trace_headers"] = "********";
   return m;
 }
 

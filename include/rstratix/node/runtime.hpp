@@ -338,6 +338,7 @@ class Runtime {
   std::unique_ptr<ClusterAgent> cluster_;
   std::unique_ptr<AlertEngine> alerts_;
   std::atomic<bool> draining_{false}, stopped_{false}, started_{false};
+  bool trace_owner_ = false;  // this node configured the process-wide trace exporter
   std::mutex shutdown_mu_;
   std::condition_variable shutdown_cv_;
   bool shutdown_requested_ = false;

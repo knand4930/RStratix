@@ -74,6 +74,7 @@ add_library(rstratix_core
   ${RSTRATIX_ASM_SOURCES}
   ${RSTRATIX_COMPUTE_SOURCES}
   src/common/exec.cpp
+  src/common/decompress.cpp
   src/storage/sync.cpp
   src/raft/raft.cpp
   src/raft/storage.cpp
@@ -108,9 +109,11 @@ add_library(rstratix_core
   src/cache/types.cpp
   src/auth/auth.cpp
   src/auth/token_store.cpp
+  src/auth/scram.cpp
   src/net/codec.cpp
   src/ops/sysinfo.cpp
   src/ops/service.cpp
+  src/ops/backup.cpp
 )
 target_include_directories(rstratix_core PUBLIC include)
 target_link_libraries(rstratix_core PUBLIC rstratix_boost Threads::Threads OpenSSL::Crypto ${RSTRATIX_COMPUTE_LIBS} PRIVATE rstratix_options)
@@ -120,7 +123,12 @@ target_compile_definitions(rstratix_core PUBLIC RSTRATIX_VERSION="${PROJECT_VERS
 add_library(rstratix_server_lib
   src/net/tcp_server.cpp
   src/net/udp_server.cpp
+  src/kafka/record_batch.cpp
+  src/kafka/groups.cpp
+  src/kafka/transactions.cpp
+  src/kafka/gateway.cpp
   src/node/runtime.cpp
+  src/ops/trace.cpp
   src/node/sampler.cpp
   src/node/cluster.cpp
   src/node/alerts.cpp
@@ -225,6 +233,9 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_replicated_stream.cpp
     tests/test_transports.cpp
     tests/test_exactly_once.cpp
+    tests/test_kafka.cpp
+    tests/test_trace.cpp
+    tests/test_backup.cpp
   )
   target_include_directories(rstratix_tests PRIVATE tests)
   target_link_libraries(rstratix_tests PRIVATE rstratix_server_lib rstratix_client rstratix_options)

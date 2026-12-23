@@ -86,6 +86,10 @@ class Replication {
   };
   Leader leader(const std::string& queue) const;
   Error not_leader(const std::string& queue) const;
+  Leader stream_leader(const std::string& stream) const;
+  Leader metadata_leader() const;              // creates and deletes replicated resources
+  std::uint64_t id() const;                    // this node
+  std::map<std::uint64_t, std::string> clients() const;  // every replica -> its client address
 
   void create_queue(QueueConfig cfg, Done done);  // through the metadata group
   void delete_queue(const std::string& name, Done done);
@@ -109,6 +113,8 @@ class Replication {
   std::optional<Error> group_refusal(const std::vector<std::string>& streams) const;
 
   boost::json::object status() const;
+  // Raft entries the slowest live follower is behind, over the groups this node leads.
+  std::uint64_t max_follower_lag() const;
 
   struct Impl;
 

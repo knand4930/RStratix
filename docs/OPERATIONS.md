@@ -127,6 +127,20 @@ Suggested alerts:
 - the volume more than 80% full;
 - `rate(rstratix_cache_oom_rejections_total[5m]) > 0` (cache full with `noeviction`), or a falling cache hit ratio.
 
+### Traces
+
+Set `trace_endpoint` to the OTLP/HTTP address of any OpenTelemetry collector, for example
+`http://127.0.0.1:4318/v1/traces`, and restart. RStratix then sends spans for HTTP requests
+and for stream and queue publishes (native protocol), JSON-encoded.
+
+- A request with a W3C `traceparent` (HTTP header, or message header on a publish) keeps its
+  trace and its sampling decision. Of the others, `trace_sample_per_million` start a trace.
+- `trace_headers` adds request headers such as an API key (never shown by the config API);
+  `trace_ca` names a CA bundle for `https`.
+- Spans are queued and sent by one thread. A slow or missing collector loses spans, counted
+  by `rstratix_trace_spans_dropped_total`; it never delays a request.
+- Not traced yet: delivery to consumers, replication, and requests from Kafka clients.
+
 ## Log retention
 
 By default a node keeps only the last **3 hours** of logs (`log_retention_ms =
@@ -151,8 +165,20 @@ example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
 
 ## Backup and recovery
 
-- **Consistent cold backup.** Stop the broker (SIGTERM flushes everything), then copy
-  `data_dir`.
+- **Consistent cold backup.** Stop the node (SIGTERM flushes everything), then
+  `rstratix backup create DIR` (`--data-dir` or `--file` names the node). It copies the data
+  directory and writes a manifest with the size and CRC-32C of every file. A running node
+  refuses it. Logs and crash reports are left out. The backup holds password verifiers and
+  token hashes: it is readable by its owner only, keep it that way.
+  - `rstratix backup verify DIR` re-reads every file and names each one that is missing,
+    changed or unexpected. The checksums detect damage, not tampering: they are not signed.
+  - `rstratix backup restore DIR` copies into an empty data directory and checks every file
+    on the way. A node refuses to start on a restore that did not finish. Files belong to the
+    user that runs the command: run it as the service's user, or `chown` them.
+  - **Replicated nodes:** stop every replica, back up every replica, and restore them all
+    together. Never bring back one replica from an older backup: it would forget writes it
+    has acknowledged. To replace one replica, start it with an empty data directory; it copies
+    the data from the others.
 - **Hot backup.** Snapshot the volume (LVM, ZFS, EBS or CSI snapshot). On restore, crash
   recovery truncates any torn tails, the same way it would after a power loss. Then run
   `rsxctl verify`.

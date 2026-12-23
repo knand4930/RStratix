@@ -1,5 +1,7 @@
 #include "rstratix/node/resources.hpp"
 
+#include "rstratix/node/replication.hpp"
+
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
@@ -120,6 +122,15 @@ unsigned ResourceManager::core_budget() const {
   auto it = limits_.find("cores");
   return it == limits_.end() ? std::max(1u, static_cast<unsigned>(cap_.effective_cores()))
                              : static_cast<unsigned>(std::max<std::uint64_t>(1, it->second.value));
+}
+
+std::uint32_t next_publish_delay_us(std::uint32_t current, Pressure level, std::uint32_t base, std::uint32_t max) {
+  max = std::max(max, base);
+  if (level == Pressure::critical)
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(max, std::max<std::uint64_t>(2ull * current, 4ull * base)));
+  std::uint32_t half = current / 2;
+  if (level == Pressure::elevated) return std::min(max, std::max(half, base));
+  return half * 8ull < base ? 0 : half;
 }
 
 void ResourceManager::detect_locked() {
@@ -386,6 +397,20 @@ void ResourceManager::measure_locked(std::int64_t now) {
   }
   auto& reg = metrics::Registry::global();
   auto net_in = reg.counter("rstratix_net_bytes_in_total").value(), net_out = reg.counter("rstratix_net_bytes_out_total").value();
+  // Durable writes: 90th percentile of this interval, the slower of the group-commit and
+  // segment syncs. A few syncs say little, so an interval with under 4 counts as quiet.
+  double sync_ms = 0;
+  {
+    static metrics::Histogram* h[2] = {&reg.histogram("rstratix_group_commit_sync_seconds"), &reg.histogram("rstratix_fsync_seconds")};
+    for (int i = 0; i < 2; ++i) {
+      auto s = h[i]->snapshot();
+      if (last_tick_)
+        if (auto d = s.delta(prev_sync_[i]); d.count >= 4) sync_ms = std::max(sync_ms, static_cast<double>(d.quantile_us(0.90)) / 1000.0);
+      prev_sync_[i] = s;
+    }
+    sync_ewma_ms_ = sync_ewma_ms_ * 0.6 + sync_ms * 0.4;
+  }
+  std::uint64_t lag = rt_.replication() ? rt_.replication()->max_follower_lag() : 0;
   auto& adm = b.admission();
   auto lim = [&](const char* n) -> double {
     auto& l = limits_[n];
@@ -411,6 +436,8 @@ void ResourceManager::measure_locked(std::int64_t now) {
                         {"net_out_bps", rate(net_out, prev_net_out_)},
                         {"disk_read_bps", rate(io_r, prev_io_r_)},
                         {"disk_write_bps", rate(io_w, prev_io_w_)},
+                        {"disk_sync_ms", sync_ewma_ms_},
+                        {"replica_lag", lag},
                         {"system_memory_available", cap_.memory_available}};
   (void)now;
 }
@@ -459,6 +486,13 @@ void ResourceManager::update_pressure_locked(std::int64_t now) {
   for (auto& l : cap_.links) speed += l.speed_mbps;
   if (speed > 0) net = 100.0 * (num("net_in_bps") + num("net_out_bps")) * 8 / (static_cast<double>(speed) * 1e6);
   set_level_locked("network", dims_["network"], net, 85, 95, false, now);
+  // Rated as a share of the critical value, so hysteresis works as for the others.
+  auto scaled = [&](const char* name, double value, double high, double critical) {
+    if (high <= 0) value = 0, high = critical = 100;  // off
+    set_level_locked(name, dims_[name], 100.0 * value / critical, 100.0 * high / critical, 100, false, now);
+  };
+  scaled("disk_latency", num("disk_sync_ms"), c.disk_latency_high_ms, c.disk_latency_critical_ms);
+  scaled("replica_lag", num("replica_lag"), static_cast<double>(c.replica_lag_high), static_cast<double>(c.replica_lag_critical));
 }
 
 Pressure ResourceManager::overall_locked() const {
@@ -473,6 +507,7 @@ void ResourceManager::apply_actions_locked(std::int64_t now) {
   auto lv = [&](const char* n) { return dims_[n].level; };
   if (!c.resources_auto_scaling) {  // only the administrator's limits apply
     adm.publish = PublishGate::accept;
+    adm.publish_delay_us = 0;
     adm.connections_closed = false;
     exec::Router::instance().set_growth_frozen(false);
     background_reduced_ = false;
@@ -480,13 +515,19 @@ void ResourceManager::apply_actions_locked(std::int64_t now) {
     return;
   }
   // Publishes: refuse while memory or disk is critical (accepting would risk the data
-  // already stored); slow producers down while memory, disk or CPU is elevated.
+  // already stored); slow producers down while memory, disk, CPU, disk latency
+  // or replica lag is elevated, more so while one is critical, and let them return gradually.
   PublishGate g = PublishGate::accept;
   if (lv("memory") == Pressure::critical || lv("disk") == Pressure::critical) g = PublishGate::reject;
-  else if (c.overload_policy == "backpressure" &&
-           (lv("memory") == Pressure::elevated || lv("disk") == Pressure::elevated || lv("cpu") >= Pressure::elevated))
-    g = PublishGate::delay;
-  adm.publish_delay_us = c.backpressure_delay_ms * 1000 * (lv("cpu") == Pressure::critical ? 4 : 1);
+  std::uint32_t delay = 0;
+  if (c.overload_policy == "backpressure") {
+    Pressure p = Pressure::ok;
+    for (auto n : {"memory", "disk", "cpu", "disk_latency", "replica_lag"}) p = std::max(p, lv(n));
+    delay = next_publish_delay_us(adm.publish_delay_us.load(std::memory_order_relaxed), p, c.backpressure_delay_ms * 1000,
+                                  c.backpressure_max_delay_ms * 1000);
+    if (g == PublishGate::accept && delay) g = PublishGate::delay;
+  }
+  adm.publish_delay_us = delay;
   bool closed = lv("memory") == Pressure::critical || lv("fds") == Pressure::critical;
   bool frozen = lv("memory") >= Pressure::elevated || lv("cpu") == Pressure::critical;
   bool reduced = overall_locked() >= Pressure::elevated;

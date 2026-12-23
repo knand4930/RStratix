@@ -22,6 +22,7 @@ class MetaStore {
   // Returns every intact entry in order; truncates a torn tail left by a crash.
   std::vector<Entry> load();
   void append(const std::string& kind, boost::json::object value);
+  void sync();  // everything appended so far is on disk (no-op with sync_writes)
   // Atomically replaces the journal with `snapshot` (write temp, fsync, rename).
   void compact(const std::vector<Entry>& snapshot);
   std::size_t entries_since_compact() const { return since_compact_; }

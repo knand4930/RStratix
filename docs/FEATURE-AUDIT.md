@@ -5,6 +5,9 @@ reading the code on `main` (2026-12-02, updated after the lease and cancellation
 checked again on 2026-12-23 for version 0.15.0), not from the documentation. File paths are
 relative to `src/` or `include/rstratix/`.
 
+[PRODUCTION-READINESS.md](PRODUCTION-READINESS.md) has the overall assessment, the gaps ordered by
+risk with acceptance criteria, and the current order of work.
+
 Status: **Exists** (implemented and tested), **Partial** (part of the feature is
 implemented; the gap is named), **Missing** (nothing in the code).
 
@@ -64,9 +67,9 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Binary protocol | **Exists** | length-prefixed binary frames with varints (`net/codec.cpp`); batch ops. **Gap:** no compression |
 | Schema registry, versions, compatibility | **Partial** | JSON Schema: registry with versions, ids, compatibility policies (backward, forward, full, transitive, none), deletion, retention, broker-side and client-side validation ([SCHEMAS.md](SCHEMAS.md)). **Gap:** Protocol Buffers, Avro, cluster replication of the registry |
 | Client SDKs in other languages | **Missing** | C++ client only; the plan is a C ABI library for FFI bindings ([ECOSYSTEM.md](ECOSYSTEM.md)) |
-| Kafka wire compatibility | **Missing** | assessment and plan in [ECOSYSTEM.md](ECOSYSTEM.md) |
+| Kafka wire compatibility | **Exists** (0.17) | `kafka/`: produce, fetch, groups, administration, idempotence, transactions (one node), PLAIN and SCRAM; tested with Kafka 4.4's tools and Java client ([KAFKA.md](KAFKA.md)). **Gap:** transactions in a cluster, other client libraries |
 | Multi-tenant namespaces and quotas | **Exists** | registered tenants confine principals to `<tenant>.` in every authorization check; soft and hard quotas (connections, consumers, queues, streams, storage, message size, in-flight soft) and a per-tenant publish rate ([TENANTS.md](TENANTS.md)). **Gap:** consumer delivery rate per tenant, tenant memory quota |
-| Adaptive overload control | **Partial** | resource manager sets limits and refuses new work under critical memory or disk pressure; per-connection publish token bucket. **Gap:** throttling based on replica lag and I/O latency; adaptive prefetch; gradual recovery |
+| Adaptive overload control | **Partial** | CPU, memory, disk space, descriptors, and since 0.17 disk latency and replica lag; the delay grows under critical pressure and is released gradually ([SCALING.md](SCALING.md)). **Gap:** adaptive prefetch, dynamic batching |
 
 ## Gap check by area (2026-12-23, version 0.15.0)
 
@@ -83,12 +86,12 @@ Each area of the platform checked against the code. "Planned" names the mileston
 | Storage and durability | **Partial** | CRC-checked segments, torn-tail and corrupt-record recovery, retention, compaction, disk-pressure refusal | `O_DIRECT` and `io_uring` backends missing; replication factor per stream needs M3; tiered storage (M13) |
 | Distributed cache | **Partial** | Redis protocol RESP2/RESP3, collections, transactions, Pub/Sub, eviction, per-core event loops | memory only and per node by design; no replication, failover, cluster key slots (`CLUSTER SLOTS`) or snapshots for warm restarts |
 | Task queues | **Partial** | leases, cancellation, retries with backoff, DLQ, priorities, delays, dedup, sharding | no cron (M4), worker manager (M5), quarantine API (M8) or DAGs (M11); sharded + replicated together not supported |
-| Memory and resources | **Partial** | resource manager with memory and disk pressure, per-shard cache allocator, tenant quotas, optional pinning of I/O and cache threads (`cpu_affinity`) | no tenant memory quota; no NUMA-aware allocation; no throttling from replica lag or I/O latency (M6) |
+| Memory and resources | **Partial** | resource manager with memory and disk pressure, per-shard cache allocator, tenant quotas, optional pinning of I/O and cache threads (`cpu_affinity`) | no tenant memory quota; no NUMA-aware allocation |
 | Cluster networking | **Partial** | Raft links with keepalive, `TCP_USER_TIMEOUT`, coalesced writes, mutual TLS | no traffic classes or prioritisation between replication and client traffic |
 | Security and governance | **Partial** | TLS / mTLS, RBAC, tenants, audit log, token rotation (`rotated_from`), HttpOnly dashboard sessions | no encryption at rest, no external secret store (Vault, KMS) |
-| Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent` propagated and logged, alerts, dashboard | no OpenTelemetry span export (OTLP); p99.99 is not reported |
+| Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent`, OTLP span export for requests and publishes, p99.9 and p99.99 (0.17), alerts, dashboard | no spans for delivery and replication |
 | Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0 but the soaks have not been rerun ([reliability.md](benchmarks/reliability.md)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
-| Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran) | no native stream-processing engine, no connector framework, no Kafka wire protocol |
+| Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran) | no stateful stream processing, no connector framework |
 | Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | no AVX2 / AVX-512 variants chosen at run time |
 
 ## Roadmap
@@ -105,7 +108,7 @@ performance matters, and documentation.
 | M3 | Replicated streams | M2 | one Raft group per partition, replicated consumer-group offsets, chunked resync of log segments |
 | M4 | Scheduler | M3 (ownership through Raft) | cron with seconds, timezones (IANA), calendars, misfire policies (fire once, skip, catch up), durable schedules, ownership by the metadata leader, cancel and pause |
 | M5 | Worker manager | M1 | worker heartbeats, abandoned-job recovery tied to the worker session, capability matching (worker tags against job requirements), graceful drain, per-job execution trace |
-| M6 | Overload controller | — | Normal, Throttle and Protect states from CPU, memory, disk, I/O latency, backlog and replica lag; producer throttling through the token bucket; adaptive prefetch; per-queue and per-tenant quotas; gradual recovery |
+| M6 | Overload controller (**signals and gradual recovery done in 0.17**) | — | Normal, Throttle and Protect states from CPU, memory, disk, I/O latency, backlog and replica lag; producer throttling through the token bucket; adaptive prefetch; per-queue and per-tenant quotas; gradual recovery |
 | M7 | Atomic transaction visibility | M3 | commit markers and `read_committed` consumers for streams; queue jobs released at commit; transactions on replicated queues |
 | M8 | Quarantine and domain rate limits | M5 | quarantine view, inspect and replay API; per-key delivery rate limits in queue dispatch |
 | M9 | ~~Namespaces and quotas~~ | – | done: [TENANTS.md](TENANTS.md) |

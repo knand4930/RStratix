@@ -165,7 +165,8 @@ Next:
 - Atomic consume-transform-produce (offset commit inside the transaction).
 
 ## Phase 6: interoperability and ecosystem
-- Protocol gateways onto the same core: Kafka wire protocol, AMQP 0-9-1 and 1.0, NATS
+- Done: Kafka wire protocol ([KAFKA.md](KAFKA.md)).
+- Protocol gateways onto the same core: AMQP 0-9-1 and 1.0, NATS
   client protocol, MQTT 3.1.1 / 5, STOMP.
 - Cross-cluster mirrors and sources, active-active geo-replication.
 - Tiered storage backend (S3-compatible) as a `PartitionStore` plugin.

@@ -1421,6 +1421,7 @@ void Broker::recover_txns(const std::string& data) {
   struct Txn {
     std::uint64_t id;
     std::vector<TxnItem> items;
+    std::vector<TxnOffset> offsets;
   };
   std::vector<Txn> txns;
   std::map<std::tuple<bool, std::string, std::uint32_t>, std::uint64_t> from;  // scan start per destination
@@ -1452,6 +1453,15 @@ void Broker::recover_txns(const std::string& data) {
       auto key = std::make_tuple(q, name, p);
       if (auto it = from.find(key); it == from.end() || at < it->second) from[key] = at;
     }
+    if (!r.empty())  // since 0.17
+      for (auto k = r.varint(); k; --k) {
+        TxnOffset o;
+        o.group = r.str();
+        o.stream = r.str();
+        o.partition = static_cast<std::uint32_t>(r.varint());
+        o.offset = r.varint();
+        t.offsets.push_back(std::move(o));
+      }
     txns.push_back(std::move(t));
     pos += 12 + len;
   }
@@ -1504,6 +1514,11 @@ void Broker::recover_txns(const std::string& data) {
       }
       txn_touched_.emplace(it.queue, it.name);
     }
+    // Only forward: a commit made after this transaction may already be in the journal.
+    for (auto& o : t.offsets)
+      if (auto cur = groups_->committed(o.group, o.stream, o.partition); stream(o.stream) && (!cur || *cur < o.offset))
+        (void)groups_->commit(o.group, o.stream, o.partition, o.offset);
+    txn_offsets_ |= !t.offsets.empty();
   }
   txn_recovered_ = reapplied;
   if (!txns.empty())
@@ -1524,6 +1539,8 @@ void Broker::truncate_txn_log() {
         s->flush();
       }
     }
+    if (txn_offsets_) meta_->sync();
+    txn_offsets_ = false;
     txn_touched_.clear();
     if (::ftruncate(txn_fd_, 0) == 0) txn_bytes_ = 0;
     (void)::fdatasync(txn_fd_);
@@ -1536,8 +1553,8 @@ void Broker::truncate_txn_log() {
   txn_cv_.notify_all();
 }
 
-Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> items) {
-  if (items.empty()) return std::vector<TxnAck>{};
+Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> items, std::vector<TxnOffset> offsets) {
+  if (items.empty() && offsets.empty()) return std::vector<TxnAck>{};
   std::uint64_t id;
   std::vector<std::shared_ptr<std::mutex>> queue_mus;  // by queue name: one order for everyone
   {
@@ -1603,6 +1620,11 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
       ss[it.name] = s;
     }
   }
+  for (auto& o : offsets) {
+    auto s = stream(o.stream);
+    if (!s || o.partition >= s->partition_count()) return err(Errc::not_found, std::format("offset commit: unknown stream or partition {}/{}", o.stream, o.partition));
+    if (s->replicated()) return err(Errc::invalid_argument, "offset commit: stream " + o.stream + " is replicated; transactions cover local streams only");
+  }
   std::vector<TxnAck> acks(items.size());
   std::vector<bool> skip(items.size(), false);
   for (auto& [name, q] : qs) {  // queue limits, dedup, TTL stamping
@@ -1645,6 +1667,15 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
     w.varint(p);
     w.varint(isq ? qs[name]->next_seq() : ss[name]->end_offset(p));
   }
+  if (!offsets.empty()) {
+    w.varint(offsets.size());
+    for (auto& o : offsets) {
+      w.str(o.group);
+      w.str(o.stream);
+      w.varint(o.partition);
+      w.varint(o.offset);
+    }
+  }
   std::string rec;
   Writer hw(rec);
   hw.fixed(kTxnMagic);
@@ -1667,6 +1698,7 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
     txn_bytes_ += rec.size();
     ticket = txn_sync_->note_write();
     for (auto& [isq, name, p] : dests) txn_touched_.emplace(isq, name);
+    txn_offsets_ |= !offsets.empty();
   }
   // one fdatasync covers every transaction written before it starts
   if (int e = storage::SyncService::instance().wait({txn_sync_, ticket}))
@@ -1699,6 +1731,14 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
     }
     acks[i] = TxnAck{r->partition, r->offset, r->duplicate};
   }
+  for (auto& o : offsets)
+    if (auto r = groups_->commit(o.group, o.stream, o.partition, o.offset); !r) {
+      {
+        std::lock_guard lk(txn_mu_);
+        txn_keep_ = true;
+      }
+      return err(Errc::internal, r.error().message + " (committed; re-applied at recovery)");
+    }
   m_published.inc(items.size());
   return acks;
 }

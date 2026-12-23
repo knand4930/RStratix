@@ -26,6 +26,7 @@
 #include <sstream>
 #include <thread>
 
+#include "rstratix/ops/backup.hpp"
 #include "rstratix/common/ids.hpp"
 #include "rstratix/common/config.hpp"
 #include "rstratix/auth/token_store.hpp"
@@ -444,6 +445,11 @@ Server configuration (local file; default ./rstratix.conf or $RSTRATIX_CONFIG)
   config file get [KEY] | set KEY VALUE | unset KEY | validate | backup | restore BACKUP   [--file F]
   config history | overrides | reset KEY | backup | backups | restore NAME    (running node)
 
+Data backup (the node must be stopped; every file is checksummed)
+  backup create DIR [--data-dir D | --file CONF]      copy the data directory, with a manifest
+  backup verify DIR                                   re-read and check every file
+  backup restore DIR [--data-dir D | --file CONF]     into an empty data directory
+
 Lifecycle
   start [SERVICE...] [--file F]   start the local node (or start services on a running node)
   stop                            graceful shutdown of the node      dashboard open | url
@@ -575,6 +581,7 @@ int main(int argc, char** argv) {
   if (cmd == "install") return cmd_install(a);
   if (cmd == "uninstall") return cmd_uninstall(a);
   if (cmd == "component") return cmd_component(a);
+  if (cmd == "backup") return cmd_backup(a);
   if (cmd == "update" || cmd == "upgrade") return cmd_update(a);
   if (cmd == "config" && sub == "show") {
     Args b = a;
@@ -918,7 +925,7 @@ int main(int argc, char** argv) {
                          {"Workers (consumers)", "workers"}, {"Tasks pending", "tasks_pending"}, {"Net in B/s", "net_in_bps"}, {"Net out B/s", "net_out_bps"}});
       std::cout << "\nPressure\n";
       kv(o["pressure"], a, {{"Overall", "overall"}, {"Memory", "memory"}, {"CPU", "cpu"}, {"Disk", "disk"}, {"File descriptors", "fds"},
-                            {"Connections", "connections"}, {"Network", "network"}});
+                            {"Connections", "connections"}, {"Network", "network"}, {"Disk latency", "disk_latency"}, {"Replica lag", "replica_lag"}});
       return 0;
     }
     if (cmd == "scaling") {
@@ -1039,7 +1046,7 @@ int main(int argc, char** argv) {
         r["metric"] = "fsync (lifetime)";
         rows.push_back(r);
       }
-      table(rows, {{"METRIC", "metric"}, {"COUNT", "count"}, {"AVG", "avg_ms", ms_col}, {"P50", "p50_ms", ms_col}, {"P95", "p95_ms", ms_col}, {"P99", "p99_ms", ms_col}}, a);
+      table(rows, {{"METRIC", "metric"}, {"COUNT", "count"}, {"AVG", "avg_ms", ms_col}, {"P50", "p50_ms", ms_col}, {"P95", "p95_ms", ms_col}, {"P99", "p99_ms", ms_col}, {"P99.9", "p999_ms", ms_col}, {"P99.99", "p9999_ms", ms_col}}, a);
     } else if (view == "exec") {
       json::array pools, wls;
       for (auto& [name, p] : o["pools"].as_object()) {

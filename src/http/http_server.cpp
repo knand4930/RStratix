@@ -1,3 +1,4 @@
+#include "rstratix/ops/trace.hpp"
 #include "rstratix/cache/types.hpp"
 #include "rstratix/common/exec.hpp"
 #include "rstratix/storage/sync.hpp"
@@ -590,7 +591,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
         ctx_ = AdminContext{};
         ctx_.request_id = std::string(req["X-Request-Id"]);
         if (ctx_.request_id.empty() || ctx_.request_id.size() > 128) ctx_.request_id = random_hex(8);
-        ctx_.trace_id = trace_id_from_traceparent(req["traceparent"]);
+        auto span = trace::start(std::string(req.method_string()) + " " + std::string(req.target().substr(0, req.target().find('?'))), trace::Kind::server, req["traceparent"]);
+        ctx_.trace_id = span ? span->context().trace_id : trace_id_from_traceparent(req["traceparent"]);
         if (ctx_.trace_id.empty()) ctx_.trace_id = random_hex(16);
         ctx_.peer_ip = peer_ip();
         ctx_.channel = "http";
@@ -619,7 +621,15 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
             res = reply_err({Errc::internal, std::format("durable write failed: {}", std::strerror(err))});
         }
         res.set("X-Request-Id", ctx_.request_id);
-        res.set("traceparent", make_traceparent(ctx_.trace_id));
+        res.set("traceparent", span ? trace::to_traceparent(span->context()) : make_traceparent(ctx_.trace_id));
+        if (span) {
+          span->attr("http.response.status_code", static_cast<std::int64_t>(res.result_int()));
+          span->attr("http.request.method", std::string(req.method_string()));
+          span->attr("client.address", ctx_.peer_ip);
+          if (res.result_int() < 500) span->ok();
+          else span->fail("HTTP " + std::to_string(res.result_int()));
+          span.reset();
+        }
         res.keep_alive(req.keep_alive());
         res.prepare_payload();
         co_await bhttp::async_write(stream_, res, use_awaitable);

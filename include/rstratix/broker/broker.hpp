@@ -129,7 +129,14 @@ class Broker {
     std::uint64_t offset = 0;  // stream offset or queue sequence
     bool duplicate = false;
   };
-  Result<std::vector<TxnAck>> publish_txn(std::vector<TxnItem> items);
+  // Consumer-group offsets committed with the messages (consume, transform, produce as one
+  // step): stored in the same log record, so recovery restores both or neither.
+  struct TxnOffset {
+    std::string group, stream;
+    std::uint32_t partition = 0;
+    std::uint64_t offset = 0;
+  };
+  Result<std::vector<TxnAck>> publish_txn(std::vector<TxnItem> items, std::vector<TxnOffset> offsets = {});
   std::uint64_t txn_recovered() const { return txn_recovered_; }
 
   // -------- schema registry (JSON Schema; streams/queues opt in with schema_subject)
@@ -239,6 +246,7 @@ class Broker {
   std::condition_variable txn_cv_;
   std::size_t txn_active_ = 0;
   bool txn_truncating_ = false;
+  bool txn_offsets_ = false;  // group offsets were committed since the last truncation
   bool txn_keep_ = false;  // a committed item could not be applied: recovery needs the log
   std::map<std::string, std::shared_ptr<std::mutex>> txn_queue_mu_;
   std::shared_ptr<storage::SyncHandle> txn_sync_;

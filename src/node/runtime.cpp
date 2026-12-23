@@ -25,6 +25,8 @@
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/ops/sysinfo.hpp"
+#include "rstratix/ops/backup.hpp"
+#include "rstratix/ops/trace.hpp"
 #include "rstratix/plugin.hpp"
 
 namespace rstratix::node {
@@ -185,6 +187,10 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
 
   tokens_->set_lockout({cfg_.auth_lockout_failures, cfg_.auth_lockout_ms});
   tokens_->set_password_params({cfg_.password_memory_kib, cfg_.password_iterations, 1});
+  tokens_->set_scram(cfg_.auth_scram_iterations);
+  trace_owner_ = !cfg_.trace_endpoint.empty();
+  if (trace_owner_)
+    trace::configure({cfg_.trace_endpoint, cfg_.trace_headers, cfg_.trace_ca, cfg_.trace_sample_per_million / 1e6, cfg_.node_id, RSTRATIX_VERSION});
   refresh_policies();
   build_listeners();
   sampler_ = std::make_unique<MetricsSampler>(*this);
@@ -213,6 +219,8 @@ void Runtime::lock_data_dir() {
     lock_fd_ = -1;
     throw std::runtime_error("another RStratix node is already using data_dir " + cfg_.data_dir + (pid.empty() ? "" : " (pid " + pid + ")"));
   }
+  if (fs::exists(fs::path(cfg_.data_dir) / ops::kRestoreMarker))
+    throw std::runtime_error("data_dir " + cfg_.data_dir + " holds a restore that did not finish: remove it and run `rstratix backup restore` again");
   auto fmt = fs::path(cfg_.data_dir) / "FORMAT";
   if (fs::exists(fmt)) {
     std::ifstream in(fmt);
@@ -409,6 +417,7 @@ void Runtime::build_listeners() {
     tcp_->set_quic(std::move(q));
   }
   if (cfg_.udp_port) tcp_->set_udp(cfg_.udp_port);
+  if (cfg_.kafka_port) tcp_->set_kafka({cfg_.kafka_port, cfg_.kafka_advertised, cfg_.kafka_auto_create_partitions, cfg_.kafka_max_txn_bytes});
   federation_ = std::make_unique<Federation>(*broker_, fs::path(cfg_.data_dir) / "meta" / "federation.json", node_id_);
   if (cfg_.replication_id) {
     if (cfg_.cluster_secret.empty()) throw std::runtime_error("replication needs cluster_secret (authenticates the Raft transport)");
@@ -803,7 +812,7 @@ void Runtime::build_services() {
       };
       h.details = [this, L] {
         return json::object{{"port", L->tcp->port()}, {"host", L->cfg.host}, {"connections", L->tcp->connections()},
-                            {"draining", L->tcp->draining()}, {"tls", L->tls}, {"quic_port", L->tcp->quic_port()}, {"udp_port", L->tcp->udp_port()}, {"surfaces", jsonu::to_array(L->surfaces)},
+                            {"draining", L->tcp->draining()}, {"tls", L->tls}, {"quic_port", L->tcp->quic_port()}, {"udp_port", L->tcp->udp_port()}, {"kafka_port", L->tcp->kafka_port()}, {"surfaces", jsonu::to_array(L->surfaces)},
                             {"allow", L->cfg.allow}, {"url", url_for(L->surfaces.front())}};
       };
     } else {
@@ -901,6 +910,7 @@ void Runtime::stop() {
   } else {
     broker_->stop();
   }
+  if (trace_owner_) trace::shutdown();  // sends what is queued
   tokens_->persist_usage();
   std::error_code ec;
   fs::remove(fs::path(config().data_dir) / ".running", ec);

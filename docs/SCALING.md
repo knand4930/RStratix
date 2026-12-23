@@ -80,6 +80,8 @@ Every `resource_interval_ms` (1 s), each dimension is rated **ok**, **elevated**
 | fds | descriptors as a share of `RLIMIT_NOFILE` | `fd_high_pct` 85 / `fd_critical_pct` 95 |
 | connections | open connections as a share of the effective limit | `connections_high_pct` 90 / 100 |
 | network | traffic as a share of link speed (when known) | 85 / 95 |
+| disk_latency | 90th percentile of durable writes (`fdatasync`), smoothed; intervals with fewer than 4 are treated as quiet | `disk_latency_high_ms` 250 / `disk_latency_critical_ms` 1000 (0 = off) |
+| replica_lag | Raft entries the slowest *live* follower is behind, over the queues and streams this node leads | `replica_lag_high` 10000 / `replica_lag_critical` 50000 (0 = off) |
 
 - **Rising:** a level rises immediately, because protection must not wait.
 - **Falling:** a level drops one step only when the value is `scaling_hysteresis_pct` (5)
@@ -88,7 +90,9 @@ Every `resource_interval_ms` (1 s), each dimension is rated **ok**, **elevated**
 
 | Condition | Action |
 |---|---|
-| memory, disk or CPU elevated (policy `backpressure`) | producers are slowed: each publish waits `backpressure_delay_ms` before the next frame is read, so TCP flow control pushes back |
+| memory, disk, CPU, disk latency or replica lag elevated (policy `backpressure`) | producers are slowed: each publish waits `backpressure_delay_ms` before the next frame is read, so TCP flow control pushes back |
+| one of them critical | the wait doubles every interval, up to `backpressure_max_delay_ms` (100). Slow disks and lagging replicas only ever slow producers; they never refuse publishes |
+| pressure over | the wait halves every interval until it is gone, so producers do not all return at once |
 | memory or disk critical | publishes are refused with a retryable `unavailable` (HTTP 503 + `Retry-After`); acks, consumption and the management API keep working |
 | memory or descriptors critical | new client connections are refused with an explicit error; existing ones continue |
 | memory elevated or CPU critical | worker pools stop adding threads; queued work waits and is not lost |

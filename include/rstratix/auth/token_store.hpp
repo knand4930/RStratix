@@ -3,6 +3,7 @@
 #include <boost/json.hpp>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,7 @@ struct RoleRecord {
 struct UserRecord {
   std::string username, description, password_hash, tenant, created_by;
   std::vector<std::string> roles;
+  std::vector<std::string> scram;          // SCRAM verifiers, when auth_scram_iterations is set
   Permissions permissions;                 // direct grants in addition to roles
   std::vector<std::string> services;       // surfaces this user may authenticate to (empty = any)
   bool disabled = false, deleted = false;
@@ -130,6 +132,14 @@ class TokenStore {
   bool has_user(const std::string& username) const;
   Result<Principal> authenticate_password(const std::string& username, const std::string& password, const std::string& ip,
                                           const std::string& channel, const std::string& surface);
+  // The proof of a SCRAM exchange was checked by the caller.
+  Result<Principal> authenticate_scram(const std::string& username, bool proof_ok, const std::string& ip, const std::string& channel,
+                                       const std::string& surface);
+  std::string scram_verifier(const std::string& username, bool sha512) const;
+  // From now on passwords also leave SCRAM verifiers: when they are set, and at the next
+  // password login of existing users. 0 = none are made or used.
+  void set_scram(unsigned iterations) { scram_iterations_ = iterations; }
+  bool scram_enabled() const { return scram_iterations_ > 0; }
   void set_lockout(LockoutPolicy p);
   void set_password_params(Argon2Params p);
   static Result<void> check_password_strength(const std::string& password);
@@ -168,6 +178,10 @@ class TokenStore {
   std::map<std::string, RoleRecord> roles_;
   std::map<std::string, UserRecord> users_;
   LockoutPolicy lockout_;
+  std::atomic<unsigned> scram_iterations_{0};
+  std::vector<std::string> make_scram(const std::string& password) const;
+  Result<Principal> login(const std::string& username, const std::function<bool(const UserRecord&)>& verify, const std::string& ip,
+                          const std::string& channel, const std::string& surface);
   Argon2Params argon_;
   void persist_user_locked(const UserRecord& u);
   std::int64_t clock_ = 0;
@@ -184,6 +198,12 @@ class CompositeAuth final : public AuthProvider {
   Result<Principal> authenticate(const Credentials& c) override;
   Result<void> reload() override { return base_->reload(); }
   bool required() const override;
+  bool scram_enabled() const override { return tokens_ && tokens_->scram_enabled(); }
+  std::string scram_verifier(const std::string& user, bool sha512) override { return tokens_ ? tokens_->scram_verifier(user, sha512) : std::string(); }
+  Result<Principal> scram_login(const Credentials& c, bool proof_ok) override {
+    if (!tokens_) return err(Errc::unauthenticated, "SCRAM is not available");
+    return tokens_->authenticate_scram(c.user, proof_ok, c.peer_ip, c.channel, c.surface);
+  }
   void set_required(bool r) { force_required_ = r; }
   // Rechecks a principal obtained earlier (revocation / expiry of its token).
   bool still_valid(const Principal& p) const;

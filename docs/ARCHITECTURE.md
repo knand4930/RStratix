@@ -6,7 +6,7 @@ whether it describes **implemented** behaviour (v0.1) or a **design** that is pl
 ## 1. System overview
 
 ```
-             clients: C++ SDK · rsxctl · HTTP · WebSocket · (planned: Kafka/AMQP/NATS/MQTT gateways)
+             clients: C++ SDK · rsxctl · HTTP · WebSocket · Kafka clients · (planned: AMQP/NATS/MQTT)
                     │                       │
      ┌──────────────▼─────────┐  ┌──────────▼────────────────────────┐
      │ net::TcpServer         │  │ http::HttpServer (Beast)           │

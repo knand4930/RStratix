@@ -272,3 +272,52 @@ TEST("resources/consumer-scaling advice follows backlog and processing time") {
     return false;
   }));
 }
+
+TEST("resources/producer delay: grows under critical pressure, bounded, released gradually") {
+  using node::next_publish_delay_us;
+  constexpr std::uint32_t base = 5000, max = 100'000;
+  CHECK_EQ(next_publish_delay_us(0, Pressure::ok, base, max), 0u);
+  CHECK_EQ(next_publish_delay_us(0, Pressure::elevated, base, max), base);
+  CHECK_EQ(next_publish_delay_us(base, Pressure::elevated, base, max), base);  // steady while elevated
+  std::uint32_t d = base;
+  std::vector<std::uint32_t> up;
+  for (int i = 0; i < 5; ++i) up.push_back(d = next_publish_delay_us(d, Pressure::critical, base, max));
+  CHECK(up == (std::vector<std::uint32_t>{20'000, 40'000, 80'000, 100'000, 100'000}));
+  CHECK_EQ(next_publish_delay_us(d, Pressure::elevated, base, max), 50'000u);
+  int steps = 0;
+  for (; d && steps < 50; ++steps) {
+    auto n = next_publish_delay_us(d, Pressure::ok, base, max);
+    CHECK(n <= d / 2);
+    d = n;
+  }
+  CHECK_EQ(d, 0u);
+  CHECK(steps >= 5 && steps <= 10);
+  CHECK_EQ(next_publish_delay_us(0, Pressure::critical, 0, 0), 0u);  // no delay configured
+}
+
+TEST("resources/slow durable writes slow producers, never refuse them, then recover") {
+  TestNode n([](Config& c) {
+    fast_loop(c);
+    c.disk_latency_high_ms = 1000, c.disk_latency_critical_ms = 4000;
+    c.backpressure_delay_ms = 1, c.backpressure_max_delay_ms = 8;
+  });
+  auto cl = connect(n);
+  REQUIRE_OK(cl->admin({{"op", "queue.create"}, {"config", {{"name", "q"}}}}));
+  auto& h = metrics::Registry::global().histogram("rstratix_fsync_seconds");
+  // Syncs of 8 s, as a failing disk reports them, until the controller reacts.
+  CHECK(rtest::eventually([&] {
+    for (int i = 0; i < 200; ++i) h.observe_us(8'000'000);
+    auto p = get(n, "/api/v1/protection");
+    return jsonu::str(p["dimensions"].as_object()["disk_latency"].as_object(), "level") == "critical";
+  }));
+  Message m;
+  m.payload = "x";
+  CHECK(cl->publish_queue("q", m).has_value());
+  auto p = get(n, "/api/v1/protection");
+  CHECK_EQ(jsonu::str(p["actions"].as_object(), "publish"), "delayed");
+  CHECK(p["actions"].as_object()["publish_delay_ms"].to_number<double>() <= 8.0);
+  CHECK(rtest::eventually([&] {
+    auto q = get(n, "/api/v1/protection");
+    return jsonu::str(q, "state") == "ok" && jsonu::str(q["actions"].as_object(), "publish") == "normal";
+  }, std::chrono::seconds(10)));
+}

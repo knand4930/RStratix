@@ -15,7 +15,9 @@ json::object latency_json(const metrics::Histogram::Snapshot& d) {
                       {"avg_ms", d.mean_us() / 1000.0},
                       {"p50_ms", static_cast<double>(d.quantile_us(0.50)) / 1000.0},
                       {"p95_ms", static_cast<double>(d.quantile_us(0.95)) / 1000.0},
-                      {"p99_ms", static_cast<double>(d.quantile_us(0.99)) / 1000.0}};
+                      {"p99_ms", static_cast<double>(d.quantile_us(0.99)) / 1000.0},
+                      {"p999_ms", static_cast<double>(d.quantile_us(0.999)) / 1000.0},
+                      {"p9999_ms", static_cast<double>(d.quantile_us(0.9999)) / 1000.0}};
 }
 }  // namespace
 

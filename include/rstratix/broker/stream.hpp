@@ -87,7 +87,8 @@ class Stream {
 
   Result<PublishAck> publish(Message m, std::optional<std::uint32_t> partition = std::nullopt);
   // Groups by partition and appends each group with one write.
-  Result<std::vector<PublishAck>> publish_batch(std::vector<Message> msgs);
+  // `partition`: all of them go there instead of being partitioned.
+  Result<std::vector<PublishAck>> publish_batch(std::vector<Message> msgs, std::optional<std::uint32_t> partition = std::nullopt);
   Result<std::vector<Message>> fetch(std::uint32_t partition, std::uint64_t offset, std::size_t max_msgs,
                                      std::size_t max_bytes) const;
   Result<std::uint64_t> offset_for_timestamp(std::uint32_t partition, std::int64_t ts) const;

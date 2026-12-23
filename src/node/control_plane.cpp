@@ -272,7 +272,8 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
       listeners.push_back(json::object{{"service", l.service}, {"protocol", l.protocol}, {"surfaces", jsonu::to_array(l.surfaces)},
                                        {"host", l.cfg.host}, {"port", l.port()}, {"tls", l.tls}, {"allow", l.cfg.allow},
                                        {"running", l.running()}, {"url", url_for(l.surfaces.front())},
-                                       {"quic_port", l.tcp ? l.tcp->quic_port() : 0}, {"udp_port", l.tcp ? l.tcp->udp_port() : 0}});
+                                       {"quic_port", l.tcp ? l.tcp->quic_port() : 0}, {"udp_port", l.tcp ? l.tcp->udp_port() : 0},
+                                       {"kafka_port", l.tcp ? l.tcp->kafka_port() : 0}});
     if (op == "endpoints.list") return json::value(json::object{{"node", node_id_}, {"listeners", std::move(listeners)}});
     json::array surfaces;
     for (auto& sf : auth_surfaces()) {
@@ -683,7 +684,7 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
     if (op == "metrics.latency") {
       auto o = pick({"latency"});
       auto fs = metrics::Registry::global().histogram("rstratix_fsync_seconds").snapshot();
-      o["fsync"] = json::object{{"count", fs.count}, {"avg_ms", fs.mean_us() / 1000}, {"p99_ms", static_cast<double>(fs.quantile_us(0.99)) / 1000}};
+      o["fsync"] = json::object{{"count", fs.count}, {"avg_ms", fs.mean_us() / 1000}, {"p99_ms", static_cast<double>(fs.quantile_us(0.99)) / 1000}, {"p999_ms", static_cast<double>(fs.quantile_us(0.999)) / 1000}, {"p9999_ms", static_cast<double>(fs.quantile_us(0.9999)) / 1000}};
       return json::value(std::move(o));
     }
     if (op == "metrics.consumers") {

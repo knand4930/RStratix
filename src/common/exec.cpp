@@ -1,5 +1,7 @@
 #include "rstratix/common/exec.hpp"
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
@@ -38,6 +40,7 @@ const std::vector<WorkloadInfo>& workloads() {
       {"log_export", Pool::blocking, "log export"},
       {"config_backup", Pool::blocking, "configuration backup and restore (file I/O, fsync)"},
       {"webhook", Pool::blocking, "outbound alert notifications and channel tests (network I/O)"},
+      {"kafka", Pool::blocking, "Kafka listener: logins, topic management, large batches"},
       {"transaction", Pool::blocking, "atomic publishes to several destinations (wait for the transaction log)"},
       {"replicated_publish", Pool::blocking, "HTTP publishes to replicated streams (wait for a Raft majority)"},
       {"forward", Pool::blocking, "management calls forwarded to other cluster nodes (synchronous HTTP client)"},
@@ -145,6 +148,7 @@ class Router::Executor {
 #endif
       log::set_thread_service("exec-" + name_);
       loop(idx);
+      ::OPENSSL_thread_stop();  // frees this thread's OpenSSL state
     }));
   }
 
@@ -219,6 +223,10 @@ Router::Router() {
 Router::~Router() { stop(); }
 
 Router& Router::instance() {
+  // OpenSSL first: exit handlers run in reverse order, so the pools' threads have
+  // ended, and freed their OpenSSL state, before OpenSSL cleans up.
+  static const int ssl = ::OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CRYPTO_STRINGS | OPENSSL_INIT_LOAD_CONFIG, nullptr);
+  (void)ssl;
   static Router r;
   return r;
 }

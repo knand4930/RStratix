@@ -49,6 +49,10 @@ struct Config {
   std::uint16_t tcp_port = 7420;
   std::uint16_t quic_port = 0;  // UDP port for the binary protocol over QUIC (0 = off; needs tls_cert)
   std::uint16_t udp_port = 0;   // UDP port for publish-only datagrams, not encrypted (0 = off)
+  std::uint16_t kafka_port = 0;  // TCP port for Kafka clients (0 = off)
+  std::string kafka_advertised;  // address told to Kafka clients: host:port, or 1=host:port,2=...
+  std::uint32_t kafka_auto_create_partitions = 0;  // topics created on first use get this many (0 = never)
+  std::size_t kafka_max_txn_bytes = 64 << 20;      // largest open Kafka transaction (held in memory)
   std::string http_host = "127.0.0.1";
   std::uint16_t http_port = 7480;
   bool http_enabled = true;
@@ -97,6 +101,15 @@ struct Config {
   std::uint32_t connections_high_pct = 90;   // of the effective connection limit
   std::string overload_policy = "backpressure";  // backpressure (delay, then refuse) | reject (refuse only when critical)
   std::uint32_t backpressure_delay_ms = 5;   // pause per publish while memory/disk/CPU pressure is elevated
+  // While pressure is critical the pause doubles every control interval up to this; once
+  // pressure is over it halves until it is gone, so producers do not all return at once.
+  std::uint32_t backpressure_max_delay_ms = 100;
+  // Durable writes taking this long (90th percentile, smoothed) count as disk pressure:
+  // producers are slowed, never refused. 0 = off.
+  std::uint32_t disk_latency_high_ms = 250, disk_latency_critical_ms = 1000;
+  // Raft entries the slowest live follower is behind, over the groups this node leads:
+  // producers are slowed so that it can catch up from the log. 0 = off.
+  std::uint64_t replica_lag_high = 10'000, replica_lag_critical = 50'000;
   std::uint32_t consumers_min = 0, consumers_max = 0;  // bounds for consumer-scaling recommendations (0 = none)
   std::size_t max_payload = 0;
   std::size_t max_pending_bytes = 64 * 1024 * 1024;  // per-connection outbound buffer; slow-consumer guard
@@ -159,6 +172,11 @@ struct Config {
   std::int64_t auth_lockout_ms = 300'000;
   std::uint32_t password_memory_kib = 19456;
   std::uint32_t password_iterations = 2;
+  std::string trace_endpoint;  // OTLP/HTTP collector for trace spans, e.g. http://127.0.0.1:4318/v1/traces (empty = off)
+  std::string trace_headers;   // extra headers of its requests: name=value,name=value (secret)
+  std::string trace_ca;        // CA bundle for an https collector (empty = the system's)
+  std::uint32_t trace_sample_per_million = 10'000;  // requests that start a new trace when they carry none
+  std::uint32_t auth_scram_iterations = 0;  // keep SCRAM verifiers for users with this many rounds (0 = off)
   std::string profile = "standalone";  // minimal | standard | full | standalone | cluster | production | management | custom
   std::string enabled_services;                       // comma list: start only these services (empty = all)
 

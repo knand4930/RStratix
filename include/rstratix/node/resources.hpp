@@ -9,7 +9,7 @@
 //              exceeded), or an automatic value with the reason; requests that cannot be
 //              met (e.g. more connections than file descriptors) carry a warning
 //   control    per-dimension pressure (memory, CPU, disk, descriptors, connections,
-//              network) with thresholds, hysteresis and a cooldown; drives the admission
+//              network, disk latency, replica lag) with thresholds, hysteresis and a cooldown; drives the admission
 //              gates (common/admission.hpp), pool growth and optional background work
 //   advise     consumer-scaling recommendations per queue (Little's law + backlog drain)
 //              and a capacity score that cluster peers use for distribution
@@ -24,6 +24,7 @@
 #include <string>
 
 #include "rstratix/common/admission.hpp"
+#include "rstratix/common/metrics.hpp"
 
 namespace rstratix::node {
 
@@ -66,6 +67,11 @@ struct Limit {
 // Defaults: host_memory_low_pct 5, host_memory_critical_own_pct 40.
 double memory_pressure_pct(double own_pct, std::uint64_t host_total, std::uint64_t host_available, double high_pct,
                            double critical_pct, double host_low_pct = 5, double critical_own_pct = 40);
+
+// The pause per publish for the next control interval, from the current one: `base` while
+// pressure is elevated; doubling up to `max` while it is critical; halving once it eases,
+// so producers return gradually (0 = no pause).
+std::uint32_t next_publish_delay_us(std::uint32_t current, Pressure level, std::uint32_t base, std::uint32_t max);
 
 class ResourceManager {
  public:
@@ -114,7 +120,8 @@ class ResourceManager {
   // measurement state
   std::uint64_t prev_cpu_ticks_ = 0, prev_io_r_ = 0, prev_io_w_ = 0, prev_net_in_ = 0, prev_net_out_ = 0;
   std::int64_t prev_mono_us_ = 0;
-  double cpu_ewma_ = 0;
+  double cpu_ewma_ = 0, sync_ewma_ms_ = 0;
+  metrics::Histogram::Snapshot prev_sync_[2];
   std::uint64_t fd_base_ = 0, rss_base_ = 0;
   double per_conn_bytes_ = 6144;  // refined from measurements once enough connections exist
   std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> queue_prev_;  // published, acked

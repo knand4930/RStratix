@@ -102,6 +102,11 @@ void MetaStore::append(const std::string& kind, json::object value) {
   ++since_compact_;
 }
 
+void MetaStore::sync() {
+  std::lock_guard lk(mu_);
+  if (!sync_ && fd_ >= 0 && ::fdatasync(fd_) != 0) throw std::runtime_error("metadata journal: fdatasync failed");
+}
+
 void MetaStore::compact(const std::vector<Entry>& snapshot) {
   std::string all;
   for (auto& [k, v] : snapshot) all += frame(k, v);

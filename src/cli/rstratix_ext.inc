@@ -129,13 +129,13 @@ int cmd_config_interactive(const Args& a) {
       {"Dashboard", {"dashboard_enabled", "dashboard_host", "dashboard_port", "dashboard_allow", "dashboard_tls", "auth_dashboard", "dashboard_enabled"}},
       {"Monitoring Server", surface_keys("monitoring")},
       {"Logging Server", [&] { auto v = surface_keys("logging"); v.insert(v.end(), {"log_level", "log_dir", "log_retention_ms", "log_max_files", "log_file_max_bytes", "log_json"}); return v; }()},
-      {"Broker Configuration", {"tcp_enabled", "tcp_host", "tcp_port", "quic_port", "udp_port", "broker_allow", "broker_tls", "auth_broker", "auth_producer", "auth_consumer",
+      {"Broker Configuration", {"tcp_enabled", "tcp_host", "tcp_port", "quic_port", "udp_port", "kafka_port", "kafka_advertised", "kafka_auto_create_partitions", "kafka_max_txn_bytes", "broker_allow", "broker_tls", "auth_broker", "auth_producer", "auth_consumer",
                                 "auth_methods_broker", "max_connections", "max_payload", "publish_rate", "max_pending_bytes", "fsync", "data_dir"}},
       {"Task Distribution Configuration", {"task_enabled", "task_host", "task_port", "task_allow", "task_tls", "auth_task", "auth_methods_task"}},
       {"Replication / Cluster Configuration", {"node_id", "cluster_name", "cluster_secret", "cluster_seeds", "advertise_url", "internal_enabled",
                                                "internal_host", "internal_port", "internal_allow", "heartbeat_interval_ms", "suspect_after_ms", "dead_after_ms"}},
       {"Authentication Settings", {"auth_required", "auth_file", "bootstrap_token", "auth_lockout_failures", "auth_lockout_ms", "password_memory_kib",
-                                   "password_iterations", "tls_cert", "tls_key", "tls_ca", "tls_verify_client", "allow_unauthenticated_exposure",
+                                   "password_iterations", "auth_scram_iterations", "trace_endpoint", "trace_headers", "trace_ca", "trace_sample_per_million", "tls_cert", "tls_key", "tls_ca", "tls_verify_client", "allow_unauthenticated_exposure",
                                    "auth_websocket", "auth_methods_websocket"}},
   };
   auto describe = [](const std::string& k) {
@@ -151,7 +151,7 @@ int cmd_config_interactive(const Args& a) {
         if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
       for (std::size_t i = 0; i < keys.size(); ++i) {
         auto v = c.get(keys[i]).value_or("?");
-        if (keys[i] == "cluster_secret" && !v.empty()) v = "********";
+        if ((keys[i] == "cluster_secret" || keys[i] == "trace_headers") && !v.empty()) v = "********";
         std::cout << std::format("  {:>2}. {:<28} = {:<22}  {}\n", i + 1, keys[i], v, describe(keys[i]));
       }
       auto choice = prompt("Setting number to change (Enter = back)");
@@ -286,6 +286,38 @@ int cmd_config_file(const Args& a) {
     return 0;
   }
   die("unknown config file command " + sub);
+}
+
+int cmd_backup(const Args& a) {
+  auto sub = a.pos.size() > 1 ? a.pos[1] : std::string();
+  if (a.pos.size() < 3 || (sub != "create" && sub != "verify" && sub != "restore"))
+    die("usage: rstratix backup create|restore DIR [--data-dir D | --file CONF], or rstratix backup verify DIR");
+  std::string data = a.get("data-dir");
+  if (sub != "verify" && data.empty()) {
+    Config c;
+    std::vector<std::string> e;
+    auto path = config_file_path(a);
+    if (!load_config_file(path, c, e)) die("cannot read " + path + ": give --data-dir or --file");
+    data = c.data_dir;
+  }
+  std::vector<std::string> problems;
+  auto r = sub == "create" ? ops::create_backup(data, a.pos[2]) : sub == "verify" ? ops::verify_backup(a.pos[2], &problems) : ops::restore_backup(a.pos[2], data);
+  for (auto& p : problems) std::cerr << "  " << p << "\n";
+  if (!r) die(r.error().message);
+  if (a.get("output") == "json") {
+    std::cout << json::serialize(json::object{{"files", r->files}, {"bytes", r->bytes}, {"created_ms", r->created_ms}, {"version", r->version},
+                                              {"clean", r->clean}, {"replicated", r->replicated}}) << "\n";
+    return 0;
+  }
+  auto what = std::format("{} files, {} bytes", r->files, r->bytes);
+  if (sub == "create") std::cout << "backed up " << data << " to " << a.pos[2] << " (" << what << ")\n";
+  if (sub == "verify") std::cout << "backup is intact (" << what << ", written by RStratix " << r->version << ")\n";
+  if (sub == "restore") std::cout << "restored " << a.pos[2] << " to " << data << " (" << what << "); the files belong to the user that ran this\n";
+  if (!r->clean) std::cout << "note: the node had not shut down cleanly; it recovers when it starts\n";
+  if (r->replicated && sub != "verify")
+    std::cout << "note: this node replicates data. Restore the backups of all replicas together; to replace one\n"
+                 "replica, start it with an empty data directory instead and it copies the data from the others\n";
+  return 0;
 }
 
 int cmd_config_init(const Args& a) {

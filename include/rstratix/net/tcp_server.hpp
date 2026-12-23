@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 
+#include "rstratix/kafka/gateway.hpp"
 #include "rstratix/net/quic.hpp"
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/broker/admin.hpp"
@@ -116,6 +117,9 @@ class TcpServer {
   // allowlist and policies. Call before start(); start() throws when one cannot listen.
   void set_quic(QuicServerOptions o) { quic_cfg_ = std::move(o); }
   void set_udp(std::uint16_t port) { udp_cfg_ = port; }
+  // Kafka clients, on a TCP port of their own (kafka/gateway.hpp).
+  void set_kafka(kafka::GatewayOptions o) { kafka_cfg_ = std::move(o); }
+  std::uint16_t kafka_port() const;
   std::uint16_t quic_port() const;  // 0 = not listening
   std::uint16_t udp_port() const;
 
@@ -125,6 +129,8 @@ class TcpServer {
   ServerLimits& limits() { return limits_; }
   void register_session(std::uint64_t id, std::weak_ptr<SessionBase> s);
   void unregister_session(std::uint64_t id);
+  // Why a new connection is refused now (nullopt = admitted).
+  std::optional<std::string> refuse_connection();
 
   // Cache connections (Redis protocol) are moved off the shared broker I/O pool onto
   // dedicated event loops, one single-threaded io_context per thread ("thread per core",
@@ -141,8 +147,6 @@ class TcpServer {
   asio::awaitable<void> accept_loop(std::shared_ptr<asio::ip::tcp::acceptor> acc);
   asio::awaitable<void> refresh_loop();
 
-  // Why a new connection is refused now (nullopt = admitted).
-  std::optional<std::string> refuse_connection();
   void accept_quic(std::shared_ptr<quic::Pipe> p);
 
   asio::io_context& io_;
@@ -152,9 +156,11 @@ class TcpServer {
   std::shared_ptr<asio::ip::tcp::acceptor> acceptor_;
   std::optional<QuicServerOptions> quic_cfg_;
   std::optional<std::uint16_t> udp_cfg_;
-  std::uint16_t quic_port_ = 0, udp_port_ = 0;  // last bound
-  std::shared_ptr<QuicServer> quic_;  // both under mu_
+  std::optional<kafka::GatewayOptions> kafka_cfg_;
+  std::uint16_t quic_port_ = 0, udp_port_ = 0, kafka_port_ = 0;  // last bound
+  std::shared_ptr<QuicServer> quic_;  // all under mu_
   std::shared_ptr<UdpServer> udp_;
+  std::shared_ptr<kafka::Gateway> kafka_;
   asio::steady_timer refresh_timer_;
   std::uint16_t port_ = 0;
   std::string host_;

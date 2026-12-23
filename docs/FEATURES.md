@@ -119,7 +119,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 66 | WebSocket | ✅ JSON gateway | `http_server` |
 | 67 | HTTP management API | ✅ | `http_server`, `admin` |
 | 69 | Metrics | ✅ Prometheus exposition | `metrics` |
-| 70 | Distributed tracing | 🟡 request/trace ids (`traceparent`) propagated across nodes and searchable in logs; span export ⏳ | `log`, `http_server`, `cluster` |
+| 70 | Distributed tracing | 🟡 request/trace ids (`traceparent`) propagated across nodes and searchable in logs; OTLP/HTTP span export for HTTP requests and publishes. Missing: spans for delivery and replication | `ops/trace`, `log`, `http_server`, `cluster` |
 | 71 | Health checks | ✅ `/healthz`, `/readyz` | `http_server` |
 | 72 | Audit logging | ✅ every admin mutation, denial and authentication | `log`, `control_plane` |
 | 73 | Dynamic configuration | ✅ `PUT /api/v1/config/<key>` (keys marked dynamic) | `config`, `broker` |
@@ -130,7 +130,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 78 | Kubernetes | ✅ optional package: manifests + Helm chart (single replica) | `deploy/k8s`, `deploy/helm` |
 | 79 | Docker | ✅ optional package: image + Compose stack | `deploy/docker` |
 | 80 | Prometheus + Grafana | ✅ metrics + provisioned dashboard | `deploy/` |
-| – | Wire compatibility (Kafka API, AMQP 0-9-1, NATS, MQTT, STOMP) | ⏳ protocol gateways onto the same broker core | |
+| – | Wire compatibility (Kafka API, AMQP 0-9-1, NATS, MQTT, STOMP) | 🟡 Kafka protocol listener ([KAFKA.md](KAFKA.md)); the others ⏳ | `kafka` |
 | – | Connectors (Kafka Connect / Pulsar IO style) | ⏳ as pipeline sources / sinks | |
 
 ## 7. Installation and operations (v0.2)

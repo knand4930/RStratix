@@ -2,7 +2,7 @@
 
 ## Test suites
 
-`./build/rstratix_tests [filter]` runs everything (238 tests). The optional argument is a
+`./build/rstratix_tests [filter]` runs everything (257 tests). The optional argument is a
 substring filter, for example `./build/rstratix_tests queue`. `--shard=i/n` runs every n-th
 test, so that parts can run side by side; `ctest --test-dir build -j4` does so with four. Set `RSTRATIX_TEST_LOG=1`
 for debug and audit output.
@@ -33,6 +33,9 @@ for debug and audit output.
 | replicated streams | `tests/test_replicated_stream.cpp` | three complete nodes: publish, dedup and identical copies, leader loss under load, a wiped node, snapshots, group offsets across a leader change, purge / update / delete with a node down, a node stopping under full load; `ClusterClient` consumers through a failover |
 | transports | `tests/test_transports.cpp` | QUIC: publishes, pushes, multi-megabyte messages, parallel producers, certificate checks, mutual TLS identity, allowlist, listener stop; UDP: answers, repeats, fragments, garbage, answer size, permissions |
 | exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
+| kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions, restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
+| trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |
+| backup | `tests/test_backup.cpp` | a restored node serves the same data; changed, missing and extra files, a damaged manifest, an unfinished restore, a running node |
 
 **Process-level tools** (installed with `rstratix-cluster-tools`; each prints one
 `RESULT` JSON line and exits non-zero on a failed check):
@@ -60,7 +63,7 @@ Results: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md) (three mac
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). Before the TLS test existed, the other 62 tests passed clean under both.
+detection). All 257 tests passed clean on 2026-12-23.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
 the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.
@@ -107,8 +110,8 @@ No head-to-head runs have been done yet. For a fair comparison:
    v0.1 is a single node; compare against their R=1 setups until phase 4.
 3. **Use the same workloads.** Use the OpenMessaging Benchmark workloads (1 KB / 100 B
    payloads; 1 / 16 / 100 partitions; 1–16 producers and consumers; fixed-rate runs for
-   latency, max-rate runs for throughput). An OMB driver for RStratix is planned
-   alongside the phase 6 Kafka gateway. Until then, drive RStratix with
+   latency, max-rate runs for throughput). OMB's Kafka
+   driver has not been tried against the Kafka listener ([KAFKA.md](KAFKA.md)); drive RStratix with
    `rstratix-bench --server=...` using matching payload sizes and producer counts.
 4. **Report the whole picture.** Throughput at saturation, p50 / p99 / p99.9 / max
    latency at 50% and 80% of saturation, CPU and RSS per broker, and recovery time after

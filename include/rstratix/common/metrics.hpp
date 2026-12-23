@@ -47,19 +47,27 @@ class Gauge {
   std::atomic<std::int64_t> v_{0};
 };
 
-// Latency histogram with fixed exponential buckets in microseconds (1us .. ~8s).
+// Latency histogram in microseconds (1us .. ~16s): exponential buckets, each split in four
+// for quantiles that are at most 25% above the true value. bucket() and the Prometheus
+// output keep the powers of two.
 class Histogram {
  public:
-  static constexpr std::size_t kBuckets = 24;
+  static constexpr std::size_t kBuckets = 24, kSlots = (kBuckets + 1) * 4;
   void observe_us(std::uint64_t us) noexcept;
   std::uint64_t count() const noexcept { return count_.load(std::memory_order_relaxed); }
   std::uint64_t sum_us() const noexcept { return sum_.load(std::memory_order_relaxed); }
-  std::uint64_t bucket(std::size_t i) const noexcept { return b_[i].load(std::memory_order_relaxed); }
+  std::uint64_t bucket(std::size_t i) const noexcept {
+    std::uint64_t n = 0;
+    for (std::size_t k = i * 4; k < i * 4 + 4; ++k) n += b_[k].load(std::memory_order_relaxed);
+    return n;
+  }
   static std::uint64_t bound_us(std::size_t i) noexcept { return 1ull << i; }
-  // Approximate quantile (upper bucket bound) in microseconds.
+  static std::size_t slot_of(std::uint64_t us) noexcept;
+  static std::uint64_t slot_bound_us(std::size_t slot) noexcept;
+  // Approximate quantile (upper slot bound) in microseconds.
   std::uint64_t quantile_us(double q) const noexcept;
   struct Snapshot {
-    std::array<std::uint64_t, kBuckets + 1> buckets{};
+    std::array<std::uint64_t, kSlots> slots{};
     std::uint64_t count = 0, sum_us = 0;
     // Statistics of the observations between `prev` and this snapshot.
     Snapshot delta(const Snapshot& prev) const;
@@ -69,7 +77,7 @@ class Histogram {
   Snapshot snapshot() const noexcept;
 
  private:
-  std::array<std::atomic<std::uint64_t>, kBuckets + 1> b_{};
+  std::array<std::atomic<std::uint64_t>, kSlots> b_{};
   std::atomic<std::uint64_t> count_{0}, sum_{0};
 };
 

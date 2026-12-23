@@ -1,5 +1,7 @@
 #include "rstratix/auth/token_store.hpp"
 
+#include "rstratix/auth/scram.hpp"
+
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
@@ -123,7 +125,11 @@ json::object UserRecord::to_json(bool with_hash) const {
                  {"locked_until", locked_until}, {"last_login_at", last_login_at}, {"last_ip", last_ip}, {"logins", logins},
                  {"status", deleted ? "deleted" : disabled ? "disabled" : locked_until > now_ms() ? "locked" : "active"},
                  {"hash_algorithm", password_hash.starts_with("$argon2id$") ? "argon2id" : "pbkdf2-sha256"}};
-  if (with_hash) o["password_hash"] = password_hash;
+  o["scram"] = !scram.empty();
+  if (with_hash) {
+    o["password_hash"] = password_hash;
+    o["scram"] = jsonu::to_array(scram);
+  }
   return o;
 }
 
@@ -132,6 +138,7 @@ UserRecord UserRecord::from_json(const json::object& o) {
   u.username = jsonu::str(o, "username");
   u.description = jsonu::str(o, "description");
   u.password_hash = jsonu::str(o, "password_hash");
+  if (auto it = o.find("scram"); it != o.end() && it->value().is_array()) u.scram = jsonu::strs(o, "scram");
   u.roles = jsonu::strs(o, "roles");
   u.permissions = Permissions::from_json(jsonu::obj(o, "permissions"));
   u.services = jsonu::strs(o, "services");
@@ -442,6 +449,7 @@ Result<UserRecord> TokenStore::add_user(const UserSpec& spec, const std::string&
     ap = argon_;
   }
   auto hash = hash_password(password, ap);  // slow on purpose: outside the lock
+  auto scram = make_scram(password);
   std::lock_guard lk(mu_);
   UserRecord u;
   u.username = spec.username;
@@ -451,6 +459,7 @@ Result<UserRecord> TokenStore::add_user(const UserSpec& spec, const std::string&
   u.services = spec.services;
   u.permissions = spec.permissions;
   u.password_hash = hash;
+  u.scram = std::move(scram);
   u.created_by = by;
   u.created_at = u.password_changed_at = now_ms();
   u.updated_at = next_version_locked();
@@ -490,9 +499,11 @@ Result<void> TokenStore::set_password(const std::string& name, const std::string
     ap = argon_;
   }
   auto hash = hash_password(pw, ap);
+  auto scram = make_scram(pw);
   std::lock_guard lk(mu_);
   auto& u = users_[name];
   u.password_hash = hash;
+  u.scram = std::move(scram);
   u.password_changed_at = now_ms();
   u.failed_attempts = 0;
   u.locked_until = 0;
@@ -523,6 +534,7 @@ Result<void> TokenStore::delete_user(const std::string& name, const std::string&
   auto& u = it->second;
   u.deleted = true;
   u.disabled = true;
+  u.scram.clear();
   u.password_hash = "";  // tombstone: keeps replication from resurrecting the account
   u.updated_at = next_version_locked();
   u.origin = node_;
@@ -554,6 +566,46 @@ bool TokenStore::has_user(const std::string& name) const {
 
 Result<Principal> TokenStore::authenticate_password(const std::string& name, const std::string& pw, const std::string& ip,
                                                     const std::string& channel, const std::string& surface) {
+  auto p = login(name, [&](const UserRecord& u) { return verify_secret(pw, u.password_hash); }, ip, channel, surface);
+  if (p && scram_enabled()) {  // an account from before SCRAM was turned on
+    auto u = get_user(name);
+    if (u && u->scram.empty()) {
+      auto s = make_scram(pw);
+      std::lock_guard lk(mu_);
+      if (auto it = users_.find(name); it != users_.end() && it->second.password_hash == u->password_hash) {
+        it->second.scram = std::move(s);
+        it->second.updated_at = next_version_locked();
+        it->second.origin = node_;
+        persist_user_locked(it->second);
+      }
+    }
+  }
+  return p;
+}
+
+Result<Principal> TokenStore::authenticate_scram(const std::string& name, bool ok, const std::string& ip, const std::string& channel,
+                                                 const std::string& surface) {
+  return login(name, [ok](const UserRecord&) { return ok; }, ip, channel, surface);
+}
+
+std::vector<std::string> TokenStore::make_scram(const std::string& pw) const {
+  auto n = scram_iterations_.load();
+  if (!n) return {};
+  return {make_scram_verifier(pw, false, n), make_scram_verifier(pw, true, n)};
+}
+
+std::string TokenStore::scram_verifier(const std::string& name, bool sha512) const {
+  if (!scram_enabled()) return {};
+  std::lock_guard lk(mu_);
+  auto it = users_.find(name);
+  if (it == users_.end() || it->second.deleted) return {};
+  for (auto& s : it->second.scram)
+    if (s.starts_with(sha512 ? "SCRAM-SHA-512$" : "SCRAM-SHA-256$")) return s;
+  return {};
+}
+
+Result<Principal> TokenStore::login(const std::string& name, const std::function<bool(const UserRecord&)>& verify, const std::string& ip,
+                                    const std::string& channel, const std::string& surface) {
   UserRecord u;
   LockoutPolicy lp;
   {
@@ -573,7 +625,7 @@ Result<Principal> TokenStore::authenticate_password(const std::string& name, con
   if (u.locked_until > now) return fail(std::format("locked out for {} more seconds", (u.locked_until - now) / 1000));
   if (!surface.empty() && !u.services.empty() && std::find(u.services.begin(), u.services.end(), surface) == u.services.end())
     return fail("user not allowed on service " + surface);
-  if (!verify_secret(pw, u.password_hash)) {
+  if (!verify(u)) {
     std::uint32_t failures = 0;
     bool locked = false;
     {

@@ -5,28 +5,30 @@
 
 namespace rstratix::metrics {
 
+std::size_t Histogram::slot_of(std::uint64_t us) noexcept {
+  std::size_t i = us == 0 ? 0 : std::min<std::size_t>(static_cast<std::size_t>(std::bit_width(us - 1)), kBuckets);
+  if (i < 3 || i == kBuckets) return i * 4 + 3;
+  auto low = std::uint64_t{1} << (i - 1);  // the bucket holds low+1 .. 2*low
+  return i * 4 + static_cast<std::size_t>((us - 1 - low) >> (i - 3));
+}
+std::uint64_t Histogram::slot_bound_us(std::size_t slot) noexcept {
+  auto i = slot / 4;
+  if (i < 3 || i == kBuckets) return bound_us(i);
+  auto low = std::uint64_t{1} << (i - 1);
+  return low + (slot % 4 + 1) * (low >> 2);
+}
+
 void Histogram::observe_us(std::uint64_t us) noexcept {
-  std::size_t i = us == 0 ? 0 : std::min<std::size_t>(std::bit_width(us - 1), kBuckets);
-  b_[i].fetch_add(1, std::memory_order_relaxed);
+  b_[slot_of(us)].fetch_add(1, std::memory_order_relaxed);
   count_.fetch_add(1, std::memory_order_relaxed);
   sum_.fetch_add(us, std::memory_order_relaxed);
 }
 
-std::uint64_t Histogram::quantile_us(double q) const noexcept {
-  auto total = count();
-  if (total == 0) return 0;
-  auto target = static_cast<std::uint64_t>(q * static_cast<double>(total));
-  std::uint64_t acc = 0;
-  for (std::size_t i = 0; i <= kBuckets; ++i) {
-    acc += bucket(i);
-    if (acc > target || acc == total) return bound_us(i);
-  }
-  return bound_us(kBuckets);
-}
+std::uint64_t Histogram::quantile_us(double q) const noexcept { return snapshot().quantile_us(q); }
 
 Histogram::Snapshot Histogram::snapshot() const noexcept {
   Snapshot s;
-  for (std::size_t i = 0; i <= kBuckets; ++i) s.buckets[i] = b_[i].load(std::memory_order_relaxed);
+  for (std::size_t i = 0; i < kSlots; ++i) s.slots[i] = b_[i].load(std::memory_order_relaxed);
   s.count = count();
   s.sum_us = sum_us();
   return s;
@@ -34,7 +36,7 @@ Histogram::Snapshot Histogram::snapshot() const noexcept {
 
 Histogram::Snapshot Histogram::Snapshot::delta(const Snapshot& prev) const {
   Snapshot d;
-  for (std::size_t i = 0; i <= kBuckets; ++i) d.buckets[i] = buckets[i] >= prev.buckets[i] ? buckets[i] - prev.buckets[i] : 0;
+  for (std::size_t i = 0; i < kSlots; ++i) d.slots[i] = slots[i] >= prev.slots[i] ? slots[i] - prev.slots[i] : 0;
   d.count = count >= prev.count ? count - prev.count : 0;
   d.sum_us = sum_us >= prev.sum_us ? sum_us - prev.sum_us : 0;
   return d;
@@ -44,11 +46,14 @@ std::uint64_t Histogram::Snapshot::quantile_us(double q) const {
   if (!count) return 0;
   auto target = static_cast<std::uint64_t>(q * static_cast<double>(count));
   std::uint64_t acc = 0;
-  for (std::size_t i = 0; i <= kBuckets; ++i) {
-    acc += buckets[i];
-    if (acc > target || acc == count) return bound_us(i);
+  std::size_t last = 0;
+  for (std::size_t i = 0; i < kSlots; ++i) {
+    if (!slots[i]) continue;
+    acc += slots[i];
+    last = i;
+    if (acc > target) break;
   }
-  return bound_us(kBuckets);
+  return slot_bound_us(last);
 }
 
 Registry& Registry::global() {

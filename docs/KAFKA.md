@@ -1,0 +1,149 @@
+# Kafka clients
+
+Audience: engineers who want to connect existing Kafka applications to RStratix, and
+operators who run the listener.
+
+RStratix speaks the Kafka wire protocol on a port of its own. The protocol is implemented
+in this repository; no Kafka code is embedded, linked or needed. A Kafka topic **is** an
+RStratix stream: the same data can be written by a Kafka producer and read by an RStratix
+consumer, and the other way round.
+
+It covers the APIs listed below, not all of Kafka. Check [what differs](#what-differs-from-kafka)
+before moving an application.
+
+## Turn it on
+
+```
+kafka_port = 9092
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `kafka_port` | 0 (off) | TCP port, on `tcp_host`. Uses TLS when the broker listener does |
+| `kafka_advertised` | automatic | the address clients are told to use: `host:port`, or in a cluster `1=host:port,2=host:port,3=host:port` by `replication_id` |
+| `kafka_auto_create_partitions` | 0 (never) | topics created on first use get this many partitions |
+| `kafka_max_txn_bytes` | 64 MiB | largest open transaction; its records are held in memory until the commit |
+| `auth_scram_iterations` | 0 (off) | SCRAM logins, see [below](#authentication) |
+
+`kafka_advertised` is needed when clients reach the server through NAT, a proxy or a name:
+a Kafka client connects first to its `bootstrap.servers`, then to the advertised address.
+
+## Supported APIs and versions
+
+A request for any other API or version closes the connection, as a Kafka broker does (the
+log says `UNSUPPORTED_VERSION` with the API and version). An unknown version of
+`ApiVersions` is answered with error 35 and the list, from which clients pick.
+
+| API | Versions | | API | Versions |
+|---|---|---|---|---|
+| Produce | 3–8 ¹ | | CreateTopics | 0–4 |
+| Fetch | 4–11 | | DeleteTopics | 0–3 |
+| ListOffsets | 1–5 | | CreatePartitions | 0–1 |
+| Metadata | 0–8 | | DescribeConfigs | 0–3 |
+| ApiVersions | 0–3 | | SaslHandshake | 0–1 |
+| FindCoordinator | 0–2 | | SaslAuthenticate | 0–1 |
+| JoinGroup | 0–4 | | InitProducerId | 0–1 |
+| SyncGroup | 0–2 | | AddPartitionsToTxn ² | 0–2 |
+| Heartbeat | 0–2 | | AddOffsetsToTxn ² | 0–2 |
+| LeaveGroup | 0–2 | | EndTxn ² | 0–2 |
+| OffsetCommit | 2–6 | | TxnOffsetCommit ² | 0–3 |
+| OffsetFetch | 1–5 | | DescribeGroups | 0–4 |
+| ListGroups | 0–2 | | DeleteGroups | 0–1 |
+
+¹ Advertised from 0, because librdkafka looks for version 0 to recognise a broker;
+versions 0–2 are refused.
+² Single node only; a cluster does not offer them.
+
+Record batches must have format v2 (Kafka 0.11 and later). Their CRC-32C is checked.
+gzip, snappy, lz4 and zstd batches are decompressed by RStratix's own decoders.
+
+## How things map
+
+| Kafka | RStratix |
+|---|---|
+| topic, partition, offset | stream, partition, offset |
+| record key, value, headers, timestamp | message key, payload, headers, timestamp |
+| null value (tombstone) | empty payload with the header `kafka-null-value` |
+| committed offsets | the offsets of the RStratix consumer group with that name (single node); the replicated stream `__kafka_offsets` (cluster) |
+| `cleanup.policy=compact` | `compact` |
+| `retention.ms`, `retention.bytes`, `segment.bytes`, `max.message.bytes` | `retention_ms`, `retention_bytes`, `segment_bytes`, `max_msg_size` |
+
+Topics created by Kafka clients track producer sequences (`producer_sequences`). A stream
+created another way works too; without that setting, repeats of an idempotent producer are
+recognised only within its deduplication window.
+
+## Delivery guarantees
+
+- **`acks`**: 1 and `all` mean the same: stored on this node according to its `fsync`
+  policy, or on a majority of the cluster for a replicated topic. With `acks=0` a failed
+  request closes the connection.
+- **Idempotent producers** (`enable.idempotence=true`): a repeated batch is not stored
+  again and gets its first offset back; a gap is refused. This holds across a restart and
+  a change of leader.
+- **Transactions** (single node): records are held in memory and written to the partitions
+  only by the commit, together with the consumer offsets, through one record in the
+  transaction log. No consumer, not even `read_uncommitted`, sees a record of an open or
+  aborted transaction. A new instance with the same `transactional.id` fences the old one,
+  also across a restart. A transaction that was open when the broker stopped is aborted.
+  Within the commit, records of different partitions appear one after another, not at the
+  same instant.
+- After a commit whose answer was lost **because the broker crashed**, the transaction is
+  either complete or absent, but the producer is not told which: it gets a fatal error, as
+  when it is fenced, and must continue from the committed offsets.
+
+## In a cluster
+
+- Topics are replicated streams, with a copy on every replica. The replication factor is
+  the cluster's replica count (or -1); any other is refused.
+- Streams that exist on one node only are not shown to Kafka clients.
+- All partitions of a topic have the same leader.
+- The node leading `__kafka_offsets` coordinates every consumer group. When it fails, the
+  committed offsets are on the others; members join again.
+- Transactions are not available.
+
+## Authentication
+
+Kafka clients use the accounts, roles, tenants, quotas and allowlist of the broker
+listener. Producing needs publish permission on the topic, fetching consume permission on
+the topic, groups consume permission on the group's name, topic administration manage
+permission.
+
+- `SASL/PLAIN`: RStratix user and password. For an access token use the user name `token`
+  and the token as the password. PLAIN sends the secret itself: use it with TLS.
+- `SASL/SCRAM-SHA-256` and `SCRAM-SHA-512`: set `auth_scram_iterations` (4096 or more,
+  for example 16384). The server then stores SCRAM verifiers next to the password hash,
+  when a password is set and at the next password login of an existing user. A verifier is
+  cheaper to attack than the Argon2id hash if the user file is stolen; that is why SCRAM
+  is off by default. Users of a static `auth_file` cannot use SCRAM.
+- Mutual TLS: the certificate's subject, as on the broker listener.
+
+## What differs from Kafka
+
+- No fetch sessions, static group membership (`group.instance.id`), leader epochs,
+  delegation tokens, ACL administration, log directories, or changing topic settings
+  through Kafka tools (use `rstratix` or the API).
+- The new consumer protocol (`group.protocol=consumer`) and share groups are not
+  available; the classic protocol, the default, is.
+- Fetched batches are not compressed, and keep no producer id.
+- An empty key is read back as no key. A null header value becomes an empty one.
+- The metadata string of a committed offset is not kept.
+- `retention.ms` is unlimited unless set; Kafka's default is seven days.
+- Topic settings that are not in the table above are refused, instead of ignored.
+- Kafka Streams and Kafka Connect are untested.
+
+## Tested with
+
+Kafka 4.4's own tools and Java client, as external test programs:
+`KAFKA_HOME=... tools/kafka-interop.sh build/rstratixd` creates and changes topics, sends
+5,000 records with each codec, runs an idempotent and a transactional producer, reads with
+two group members, inspects, resets and deletes a group, and logs in with PLAIN and SCRAM. The unit tests
+(`rstratix_tests kafka/`) cover the protocol without Java, including damaged input,
+restarts and the loss of a leader. Other clients (librdkafka and what builds on it) are
+expected to work, but have not been tested.
+
+## Watching it
+
+Metrics: `rstratix_kafka_connections`, `rstratix_kafka_requests_total`,
+`rstratix_kafka_records_in_total`, `rstratix_kafka_records_out_total`,
+`rstratix_kafka_protocol_errors_total`, `rstratix_kafka_produce_us`. Connections appear in
+the connection list with the channel `kafka` or `kafka+tls`.

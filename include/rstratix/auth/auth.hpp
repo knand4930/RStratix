@@ -91,6 +91,12 @@ struct AuthProvider {
   virtual Result<Principal> authenticate(const Credentials& c) = 0;
   virtual Result<void> reload() { return {}; }
   virtual bool required() const { return true; }
+  // Challenge-response logins (auth/scram.hpp). The caller runs the exchange with the
+  // stored verifier ("" = no such user) and reports the outcome, which counts like any
+  // other login: account state, lockout, history.
+  virtual bool scram_enabled() const { return false; }
+  virtual std::string scram_verifier(const std::string& /*user*/, bool /*sha512*/) { return {}; }
+  virtual Result<Principal> scram_login(const Credentials& /*c*/, bool /*proof_ok*/) { return err(Errc::unauthenticated, "SCRAM is not available"); }
 };
 using AuthProviders = StrategyRegistry<AuthProvider>;
 void register_builtin_auth_providers();

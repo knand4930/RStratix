@@ -94,6 +94,11 @@ ConfigReport Config::validate() const {
     if (hi == 0 || hi > crit || crit > 100) err(std::format("{0}_high_pct ({1}) must be > 0 and <= {0}_critical_pct ({2}) <= 100", name, hi, crit));
   if (disk_free_critical_pct > disk_free_low_pct || disk_free_low_pct >= 100)
     err(std::format("disk_free_critical_pct ({}) must be <= disk_free_low_pct ({}) < 100", disk_free_critical_pct, disk_free_low_pct));
+  if (disk_latency_high_ms > disk_latency_critical_ms)
+    err(std::format("disk_latency_high_ms ({}) must be <= disk_latency_critical_ms ({})", disk_latency_high_ms, disk_latency_critical_ms));
+  if (replica_lag_high > replica_lag_critical)
+    err(std::format("replica_lag_high ({}) must be <= replica_lag_critical ({})", replica_lag_high, replica_lag_critical));
+  if (backpressure_max_delay_ms > 10'000) err("backpressure_max_delay_ms must be at most 10000");
   if (memory_reserve_pct >= 90) err("memory_reserve_pct must be below 90");
   if (host_memory_low_pct >= 100) err("host_memory_low_pct must be below 100 (0 = ignore host memory)");
   if (host_memory_critical_own_pct > 100) err("host_memory_critical_own_pct must be at most 100");
@@ -189,6 +194,15 @@ ConfigReport Config::validate() const {
           if (auto mode = auth_mode(c); mode != "required")
             err(std::format("auth_{}={} but udp_port listens on {} without an allowlist: set broker_allow or require auth", c, mode, b.host));
     }
+  }
+  if (!trace_endpoint.empty() && !trace_endpoint.starts_with("http://") && !trace_endpoint.starts_with("https://"))
+    err("trace_endpoint must be an http:// or https:// URL");
+  if (trace_sample_per_million > 1'000'000) err("trace_sample_per_million must be 0 to 1000000");
+  if (auth_scram_iterations && auth_scram_iterations < 4096) err("auth_scram_iterations must be 0 or at least 4096");
+  if (kafka_port) {
+    if (!listener("broker").enabled) err("kafka_port belongs to the broker listener: it needs tcp_enabled=true");
+    if (kafka_port == tcp_port || kafka_port == http_port) err("kafka_port must differ from tcp_port and http_port");
+    if (kafka_max_txn_bytes < 1024) err("kafka_max_txn_bytes must be at least 1024");
   }
   if (!tls_cert.empty() && tls_key.empty()) err("tls_cert is set but tls_key is missing");
   if (tls_verify_client && tls_ca.empty()) err("tls_verify_client=true requires tls_ca");

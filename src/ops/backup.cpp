@@ -1,0 +1,320 @@
+#include "rstratix/ops/backup.hpp"
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <boost/json.hpp>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <set>
+
+#include "rstratix/common/clock.hpp"
+#include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/json_util.hpp"
+
+namespace rstratix::ops {
+
+namespace fs = std::filesystem;
+namespace json = boost::json;
+
+namespace {
+
+struct Fd {
+  int fd = -1;
+  explicit Fd(int f) : fd(f) {}
+  ~Fd() {
+    if (fd >= 0) ::close(fd);
+  }
+  Fd(const Fd&) = delete;
+  Fd& operator=(const Fd&) = delete;
+};
+
+struct Fail {
+  Error e;
+};
+[[noreturn]] void fail(Errc c, std::string m) { throw Fail{{c, std::move(m)}}; }
+[[noreturn]] void fail_io(const std::string& what) {
+  int e = errno;
+  fail(e == ENOENT ? Errc::not_found : Errc::internal, what + ": " + std::strerror(e));
+}
+
+struct Entry {
+  std::string path;
+  bool dir = false;
+  std::uint64_t size = 0;
+  std::uint32_t crc = 0;
+  unsigned mode = 0600;
+};
+
+struct Manifest {
+  BackupInfo info;
+  std::vector<Entry> entries;
+};
+
+struct Copied {
+  std::uint64_t bytes = 0;
+  std::uint32_t crc = 0;
+};
+
+// Reads `from`, and writes what it read to `to` (durably) unless `to` is empty.
+Copied stream_file(const fs::path& from, const fs::path& to, unsigned mode) {
+  Fd in(::open(from.c_str(), O_RDONLY | O_CLOEXEC));
+  if (in.fd < 0) fail_io("cannot read " + from.string());
+  ::posix_fadvise(in.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+  Fd out(to.empty() ? -1 : ::open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+  if (!to.empty() && out.fd < 0) fail_io("cannot create " + to.string());
+  std::vector<char> buf(1 << 20);
+  Copied c;
+  for (;;) {
+    auto n = ::read(in.fd, buf.data(), buf.size());
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) fail_io("cannot read " + from.string());
+    if (n == 0) break;
+    c.crc = crc32c(c.crc, buf.data(), static_cast<std::size_t>(n));
+    c.bytes += static_cast<std::uint64_t>(n);
+    for (ssize_t off = 0; out.fd >= 0 && off < n;) {
+      auto w = ::write(out.fd, buf.data() + off, static_cast<std::size_t>(n - off));
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0) fail_io("cannot write " + to.string());
+      off += w;
+    }
+  }
+  if (out.fd >= 0 && (::fchmod(out.fd, mode & 0777) != 0 || ::fsync(out.fd) != 0)) fail_io("cannot write " + to.string());
+  return c;
+}
+
+void sync_dir(const fs::path& d) {
+  Fd f(::open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (f.fd < 0 || ::fsync(f.fd) != 0) fail_io("cannot sync " + d.string());
+}
+
+// What a node recreates or what only describes the machine it ran on.
+bool excluded(const std::string& rel) {
+  auto top = rel.substr(0, rel.find('/'));
+  return top == ".lock" || top == ".running" || top == ".write-probe" || top == "crash" || top == "logs" || top == kRestoreMarker;
+}
+
+bool safe_relative(const std::string& p) {
+  if (p.empty() || p.front() == '/' || p.find('\0') != p.npos) return false;
+  for (auto& part : fs::path(p))
+    if (part == ".." || part == "." || part.empty()) return false;
+  return true;
+}
+
+void require_empty(const fs::path& d, const char* what) {
+  std::error_code ec;
+  if (!fs::exists(fs::symlink_status(d, ec))) return;
+  if (!fs::is_directory(d)) fail(Errc::invalid_argument, d.string() + " is not a directory");
+  if (fs::exists(d / kRestoreMarker))
+    fail(Errc::invalid_argument, d.string() + " holds a restore that did not finish: remove it and restore again");
+  if (!fs::is_empty(d)) fail(Errc::already_exists, std::format("{} {} is not empty", what, d.string()));
+}
+
+int lock_dir(const fs::path& d) {
+  int fd = ::open((d / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) fail_io("cannot open " + (d / ".lock").string());
+  if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    ::close(fd);
+    fail(Errc::unavailable, "a node is running on " + d.string() + ": stop it first");
+  }
+  return fd;
+}
+
+bool inside(const fs::path& child, const fs::path& parent) {
+  auto c = fs::weakly_canonical(child), p = fs::weakly_canonical(parent);
+  return std::mismatch(p.begin(), p.end(), c.begin(), c.end()).first == p.end();
+}
+
+Manifest read_manifest(const fs::path& backup) {
+  std::ifstream in(backup / "MANIFEST", std::ios::binary);
+  if (!in) fail(Errc::not_found, backup.string() + " has no MANIFEST: not a backup, or one that did not finish");
+  Manifest m;
+  std::uint32_t crc = 0;
+  bool ended = false, first = true;
+  std::set<std::string> seen;
+  for (std::string line; std::getline(in, line);) {
+    boost::system::error_code ec;
+    auto v = json::parse(line, ec);
+    if (ec || !v.is_object() || ended) fail(Errc::invalid_argument, "the manifest is damaged");
+    auto& o = v.as_object();
+    if (o.contains("end")) {
+      if (jsonu::num<std::uint32_t>(o, "crc32c", 0) != crc || jsonu::num<std::uint64_t>(o, "end", 0) != m.entries.size())
+        fail(Errc::invalid_argument, "the manifest does not match its checksum");
+      ended = true;
+      continue;
+    }
+    line += '\n';
+    crc = crc32c(crc, line.data(), line.size());
+    if (first) {
+      if (jsonu::str(o, "backup") != "rstratix") fail(Errc::invalid_argument, "not an RStratix backup");
+      if (jsonu::num<int>(o, "format", 0) != 1) fail(Errc::invalid_argument, "this backup was written by a newer RStratix");
+      m.info.created_ms = jsonu::num<std::int64_t>(o, "created_ms", 0);
+      m.info.version = jsonu::str(o, "version");
+      m.info.clean = o.contains("clean") && o.at("clean") == true;
+      first = false;
+      continue;
+    }
+    Entry e{jsonu::str(o, "path"), jsonu::str(o, "type") == "dir", jsonu::num<std::uint64_t>(o, "size", 0),
+            jsonu::num<std::uint32_t>(o, "crc32c", 0), jsonu::num<unsigned>(o, "mode", 0600)};
+    if (!safe_relative(e.path) || !seen.insert(e.path).second) fail(Errc::invalid_argument, "the manifest names an unsafe or repeated path: " + e.path);
+    if (!e.dir) ++m.info.files, m.info.bytes += e.size;
+    if (e.path == "raft") m.info.replicated = true;
+    m.entries.push_back(std::move(e));
+  }
+  if (!ended) fail(Errc::invalid_argument, "the manifest is cut short");
+  return m;
+}
+
+template <class F>
+Result<BackupInfo> guarded(F&& f) {
+  try {
+    return f();
+  } catch (const Fail& x) {
+    return std::unexpected(x.e);
+  } catch (const std::exception& x) {
+    return std::unexpected(Error{Errc::internal, x.what()});
+  }
+}
+
+}  // namespace
+
+Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest) {
+  return guarded([&] {
+    if (!fs::exists(data_dir / "FORMAT")) fail(Errc::not_found, data_dir.string() + " is not an RStratix data directory");
+    if (fs::exists(data_dir / kRestoreMarker)) fail(Errc::invalid_argument, data_dir.string() + " holds a restore that did not finish");
+    if (inside(dest, data_dir)) fail(Errc::invalid_argument, "the backup cannot be inside the data directory");
+    require_empty(dest, "backup directory");
+    Fd lock(lock_dir(data_dir));
+    // It holds everything the node knows, password verifiers included: owner only.
+    fs::create_directories(dest);
+    if (::chmod(dest.c_str(), 0700) != 0) fail_io("cannot restrict " + dest.string());
+    fs::create_directory(dest / "data");
+
+    std::vector<fs::path> found;
+    for (auto it = fs::recursive_directory_iterator(data_dir, fs::directory_options::follow_directory_symlink); it != fs::recursive_directory_iterator(); ++it) {
+      auto rel = it->path().lexically_relative(data_dir).generic_string();
+      if (excluded(rel)) {
+        if (it->is_directory()) it.disable_recursion_pending();
+        continue;
+      }
+      found.emplace_back(rel);
+    }
+    std::ranges::sort(found);  // a directory comes before what it holds
+
+    BackupInfo info;
+    info.created_ms = now_ms();
+    info.version = RSTRATIX_VERSION;
+    info.clean = !fs::exists(data_dir / ".running");
+    std::string text = json::serialize(json::object{{"backup", "rstratix"}, {"format", 1}, {"version", info.version},
+                                                    {"created_ms", info.created_ms}, {"clean", info.clean}}) + "\n";
+    std::vector<fs::path> dirs{dest / "data"};
+    for (auto& rel : found) {
+      auto from = data_dir / rel, to = dest / "data" / rel;
+      struct stat st{};
+      if (::stat(from.c_str(), &st) != 0) fail_io("cannot read " + from.string());
+      json::object o{{"path", rel.generic_string()}, {"mode", st.st_mode & 0777}};
+      if (S_ISDIR(st.st_mode)) {
+        fs::create_directory(to);
+        dirs.push_back(to);
+        o["type"] = "dir";
+        if (rel == "raft") info.replicated = true;
+      } else if (S_ISREG(st.st_mode)) {
+        auto c = stream_file(from, to, st.st_mode);
+        o["type"] = "file", o["size"] = c.bytes, o["crc32c"] = c.crc;
+        ++info.files, info.bytes += c.bytes;
+      } else {
+        fail(Errc::invalid_argument, from.string() + " is neither a file nor a directory");
+      }
+      text += json::serialize(o) + "\n";
+    }
+    text += json::serialize(json::object{{"end", found.size()}, {"crc32c", crc32c(text)}}) + "\n";
+    for (auto& d : dirs) sync_dir(d);
+    auto tmp = dest / "MANIFEST.tmp";
+    {
+      Fd out(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+      if (out.fd < 0) fail_io("cannot create " + tmp.string());
+      for (std::size_t off = 0; off < text.size();) {
+        auto w = ::write(out.fd, text.data() + off, text.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0) fail_io("cannot write " + tmp.string());
+        off += static_cast<std::size_t>(w);
+      }
+      if (::fsync(out.fd) != 0) fail_io("cannot write " + tmp.string());
+    }
+    fs::rename(tmp, dest / "MANIFEST");
+    sync_dir(dest);
+    return Result<BackupInfo>(info);
+  });
+}
+
+Result<BackupInfo> verify_backup(const fs::path& backup, std::vector<std::string>* problems) {
+  return guarded([&] {
+    auto m = read_manifest(backup);
+    std::vector<std::string> bad;
+    std::set<std::string> listed;
+    for (auto& e : m.entries) {
+      listed.insert(e.path);
+      auto p = backup / "data" / e.path;
+      if (e.dir) {
+        if (!fs::is_directory(p)) bad.push_back(e.path + ": directory is missing");
+        continue;
+      }
+      if (!fs::is_regular_file(p)) {
+        bad.push_back(e.path + ": file is missing");
+        continue;
+      }
+      try {
+        auto c = stream_file(p, {}, 0);
+        if (c.bytes != e.size) bad.push_back(std::format("{}: {} bytes instead of {}", e.path, c.bytes, e.size));
+        else if (c.crc != e.crc) bad.push_back(e.path + ": checksum mismatch");
+      } catch (const Fail& x) {
+        bad.push_back(e.path + ": " + x.e.message);
+      }
+    }
+    std::error_code ec;
+    for (auto& f : fs::recursive_directory_iterator(backup / "data", ec))
+      if (auto rel = f.path().lexically_relative(backup / "data").generic_string(); !listed.contains(rel)) bad.push_back(rel + ": not in the manifest");
+    if (problems) *problems = bad;
+    if (!bad.empty()) fail(Errc::invalid_argument, std::format("{} problem(s), first: {}", bad.size(), bad.front()));
+    return Result<BackupInfo>(m.info);
+  });
+}
+
+Result<BackupInfo> restore_backup(const fs::path& backup, const fs::path& data_dir) {
+  return guarded([&] {
+    auto m = read_manifest(backup);
+    if (inside(data_dir, backup)) fail(Errc::invalid_argument, "the data directory cannot be inside the backup");
+    require_empty(data_dir, "data directory");
+    fs::create_directories(data_dir);
+    Fd lock(lock_dir(data_dir));
+    auto marker = data_dir / kRestoreMarker;
+    if (!(std::ofstream(marker) << "restoring from " << backup.string() << "\n")) fail(Errc::internal, "cannot write " + marker.string());
+    sync_dir(data_dir);
+    std::vector<const Entry*> dirs;
+    for (auto& e : m.entries) {
+      auto to = data_dir / e.path;
+      if (e.dir) {
+        fs::create_directory(to);
+        dirs.push_back(&e);
+        continue;
+      }
+      auto c = stream_file(backup / "data" / e.path, to, e.mode);
+      if (c.bytes != e.size || c.crc != e.crc) fail(Errc::invalid_argument, e.path + " does not match the manifest: nothing was started; remove " + data_dir.string() + " and use another backup");
+    }
+    for (auto* e : dirs) {
+      sync_dir(data_dir / e->path);
+      if (::chmod((data_dir / e->path).c_str(), e->mode & 0777) != 0) fail_io("cannot set permissions of " + e->path);
+    }
+    sync_dir(data_dir);
+    fs::remove(marker);
+    sync_dir(data_dir);
+    return Result<BackupInfo>(m.info);
+  });
+}
+
+}  // namespace rstratix::ops

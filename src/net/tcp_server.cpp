@@ -1,6 +1,7 @@
 #include "rstratix/common/exec.hpp"
 #include "rstratix/storage/sync.hpp"
 #include "rstratix/net/tcp_server.hpp"
+#include "rstratix/net/session.hpp"
 #include "rstratix/net/udp_server.hpp"
 #include "rstratix/node/replication.hpp"
 
@@ -20,6 +21,7 @@
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/net/protocol.hpp"
 #include "rstratix/ops/sysinfo.hpp"
+#include "rstratix/ops/trace.hpp"
 #include <sched.h>
 
 namespace rstratix::net {
@@ -100,20 +102,7 @@ std::string op_class(Op op) {
 }
 
 // ===================================================================== sessions
-class SessionBase : public std::enable_shared_from_this<SessionBase> {
- public:
-  virtual ~SessionBase() = default;
-  virtual void close() = 0;
-  virtual void close_with(std::string reason) = 0;
-  virtual void revalidate() = 0;
-  virtual std::int64_t expires_at() const = 0;  // credential expiry (0 = none)
-  // Outbound bytes not yet written to the socket (queued and in the current write); 0 once
-  // the connection's output is closed.
-  virtual std::size_t pending_bytes() = 0;
-  // Set when this subscriber did not drain within subscriber_backpressure_ms: publishers no
-  // longer wait for it (it overflows and slow_consumer_policy applies). Cleared once drained.
-  std::atomic<bool> bp_ignored{false};
-};
+;
 
 namespace {
 // Subscriber backpressure: the subscribers that crossed half of max_pending_bytes during one
@@ -128,6 +117,12 @@ struct CongestionScope {
   CongestionScope& operator=(const CongestionScope&) = delete;
 };
 }  // namespace
+
+void batch_outcome(trace::Span& s, const std::vector<Result<std::uint64_t>>& res) {
+  s.ok();
+  for (auto& r : res)
+    if (!r) return s.fail(r.error().message);
+}
 
 template <class Stream>
 class Session final : public SessionBase {
@@ -1123,12 +1118,14 @@ class Session final : public SessionBase {
       deny(corr, "publish", st);
       co_return;
     }
+    auto span = trace::start_publish(st, ms);
     if (auto* R = srv_.replication(); R && R->is_replicated_stream(st)) {
       auto self = std::static_pointer_cast<Session>(shared_from_this());
       std::function<bool()> admit;
       if (gate) admit = [gate] { return !gate->load(); };
       closer.g = nullptr;
-      R->publish_stream(st, std::move(ms), part, [self, corr, batch, gate](Result<std::vector<PublishAck>> res) {
+      R->publish_stream(st, std::move(ms), part, [self, corr, batch, gate, span](Result<std::vector<PublishAck>> res) {
+        if (span) res ? span->ok() : span->fail(res.error().message);
         if (res) return self->send_stream_acks(corr, std::move(*res), batch);
         // Runs in log order: closed before the entries behind this one are looked at.
         if (gate) gate->store(true);
@@ -1160,7 +1157,10 @@ class Session final : public SessionBase {
       acks.push_back(std::move(*res));
     }
     closer.g = nullptr;
-    after_durable(ds.take(), corr, [this, corr, batch, acks = std::move(acks)]() mutable { send_stream_acks(corr, std::move(acks), batch); });
+    after_durable(ds.take(), corr, [this, corr, batch, span, acks = std::move(acks)]() mutable {
+      if (span) span->ok();
+      send_stream_acks(corr, std::move(acks), batch);
+    });
   }
 
   void send_puback(std::uint32_t corr, const PublishResult& r) {
@@ -1282,9 +1282,11 @@ class Session final : public SessionBase {
         }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
           std::vector<Message> one;
+          auto span = trace::start_publish(qn, m);
           one.push_back(std::move(m));
           auto self = std::static_pointer_cast<Session>(shared_from_this());
-          R->publish(qn, std::move(one), [self, corr = f.corr, qn](std::vector<Result<std::uint64_t>> res) {
+          R->publish(qn, std::move(one), [self, corr = f.corr, qn, span](std::vector<Result<std::uint64_t>> res) {
+            if (span) res.front() ? span->ok() : span->fail(res.front().error().message);
             if (!res.front()) return self->reply_err(corr, res.front().error());
             PublishResult pr;
             pr.queued.emplace_back(qn, *res.front());
@@ -1293,14 +1295,19 @@ class Session final : public SessionBase {
           break;
         }
         storage::DeferScope ds;
+        auto span = trace::start_publish(qn, m);
         auto res = b_.publish_queue(qn, std::move(m));
         if (!res) {
+          if (span) span->fail(res.error().message);
           reply_err(f.corr, res.error());
           break;
         }
         PublishResult pr;
         pr.queued.emplace_back(qn, *res);
-        after_durable(ds.take(), f.corr, [this, corr = f.corr, pr = std::move(pr)] { send_puback(corr, pr); });
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, span, pr = std::move(pr)] {
+          if (span) span->ok();
+          send_puback(corr, pr);
+        });
         break;
       }
       case Op::PUB_QUEUE_BATCH: {
@@ -1323,7 +1330,9 @@ class Session final : public SessionBase {
         }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn)) {
           auto self = std::static_pointer_cast<Session>(shared_from_this());
-          R->publish(qn, std::move(msgs), [self, corr = f.corr](std::vector<Result<std::uint64_t>> res) {
+          auto span = trace::start_publish(qn, msgs);
+          R->publish(qn, std::move(msgs), [self, corr = f.corr, span](std::vector<Result<std::uint64_t>> res) {
+            if (span) batch_outcome(*span, res);
             if (!corr) return;
             self->send_encoded(Op::OK, corr, [&](Writer& w) {
               w.varint(res.size());
@@ -1336,8 +1345,10 @@ class Session final : public SessionBase {
           break;
         }
         storage::DeferScope ds;
+        auto span = trace::start_publish(qn, msgs);
         auto res = b_.publish_queue_batch(qn, std::move(msgs));
-        after_durable(ds.take(), f.corr, [this, corr = f.corr, res = std::move(res)] {
+        after_durable(ds.take(), f.corr, [this, corr = f.corr, span, res = std::move(res)] {
+          if (span) batch_outcome(*span, res);
           if (!corr) return;
           send_encoded(Op::OK, corr, [&](Writer& w) {
             w.varint(res.size());
@@ -2237,6 +2248,7 @@ void TcpServer::start(const std::string& host, std::uint16_t port, int backlog) 
   auto bound = acc->local_endpoint().port();
   std::shared_ptr<QuicServer> quic;
   std::shared_ptr<UdpServer> udp;
+  std::shared_ptr<kafka::Gateway> kafka;
   if (quic_cfg_) {
     auto o = *quic_cfg_;
     o.host = host;
@@ -2252,12 +2264,19 @@ void TcpServer::start(const std::string& host, std::uint16_t port, int backlog) 
     udp = std::make_shared<UdpServer>(*this, host, *udp_cfg_ ? *udp_cfg_ : udp_port_);
     udp_port_ = udp->port();
   }
+  if (kafka_cfg_) {
+    auto o = *kafka_cfg_;
+    if (!o.port) o.port = kafka_port_;
+    kafka = std::make_shared<kafka::Gateway>(io_, *this, tls_, host, std::move(o));
+    kafka_port_ = kafka->port();
+  }
   port_ = bound;
   {
     std::lock_guard lk(mu_);
     acceptor_ = acc;
     quic_ = quic;
     udp_ = udp;
+    kafka_ = kafka;
   }
   running_ = true;
   asio::co_spawn(acc->get_executor(), accept_loop(acc), asio::detached);
@@ -2267,8 +2286,13 @@ void TcpServer::start(const std::string& host, std::uint16_t port, int backlog) 
             {{"port", std::to_string(port_)}});
   if (quic) log::emit(log::Level::info, "listener", std::format("QUIC listening on {}:{}", host, quic->port()), {{"port", std::to_string(quic->port())}});
   if (udp) log::emit(log::Level::info, "listener", std::format("UDP publish listener on {}:{} (not encrypted)", host, udp->port()), {{"port", std::to_string(udp->port())}});
+  if (kafka) log::emit(log::Level::info, "listener", std::format("Kafka protocol listening on {}:{}{}", host, kafka->port(), tls_ ? " (TLS)" : ""), {{"port", std::to_string(kafka->port())}});
 }
 
+std::uint16_t TcpServer::kafka_port() const {
+  std::lock_guard lk(mu_);
+  return kafka_ ? kafka_->port() : 0;
+}
 std::uint16_t TcpServer::quic_port() const {
   std::lock_guard lk(mu_);
   return quic_ ? quic_->port() : 0;
@@ -2305,13 +2329,16 @@ void TcpServer::stop(bool close_sessions) {
   std::shared_ptr<tcp::acceptor> acc;
   std::shared_ptr<QuicServer> quic;  // destroyed at the end: sessions may say goodbye first
   std::shared_ptr<UdpServer> udp;
+  std::shared_ptr<kafka::Gateway> kafka;
   {
     std::lock_guard lk(mu_);
     acc = std::move(acceptor_);
     quic = std::move(quic_);
     udp = std::move(udp_);
+    kafka = std::move(kafka_);
   }
   running_ = false;
+  kafka.reset();
   udp.reset();  // joins its thread; what it already accepted is still answered
   if (acc) asio::post(acc->get_executor(), [acc] {
       boost::system::error_code ec;

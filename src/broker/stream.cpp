@@ -440,11 +440,11 @@ Result<PublishAck> Stream::publish(Message m, std::optional<std::uint32_t> parti
   return r;
 }
 
-Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs) {
+Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs, std::optional<std::uint32_t> partition) {
   if (replicated_) {
     auto rep = replicator();
     if (!rep) return err(Errc::unavailable, "replicated stream: replication is not running on this node (starting, stopping or not configured)");
-    return rep->publish(std::move(msgs), std::nullopt);
+    return rep->publish(std::move(msgs), partition);
   }
   std::vector<PublishAck> acks(msgs.size());
   for (std::size_t i = 0; i < msgs.size(); ++i)  // outside the publish lock; all or nothing
@@ -454,12 +454,13 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
   {
     std::shared_lock lk(mu_);
     if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
+    if (partition && *partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
     auto now = now_ms();
     bool dedup = false;
     for (auto& m : msgs) {
       if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
         return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
-      if (auto c = check_sequence_locked(m, false); !c) return std::unexpected(c.error());
+      if (auto c = check_sequence_locked(m, partition.has_value()); !c) return std::unexpected(c.error());
       dedup |= !m.msg_id.empty() && !sequenced(m);
     }
     dedup = dedup && dedup_.enabled();
@@ -498,7 +499,7 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs)
             note_duplicates(1);
             continue;
           }
-        groups[select_locked(msgs[i])].push_back(i);
+        groups[partition ? *partition : select_locked(msgs[i])].push_back(i);
       }
     } catch (const std::exception& e) {
       return err(Errc::internal, std::string("partition selection failed: ") + e.what());

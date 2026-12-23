@@ -1146,6 +1146,28 @@ Replication::Leader Replication::leader(const std::string& queue) const {
   return l;
 }
 
+Replication::Leader Replication::stream_leader(const std::string& stream) const {
+  Leader l;
+  if (auto rep = impl_->find_stream(stream)) {
+    l.local = rep->sm->serving();
+    if (l.local) l.id = impl_->o.id;
+    else if (!rep->sm->is_leader) l.id = rep->sm->leader;  // a leader still catching up: retry
+    l.address = impl_->client_addr(l.id);
+  }
+  return l;
+}
+
+Replication::Leader Replication::metadata_leader() const {
+  Leader l;
+  l.local = impl_->meta_sm.is_leader;
+  l.id = l.local ? impl_->o.id : impl_->meta_sm.leader.load();
+  l.address = impl_->client_addr(l.id);
+  return l;
+}
+
+std::uint64_t Replication::id() const { return impl_->o.id; }
+std::map<std::uint64_t, std::string> Replication::clients() const { return impl_->o.clients; }
+
 Error Replication::not_leader(const std::string& queue) const {
   auto l = leader(queue);
   return not_leader_error("queue " + queue, l.id, l.address);
@@ -1708,6 +1730,19 @@ void Replication::commit_offset(const std::string& group, const std::string& str
   w.varint(partition);
   w.varint(offset);
   impl_->propose_stream(rep, std::move(d), std::move(done));
+}
+
+std::uint64_t Replication::max_follower_lag() const {
+  std::uint64_t worst = 0;
+  auto add = [&](const raft::GroupStatus& st) {
+    // A follower that is down is not waited for: slowing producers would not help it.
+    for (auto& p : st.peers)
+      if (p.active && p.id != st.id) worst = std::max(worst, p.lag);
+  };
+  std::lock_guard lk(impl_->mu);
+  for (auto& [_, rep] : impl_->queues) add(rep->group->status());
+  for (auto& [_, rep] : impl_->streams) add(rep->group->status());
+  return worst;
 }
 
 json::object Replication::status() const {

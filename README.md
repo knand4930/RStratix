@@ -301,7 +301,7 @@ messages.
 | Built-in job queue: acks, retries, delays, priorities, dead letters | **RStratix** |
 | Jobs throughput | **RStratix with sharded queues**: 16 shards 1.27M jobs/s against Kafka's 1.13M (alternating runs); Kafka uses less CPU per message |
 | Events (fan-out) throughput with persistence | **RStratix** (768k/s, against 361k for Kafka and 308k for Redpanda); Kafka uses less CPU per message |
-| Replication across nodes | Kafka / Redpanda / NATS JetStream for streams; RStratix replicates queues (3 nodes, Raft), streams not yet |
+| Replication across nodes | Kafka / Redpanda / NATS JetStream, whose stream replication is proven in production. RStratix replicates queues and whole streams (3 nodes, Raft); all partitions of a stream share one leader |
 | Maturity, ecosystem | Kafka / Redpanda / NATS; RStratix is new and not yet proven in production |
 
 **In a real application.**
@@ -656,7 +656,9 @@ cmake --build build-pkg --target binary-tarball
 | [docs/benchmarks/replication.md](docs/benchmarks/replication.md) | (0.5.0) replicated queues: throughput, commit latency, failover, quorum loss, resync with 1M–100M-job backlogs |
 | [docs/TENANTS.md](docs/TENANTS.md) | tenants: namespace confinement, quotas (soft/hard), fairness, administration |
 | [docs/SCHEMAS.md](docs/SCHEMAS.md) | schema registry: JSON Schema, versions, compatibility, broker and client validation, cost |
-| [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | client SDK plan (C ABI for other languages) and Kafka wire-compatibility assessment |
+| [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) | what is ready, what is not, gaps by risk with acceptance criteria |
+| [docs/KAFKA.md](docs/KAFKA.md) | Kafka clients: supported APIs and versions, guarantees, differences from Kafka |
+| [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | client SDK plan (C ABI for other languages) and wire compatibility |
 | [docs/FEDERATION.md](docs/FEDERATION.md) | links between brokers: stream mirroring and sourcing, queue shoveling, loop prevention, monitoring |
 | [docs/REPLICATION.md](docs/REPLICATION.md) | setting up replicated queues on three nodes, TLS between replicas, what is replicated, limits |
 | [docs/FEATURE-AUDIT.md](docs/FEATURE-AUDIT.md) | code-checked status of every planned feature and the milestone roadmap |

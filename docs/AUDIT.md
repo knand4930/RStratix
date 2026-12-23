@@ -42,10 +42,9 @@ Audience: engineers and reviewers following the platform's maturity.
   [FEATURE-AUDIT.md](FEATURE-AUDIT.md) for the current status.)*
 - Schema registry.
 - Compression.
-- OpenTelemetry span export. Trace ids are propagated and logged, but no spans are
-  exported.
+- Trace spans for delivery and replication (requests and publishes are exported).
 - Per-tenant quotas.
-- Kafka, AMQP, NATS and MQTT protocol gateways.
+- AMQP, NATS and MQTT protocol gateways.
 - Windows and macOS builds.
 
 Not verified in this environment:

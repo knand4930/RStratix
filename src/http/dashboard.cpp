@@ -612,7 +612,7 @@ function kpis(o){
   <div class="kpi"><h4>Node resources</h4><div class="row">${m("CPU",pct(PR.cpu_pct))}${m("memory",pct(o.memory_pct,2))}${m("disk used",pct(D.used_pct))}</div><div class="sub">RSS ${bytes(PR.rss_bytes)} &middot; ${num(PR.threads)} threads &middot; host CPU ${pct(SY.cpu_pct)} &middot; load ${isNum(SY.load1)?SY.load1.toFixed(2):"–"} &middot; up ${dur(o.uptime_s)}</div></div>
   </div>`}
 function latency(o){const L=o.latency||{};const lat=["publish","delivery","processing"].filter(k=>L[k]);
-  return `<div class="card"><h3>Latency <span class="faint small" style="font-weight:400">node ${esc(o.node)} &middot; sample ${esc(hhmmss(o.ts_ms))}</span></h3>${table([["Path",r=>esc(r)],["Samples",r=>num(L[r].count),"n"],["Average",r=>ms(L[r].avg_ms),"n"],["p50",r=>ms(L[r].p50_ms),"n"],["p95",r=>ms(L[r].p95_ms),"n"],["p99",r=>ms(L[r].p99_ms),"n"]],lat)}</div>`;
+  return `<div class="card"><h3>Latency <span class="faint small" style="font-weight:400">node ${esc(o.node)} &middot; sample ${esc(hhmmss(o.ts_ms))}</span></h3>${table([["Path",r=>esc(r)],["Samples",r=>num(L[r].count),"n"],["Average",r=>ms(L[r].avg_ms),"n"],["p50",r=>ms(L[r].p50_ms),"n"],["p95",r=>ms(L[r].p95_ms),"n"],["p99",r=>ms(L[r].p99_ms),"n"],["p99.9",r=>ms(L[r].p999_ms),"n"],["p99.99",r=>ms(L[r].p9999_ms),"n"]],lat)}</div>`;
 }
 ACT.incident=d=>openIncident(d.id);
 
@@ -1283,7 +1283,7 @@ function rsChart(id,f,series,fmt){const el=document.getElementById(id);if(!el)re
 function rsKpis(){const R=RS.res,U=rsU(),P=rsP(),L=R?.limits||{};
   if(!R&&!RS.mt)return rsErr(RS.err.res||RS.err.mt,"/api/v1/resources");
   const src=n=>L[n]?.source?pill(L[n].source,srcCls(L[n].source)):`<span class="faint">&ndash;</span>`;
-  const a=rsAutoOn(),dims=["memory","cpu","disk","fds","connections","network"].filter(k=>P[k]);
+  const a=rsAutoOn(),dims=["memory","cpu","disk","fds","connections","network","disk_latency","replica_lag"].filter(k=>P[k]);
   return `<div class="kpis">
   <div class="kpi"><h4>Connections</h4><div class="row">${m("active",num(U.connections))}${m("effective max",limFmt("connections",L.connections?.value))}${m("of max",pct(U.connections_pct),lvTxt(P.connections))}</div><div class="sub">limit source ${src("connections")}</div></div>
   <div class="kpi"><h4>Workers</h4><div class="row">${m("workers",num(U.workers))}${m("effective max",limFmt("workers",L.workers?.value))}</div><div class="sub">limit source ${src("workers")}</div></div>

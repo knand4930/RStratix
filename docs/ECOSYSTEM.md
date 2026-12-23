@@ -42,39 +42,9 @@ C API surface (planned; it mirrors the C++ client):
 inherit it. Clients in other languages follow the address in the `not_leader` error
 ([PROTOCOL.md](PROTOCOL.md#leaders-and-unknown-outcomes)).
 
-## Kafka wire-protocol compatibility
+## Kafka clients
 
-**Status: not implemented. RStratix is not Kafka-compatible.** Kafka-like concepts (topics
-→ streams, partitions, consumer groups, offsets) exist, but Kafka clients cannot connect.
-
-What a compatibility layer requires:
-
-- A separate listener speaking the Kafka binary protocol.
-- `ApiVersions`, `Metadata`, `Produce` (record batch v2: varints, CRC-32C, optional
-  compression codecs), `Fetch`, `ListOffsets`.
-- The group protocol: `FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`,
-  `LeaveGroup`, `OffsetCommit`, `OffsetFetch`.
-- SASL (PLAIN, SCRAM) mapped to RStratix principals.
-- Idempotent producers (producer ids and epochs) and transactions, if claimed.
-
-| Area | Fit with RStratix |
-|---|---|
-| Topics, partitions, offsets | direct mapping to streams |
-| Record batches | the batch must be decoded into individual messages (RStratix stores messages, not Kafka batches); CRC-32C is available in hardware |
-| Consumer groups | RStratix groups exist, but the Kafka client-side assignment protocol (`JoinGroup`/`SyncGroup` with member metadata) has to be implemented |
-| Compression (gzip, snappy, lz4, zstd) | needs the codecs, or rejecting compressed batches |
-| Transactions and idempotence | different model; would be documented as unsupported first |
-
-Plan, when scheduled:
-
-1. A listener supporting `ApiVersions`, `Metadata`, `Produce` and `Fetch` (v4+ record
-   batches) without compression.
-2. Tests with real clients: librdkafka (already built in `build-compare` for the broker
-   comparison), plus `kcat` produce/consume round trips.
-3. Groups and offset commits, then SASL.
-4. Every supported request and version listed in this document; everything else answered
-   with `UNSUPPORTED_VERSION`.
-
-Until those tests pass, the supported way to bridge is **federation in reverse**: run
-RStratix alongside Kafka and move data with a small consumer/producer, or with Kafka
-Connect over the HTTP API.
+RStratix has a Kafka protocol listener (`kafka_port`): the classic produce, fetch, group,
+administration and transaction APIs that the Kafka 4.4 tools and Java client use, tested
+with those. [KAFKA.md](KAFKA.md) lists every API and version, the guarantees, and what
+differs from Kafka.
