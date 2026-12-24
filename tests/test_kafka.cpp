@@ -11,6 +11,7 @@
 #include "rstratix/auth/scram.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/decompress.hpp"
+#include "rstratix/kafka/async.hpp"
 #include "rstratix/kafka/cluster_transactions.hpp"
 #include "rstratix/kafka/groups.hpp"
 #include "rstratix/kafka/protocol.hpp"
@@ -376,6 +377,34 @@ TEST("kafka/record batches: round trip, null values, damage, limits") {
   bs.clear();
   auto e = decode_batches(packed, 100, bs);
   CHECK(e && e->code == ec::message_too_large);
+}
+
+TEST("kafka/await_callback: a quick answer does not resume before the start function is over") {
+  boost::asio::thread_pool pool(2);
+  std::atomic<bool> starting{false}, early{false};
+  auto wait = [&]() -> boost::asio::awaitable<int> {
+    // `later`: the answer comes after the start function, the usual order
+    int sum = 0;
+    for (bool later : {false, true}) {
+      std::thread t;
+      sum += co_await await_callback<int>([&](auto cb) {
+        starting = true;
+        t = std::thread([cb, later] {
+          if (later) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+          cb(21);
+        });
+        if (!later) std::this_thread::sleep_for(std::chrono::milliseconds(30));  // answered long ago
+        starting = false;
+      });
+      if (starting) early = true;
+      t.join();
+    }
+    sum += co_await await_callback<int>([](auto cb) { cb(0); });  // answered by the start function itself
+    co_return sum;
+  };
+  CHECK_EQ(boost::asio::co_spawn(pool, wait(), boost::asio::use_future).get(), 42);
+  CHECK(!early);
+  pool.join();
 }
 
 TEST("kafka/sequence ids survive the 32-bit wrap and name their producer") {

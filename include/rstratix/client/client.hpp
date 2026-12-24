@@ -222,6 +222,10 @@ class Client {
   void on_frame(proto::Op op, std::uint32_t corr, std::string_view body);
   void flush_deliveries();             // I/O thread: hand deliveries parsed from one read to callbacks
   void post_io(std::function<void()> fn);
+  // Runs `fn` on the I/O thread after `t`, or as soon as the connection is closed.
+  void run_later(std::chrono::microseconds t, std::function<void()> fn);
+  template <class P>
+  bool lingers(P& producer, std::size_t n, std::unique_lock<std::mutex>& lk);
   std::map<std::uint32_t, ReplyFn> pending_cb_;  // call_async waiters (pend_mu_)
   std::vector<Delivery> rx_deliveries_;           // I/O thread only
   void dispatch(std::function<void()> fn);
@@ -259,6 +263,10 @@ class Client::QueueProducer : public std::enable_shared_from_this<Client::QueueP
   void publish(Message m, Done done);
   std::future<Result<std::uint64_t>> publish(Message m);
   std::size_t in_flight_limit();  // messages; moves with `target_ms`
+  // Lets a message wait up to `t` for others when too few are there for a full batch. Costs
+  // that delay, saves processor time on both sides at rates that do not fill batches by
+  // themselves. 0 (default): a message leaves at once.
+  void linger(std::chrono::microseconds t);
 
  private:
   friend class Client;
@@ -270,6 +278,7 @@ class Client::QueueProducer : public std::enable_shared_from_this<Client::QueueP
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;
   BatchWindow window_;  // mu_
+  Linger linger_;       // mu_
 };
 
 // Client-side schema handling: schemas are fetched once and cached compiled.
@@ -299,6 +308,10 @@ class Client::StreamProducer : public std::enable_shared_from_this<Client::Strea
   void publish(Message m, Done done);
   std::future<Result<Ack>> publish(Message m);
   std::size_t in_flight_limit();  // messages; moves with `target_ms`
+  // Lets a message wait up to `t` for others when too few are there for a full batch. Costs
+  // that delay, saves processor time on both sides at rates that do not fill batches by
+  // themselves. 0 (default): a message leaves at once.
+  void linger(std::chrono::microseconds t);
 
  private:
   friend class Client;
@@ -310,6 +323,7 @@ class Client::StreamProducer : public std::enable_shared_from_this<Client::Strea
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;
   BatchWindow window_;  // mu_
+  Linger linger_;       // mu_
 };
 
 class Client::EventProducer : public std::enable_shared_from_this<Client::EventProducer> {
@@ -318,6 +332,10 @@ class Client::EventProducer : public std::enable_shared_from_this<Client::EventP
   void publish(Message m, Done done);  // m.subject is required
   std::future<Result<std::uint32_t>> publish(Message m);
   std::size_t in_flight_limit();  // messages; moves with `target_ms`
+  // Lets a message wait up to `t` for others when too few are there for a full batch. Costs
+  // that delay, saves processor time on both sides at rates that do not fill batches by
+  // themselves. 0 (default): a message leaves at once.
+  void linger(std::chrono::microseconds t);
 
  private:
   friend class Client;
@@ -328,11 +346,15 @@ class Client::EventProducer : public std::enable_shared_from_this<Client::EventP
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;
   BatchWindow window_;  // mu_
+  Linger linger_;       // mu_
 };
 
 class Client::AckBatcher : public std::enable_shared_from_this<Client::AckBatcher> {
  public:
   void ack(std::uint64_t tag);
+  // Lets acknowledgements wait up to `t` for others (0, the default: only while the I/O
+  // thread is busy). The consumer's prefetch must cover what arrives meanwhile.
+  void linger(std::chrono::microseconds t);
 
  private:
   friend class Client;
@@ -344,6 +366,7 @@ class Client::AckBatcher : public std::enable_shared_from_this<Client::AckBatche
   std::mutex mu_;
   std::vector<std::uint64_t> tags_;
   bool scheduled_ = false;
+  std::chrono::microseconds linger_{0};
 };
 
 }  // namespace rstratix::client

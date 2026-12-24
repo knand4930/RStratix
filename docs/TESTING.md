@@ -49,7 +49,7 @@ for debug and audit output.
 | `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours), `tenants` (latency of a steady tenant while another one floods the broker, with and without a limit; fails above `--max-rise`) |
 | `rstratix-cachebench` | load generator for the RStratix cache (Redis protocol): threads × connections, pipelining, SET:GET ratio, value size, skewed keys, collection workloads, authentication; reports ops/s, p50/p99/p99.9, GET hit rate and server CPU per request. `bench/cache/run.sh` runs builds side by side, for example the last release against the current one, with optional memory limit and eviction policy ([benchmarks/cache.md](benchmarks/cache.md)) |
 | `rstratix-chaostest` | 3- or 5-node clusters: `partition` (leader isolated, minority split, every link cut, healed), `ack-kill` (leader SIGKILL while acks are confirmed), `soak` (mixed load with periodic kills), `bench` (batched and single publishes, consume + ack), `resync` (wiped follower catches up a backlog), `power-loss` (remote only). Each run checks: nothing acknowledged lost, no confirmed ack returned, identical replica state (jobs held, next sequence). `--remote 1=host1,2=host2,3=host3 --ssh "ssh {host}"` drives installed nodes on separate machines: systemd for start and kill, iptables for partitions, sysrq for power loss. Set `CHAOS_PROBE=1` to print replication status every 200 ms |
-| `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower; `--scenario stream` SIGKILLs stream leaders in turn while producers publish, then compares every copy record by record; `--scenario membership --rounds N` replaces every machine in turn under load, killing leaders during the changes, then compares the copies and drains the queue. `--preload MIB` makes each copy large. `--scenario txn` publishes transactions over two streams and a queue while leaders are killed, then checks that each is whole. `--leaders N` gives the streams several leaders. `--remote HOST,...` runs both scenarios against installed nodes, with `--faults kill,power,partition` |
+| `rstratix-repltest` | three real processes: throughput, leader SIGKILL, rejoin, quorum loss, verification (`--pki` for mutual TLS); `--scenario resync` with a large backlog and an optionally wiped follower; `--scenario stream` SIGKILLs stream leaders in turn while producers publish, then compares every copy record by record; `--scenario membership --rounds N` replaces every machine in turn under load, killing leaders during the changes, then compares the copies and drains the queue. `--preload MIB` makes each copy large. `--scenario txn` publishes transactions over two streams and a queue while leaders are killed, then checks that each is whole. `--scenario deadletter` moves jobs to a replicated dead-letter queue while leaders are killed, then looks for lost and doubled ones. `--leaders N` gives the streams several leaders. `--remote HOST,...` runs both scenarios against installed nodes, with `--faults kill,power,partition` |
 
 **Separate machines.** `rstratix-chaostest --remote` and `rstratix-repltest --remote` run the
 failure scenarios against installed nodes. The three-machine report used it on AWS, one node per availability
@@ -63,10 +63,20 @@ Results: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md) (three mac
 [benchmarks/application.md](benchmarks/application.md) (a real service, against Kafka + NATS + Redis),
 [ENGINEERING.md](ENGINEERING.md#8-crash-testing).
 
+**Cache threading modes.** `ctest` runs the cache suites three times: with `cache_threading`
+`auto`, `single` and `multi` (`RSTRATIX_TEST_CACHE=<mode> rstratix_tests cache`).
+
+**Data races.** `cmake -B build-tsan -DRSTRATIX_TSAN=ON` builds with ThreadSanitizer.
+On 2026-12-24 the groups cache (each mode), queue, stream, broker, tenants, exec, partition,
+replicated, cluster, group, raft, federation and kafka ran with it. It found four faults, all
+fixed: a federation callback that used memory after its function had returned, two plain
+counters shared by threads, and a test's own object lifetime. The only reports left are inside
+OpenSSL, which is not built with ThreadSanitizer.
+
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). All 301 tests passed clean on 2026-12-23.
+detection). All 323 tests passed clean on 2026-12-24.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
 the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.
@@ -101,7 +111,11 @@ baseline for spotting regressions, not a competitive claim.
 
 ### Comparing with NATS JetStream, Redpanda, Kafka, Pulsar and RabbitMQ
 
-No head-to-head runs have been done yet. For a fair comparison:
+Head-to-head runs: [benchmarks/brokers.md](benchmarks/brokers.md) and
+[COMPETITIVE-GAPS.md](COMPETITIVE-GAPS.md#measured-performance). `bench/matrix/run_matrix.sh`
+starts each broker with the same processors and memory and records its settings, its durability
+class and every failed start. Compare only runs of the same durability class. For a comparison
+on several machines:
 
 1. **Use the same hardware.** Dedicated broker hosts, separate load-generator hosts,
    the same disks, and a 10/25 GbE network. Pin versions.

@@ -157,7 +157,10 @@ const Result<auth::Principal>& UdpServer::login(const std::string& token, const 
   c.channel = "udp";
   c.surface = "broker";
   auto who = srv_.auth().authenticate(c);
-  if (who && !who->tenant.empty() && b_.tenants().exists(who->tenant)) who->confined = true;
+  if (who) {
+    if (auto c = b_.tenants().confines(who->tenant)) who->confined = *c;
+    else who = std::unexpected(c.error());
+  }
   return logins_.insert_or_assign(key, Login{std::move(who), gen, now + 1000}).first->second.who;
 }
 

@@ -124,7 +124,7 @@ json::object Service::info() const {
                  {"stopped_at", stopped_at_.load()},
                  {"restarts", restarts_.load()},
                  {"last_heartbeat", last_beat_.load()},
-                 {"heartbeat_interval_ms", beat_interval_ms_},
+                 {"heartbeat_interval_ms", beat_interval_ms_.load()},
                  {"dependencies", jsonu::to_array(deps_)},
                  {"stoppable", stoppable()},
                  {"cpu_pct", cpu_pct},
@@ -180,7 +180,7 @@ void LoopService::on_start() {
       beat();
       beat_interval_ms_ = std::max<std::int64_t>(1, interval_());
       std::unique_lock lk(wake_mu_);
-      wake_cv_.wait_for(lk, st, std::chrono::milliseconds(beat_interval_ms_), [&] { return woken_; });
+      wake_cv_.wait_for(lk, st, std::chrono::milliseconds(beat_interval_ms_.load()), [&] { return woken_; });
       woken_ = false;
     }
   });
@@ -211,13 +211,13 @@ Health LoopService::health() const {
   auto h = Service::health();
   if (state() != ServiceState::running) return h;
   auto age = now_ms() - last_heartbeat();
-  auto limit = 3 * beat_interval_ms_ + grace_ms_;
+  auto limit = 3 * beat_interval_ms_.load() + grace_ms_;
   if (age > limit) return {false, std::format("no heartbeat for {} ms (limit {} ms) - worker stuck?", age, limit)};
   return {true, std::format("heartbeat {} ms ago", age)};
 }
 
 json::object LoopService::details() const {
-  return json::object{{"iterations", iterations_.load()}, {"last_step_us", last_step_us_.load()}, {"interval_ms", beat_interval_ms_}};
+  return json::object{{"iterations", iterations_.load()}, {"last_step_us", last_step_us_.load()}, {"interval_ms", beat_interval_ms_.load()}};
 }
 
 // ------------------------------------------------------------------ CallbackService

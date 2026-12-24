@@ -248,6 +248,13 @@ const std::vector<Field>& fields() {
       num("session_idle_ms", &Config::session_idle_ms, true, "dashboard sign-in sessions end after this long without a request (default 2 h = 7200000; 0 = no idle limit)"),
       num("session_max", &Config::session_max, true, "dashboard sign-in sessions kept per node; the least recently used ends first (0 = unlimited)"),
       boolean("session_cookie_secure", &Config::session_cookie_secure, true, "mark the session cookie Secure also on plain-HTTP listeners (set when a TLS proxy is in front)"),
+      {{"unknown_tenant", "a login whose tenant is not registered on this node: refuse | label (not confined, limited by its roles only) | auto (refuse on a cluster member and where tenants are or were in use)", false},
+       [](Config& c, const std::string& v) {
+         if (v != "auto" && v != "refuse" && v != "label") return false;
+         c.unknown_tenant = v;
+         return true;
+       },
+       [](const Config& c) { return c.unknown_tenant; }},
       boolean("auth_required", &Config::auth_required, false, "require credentials even without auth_file (token-only security)"),
       boolean("bootstrap_token", &Config::bootstrap_token, false, "create a one-time super_admin token file when auth is required and none exists"),
       num("auth_history_size", &Config::auth_history_size, true, "authentication events kept in memory"),

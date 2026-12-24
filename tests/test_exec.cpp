@@ -26,7 +26,7 @@ T run_coro(asio::io_context& io, asio::awaitable<T> a) {
 
 TEST("exec/offload runs on the pool and resumes on the caller's executor") {
   CHECK(exec::Router::instance().configure({}));
-  asio::io_context io;
+  static asio::io_context io;  // outlives the pool thread that posts to it last
   auto caller = std::this_thread::get_id();
   auto [worker, resumed, value] = run_coro(io, [&]() -> asio::awaitable<std::tuple<std::thread::id, std::thread::id, int>> {
     std::thread::id w;

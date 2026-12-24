@@ -145,6 +145,7 @@ struct QueueSM final : raft::StateMachine {
   std::atomic<std::uint64_t> term{0}, ready_term{0};
   std::atomic<bool> is_leader{false};
   std::atomic<std::uint64_t> leader{0};
+  std::shared_ptr<std::atomic<bool>> serves = std::make_shared<std::atomic<bool>>(false);  // serving(), for the queue
   std::uint64_t self = 0;
   std::function<std::vector<std::uint64_t>()> peers;  // every replica id
   // Pulls one chunk [from, until) from `peer` (nullopt on failure / timeout).
@@ -313,6 +314,7 @@ struct QueueSM final : raft::StateMachine {
     term = t;
     is_leader = role == raft::Role::leader;
     leader = l;
+    *serves = serving();
     // Consumers attached here would go on receiving jobs they cannot settle any more, and
     // if this node leads again later, their jobs would be stuck until ack_wait.
     if (was && !is_leader) q->release_all();
@@ -321,6 +323,7 @@ struct QueueSM final : raft::StateMachine {
   void on_term_start(std::uint64_t t, bool leading) override {
     ensure_synced();
     if (leading) ready_term = t;
+    *serves = serving();
   }
   // Leader with every earlier write applied. Before that a repeated message id could go
   // unnoticed, and jobs already settled could be delivered again.
@@ -1163,7 +1166,8 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
             w.svarint(x.deliver_at);
           }
           rp->group->propose(std::move(d), [](const raft::Result&) {});
-        });
+        },
+        [serves = rep->sm->serves] { return serves->load(); });
     rep->group = std::make_unique<raft::Group>(raftp->io.get_executor(), *transport, group_opts(gid, std::format("q-{}", gid), res.voters), *rep->sm);
     rep->sm->started = true;
     {
@@ -1942,6 +1946,11 @@ void Replication::delete_queue(const std::string& name, Done done) {
     if (r.ok()) done({});
     else done(err(Errc::unavailable, std::string("replication: ") + raft::to_string(r.status)));
   });
+}
+
+void Replication::reload_tls() {
+  auto& o = impl_->o;
+  if (impl_->transport && !o.tls_cert.empty()) impl_->transport->set_tls({o.tls_cert, o.tls_key, o.tls_ca, o.tls_cn_prefix});
 }
 
 void Replication::publish(const std::string& queue, std::vector<Message> ms, PublishDone done) {

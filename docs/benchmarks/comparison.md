@@ -14,17 +14,183 @@ the limits of the measurements themselves.
 | [scaling/summary.json](scaling/summary.json) | medians and ranges per configuration |
 | [brokers.md](brokers.md) | the earlier four-way run (RStratix, Kafka, Redpanda, NATS), with latency |
 | [application.md](application.md) | a real service moved from Kafka + NATS + Redis to RStratix: events, jobs and cache through its own code |
-| [cache.md](cache.md) | the cache, 0.12.0 against 0.11.0: strings, collections, memory limit and eviction, authentication; Redis 8.12 as a one-time reference |
+| [cache.md](cache.md) | the cache: threading modes against Redis and Valkey (2026-12-24); 0.12.0 against 0.11.0: strings, collections, memory limit and eviction, authentication; Redis 8.12 as a one-time reference |
 
-> **Out of date.** The rows against Kafka, NATS and the other brokers were measured with
-> RStratix 0.5.0 and 0.6.0 (2026-12-02/03) and have not been measured again. They are not a
-> statement about the current release. The table below says what each page still describes.
+The newest measurements come first. The [older matrix](#results) (0.6.0, 2026-12-02/03)
+covers more processor and memory limits and larger messages.
 
-**Latency is deliberately not reported.** No broker is declared the overall winner.
+## Comparison of 2026-12-24
+
+RStratix (development version 0.17) and five other brokers on one AWS machine, NATS with and
+without JetStream. 180 runs.
+**No broker lost or doubled a message.**
+
+**Where RStratix is ahead**
+
+- Small events: 1.12M/s, 3 times Kafka. With every write flushed before the confirmation,
+  171,000/s, a third more than Redpanda.
+- Delay at 20,000 messages/s: the lowest p50 and p99 of its class in all four workloads. (Kafka
+  has the lower p99.9 with 4 KiB events, 3.5 against 14 ms.)
+- Memory: 7 to 51 MiB, against 1 GiB for Kafka and 1.5 to 5.4 GiB for Redpanda (given 6.4 GiB).
+
+**Where it is behind**
+
+- **Jobs through one queue:** 1.17M/s, Kafka's topic with 8 partitions 1.72M. A queue with 8
+  shards reaches 2.15M ([below](#more-shards)).
+- **4 KiB messages:** Kafka is 22 % (events) and 35 % (jobs, one shard) faster.
+- **Jobs that are flushed before the confirmation:** Redpanda is 60 % (256 B) and 29 % (4 KiB) faster.
+- **Events of 4 KiB that are flushed first:** Pulsar is 6 % faster.
+- **Processor time at a steady, moderate rate:** about 3 to 5 times Kafka's, because messages leave one
+  by one. The new `linger` option trades this for delay ([below](#letting-messages-wait)).
+
+### Setup
+
+- **Machine:** 8 processors (AMD EPYC 9R14, one thread per core), 16 GB, one gp3 volume (set to
+  600 MB/s and 8,000 operations/s; one direct writer gets 281 MB/s), Ubuntu 26.04. Broker on
+  processors 0–3 with 8 GB, clients on 4–7, over loopback.
+- **Versions:** Kafka 4.4.0, Redpanda 26.3.1, NATS 2.15.3, RabbitMQ 4.0.5, Pulsar 5.0.1.
+- **Durability:** brokers are compared only within a class. The first confirms and flushes within
+  50 ms (Kafka and NATS set to that). The second flushes before it confirms (RabbitMQ with
+  quorum queues, Pulsar with `journalSyncData`). One node each, no copies.
+- **Workloads:** *events* are 1 producer and 2 subscribers that each get everything; *jobs* 4 producers
+  and 4 workers that share. Up to 1,000 unconfirmed messages per producer.
+- **Clients:** each broker's own. Kafka's and Pulsar's wait up to 2 ms to fill a batch; RStratix's
+  does not unless told to. Kafka and Redpanda have 8 partitions for jobs, RStratix one shard.
+- Median of 3 runs of 1M messages (throughput) or 8 s (delay). Best of a class in bold.
+
+### Throughput
+
+Messages per second, lowest and highest run in brackets.
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| *Confirmed first, on disk within 50 ms* | | | | |
+| RStratix | **1.12M [1.11M–1.14M]** | 178k [176k–178k] | 1.17M [1.16M–1.20M] | 168k [167k–168k] |
+| Kafka | 359k [351k–375k] | **217k [215k–236k]** | **1.72M [1.62M–1.75M]** | **227k [206k–230k]** |
+| NATS JetStream | 110k [110k–111k] | 58k [57k–59k] | 76k [75k–76k] | 46k [45k–46k] |
+| *On disk before the confirmation* | | | | |
+| RStratix `fsync=always` | **171k [170k–171k]** | 71k [70k–72k] | 253k [253k–256k] | 119k [117k–119k] |
+| Redpanda | 128k [126k–130k] | 51k [49k–54k] | **407k [401k–408k]** | **154k [149k–155k]** |
+| RabbitMQ | 19k [19k–19k] | 13k [13k–14k] | 44k [44k–44k] | 32k [32k–32k] |
+| Pulsar | 119k [117k–119k] | **75k [75k–75k]** | 242k [241k–249k] | 81k [81k–83k] |
+| *Memory only* | | | | |
+| NATS core | 1.67M [1.55M–1.73M] | 409k [403k–413k] | – | – |
+
+### Delay at 20,000 messages/s
+
+From sending to the consumer: p50 / p99 / p99.9 in ms.
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| *Confirmed first, on disk within 50 ms* | | | | |
+| RStratix | **0.06 / 0.34 / 1.32** | **0.08 / 0.95 / 14** | **0.05 / 0.88 / 1.55** | **0.06 / 1.44 / 11** |
+| Kafka | 1.22 / 2.27 / 3.39 | 1.34 / 2.49 / 3.49 | 1.87 / 76 / 148 | 1.93 / 78 / 151 |
+| NATS JetStream | 13 / 25 / 29 | 14 / 29 / 32 | 50 / 99 / 183 | 50 / 103 / 183 |
+| *On disk before the confirmation* | | | | |
+| RStratix `fsync=always` | **0.49 / 1.55 / 5.50** | **1.97 / 6.34 / 13** | **1.49 / 5.05 / 10** | **3.01 / 12 / 18** |
+| Redpanda | 4.43 / 6.60 / 7.88 | 7.80 / 13 / 21 | 7.12 / 75 / 146 | 7.59 / 75 / 147 |
+| RabbitMQ | 50 / 64 / 81 † | 75 / 98 / 110 † | 6.83 / 10 / 12 | 15 / 38 / 72 |
+| Pulsar | 12 / 18 / 22 | 15 / 24 / 31 | 12 / 18 / 21 | 15 / 23 / 29 |
+| *Memory only* | | | | |
+| NATS core | 0.05 / 0.07 / 0.34 | 0.06 / 0.09 / 0.33 | – | – |
+
+† did not reach 20,000/s. Kafka's and Redpanda's p99 for jobs includes the first moments after their
+consumers were given partitions.
+
+### Processor time and memory
+
+Processor seconds of the broker per million messages, at 20,000 messages/s:
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| *Confirmed first, on disk within 50 ms* | | | | |
+| RStratix | 37.6 | 49.9 | 51.2 | 57.4 |
+| Kafka | **10.0** | **10.3** | **17.9** | **21.1** |
+| NATS JetStream | 30.2 | 38.6 | 53.9 | 64.6 |
+| *On disk before the confirmation* | | | | |
+| RStratix `fsync=always` | 9.6 | **9.9** | 14.5 | **13.8** |
+| Redpanda | 10.9 | 14.5 | 33.9 | 37.0 |
+| RabbitMQ | 72.6 | 114.8 | 67.1 | 75.9 |
+| Pulsar | **8.9** | 15.1 | **11.7** | 17.9 |
+| *Memory only* | | | | |
+| NATS core | 11.7 | 13.4 | – | – |
+
+The same at full speed:
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| *Confirmed first, on disk within 50 ms* | | | | |
+| RStratix | **1.1** | 7.1 | 1.5 | 8.4 |
+| Kafka | 2.7 | **7.0** | **0.8** | **5.2** |
+| NATS JetStream | 13.5 | 29.1 | 22.1 | 37.7 |
+| *On disk before the confirmation* | | | | |
+| RStratix `fsync=always` | **1.3** | **8.5** | 3.0 | 10.0 |
+| Redpanda | 1.7 | 8.9 | 1.8 | **9.3** |
+| RabbitMQ | 73.0 | 115.0 | 39.3 | 60.0 |
+| Pulsar | 2.6 | 12.6 | **1.6** | 11.5 |
+| *Memory only* | | | | |
+| NATS core | 1.1 | 4.1 | – | – |
+
+Peak memory at 20,000 messages/s in MiB, without the page cache. Kafka's heap was set to
+1 GiB:
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| *Confirmed first, on disk within 50 ms* | | | | |
+| RStratix | **7** | **36** | **12** | **35** |
+| Kafka | 1,002 | 1,032 | 1,012 | 1,038 |
+| NATS JetStream | 111 | 1,315 | 34 | 94 |
+| *On disk before the confirmation* | | | | |
+| RStratix `fsync=always` | **10** | **51** | **10** | **24** |
+| Redpanda | 1,500 | 4,589 | 1,600 | 5,536 |
+| RabbitMQ | 309 | 429 | 342 | 644 |
+| Pulsar | 539 | 1,763 | 813 | 1,877 |
+| *Memory only* | | | | |
+| NATS core | 8 | 192 | – | – |
+
+### More shards
+
+A queue with 8 shards, like Kafka's 8 partitions (messages per second):
+
+| | 1 shard | 8 shards | 8 shards, `linger` 2 ms | Kafka, 8 partitions | Redpanda, 8 partitions |
+|---|---|---|---|---|---|
+| 256 B | 1.17M | **2.15M** [2.10M–2.19M] | **2.42M** [2.36M–2.42M] | 1.72M | |
+| 4 KiB | 168k | 234k [135k–271k] | not measured | 227k | |
+| 256 B, `fsync=always` | 253k | 100k | not measured | | **407k** |
+| 4 KiB, `fsync=always` | 119k | 49k | not measured | | **154k** |
+
+- Shards let more processors work on one queue. Order then holds per key, not for the whole queue.
+- **With `fsync=always` use one shard.** Each shard flushes a file of its own, and the volume can only
+  do so many flushes.
+  One flush for all shards of a node would remove that limit; it is planned, not built.
+
+### Letting messages wait
+
+`linger` lets a message, or an acknowledgement, wait up to 2 ms for others, as Kafka's client
+does ([how](../SCALING.md#letting-messages-wait-for-others)). 256 B at 20,000 messages/s:
+
+| | Events: processor s per million | p50 / p99 / p99.9, ms | Jobs: processor s per million | p50 / p99 / p99.9, ms |
+|---|---|---|---|---|
+| RStratix, at once (default) | 37.6 | **0.06 / 0.34 / 1.32** | 51.2 | **0.05 / 0.88 / 1.55** |
+| RStratix, `linger` 2 ms | **3.9** | 1.12 / 2.12 / 2.39 | **11.9** | 1.09 / 2.21 / 2.91 |
+| Kafka, `linger.ms` 2 | 10.0 | 1.22 / 2.27 / 3.39 | 17.9 | 1.87 / 76 / 148 |
+
+### Limits
+
+- One machine and loopback: no network delay and no replication. Replicated writes of RStratix are in
+  [multi-node-aws.md](multi-node-aws.md); the other brokers were not measured with copies.
+- A network volume. Local disks flush faster, which helps the second class most.
+- Four broker processors. Brokers that spread work over many cores gain more on larger machines.
+- Raw data is not kept in the repository. Reproduce with
+  [bench/matrix/run_matrix.sh](../../bench/matrix/run_matrix.sh).
+
+> **Older pages.** The rows below against Kafka, NATS and the other brokers were measured with
+> RStratix 0.5.0 and 0.6.0 (2026-12-02/03). They are not a statement about the current
+> release. The table says what each page still describes.
 
 ## Which RStratix version each page measured
 
-The table compares with **0.14.0**. 0.15.0 and 0.16.0 have not been benchmarked. Benchmarks are not rerun for every release. Each page
+The table compares with **0.14.0**. 0.15.0 and 0.16.0 have not been benchmarked; the development version 0.17 is measured [above](#comparison-of-2026-12-24). Benchmarks are not rerun for every release. Each page
 gives the version it measured; this table collects them.
 
 | Page | RStratix measured | Date | Still describes 0.14.0? |

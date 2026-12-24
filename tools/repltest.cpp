@@ -19,6 +19,11 @@
 // --scenario txn: the same, but every producer writes transactions (publish_txn) across two
 // streams and a queue: each must arrive everywhere exactly once.
 //
+// --scenario deadletter: jobs go to two replicated queues and none is ever done. One queue's
+// jobs are refused by a consumer (every second one until max_deliveries), the other's expire.
+// Leaders are SIGKILLed meanwhile. In the end the dead-letter queue, replicated too, must have
+// every acknowledged job exactly once, and the other two must be empty on every copy.
+//
 // --leaders N (stream, membership, txn): the partitions of the stream are led by N groups,
 // spread over the nodes.
 //
@@ -720,6 +725,116 @@ int stream_scenario(const Args& a) {
   return g_fail ? 1 : 0;
 }
 
+int deadletter_scenario(const Args& a) {
+  const std::vector<std::string> from{"refused", "expiring"};
+  const std::string dead = "dead";
+  constexpr int kProducers = 4, kBatch = 50;
+  json::object result{{"scenario", "deadletter"}, {"replicas", 3}, {"tls", !a.pki.empty()}};
+  Cluster c(a);
+  for (int i = 1; i <= 3; ++i) c.start(i);
+  client::ClusterOptions o;
+  for (int i = 1; i <= 3; ++i) o.endpoints.push_back(c.client_addr(i));
+  o.client.connect_timeout = 1s;
+  o.client.request_timeout = 3s;
+  std::unique_ptr<client::ClusterClient> cc;
+  for (auto t = Clock::now(); !cc && ms_since(t) < 20000; std::this_thread::sleep_for(100ms))
+    if (auto r = client::ClusterClient::connect(o)) cc = std::move(*r);
+  if (!cc) return std::cerr << "no node answers\n", 1;
+  for (auto cfg : {json::object{{"name", dead}},
+                   json::object{{"name", from[0]}, {"dead_letter_queue", dead}, {"max_deliveries", 2}},
+                   json::object{{"name", from[1]}, {"dead_letter_queue", dead}, {"message_ttl_ms", 300}}}) {
+    cfg["replicas"] = 3;
+    cfg["dedup_window_ms"] = 3'600'000;
+    if (auto r = cc->admin({{"op", "queue.create"}, {"config", cfg}}); !r) return std::cerr << "create: " << r.error().message << "\n", 1;
+  }
+  auto refuse = cc->consume(from[0], 200, [&](client::Delivery d, client::Client& on) { (void)on.nack(from[0], d.tag, id_of(d.msg.payload) % 2 == 0, 1); });
+  if (!refuse) return std::cerr << "consume: " << refuse.error().message << "\n", 1;
+  std::atomic<bool> stop{false};
+  std::atomic<std::uint64_t> retries{0};
+  std::vector<std::uint64_t> last(kProducers, 0);
+  std::vector<std::thread> ps;
+  for (int k = 0; k < kProducers; ++k)
+    ps.emplace_back([&, k] {
+      auto& queue = from[static_cast<std::size_t>(k) % 2];
+      while (!stop) {
+        std::vector<Message> ms;
+        for (int i = 0; i < kBatch; ++i) {
+          Message m;
+          auto id = static_cast<std::uint64_t>(k) << 40 | (last[static_cast<std::size_t>(k)] + static_cast<std::uint64_t>(i));
+          m.msg_id = std::format("job-{}", id);
+          m.payload = payload(id);
+          ms.push_back(std::move(m));
+        }
+        for (;;) {  // the same ids until all are stored
+          using Acks = std::vector<Result<std::uint64_t>>;
+          auto r = cc->with<Acks>(queue, true, [&](client::Client& on) -> Result<Acks> {
+            auto acks = on.publish_queue_batch(queue, ms);
+            if (acks)
+              for (auto& x : *acks)
+                if (!x) return std::unexpected(x.error());  // also "not the leader": then the next node is asked
+            return acks;
+          }, 10s);
+          if (r) break;
+          ++retries;
+          std::this_thread::sleep_for(20ms);
+        }
+        last[static_cast<std::size_t>(k)] += kBatch;
+        std::this_thread::sleep_for(std::chrono::milliseconds(a.pace_ms ? a.pace_ms : 50));
+      }
+    });
+  auto t0 = Clock::now();
+  int kills = 0;
+  while (ms_since(t0) < a.seconds * 1000.0) {
+    std::this_thread::sleep_for(1500ms);
+    const std::string of = kills % 3 == 0 ? dead : from[static_cast<std::size_t>(kills % 3 - 1)];
+    int l = c.wait_leader(of);
+    if (!l) {
+      fail("no leader");
+      break;
+    }
+    c.fault(l, "kill");
+    ++kills;
+    std::this_thread::sleep_for(1000ms);
+    c.repair(l, "kill");
+    std::cerr << std::format("  leader {} of {} killed\n", l, of);
+  }
+  stop = true;
+  for (auto& t : ps) t.join();
+  std::uint64_t total = 0;
+  for (auto n : last) total += n;
+  auto left = [&](int i, const std::string& q) {
+    auto o = c.info(i, q);
+    return o.empty() ? 1 : depth_of(o) + o.at("dead_letters_waiting").to_number<std::uint64_t>();
+  };
+  auto settled = Clock::now();
+  for (auto& q : from)
+    for (int i = 1; i <= 3; ++i) {
+      while (left(i, q) && ms_since(settled) < 60000) std::this_thread::sleep_for(100ms);
+      if (auto n = left(i, q)) fail(std::format("{} jobs are left in {} on node {}", n, q, i));
+    }
+  result["settled_after_ms"] = ms_since(settled);
+  cc->cancel(*refuse);
+  auto got = drain_jobs(*cc, dead, total);
+  std::uint64_t doubled = 0, missing = 0;
+  for (auto& [_, n] : got) doubled += n > 1;
+  for (int k = 0; k < kProducers; ++k)
+    for (std::uint64_t i = 0; i < last[static_cast<std::size_t>(k)]; ++i) missing += !got.contains(static_cast<std::uint64_t>(k) << 40 | i);
+  if (missing) fail(std::format("{} of {} jobs are not in the dead-letter queue", missing, total));
+  if (doubled) fail(std::format("{} jobs came twice", doubled));
+  result["dead_letters"] = total;
+  result["leader_kills"] = kills;
+  result["publish_retries"] = retries.load();
+  result["missing"] = missing;
+  result["doubled"] = doubled;
+  result["ok"] = g_fail == 0;
+  std::cout << "RESULT " << json::serialize(result) << std::endl;
+  cc.reset();
+  for (int i = 1; i <= 3; ++i) c.kill(i, SIGTERM);
+  std::error_code ec;
+  if (!g_fail) fs::remove_all(a.data, ec);
+  return g_fail ? 1 : 0;
+}
+
 // The whole cluster is exchanged, one machine at a time, while it serves.
 int membership_scenario(const Args& a) {
   const std::string name = "events", queue = "jobs";
@@ -932,7 +1047,7 @@ int main(int argc, char** argv) {
   Args a;
   auto usage = [](std::ostream& o) {
     o << "usage: rstratix-repltest --daemon PATH --data DIR [--seconds N] [--port N] [--pki DIR]\n"
-         "                         [--scenario replication|resync|stream|txn|membership] [--leaders N] [--backlog N] [--wipe 0|1]\n"
+         "                         [--scenario replication|resync|stream|txn|membership|deadletter] [--leaders N] [--backlog N] [--wipe 0|1]\n"
          "                         [--snapshot-every N] [--rounds N] [--preload MIB] [--pace-ms N]\n"
          "                         [--remote HOST,HOST,... [--ssh 'ssh ... {host}'] [--faults kill,power,partition]]\n"
          "Starts three rstratixd processes under DIR (wiped first and removed on success).\n";
@@ -976,6 +1091,7 @@ int main(int argc, char** argv) {
   if (a.scenario == "resync") return resync_scenario(a);
   if (a.scenario == "stream" || a.scenario == "txn") return stream_scenario(a);
   if (a.scenario == "membership") return membership_scenario(a);
+  if (a.scenario == "deadletter") return deadletter_scenario(a);
   const std::string q = "jobs";
   json::object result{{"scenario", "replication"}, {"replicas", 3}, {"tls", !a.pki.empty()}};
 

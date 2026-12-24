@@ -4,8 +4,8 @@ image:
   tag: "0.15.0"
   pullPolicy: IfNotPresent
 
-# Data replication is not implemented yet: each replica is an independent node.
-# Keep 1 unless you run separate clusters/partitions per replica on purpose.
+# This chart does not configure replication between its pods: each replica is an independent
+# node. Keep 1. For a replicated cluster see docs/REPLICATION.md.
 replicas: 1
 
 profile: standard          # minimal | standard | full | production | ...

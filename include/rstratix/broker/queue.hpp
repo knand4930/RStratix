@@ -108,13 +108,19 @@ inline std::uint64_t tag_seq(std::uint64_t tag) { return tag >> kShardBits; }
 
 class Queue {
  public:
-  using DeadLetterFn = std::function<void(const QueueConfig&, Message, const std::string& reason)>;
+  // What became of a dead letter that was handed over: stored (or dropped for good), waiting
+  // (dead_letter_done(id) follows, on any thread), or not possible now (tried again).
+  enum class DeadResult : std::uint8_t { stored, waiting, retry };
+  using DeadLetterFn = std::function<DeadResult(const QueueConfig&, Message, const std::string& reason, std::uint64_t id)>;
 
   static Result<std::unique_ptr<Queue>> open(QueueConfig cfg, const std::filesystem::path& dir,
                                              const storage::LogConfig& defaults);
   ~Queue();
 
+  // A job with somewhere to go (dead_letter_queue or dead_letter_exchange) stays in this
+  // queue, delivered to nobody, until it is stored there.
   void set_dead_letter(DeadLetterFn fn);
+  void dead_letter_done(std::uint64_t id, bool stored);
   Result<std::uint64_t> publish(Message m);
   // Many messages under one lock, one store write, one dispatch; a result per message.
   std::vector<Result<std::uint64_t>> publish_batch(std::vector<Message> ms);
@@ -194,7 +200,9 @@ class Queue {
   using RetryFn = std::function<void(std::vector<Retry>)>;
   // on_retry: requeues decided here (nack, ack timeout), so retry counts and delays
   // survive a failover.
-  void set_replicated(RemovedFn on_removed, RetryFn on_retry = {});
+  // leads: whether this copy may decide such removals now (called under the queue lock).
+  // Without it the copy only applies what it is told.
+  void set_replicated(RemovedFn on_removed, RetryFn on_retry = {}, std::function<bool()> leads = {});
   void set_schema_registry(std::shared_ptr<const SchemaRegistry> r) { schemas_ = std::move(r); }
   void apply_retry(const Retry& r);
   bool replicated() const;
@@ -236,7 +244,7 @@ class Queue {
   std::uint64_t first_seq() const;  // lowest stored sequence (everything below is settled)
 
  private:
-  enum class State : std::uint8_t { none, ready, delayed, inflight };
+  enum class State : std::uint8_t { none, ready, delayed, inflight, dead };
   struct Entry {
     std::uint64_t seq = 0;
     std::uint8_t prio = 0;
@@ -274,6 +282,22 @@ class Queue {
   Queue() = default;
   void recover();
   void run_effects(Effects& fx);
+  void report_removals();
+  void deliver(Effects& fx);
+  void dead_locked(Entry& e, Effects& fx, const char* reason);
+  Message dead_message_locked(const Entry& e, const char* reason) const;
+  // The queues whose dead letters this thread is handing over right now. An answer that comes
+  // before the call returns is only noted then: sending the next ones from inside it would
+  // nest once per message.
+  struct Sending {
+    const Queue* q;
+    Effects* fx;
+    Sending* outer;
+  };
+  static thread_local Sending* sending_;
+  bool send_dead(Effects& fx);
+  void settle_dead(std::span<const std::uint64_t> stored, std::span<const std::uint64_t> failed, Effects& fx);
+  bool decides_locked() const { return !replicated_ || (leads_ && leads_()); }
   void dispatch_locked(Effects& fx, std::int64_t now);
   void make_ready_locked(Entry& e);
   void make_delayed_locked(Entry& e, std::int64_t at);
@@ -324,6 +348,26 @@ class Queue {
   std::unique_ptr<DispatchPolicy> dispatcher_;
   DedupWindow dedup_{0};
   DeadLetterFn dead_letter_;
+  // Jobs on their way to the dead-letter target, and those of them not handed over yet.
+  // Messages that never were in the queue, or had to make room, wait in loose_ instead.
+  struct Dead {
+    const char* reason;
+    bool sent = false;
+  };
+  struct Loose {
+    Message msg;
+    std::string reason;
+    std::int64_t retry_at = 0;  // 0 = handed over
+  };
+  static constexpr std::uint64_t kLoose = 1ull << 63;
+  static constexpr std::size_t kDeadWindow = 1'000;  // handed over at once
+  std::unordered_map<std::uint64_t, Dead> dead_;
+  std::deque<std::uint64_t> dead_unsent_;
+  std::size_t dead_sent_ = 0;
+  std::map<std::uint64_t, Loose> loose_;
+  std::uint64_t loose_next_ = 0;
+  std::atomic<bool> dead_work_{false};
+  std::function<bool()> leads_;
   RemovedFn on_removed_;
   std::shared_ptr<const SchemaRegistry> schemas_;
   RetryFn on_retry_;

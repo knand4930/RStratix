@@ -299,6 +299,25 @@ Check the installed version with `rstratix version`.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
 
+### Upgrading to 0.17
+
+- No data migration.
+- **Cluster features need every node upgraded first:** streams with several `leaders`
+  ([REPLICATION.md](REPLICATION.md#several-leaders-for-one-stream)) and `publish_txn` on
+  replicated streams and queues ([REPLICATION.md](REPLICATION.md#transactions)).
+- **The cache starts with one thread** and adds more while it is busy (`cache_threading = auto`).
+  Before, it started one per core with the first connection. `cache_threading = multi` keeps
+  that. `cache_io_threads` is now the most `auto` may use.
+- **Logins with an unknown tenant are refused** on cluster members, and on nodes where a
+  tenant was ever registered ([TENANTS.md](TENANTS.md#model)). Before the upgrade, create
+  each tenant on every node. If you use the `tenant` of tokens as a label only, set
+  `unknown_tenant = label`.
+- **Dead letters stay in their queue until the target has stored them**
+  ([REPLICATION.md](REPLICATION.md#dead-letters)). A target that is missing or unreachable
+  now makes the source queue grow; `dead_letters_waiting` in the queue's information shows it.
+- `cache_threading = single` is new: the whole cache on one thread
+  ([CACHE.md](CACHE.md#threading-modes)).
+
 ### Upgrading to 0.16
 
 - No data migration: data directories and configuration files from 0.15 work unchanged.

@@ -177,7 +177,12 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
   tcp::acceptor acceptor;
   // TLS (optional): mutual certificate verification against the cluster CA; with a
   // name prefix, a node's certificate CN must be <prefix><id> (per-node identity).
-  std::shared_ptr<ssl::context> tls_client, tls_server;
+  std::shared_ptr<ssl::context> tls_client, tls_server;  // tls_mu: replaced by a reload
+  mutable std::mutex tls_mu;
+  std::shared_ptr<ssl::context> tls(bool server) const {
+    std::lock_guard lk(tls_mu);
+    return server ? tls_server : tls_client;
+  }
   std::string tls_cn_prefix;
   std::atomic<std::uint64_t> tls_failures{0};
 
@@ -261,8 +266,9 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
   // TLS client handshake on a connected peer socket (verifies the peer's certificate).
   static asio::awaitable<bool> tls_connect(std::shared_ptr<Impl> self, std::shared_ptr<PeerConn> p) {
     using namespace asio::experimental::awaitable_operators;
-    if (!self->tls_client) co_return true;
-    p->tls = std::make_unique<TlsStream>(p->sock, *self->tls_client);
+    auto ctx = self->tls(false);
+    if (!ctx) co_return true;
+    p->tls = std::make_unique<TlsStream>(p->sock, *ctx);
     asio::steady_timer timeout(p->strand);
     timeout.expires_after(5s);
     auto r = co_await (p->tls->async_handshake(ssl::stream_base::client, kTuple) || timeout.async_wait(kTuple));
@@ -405,8 +411,8 @@ struct Transport::Impl : std::enable_shared_from_this<Transport::Impl> {
       }
     });
     bool ok = true;
-    if (self->tls_server) {
-      c->tls = std::make_unique<TlsStream>(c->sock, *self->tls_server);
+    if (auto ctx = self->tls(true)) {
+      c->tls = std::make_unique<TlsStream>(c->sock, *ctx);
       auto [hec] = co_await c->tls->async_handshake(ssl::stream_base::server, kTuple);
       if (hec) {
         ++self->tls_failures;
@@ -536,9 +542,11 @@ void Transport::set_tls(const TlsOptions& o) {
     ctx->set_verify_mode(server ? ssl::verify_peer | ssl::verify_fail_if_no_peer_cert : ssl::verify_peer);
     return ctx;
   };
-  impl_->tls_client = make(ssl::context::tls_client, false);
-  impl_->tls_server = make(ssl::context::tls_server, true);
-  impl_->tls_cn_prefix = o.node_cn_prefix;
+  auto client = make(ssl::context::tls_client, false), server = make(ssl::context::tls_server, true);
+  std::lock_guard lk(impl_->tls_mu);
+  if (!impl_->tls_server) impl_->tls_cn_prefix = o.node_cn_prefix;  // read without the lock later on
+  impl_->tls_client = std::move(client);
+  impl_->tls_server = std::move(server);
 }
 
 void Transport::start() {
@@ -797,7 +805,7 @@ boost::json::object Transport::stats() const {
                              {"inbound_open", im.inbound.size()},
                              {"bytes_received", in_bytes},
                              {"frames_received", in_frames},
-                             {"auth_failures", im.auth_failures.load()}, {"tls", im.tls_server != nullptr}, {"tls_failures", im.tls_failures.load()},
+                             {"auth_failures", im.auth_failures.load()}, {"tls", im.tls(true) != nullptr}, {"tls_failures", im.tls_failures.load()},
                              {"spoofed_dropped", im.spoofed.load()},
                              {"unknown_peer_dropped", im.unknown_peer.load()},
                              {"decode_errors", im.decode_errors.load()}};

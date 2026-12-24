@@ -1,7 +1,7 @@
 # Production readiness
 
 Audience: people deciding whether to run RStratix, and engineers choosing what to build next.
-State of the code on 2026-12-23 (0.17, unreleased). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
+State of the code on 2026-12-24 (0.17, unreleased). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
 has the feature-by-feature evidence.
 
 ## Verdict
@@ -19,9 +19,9 @@ be produced again or is backed up.
 | Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. Needs a passed soak |
 | Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). Needs a passed soak |
 | Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). Needs a passed soak |
-| Kafka clients, single node | Tested with Kafka 4.4's tools and Java client. Other client libraries are untested |
-| Kafka transactions | Tested with SIGKILL of servers, on one node and on three (one machine). Three separate machines are untested |
-| Exactly-once processing | Shown for consume-transform-produce with Kafka's Java client, on one node and on three nodes on one machine, while servers are killed; and for the windows and joins of `rstratix-connect` ([CONNECTORS.md](CONNECTORS.md)), while it and the nodes are killed on one machine. Kafka Streams is untested |
+| Kafka clients | Tested with Kafka 4.4's tools, Java client and Kafka Streams, and with librdkafka, kafka-python, franz-go, sarama, kafka-go and KafkaJS ([KAFKA.md](KAFKA.md#tested-with)). Kafka Connect is untested |
+| Kafka transactions | Tested on three separate machines with kills, cut-off nodes and power loss. Needs a passed soak |
+| Exactly-once processing | Shown for consume-transform-produce with Kafka's Java client, and for Kafka Streams (`exactly_once_v2`), on three machines while nodes are killed, cut off and lose power; and for the windows and joins of `rstratix-connect` ([CONNECTORS.md](CONNECTORS.md)) under the same faults |
 
 ## Classification
 
@@ -35,27 +35,32 @@ be produced again or is backed up.
 | Streams, queues, exchanges, consumer groups (one node) | Verified | crash, corruption and disk-full tests |
 | Queue replication | Verified | three machines |
 | Stream replication | Verified | three machines, 27 leader faults |
-| Leader and replica placement per partition | Limited by design | one Raft group per stream: its partitions share a leader and a replica set |
-| Adding, removing and replacing replicas | Lightly tested | on four machines with 512 MiB per copy, on one machine with 4 GiB (G2). Replacing a dead machine is a command, not automatic |
-| Kafka protocol | Lightly tested | Java client and tools only; throughput measured only on a busy machine |
+| Several leaders per stream | Verified | up to 64 (`leaders`, set at creation); 17 leader faults on three machines. No faster than one leader where the disk is the limit (G5). All partitions of a stream still have the same replicas |
+| Adding, removing and replacing replicas | Verified | on four machines with 4 GiB per copy and 15 leader faults (G2); one pause of 18.5 s. Replacing a dead machine is a command, not automatic |
+| Kafka protocol | Verified | seven client libraries, Kafka Streams and Kafka's tools; throughput measured only on a busy machine |
 | Kafka SCRAM and PLAIN logins | Verified | unit tests and `tools/kafka-interop.sh` |
 | Transactions, one node | Verified | SIGKILL during commit |
-| Kafka transactions, cluster | Lightly tested | servers killed at every step; not on separate machines |
-| RStratix's own transactions, cluster | Missing | refused with an error |
+| Kafka transactions, cluster | Verified | servers stopped between every two steps; three machines with 43 faults. A rare crash of the coordinator was found and fixed on 2026-12-24, after those runs |
+| RStratix's own transactions (`publish_txn`), cluster | Verified | all or nothing on every copy; three machines, 20 leader faults. No read isolation: a reader may see one stream's part before another's |
 | Overload control: CPU, memory, disk space, descriptors | Verified | |
 | Overload control: disk latency, replica lag | Lightly tested | disk latency tested with injected values; replica lag not tested with a slow replica |
 | Adaptive prefetch | Verified | `prefetch_target_ms`, off by default |
-| Dynamic batching | Missing | |
+| Dynamic batching | Lightly tested | `target_ms` and `linger` of the C++ client, off by default; measured on one machine |
+| Cache threading: `auto`, `single`, `multi` | Verified | every cache test in each mode, and no data race reported by ThreadSanitizer in any mode ([CACHE.md](CACHE.md#threading-modes)) |
+| Dead letters | Verified | stay in their queue until the target has them, also a replicated one; 93,100 through 24 leader kills on one machine, none lost or doubled. At least once |
+| Tenant isolation | Verified | a login whose tenant the node does not know is refused; tenants are created on each node |
+| TLS certificates | Verified | reloaded without a restart, except QUIC |
 | Tenant quotas | Verified | connections, consumers, storage, memory, message size, publish and delivery rate; per node, not per cluster |
 | Metrics, alerts, p50 to p99.99 | Verified | quantiles are bucket bounds, at most 25 % too high |
 | Trace export (OTLP) | Lightly tested | requests and publishes; tested against a stub, not a real collector. No delivery or replication spans |
 | Backup, verify, restore | Verified | node stopped; no online or incremental backup |
 | Tiered storage, second volume | Lightly tested | crash at each step of a move, damaged copy, missing volume; not yet under SIGKILL or on a slow volume |
 | Tiered storage, S3-compatible store | Lightly tested | failures, outage, damage and lost objects against a small store in the tests; 100 MB in Amazon S3 with 8 kills during uploads, all read back right; no long run |
-| Stream processing | Lightly tested | stateless pipelines in the broker; windows, joins and look-ups in `rstratix-connect`, state in memory; killed on one machine only, no long run |
-| Connectors ([CONNECTORS.md](CONNECTORS.md)) | Lightly tested | file source (exactly once) and HTTP sink (at least once), 1,034 kills; no other kinds, no long run |
-| Runtime CPU selection | Partial | CRC-32C only |
-| NUMA placement, `io_uring`, `O_DIRECT` | Missing | |
+| Stream processing | Lightly tested | stateless pipelines in the broker; windows, joins and look-ups in `rstratix-connect`, state in memory; tested on three machines with faults; no long run |
+| Connectors ([CONNECTORS.md](CONNECTORS.md)) | Lightly tested | file source (exactly once) and HTTP sink (at least once), 1,034 kills on one machine and 197 on three with node faults; no other kinds, no long run |
+| Runtime CPU selection | Partial | CRC-32C only; AVX2 and AVX-512 versions of the other kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
+| `io_uring`, `O_DIRECT` | Rejected | measured: no gain over the present log, which writes zeros ahead |
+| NUMA placement | Missing | no machine with several memory nodes to measure on |
 | Endurance | Missing | no passed 24-hour run; two are running |
 
 ## Gap report
@@ -87,8 +92,11 @@ Ordered by risk to a user's data and service, highest first.
   - A node restarted with an unfinished queue copy, whose known replicas were all gone,
     blocked for ever and could not be stopped.
 - **With 4 GiB per copy:** 20 of 20 rounds with 15 leader kills on one machine, nothing lost or
-  doubled. **Open:** the same on separate machines with power loss and partitions; an earlier
-  run there stopped after 10 of 30 rounds because of the test's client, which is fixed.
+  doubled.
+- **The same on four separate machines, met on 2026-12-24:** 20 of 20 rounds with 15 leader faults
+  (kill, cut off, power loss), 5.9 million messages, nothing lost or doubled
+  ([report](benchmarks/multi-node-aws.md#replacing-every-replica-with-4-gib-of-data)).
+- **Open:** the longest pause in writes was 18.5 s. It is not explained yet.
 
 ### G3. Replicated streams not tested on separate machines: closed
 
@@ -98,7 +106,7 @@ Ordered by risk to a user's data and service, highest first.
 - **Found and fixed on the way:** a power loss could leave a node with an empty `FORMAT` file,
   and it then refused to start.
 
-### G4. Transactions in a cluster: done for Kafka clients
+### G4. Transactions in a cluster: closed
 
 - **Done:** Kafka transactions on replicated topics, with consumer offsets
   ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)). Records of an open transaction and the
@@ -112,18 +120,26 @@ Ordered by risk to a user's data and service, highest first.
   group's offsets while the other one's transaction was still open, and then process the same
   input again. This also affected a single node.
 - **Open:**
-  - The same on separate machines, with partitions and power loss.
-  - RStratix's own transactions (`publish_txn`) still cover streams and queues of one node only.
-  - Throughput has not been measured. All transactions pass through one node.
+  - All transactions pass through one node: on three machines with one CPU each, `publish_txn`
+    carried 112 transactions/s from the test's 4 producers, faults included. More was not tried.
+- **On separate machines, met on 2026-12-24:** Kafka transactions through 43 faults and
+  `publish_txn` through 20 leader faults, with kills, cut-off nodes and power loss: nothing
+  lost, doubled or partly applied.
 
-### G5. One leader for all partitions of a stream
+### G5. One leader for all partitions of a stream: implemented, target not met
 
-- **Impact:** a busy stream cannot use more than one machine for writes.
-- **Cause:** chosen so that a batch across partitions is atomic.
-- **Depends on:** G2 and G4 (cross-partition atomicity then needs markers).
-- **Plan:** optional groups per partition range, a placement controller, leader balancing.
+- **Done:** `leaders` spreads the partitions over up to 64 leaders, balanced over the nodes
+  ([REPLICATION.md](REPLICATION.md#several-leaders-for-one-stream)). A batch is then atomic per
+  leader; `publish_txn` makes it atomic across them.
 - **Accepted when:** write throughput of a 12-partition stream on three machines is at least
-  twice that of one leader.
+  twice that of one leader. **Not met on 2026-12-24:** with 100-byte messages, one leader takes
+  466,000 messages/s, 3 take 401,000–422,000 and 6 take 378,000
+  ([numbers](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)).
+- **Cause:** the disks (125 MB/s) were the limit, not the leader's processor. Every message is
+  written twice on each node, to the Raft log and to the partition.
+- **Next:** measure on machines with fast disks, where the leader's processor or network is the
+  limit; then let a partition be read from the Raft log, so that a message is written once.
+- **Until then:** keep `leaders = 1` unless one machine's processor is full.
 
 ### G6. Overload control: closed
 
@@ -142,26 +158,29 @@ Ordered by risk to a user's data and service, highest first.
   locally before its copy has been verified. **Met** by tests that stop at each step
   of a move, damage the copy and take the volume or the store away.
 - **S3-compatible stores: implemented**, with a read-back check before the local file is deleted
-  and a read cache in memory. Open: a run of days, stores other than Amazon's, credentials from an
-  instance role.
+  and a read cache in memory. Tested with Amazon S3, MinIO,
+  SeaweedFS, Garage and Zenko CloudServer. Open: a run of days, credentials from an instance role.
 
 ### G8. Few connectors, state of processors in memory only
 
 - **State: mostly closed.** `rstratix-connect` has a file source, an HTTP sink, windows, joins in
   time and look-ups ([CONNECTORS.md](CONNECTORS.md)).
-- **Impact:** other systems need a connector written in C++; Kafka Streams and Connect are
-  untested; the state of a partition must fit into memory; the last windows of a quiet partition
+- **Impact:** other systems need a connector written in C++; Kafka Connect is untested; the state of a partition must fit into memory; the last windows of a quiet partition
   wait for its next message.
 - **Accepted when:** results equal a batch computation over the same input after 100 random
-  kills. **Met on one machine;** open: separate machines, and a run of 24 hours.
+  kills. **Met,** also on three machines with node faults (2026-12-24). Open: a run of 24 hours.
 - **Found and fixed on the way:** a group consumer whose handler was slower than its session lost
   its place, its commit was refused, and it got the same messages again without end; every
   WebSocket connection leaked 191 bytes.
 
-### G9. Little use of the hardware beyond CRC-32C
+### G9. Use of the hardware: measured, one change made
 
 - **Impact:** performance only.
-- **Plan:** measure first; add a variant only where a benchmark gains at least 10 %.
+- **Rule:** a variant is added only where a benchmark gains at least 10 %.
+- **Done:** the log of replicated streams and queues writes zeros ahead: 2.8 times the messages
+  per second for a single publisher, 2.5 % fewer in bulk
+  ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)).
+- **Open:** NUMA placement, for want of a machine to measure on.
 
 ## Roadmap
 
@@ -171,22 +190,28 @@ Ordered by risk to a user's data and service, highest first.
 | 2 | Dynamic membership: **done** | G2 | the cluster work below needs it |
 | 3 | Tenant memory and delivery quotas, adaptive prefetch: **done** | G6 | independent |
 | 4 | Second volume: **done**; object storage: **done** | G7 | independent |
-| 5 | Replicated transactions: **done for Kafka clients** | G4 | needs 2 |
+| 5 | Replicated transactions: **done** | G4 | needs 2 |
 | 6 | Connectors, stateful processing: **done**; more connectors | G8 | exactly-once state needs 5 |
-| 7 | Leaders per partition range | G5 | needs 2 and 5 |
+| 7 | Several leaders per stream: **implemented** | G5 | needs 2 and 5 |
 
 ## Reproducing the evidence
 
-| Check | Command | Result on 2026-12-23 |
+| Check | Command | Result on 2026-12-23 and 24 |
 |---|---|---|
-| Unit and integration tests | `ctest --test-dir build -j4` | 301 of 301 |
-| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 301 of 301, nothing reported |
+| Unit and integration tests | `ctest --test-dir build -j4` | 323 of 323 |
+| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 323 of 323, nothing reported |
 | Replacing all replicas under load | `rstratix-repltest --scenario membership --rounds 20` | 9 of 9 runs: 180 replacements, 135 leader kills, 4.1 M messages and 83 k jobs: none lost or doubled, copies equal. Longest pause for a publisher 2.0 to 3.5 s |
 | Replicated stream, three machines | `rstratix-repltest --scenario stream --remote ... --faults kill,power,partition` | 27 leader faults, 3,543,280 messages: none lost or doubled, copies equal |
 | Replacing replicas, four machines | `rstratix-repltest --scenario membership --remote ... --rounds 12 --preload 512` | 12 of 12 rounds, 9 leader faults: none lost or doubled, copies equal, longest pause 5.6 s |
 | Replacing replicas, one machine, 4 GiB per copy | `rstratix-repltest --scenario membership --rounds 20 --preload 4096` | 20 of 20 rounds, 15 leader kills, 4,547,660 messages and 142,976 jobs: none lost or doubled, copies equal, longest pause 3.2 s, slowest round 125 s |
 | Connectors, three local nodes | file → stream → HTTP receiver that fails 4 % of the requests; connector and nodes killed (test programs not in the repository) | 1,034 kills, 236,860 lines: all stored once and in order, all received; 6,662 received again with the same id |
 | Windows, three local nodes | two programs run the same processor; programs and nodes killed | 705 and 88 kills, 186,828 messages, 146,011 results: none missing, wrong or doubled | |
+| Stream with 6 leaders, three machines | `rstratix-repltest --scenario stream --leaders 6 --remote ... --faults kill,power,partition` | 17 leader faults, 2,755,520 messages: none lost or doubled, copies equal, longest pause 4.0 s |
+| `publish_txn`, three machines | `rstratix-repltest --scenario txn --leaders 3 --remote ... --faults kill,power,partition` | 20 leader faults, 28,801 transactions of 4 messages: none lost, doubled or partial, longest pause 4.9 s |
+| Kafka transactions, three machines | external Java program; nodes killed, cut off for 5 s or powered off | 43 faults, 477,822 records, 25,139 commits, 24 worker restarts: none lost, doubled or partial |
+| Kafka Streams 4.4, three machines | external Java program, `exactly_once_v2`, joins, windows and a repartition | 18 faults, 30 instance restarts: 71,600 results for 71,600 records |
+| Connectors, three machines | as above, on three machines | 15 node faults, 197 connector kills, 47,900 lines: stored once and in order, all received; 26 received again with the same id |
+| Windows, three machines | as above, on three machines | 14 node faults, 243 program kills, 166,864 messages, 130,189 results: none missing, wrong or doubled |
 | A flooding tenant | `rstratix-scaletest --scenario tenants` | p99 of the other tenant +0.9 % with a limit, +447 % without |
 | Kafka's own tools | `KAFKA_HOME=... tools/kafka-interop.sh` | 25 of 25 |
 | Kafka transactions while the server is killed | external Java program, not in the repository | 5 kills, 10,786 transactions: none lost, doubled or partial |

@@ -49,7 +49,9 @@ TEST("cluster transactions/streams and queues, through any node: all with their 
   Trio t;
   auto c = t.client();
   resources(*c);
-  auto acks = REQUIRE_OK(c->publish_txn(txn("first")));
+  Result<std::vector<client::Client::TxnAck>> first = err(Errc::unavailable, "");
+  CHECK(rtest::eventually([&] { return (first = c->publish_txn(txn("first"))).has_value(); }));  // every node has to hear of them first
+  auto acks = REQUIRE_OK(std::move(first));
   CHECK_EQ(acks.size(), 4u);
   for (int n = 0; n < 3; ++n) {
     auto d = t.direct(n);
@@ -106,7 +108,7 @@ TEST("cluster transactions/nodes stop under load: every transaction everywhere o
   Trio t(100);  // snapshots happen on the way
   auto c = t.client();
   resources(*c);
-  REQUIRE_OK(c->publish_txn(txn("first")));
+  CHECK(rtest::eventually([&] { return c->publish_txn(txn("first")).has_value(); }));  // every node has to hear of them first
   std::atomic<bool> stop{false};
   std::vector<std::set<std::string>> acked(4);
   std::vector<std::thread> producers;
@@ -150,5 +152,72 @@ TEST("cluster transactions/nodes stop under load: every transaction everywhere o
     CHECK(rtest::eventually([&] { return jobs(t, n).size() == b.size(); }));
     for (auto& [id, k] : jobs(t, n))
       if (k != 1 || !b.contains(id)) CHECK_EQ(id, "one job per transaction");
+  }
+}
+
+// A dead letter leaves its queue only when the dead-letter queue has it, and a copy that does
+// not lead decides nothing.
+TEST("cluster dead letters/rejected, expired and routed jobs reach a replicated dead-letter queue") {
+  Trio t;
+  auto c = t.client();
+  auto create = [&](json::object cfg) {
+    cfg["replicas"] = 3;
+    REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", std::move(cfg)}}));
+  };
+  create({{"name", "q"}});  // the dead letters: jobs() reads it
+  create({{"name", "work"}, {"dead_letter_queue", "q"}, {"max_deliveries", 1}});
+  create({{"name", "timed"}, {"dead_letter_queue", "q"}, {"message_ttl_ms", 300}});
+  create({{"name", "routed"}, {"dead_letter_exchange", "dlx"}, {"dead_letter_routing_key", "k"}});
+  for (int i = 0; i < 3; ++i) {
+    CHECK(rtest::eventually([&] { return t.rt[i]->broker().queue("routed") != nullptr; }));
+    auto d = t.direct(i);  // exchanges belong to a node
+    REQUIRE_OK(d->admin({{"op", "exchange.declare"}, {"config", {{"name", "dlx"}, {"type", "direct"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "dlx"}, {"binding", {{"destination", "q"}, {"key", "k"}}}}));
+  }
+  constexpr int kEach = 40;
+  std::set<std::string> want;
+  auto fill = [&](const std::string& queue, int round) {
+    for (int i = 0; i < kEach; ++i) {
+      auto id = std::format("{}-{}-{}", queue, round, i);
+      REQUIRE_OK(c->publish_queue(queue, msg(id, "x")));
+      want.insert(id);
+    }
+  };
+  auto refuse = [&](const std::string& queue) {  // on the leader, by hand
+    CHECK(rtest::eventually([&] {
+      for (int i = 0; i < 3; ++i) {
+        if (!t.rt[i]) continue;
+        auto d = t.direct(i);
+        if (auto got = d->get(queue, 100))
+          for (auto& g : *got) (void)d->nack(queue, g.tag, false);
+      }
+      for (int i = 0; i < 3; ++i)
+        if (t.rt[i] && t.rt[i]->broker().queue(queue)->export_state().second.size()) return false;
+      return true;
+    }, 20s));
+  };
+  auto all_there = [&] {
+    for (int i = 0; i < 3; ++i) {
+      if (!t.rt[i]) continue;
+      CHECK(rtest::eventually([&] { return jobs(t, i).size() >= want.size(); }, 20s));
+      auto have = jobs(t, i);
+      CHECK_EQ(have.size(), want.size());
+      for (auto& [id, n] : have)
+        if (n != 1 || !want.contains(id)) CHECK_EQ(id, "one dead letter per job");
+      for (auto name : {"work", "timed", "routed"})
+        CHECK(rtest::eventually([&] { return t.rt[i]->broker().queue(name)->export_state().second.empty(); }, 20s));
+    }
+  };
+  for (auto q : {"work", "timed", "routed"}) fill(q, 0);
+  refuse("work");
+  refuse("routed");
+  all_there();
+  // one node stops while jobs expire: the leader of either queue may have been there
+  for (int n = 0; n < 3; ++n) {
+    fill("timed", n + 1);
+    t.stop(n);
+    all_there();
+    t.start(n);
+    all_there();
   }
 }

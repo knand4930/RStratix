@@ -1,6 +1,88 @@
-# Cache benchmark: RStratix 0.12.0
+# Cache benchmark
 
 Audience: engineers choosing a cache, or sizing the RStratix cache.
+
+- [Threading modes](#threading-modes-2026-12-24): one thread, several, or automatic, against
+  Redis and Valkey (development version 0.17, 2026-12-24).
+- [RStratix 0.12.0](#rstratix-0120): against 0.11.0, and Redis with 8 processors.
+
+## Threading modes (2026-12-24)
+
+**In short, on 4 server processors:**
+
+- **`multi` and `auto` serve about 4 times the requests of `single`** as soon as there are enough
+  connections (530,000 against 128,000 requests/s with 48).
+- **`single` costs the least processor time with few connections:** 8.0 against 10.8 µs per request
+  with 4. It never uses more than one processor.
+- **Against Redis and Valkey with 4 I/O threads,** `multi` serves 19 to 27 % more string requests than Redis and
+  16 to 20 % more than Valkey without pipelining, and 4.1 and 2.0 times as many with pipelining.
+- **Where RStratix is behind:**
+  - `single` serves up to 6 % fewer requests than single-threaded Redis with many
+    connections, and 9 to 10 % fewer with sorted sets and under eviction.
+  - Valkey with I/O threads has the lower p99.99 with 200 connections (0.61 against
+    0.82 ms).
+  - Sorted sets take 80 to 144 MiB where Redis and Valkey take 42 to 87.
+- **The previous version against this one:** no measurable difference. 8 alternating runs each: 536,000 against 535,000 to 540,000 requests/s with 48 connections, 533,000 against 535,000 to 537,000 with 200. The range is the previous version measured twice. (The table below was measured one small fix earlier, 1 to 2 % lower.)
+
+**Setup.** One AWS machine (8 processors, AMD EPYC 9R14, one thread per core, Ubuntu 26.04):
+server on processors 0–3, load on 4–7, over loopback. Redis 8.0.5 and Valkey 9.0.6, persistence
+off, with their defaults or with `--io-threads 4`. 1M keys, 64-byte values, 1 SET per 10 GETs
+unless stated. Median of 3 runs of 5 s; the runs of one scenario take turns.
+
+**Requests per second** (thousands), with p50 / p99 / p99.99 in ms:
+
+| Scenario | `single` | `multi` | `auto` | Redis | Redis, 4 I/O threads | Valkey | Valkey, 4 I/O threads |
+|---|---|---|---|---|---|---|---|
+| 4 connections | 125<br>0.031 / 0.041 / 0.055 | **234**<br>0.017 / 0.024 / 0.035 | **233**<br>0.017 / 0.025 / 0.035 | 120<br>0.036 / 0.046 / 0.18 | 127<br>0.029 / 0.045 / 0.20 | 119<br>0.037 / 0.047 / 0.11 | 119<br>0.037 / 0.047 / 0.13 |
+| 48 connections | 128<br>0.37 / 0.39 / 0.52 | **529**<br>0.090 / 0.10 / 0.18 | **530**<br>0.090 / 0.10 / 0.22 | 133<br>0.35 / 0.68 / 0.82 | 416<br>0.11 / 0.18 / 0.34 | 131<br>0.36 / 0.69 / 0.75 | 442<br>0.11 / 0.13 / 0.21 |
+| 200 connections | 124<br>1.61 / 1.63 / 1.78 | **524**<br>0.38 / 0.40 / 0.82 | **530**<br>0.37 / 0.40 / 0.82 | 131<br>1.52 / 1.66 / 3.16 | 441<br>0.45 / 0.74 / 1.00 | 127<br>1.56 / 1.65 / 3.23 | 451<br>0.46 / 0.49 / 0.61 |
+| 48 connections, pipeline 16 | 1,137<br>0.68 / 0.69 / 0.82 | **4,803**<br>0.16 / 0.18 / 0.50 | **4,801**<br>0.16 / 0.18 / 0.49 | 777<br>0.95 / 1.89 / 2.06 | 1,175<br>0.65 / 0.95 / 1.34 | 1,032<br>0.72 / 1.42 / 1.52 | 2,431<br>0.31 / 0.50 / 0.58 |
+| 200, 1 KiB values, SET:GET 1:1 | 118<br>1.70 / 1.74 / 3.13 | **496**<br>0.40 / 0.43 / 3.06 | **497**<br>0.40 / 0.42 / 1.06 | 122<br>1.63 / 1.78 / 3.39 | 394<br>0.50 / 0.85 / 1.12 | 121<br>1.65 / 1.73 / 3.36 | 429<br>0.49 / 0.52 / 0.84 |
+| 200, 90 % on 1 % of the keys | 127<br>1.56 / 1.60 / 1.73 | **543**<br>0.37 / 0.39 / 0.79 | **544**<br>0.37 / 0.39 / 0.78 | 135<br>1.48 / 1.63 / 3.10 | 449<br>0.44 / 0.72 / 0.94 | 131<br>1.52 / 1.60 / 3.13 | 451<br>0.46 / 0.50 / 0.67 |
+| 200, hashes | 132<br>1.52 / 1.55 / 2.64 | **508**<br>0.39 / 0.44 / 3.95 | **514**<br>0.39 / 0.42 / 1.11 | 128<br>1.53 / 2.28 / 3.33 | 423<br>0.46 / 0.80 / 2.21 | 128<br>1.53 / 2.15 / 3.59 | 443<br>0.46 / 0.54 / 1.66 |
+| 200, sorted sets | 121<br>1.65 / 1.70 / 2.70 | **498**<br>0.40 / 0.43 / 1.00 | **502**<br>0.40 / 0.42 / 1.01 | 134<br>1.45 / 2.87 / 3.75 | 417<br>0.47 / 0.82 / 2.15 | 126<br>1.55 / 2.11 / 3.85 | 447<br>0.46 / 0.54 / 1.55 |
+| 200, limit 64 MiB, eviction, 256 B, 1:1 | 115<br>1.63 / 2.67 / 2.83 | **513**<br>0.38 / 0.67 / 1.29 | **516**<br>0.38 / 0.66 / 0.93 | 126<br>1.56 / 1.73 / 3.33 | 360<br>0.54 / 0.89 / 1.55 | 123<br>1.61 / 1.70 / 3.29 | 439<br>0.48 / 0.56 / 1.71 |
+
+**Processor time per request** (µs) **and processors used:**
+
+| Scenario | `single` | `multi` | `auto` | Redis | Redis, 4 I/O threads | Valkey | Valkey, 4 I/O threads |
+|---|---|---|---|---|---|---|---|
+| 4 connections | 7.98 (1.0) | 10.79 (2.5) | 10.79 (2.5) | 8.31 (1.0) | 19.14 (2.4) | 8.41 (1.0) | 8.42 (1.0) |
+| 48 connections | 7.85 (1.0) | 7.56 (4.0) | 7.55 (4.0) | 7.48 (1.0) | 8.80 (3.7) | 7.63 (1.0) | 9.05 (4.0) |
+| 200 connections | 8.05 (1.0) | 7.62 (4.0) | 7.54 (4.0) | 7.66 (1.0) | 7.74 (3.4) | 7.89 (1.0) | 8.86 (4.0) |
+| 48 connections, pipeline 16 | 0.88 (1.0) | 0.83 (4.0) | 0.83 (4.0) | 1.29 (1.0) | 1.32 (1.6) | 0.97 (1.0) | 1.64 (4.0) |
+| 200, 1 KiB values, SET:GET 1:1 | 8.52 (1.0) | 8.06 (4.0) | 8.04 (4.0) | 8.21 (1.0) | 8.62 (3.4) | 8.29 (1.0) | 9.32 (4.0) |
+| 200, 90 % on 1 % of the keys | 7.87 (1.0) | 7.36 (4.0) | 7.35 (4.0) | 7.43 (1.0) | 7.36 (3.3) | 7.65 (1.0) | 8.86 (4.0) |
+| 200, hashes | 7.57 (1.0) | 7.88 (4.0) | 7.78 (4.0) | 7.82 (1.0) | 7.99 (3.4) | 7.81 (1.0) | 9.02 (4.0) |
+| 200, sorted sets | 8.25 (1.0) | 8.02 (4.0) | 7.97 (4.0) | 7.48 (1.0) | 8.09 (3.4) | 7.93 (1.0) | 8.94 (4.0) |
+| 200, limit 64 MiB, eviction, 256 B, 1:1 | 8.72 (1.0) | 7.80 (4.0) | 7.75 (4.0) | 7.91 (1.0) | 8.07 (2.9) | 8.16 (1.0) | 9.12 (4.0) |
+
+**Peak memory** (MiB, RStratix with the broker in the same process):
+
+| Scenario | `single` | `multi` | `auto` | Redis | Redis, 4 I/O threads | Valkey | Valkey, 4 I/O threads |
+|---|---|---|---|---|---|---|---|
+| 4 connections | 137 | 136 | 136 | 166 | 174 | 154 | 153 |
+| 48 connections | 138 | 136 | 136 | 167 | 189 | 154 | 155 |
+| 200 connections | 139 | 137 | 138 | 170 | 191 | 154 | 155 |
+| 48 connections, pipeline 16 | 138 | 136 | 137 | 167 | 172 | 152 | 153 |
+| 200, 1 KiB values, SET:GET 1:1 | 1280 | 1282 | 1282 | 1322 | 2195 | 1303 | 1370 |
+| 200, 90 % on 1 % of the keys | 139 | 137 | 138 | 168 | 172 | 154 | 155 |
+| 200, hashes | 105 | 290 | 282 | 78 | 195 | 68 | 178 |
+| 200, sorted sets | 80 | 144 | 143 | 52 | 87 | 42 | 69 |
+| 200, limit 64 MiB, eviction, 256 B, 1:1 | 90 | 137 | 137 | 80 | 139 | 79 | 133 |
+
+**The same load for all, 40,000 requests/s over 48 connections:**
+
+| | `single` | `multi` | `auto` | Redis | Redis, 4 I/O threads | Valkey | Valkey, 4 I/O threads |
+|---|---|---|---|---|---|---|---|
+| p50 / p99 / p99.99, ms | 0.015 / 0.024 / 0.17 | 0.015 / 0.022 / 0.16 | 0.015 / 0.022 / 0.16 | 0.017 / 0.025 / 0.86 | 0.027 / 0.045 / 0.26 | 0.017 / 0.025 / 0.20 | 0.018 / 0.026 / 0.17 |
+| Processors used | 0.44 | 0.44 | 0.43 | 0.48 | 0.86 | 0.48 | 0.44 |
+
+One run each for hashes, sorted sets and eviction: read differences under 5 % there as equal.
+Connections and load come from the same machine, so a network adds its delay to every
+column. Reproduce with [bench/cache/run.sh](../../bench/cache/run.sh).
+
+## RStratix 0.12.0
 
 Measured 2026-12-04 on RStratix 0.12.0, which gives cache connections their own event loops
 and each cache shard its own entry allocator ([CACHE.md, Design](../CACHE.md#design)).

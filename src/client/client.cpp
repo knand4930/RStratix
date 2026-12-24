@@ -36,6 +36,11 @@ struct Client::Impl {
   std::string out;
   bool scheduled = false;
   std::thread thread;
+  struct Later {
+    std::function<void()> fn;
+    std::shared_ptr<asio::steady_timer> timer;
+  };
+  std::map<std::uint32_t, Later> later;  // run_later; under Client::pend_mu_
 
   tcp::socket& lowest() { return tls ? tls->next_layer() : *plain; }
   void shut() {
@@ -58,6 +63,9 @@ void Client::close() {
   asio::post(impl_->strand, [this] {
     impl_->shut();
     impl_->signal.cancel();
+    std::lock_guard lk(pend_mu_);  // the thread ends only when no timer runs
+    for (auto& [_, l] : impl_->later)
+      if (l.timer) l.timer->cancel();
   });
   if (impl_->thread.joinable() && impl_->thread.get_id() != std::this_thread::get_id()) impl_->thread.join();
   fail_pending("connection closed");
@@ -69,6 +77,7 @@ void Client::close() {
 // asynchronous ones alike. Callbacks run without the lock, they may call back in.
 void Client::fail_pending(const char* why) {
   std::map<std::uint32_t, ReplyFn> cbs;
+  std::map<std::uint32_t, Impl::Later> later;
   {
     std::lock_guard lk(pend_mu_);
     for (auto& [_, p] : pending_) {
@@ -79,8 +88,13 @@ void Client::fail_pending(const char* why) {
     }
     pending_.clear();
     cbs.swap(pending_cb_);
+    later.swap(impl_->later);
   }
   for (auto& [_, cb] : cbs) cb(err(Errc::unavailable, why));
+  for (auto& [_, l] : later) {  // what still waited is refused now
+    if (l.timer) l.timer->cancel();
+    l.fn();
+  }
 }
 
 namespace {
@@ -346,6 +360,34 @@ void Client::flush_deliveries() {
 
 void Client::post_io(std::function<void()> fn) { asio::post(impl_->strand, std::move(fn)); }
 
+void Client::run_later(std::chrono::microseconds t, std::function<void()> fn) {
+  auto id = next_corr_.fetch_add(1);
+  {
+    std::unique_lock lk(pend_mu_);
+    if (closed_) {  // checked under the lock: fail_pending() must not miss this one
+      lk.unlock();
+      return fn();
+    }
+    impl_->later[id].fn = std::move(fn);
+  }
+  asio::post(impl_->strand, [this, id, t] {
+    auto timer = std::make_shared<asio::steady_timer>(impl_->strand, t);
+    {
+      std::lock_guard lk(pend_mu_);
+      auto it = impl_->later.find(id);
+      if (closed_ || it == impl_->later.end()) return;  // fail_pending() runs it
+      it->second.timer = timer;
+    }
+    timer->async_wait([this, id, timer](boost::system::error_code ec) {
+      if (ec) return;
+      std::unique_lock lk(pend_mu_);
+      auto node = impl_->later.extract(id);
+      lk.unlock();
+      if (node) node.mapped().fn();
+    });
+  });
+}
+
 void Client::call_async(Op op, std::string_view body, ReplyFn done) {
   if (closed_) return done(err(Errc::unavailable, "connection closed"));
   auto corr = next_corr_.fetch_add(1);
@@ -458,6 +500,7 @@ std::shared_ptr<Client::AckBatcher> Client::ack_batcher(const std::string& queue
 
 void Client::QueueProducer::publish(Message m, Done done) {
   std::unique_lock lk(mu_);
+  if (linger_.us) linger_.bytes += m.approx_bytes();
   q_.emplace_back(std::move(m), std::move(done));
   pump(lk);
 }
@@ -488,6 +531,7 @@ std::size_t Client::EventProducer::in_flight_limit() {
 // next batch when a reply frees a slot (batching driven by back-pressure, no timers).
 void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
   while (auto n = window_.next(q_.size())) {
+    if (c_.lingers(*this, n, lk)) return;
     n = BatchWindow::fit(q_, n);
     // Encoded straight from the pending queue: no intermediate vector, no extra moves.
     std::vector<Done> dones;
@@ -504,6 +548,8 @@ void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
     }
     const auto sent = mono_us();
     window_.sent(n);
+    linger_.bytes = 0;  // a rest that is left goes with the next batch
+    if (q_.empty()) linger_.due = false;
     lk.unlock();
     auto self = shared_from_this();
     c_.call_async_framed(Op::PUB_QUEUE_BATCH, std::move(body), [self, sent, dones = std::move(dones)](Result<std::string> r) mutable {
@@ -558,6 +604,7 @@ std::shared_ptr<Client::StreamProducer> Client::stream_producer(const std::strin
 
 void Client::StreamProducer::publish(Message m, Done done) {
   std::unique_lock lk(mu_);
+  if (linger_.us) linger_.bytes += m.approx_bytes();
   q_.emplace_back(std::move(m), std::move(done));
   pump(lk);
 }
@@ -572,6 +619,7 @@ std::future<Result<Client::StreamProducer::Ack>> Client::StreamProducer::publish
 // Same back-pressure batching as QueueProducer::pump.
 void Client::StreamProducer::pump(std::unique_lock<std::mutex>& lk) {
   while (auto n = window_.next(q_.size())) {
+    if (c_.lingers(*this, n, lk)) return;
     n = BatchWindow::fit(q_, n);
     std::vector<Message> msgs;
     std::vector<Done> dones;
@@ -584,6 +632,8 @@ void Client::StreamProducer::pump(std::unique_lock<std::mutex>& lk) {
     }
     const auto sent = mono_us();
     window_.sent(n);
+    linger_.bytes = 0;  // a rest that is left goes with the next batch
+    if (q_.empty()) linger_.due = false;
     lk.unlock();
     auto self = shared_from_this();
     c_.call_async(Op::PUB_BATCH, encode_stream_batch(stream_, msgs), [self, sent, dones = std::move(dones)](Result<std::string> r) mutable {
@@ -608,6 +658,7 @@ std::shared_ptr<Client::EventProducer> Client::event_producer(std::size_t max_ba
 
 void Client::EventProducer::publish(Message m, Done done) {
   std::unique_lock lk(mu_);
+  if (linger_.us) linger_.bytes += m.approx_bytes();
   q_.emplace_back(std::move(m), std::move(done));
   pump(lk);
 }
@@ -622,6 +673,7 @@ std::future<Result<std::uint32_t>> Client::EventProducer::publish(Message m) {
 // Same back-pressure batching as QueueProducer::pump.
 void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
   while (auto n = window_.next(q_.size())) {
+    if (c_.lingers(*this, n, lk)) return;
     n = BatchWindow::fit(q_, n);
     std::vector<Done> dones;
     dones.reserve(n);
@@ -636,6 +688,8 @@ void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
     }
     const auto sent = mono_us();
     window_.sent(n);
+    linger_.bytes = 0;  // a rest that is left goes with the next batch
+    if (q_.empty()) linger_.due = false;
     lk.unlock();
     auto self = shared_from_this();
     c_.call_async_framed(Op::PUB_MULTI, std::move(body), [self, sent, dones = std::move(dones)](Result<std::string> r) mutable {
@@ -668,13 +722,52 @@ void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
   }
 }
 
+template <class P>
+bool Client::lingers(P& p, std::size_t n, std::unique_lock<std::mutex>& lk) {
+  if (!p.linger_.holds(n, p.q_.size(), p.window_.max_batch())) return false;
+  if (std::exchange(p.linger_.armed, true)) return true;
+  const std::chrono::microseconds t(p.linger_.us);
+  lk.unlock();  // runs at once when the connection is closed
+  run_later(t, [self = p.shared_from_this()] {
+    std::unique_lock l(self->mu_);
+    self->linger_.armed = false;
+    self->linger_.due = !self->q_.empty();
+    self->pump(l);
+  });
+  return true;
+}
+
+void Client::QueueProducer::linger(std::chrono::microseconds t) {
+  std::lock_guard lk(mu_);
+  linger_.us = std::max<std::int64_t>(0, t.count());
+}
+
+void Client::StreamProducer::linger(std::chrono::microseconds t) {
+  std::lock_guard lk(mu_);
+  linger_.us = std::max<std::int64_t>(0, t.count());
+}
+
+void Client::EventProducer::linger(std::chrono::microseconds t) {
+  std::lock_guard lk(mu_);
+  linger_.us = std::max<std::int64_t>(0, t.count());
+}
+
+void Client::AckBatcher::linger(std::chrono::microseconds t) {
+  std::lock_guard lk(mu_);
+  linger_ = std::max(t, std::chrono::microseconds(0));
+}
+
 void Client::AckBatcher::ack(std::uint64_t tag) {
   bool schedule = false;
+  std::chrono::microseconds wait{0};
   {
     std::lock_guard lk(mu_);
     tags_.push_back(tag);
-    if (!scheduled_) schedule = scheduled_ = true;
+    if (linger_.count() && tags_.size() < max_batch_) wait = linger_;
+    // A full batch leaves now, also when a timer is running (that one then finds less).
+    if (!scheduled_ || (linger_.count() && tags_.size() == max_batch_)) schedule = scheduled_ = true;
   }
+  if (schedule && wait.count()) return c_.run_later(wait, [self = shared_from_this()] { self->flush(); });
   // Flushed on the I/O thread: acks that arrive before it runs travel together.
   if (schedule) c_.post_io([self = shared_from_this()] { self->flush(); });
 }

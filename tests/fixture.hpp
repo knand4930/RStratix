@@ -31,6 +31,7 @@ struct TestServer {
     cfg.data_dir = dir.str();
     cfg.fsync = rstratix::FsyncPolicy::never;
     cfg.tick_interval_ms = 5;
+    if (auto* m = std::getenv("RSTRATIX_TEST_CACHE")) cfg.cache_threading = m;
     if (tweak) tweak(cfg);
     rstratix::auth::register_builtin_auth_providers();
     auth = rstratix::auth::AuthProviders::instance().create(cfg.auth_file.empty() ? "none" : "file",

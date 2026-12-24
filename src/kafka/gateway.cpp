@@ -613,7 +613,9 @@ class Conn final : public net::SessionBase {
     if (closed_) co_return "closed";
     if (!res) co_return refuse(user, "authentication failed");
     if (authed_ && res->name != principal_.name) co_return refuse(user, "a connection cannot change its user");
-    if (!res->tenant.empty() && b_.tenants().exists(res->tenant)) {
+    auto confined = b_.tenants().confines(res->tenant);
+    if (!confined) co_return refuse(user, confined.error().message);
+    if (*confined) {
       res->confined = true;
       if (tenant_.empty()) {
         if (auto q = b_.tenants().on_connect(res->tenant); !q) co_return refuse(user, q.error().message);

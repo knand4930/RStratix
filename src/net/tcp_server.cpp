@@ -78,16 +78,66 @@ std::string peer_subject(SSL* ssl) {
   return s;
 }
 
+// The listeners keep one context for good. What it hands out is replaced at the first message
+// of a handshake: that needs no lock around handshakes that are running.
+namespace {
+struct ServerTls {
+  std::string cert, key, ca;
+  bool verify_client;
+  asio::ssl::context front{asio::ssl::context::tls_server};
+  std::mutex mu;
+  std::shared_ptr<asio::ssl::context> current;
+
+  void setup(asio::ssl::context& ctx) const {
+    ctx.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
+                    asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
+    ctx.use_certificate_chain_file(cert);
+    ctx.use_private_key_file(key, asio::ssl::context::pem);  // refuses the key of another certificate
+    if (!ca.empty()) ctx.load_verify_file(ca);
+    if (verify_client) ctx.set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
+  }
+  static int hello(SSL* ssl, int*, void* self) {
+    auto& t = *static_cast<ServerTls*>(self);
+    std::lock_guard lk(t.mu);
+    if (t.current && !SSL_set_SSL_CTX(ssl, t.current->native_handle())) return SSL_CLIENT_HELLO_ERROR;
+    return SSL_CLIENT_HELLO_SUCCESS;
+  }
+};
+int tls_index() {  // not the "app data": Asio keeps its verify callback there, and deletes it
+  static const int i = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+  return i;
+}
+ServerTls& tls_of(asio::ssl::context& ctx) {
+  auto* t = static_cast<ServerTls*>(SSL_CTX_get_ex_data(ctx.native_handle(), tls_index()));
+  if (!t) throw std::logic_error("not a context of make_server_tls");
+  return *t;
+}
+}  // namespace
+
 std::shared_ptr<asio::ssl::context> make_server_tls(const std::string& cert, const std::string& key,
                                                    const std::string& ca, bool verify_client) {
-  auto ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_server);
-  ctx->set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                   asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
-  ctx->use_certificate_chain_file(cert);
-  ctx->use_private_key_file(key, asio::ssl::context::pem);
-  if (!ca.empty()) ctx->load_verify_file(ca);
-  if (verify_client) ctx->set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
-  return ctx;
+  auto t = std::shared_ptr<ServerTls>(new ServerTls{.cert = cert, .key = key, .ca = ca, .verify_client = verify_client});
+  t->setup(t->front);
+  SSL_CTX_set_ex_data(t->front.native_handle(), tls_index(), t.get());
+  SSL_CTX_set_client_hello_cb(t->front.native_handle(), ServerTls::hello, t.get());
+  return {t, &t->front};
+}
+
+void reload_server_tls(asio::ssl::context& ctx) {
+  auto& t = tls_of(ctx);
+  auto next = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_server);
+  t.setup(*next);
+  std::lock_guard lk(t.mu);
+  t.current = std::move(next);
+}
+
+std::int64_t tls_expiry(asio::ssl::context& ctx) {
+  auto& t = tls_of(ctx);
+  std::lock_guard lk(t.mu);
+  auto* cert = SSL_CTX_get0_certificate((t.current ? *t.current : t.front).native_handle());
+  int days = 0, secs = 0;
+  if (!cert || !ASN1_TIME_diff(&days, &secs, nullptr, X509_get0_notAfter(cert))) return 0;
+  return now_ms() / 1000 + days * 86'400ll + secs;
 }
 
 // Operation class of a binary-protocol op ("" = always allowed: CONNECT, PING).
@@ -743,7 +793,14 @@ class Session final : public SessionBase {
         log::audit(c.user.empty() ? peer_ : c.user, "connect", peer_, false, {{"protocol", "resp"}});
         return std::nullopt;
       }
-      res->confined = !res->tenant.empty() && b_.tenants().exists(res->tenant);
+      if (auto confined = b_.tenants().confines(res->tenant); !confined) {
+        error = confined.error().message;
+        b_.connections().reject("unknown tenant");
+        log::audit(res->name, "connect", peer_, false, {{"tenant", res->tenant}, {"protocol", "resp"}, {"reason", error}});
+        return std::nullopt;
+      } else {
+        res->confined = *confined;
+      }
       principal_ = *res;
       if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
       authed_ = true;
@@ -901,7 +958,8 @@ class Session final : public SessionBase {
       auto lim = resp_->authenticated() ? cache::ParseLimits{b_.cache().max_value(), 1u << 20, 64u << 10} : cache::kPreAuthLimits;
       std::string_view all(in);
       std::string err;
-      std::optional<cache::Cache::Hold> hold(std::in_place, b_.cache());  // single mode: one lock for all these commands
+      std::optional<cache::Cache::Hold> hold;
+      if (b_.cache().single()) hold.emplace(b_.cache());  // one lock for all these commands
       for (;;) {
         std::size_t used = 0;
         auto r = cache::parse_command(all.substr(off), resp_argv_, used, err, lim);
@@ -2200,7 +2258,15 @@ class Session final : public SessionBase {
       reply_err(corr, res.error());
       return false;
     }
-    if (!res->tenant.empty() && b_.tenants().exists(res->tenant)) {
+    auto confined = b_.tenants().confines(res->tenant);
+    if (!confined) {
+      b_.connections().reject("unknown tenant");
+      close_reason_ = confined.error().message;
+      log::audit(res->name, "connect", peer_, false, {{"tenant", res->tenant}, {"reason", confined.error().message}});
+      reply_err(corr, confined.error());
+      return false;
+    }
+    if (*confined) {
       res->confined = true;
       if (auto q = b_.tenants().on_connect(res->tenant); !q) {
         b_.connections().reject("tenant quota");

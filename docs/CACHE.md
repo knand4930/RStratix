@@ -150,10 +150,43 @@ Every setting has a default. Settings marked "runtime" also change with `rstrati
 | `cache_lfu_decay_minutes` | `1` | yes | LFU counter decay period |
 | `cache_compact_max_entries` | `128` | yes | collections up to this many elements stay in the packed encoding |
 | `cache_compact_max_value_bytes` | `64` | yes | ...and only while every element is at most this long |
-| `cache_shards` | `0` | no | lock shards (0 = auto: a power of two, at least 64 and eight per CPU) |
-| `cache_io_threads` | `0` | no | event loops serving cache connections, one thread each (0 = one per core of the node's budget). They start with the first Redis-protocol connection; broker connections keep `io_threads` |
+| `cache_threading` | `auto` | no | `single`, `multi` or `auto`, see [Threading modes](#threading-modes) |
+| `cache_shards` | `0` | no | shards (0 = auto: a power of two, at least 64 and eight per CPU; 16 with `single`) |
+| `cache_io_threads` | `0` | no | event loops serving cache connections, one thread each (0 = one per core of the node's budget): the number with `multi`, the most with `auto`. They start with the first Redis-protocol connection; broker connections keep `io_threads` |
 
 The cache's memory is reported separately: the resource manager's `memory_pct` excludes it, and `cache_bytes` shows it. This keeps a full cache from looking like broker memory pressure.
+
+## Threading modes
+
+`cache_threading` chooses how cache commands are run. It is set per node and needs a restart. Clients see no difference: the same commands, replies and guarantees in every mode.
+
+| Mode | Threads | Choose it for |
+|---|---|---|
+| `auto` (default) | one event loop at first, more while the loops are busy, up to `cache_io_threads` | most nodes |
+| `single` | always one | a small or shared machine, a container with one CPU, or a cache that must never take more than one core |
+| `multi` | always `cache_io_threads` (0 = one per core of the node's budget) | a node that is a busy cache all the time: nothing has to grow first |
+
+**How they differ inside**
+
+- **`single`.** One event loop serves every Redis-protocol connection without TLS and also removes expired keys, at most 1 ms at a time, so the cache has no other thread. It takes one lock for all the commands of a read instead of one per command. Requests that arrive by another way (the HTTP API, TLS and QUIC connections) run on the broker's threads and wait for that lock.
+- **`multi`.** Connections are spread evenly over the loops. Each shard has its own lock, held for one command on one key; commands on different shards run at the same time.
+- **`auto`.** As `multi`, but it starts with one loop. The load is measured every 100 ms. When the loops in use are over 70 % busy for 200 ms, their number doubles. When half of them would be under 35 % busy for 5 s, it halves. A connection moves to its new loop after its next reply and keeps its login, name, protocol version, `WATCH` and queued transaction. A connection with a subscription stays where it is.
+
+`INFO server` shows `cache_threading` and `io_threads_active`, `GET /api/v1/cache` shows `threading` and `threads`, and the metric is `rstratix_cache_threads`.
+
+**Guarantees, the same in every mode**
+
+| Operation | Guarantee |
+|---|---|
+| A command on one key, `INCR`, `APPEND`, `SETBIT` and other read-and-change commands included | atomic; every client sees the result as soon as the reply is sent |
+| `MGET`, `MSET`, `MSETNX`, `RENAME`, `COPY`, `BITOP`, `PFMERGE`, `LMOVE`, set and sorted-set algebra, `*STORE` | atomic over all their keys |
+| `MULTI` / `EXEC`, with `WATCH` | atomic and isolated: no other client's command runs in between or sees half of it |
+| Commands of one connection | run and answered in the order sent |
+| Commands of different connections | in some order that is the same for everyone per key; no order is promised across keys outside the commands above |
+| `DEL`, `UNLINK`, `EXISTS`, `TOUCH` with several keys | each key atomic, not the whole command |
+| `KEYS`, `SCAN`, `DBSIZE`, `FLUSHALL`, `INFO` | shard by shard: writes may happen meanwhile. In `EXEC` they are atomic |
+| Eviction and expiry | a key vanishes as a whole, never while a command or transaction is using it |
+| `PUBLISH` | messages of one publisher to one channel arrive in order |
 
 ## Metrics
 
@@ -166,6 +199,7 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 | `rstratix_cache_oom_rejections_total` | counter |
 | `rstratix_cache_commands_total` | counter |
 | `rstratix_cache_connections` | gauge |
+| `rstratix_cache_threads` (event loops in use) | gauge |
 | `rstratix_cache_pubsub_channels`, `rstratix_cache_pubsub_patterns` | gauge |
 | `rstratix_cache_pubsub_published_total` | counter |
 
@@ -174,11 +208,11 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 
 ## Design
 
-- **Shards.** Keys are spread by a 64-bit hash over independent shards, each with its own spin lock and hash table. Shards are chosen from different hash bits than table slots.
+- **Shards.** Keys are spread by a 64-bit hash over independent shards, each with its own hash table and, unless `cache_threading` is `single`, its own spin lock. A single-threaded cache keeps 16 shards because growing a table copies it at once: 16 small tables make 16 short pauses instead of one long one. Shards are chosen from different hash bits than table slots.
 - **Hash tables.** Open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each slot is one 64-bit word: a 48-bit entry pointer plus a 16-bit hash tag, so most probes never touch the entry itself. Tables double at 80% load and shrink in the background when under 1/8 full.
 - **Entries.** One allocation per key: a 12-byte header, an 8-byte expiry only when the key has one, then the key and the value. An overwrite that fits the existing block is done in place; `APPEND` grows the block geometrically. Entries up to 224 bytes are carved from 4 KiB pages owned by their shard. An entry is created and freed only under its shard's lock, so a slot freed by an eviction on one thread is reused by the shard's next insert from any thread. Eviction starts in the writing key's own shard, so the slot it frees is usually the one the write takes. Such an entry counts as its share of the page, header and unused tail included. An empty page is returned to the allocator, except the last page of its size class. Larger entries use the general allocator, whose own size classes waste less for them.
 - **Collections.** A key holding a hash, list, set or sorted set points to its own object, and that object's memory counts toward the limit and eviction like a string's. Small collections use one packed buffer of length-prefixed elements: at most `cache_compact_max_entries` elements (128), each at most `cache_compact_max_value_bytes` (64). Larger hashes and sets switch to an open-addressing table with one allocation per field. Lists are chains of packed 8 KiB chunks, so pushes and pops at either end are O(1). Large sorted sets keep a member table plus an ordered index of 256-item chunks. `OBJECT ENCODING` reports the encoding using Redis's names.
-- **Networking.** Cache and broker connections share one port. The first bytes of a connection tell the two protocols apart. A Redis-protocol connection is then moved off the broker's I/O pool onto one of the cache's own event loops: one single-threaded event loop per thread, `cache_io_threads` of them (by default one per core of the node's budget), started with the first cache connection. Loops share no scheduler queue, so throughput grows with cores. The broker's connections and `io_threads` are unchanged. TLS connections stay on the broker pool.
+- **Networking.** Cache and broker connections share one port. The first bytes of a connection tell the two protocols apart. A Redis-protocol connection is then moved off the broker's I/O pool onto one of the cache's own event loops: one single-threaded event loop per thread, as many as the [threading mode](#threading-modes) says, started with the first cache connection. Loops share no scheduler queue, so throughput grows with cores. The broker's connections and `io_threads` are unchanged. TLS connections stay on the broker pool.
 - **Request path.** The RESP front end parses pipelined commands straight from the connection's read buffer and appends replies to the connection's reused output buffer. When the writer is idle, it sends with one direct non-blocking write. A request costs one read and one write system call and no coroutine switch; only a blocking pop or a client that stops reading suspends the connection. A client that stops reading makes the server stop reading from it (backpressure) rather than buffer without limit. Counters updated per request are striped per thread, so cores do not contend on them.
 
 ## Performance

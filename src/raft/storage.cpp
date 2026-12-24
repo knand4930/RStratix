@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <system_error>
 
 #include "rstratix/common/bytes.hpp"
@@ -110,6 +112,23 @@ bool parse_record(std::string_view file, std::size_t pos, Parsed& out) {
   return true;
 }
 
+// Zeros written ahead by all groups of this process: at most 16 MiB a second. Under heavy
+// writes the disk's bandwidth is the limit, not the number of flushes, and every byte
+// written twice would be missing there.
+bool may_write_zeros(std::uint64_t n) {
+  constexpr double kRate = 16 << 20;
+  static std::mutex mu;
+  static double left = kRate;
+  static auto at = std::chrono::steady_clock::now();
+  std::lock_guard lk(mu);
+  auto now = std::chrono::steady_clock::now();
+  left = std::min(kRate, left + kRate * std::chrono::duration<double>(now - at).count());
+  at = now;
+  if (left < static_cast<double>(n)) return false;
+  left -= static_cast<double>(n);
+  return true;
+}
+
 }  // namespace
 
 DiskStorage::DiskStorage(std::string dir, bool fsync) : dir_(std::move(dir)), fsync_(fsync) {}
@@ -133,6 +152,7 @@ void DiskStorage::zero_ahead(std::uint64_t n) {
   const auto from = std::max(log_size_, zeroed_end_);
   const auto chunk = std::clamp(log_size_, kMin, kMax);  // little for a group that is hardly used
   const auto to = log_size_ + n + chunk;
+  if (!may_write_zeros(to - from)) return;
   for (auto at = from; at < to;) {
     auto k = std::min<std::uint64_t>(zeros.size(), to - at);
     write_all(fd_, zeros.data(), static_cast<std::size_t>(k), at, dir_ + "/log");

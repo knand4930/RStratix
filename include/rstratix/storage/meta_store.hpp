@@ -1,5 +1,6 @@
 #pragma once
 #include <boost/json.hpp>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -32,7 +33,7 @@ class MetaStore {
   std::filesystem::path file_;
   bool sync_;
   int fd_ = -1;
-  std::size_t since_compact_ = 0;
+  std::atomic<std::size_t> since_compact_{0};
   std::mutex mu_;
 };
 

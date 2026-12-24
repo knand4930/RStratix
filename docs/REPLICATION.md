@@ -160,6 +160,25 @@ Limits in this release:
 - **Placement:** every replica of the cluster keeps a copy of every replicated queue and
   stream. There is no way to choose a subset.
 
+### Dead letters
+
+- A job that is rejected, expired or out of deliveries stays in its queue until its
+  dead-letter queue (or everything its dead-letter exchange leads to) has stored it. Only
+  then is it removed. Nobody receives it meanwhile. `dead_letters_waiting` in the queue's
+  information counts such jobs.
+- The target may be replicated and led by another node. The message goes there through the
+  [transaction log](#transactions), so an exchange that leads to several replicated
+  destinations reaches all of them or none.
+- **At least once:** if the leader fails between the two steps, the new one sends the job
+  again. A message id (`msg_id`) lets the target recognise the repeat, within its
+  deduplication window.
+- If the target does not exist or has no leader, the job is offered again every second. A
+  target that will never take it (for example, the message is too large) drops it with a
+  warning.
+- A **local** dead-letter queue of a replicated queue is filled on the node that leads at that
+  moment. Create the target with `replicas` too, so that it is the same everywhere.
+- Exchanges and bindings are kept per node: declare a dead-letter exchange on every node.
+
 ## Replicated streams
 
 ```bash
@@ -209,6 +228,9 @@ rsxctl admin '{"op":"stream.create","config":{"name":"events","partitions":12,"l
 rsxctl admin '{"op":"stream.info","name":"events"}'      # "replication": "partition_leaders"
 ```
 
+- **When to use it:** when the leader's processor or network is the limit. Where the disk is the
+  limit, one leader is faster
+  ([measured](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)).
 - **How it works.** Partition `p` belongs to Raft group `p mod leaders`. Each group has its own
   leader. The nodes spread the leaders evenly, also after a failure. Group 0 keeps the
   configuration and the consumer groups.

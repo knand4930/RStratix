@@ -24,9 +24,18 @@ with the tenant of a **registered** tenant, it is confined:
 Confinement is enforced in the authorization checks themselves (`auth::Principal`), so
 every surface applies it: binary protocol, HTTP, WebSocket and admin operations.
 
-**Compatibility.** A `tenant` label that does not match a registered tenant keeps its old
-meaning: a label for statistics, with no confinement. Confinement starts at the
-principal's next login after its tenant is created.
+**Tenants a node does not know.** Tenants are registered per node: on a cluster, create each
+tenant on every node. A login whose tenant is not registered on the node it reaches is
+**refused** when
+
+- the node belongs to a cluster (`cluster_secret` or `replication_peers` is set), or
+- a tenant was ever registered on it. So the tokens of a deleted tenant do not become free.
+
+On a single node that never had a tenant, the `tenant` of a token stays a label for
+statistics, without confinement. `unknown_tenant` changes the rule: `refuse` always refuses,
+`label` never does (the behaviour before 0.17: on a node without the tenant's record, only
+the token's roles limit it). Confinement starts at the principal's next login after its
+tenant is created.
 
 ## Lifecycle
 

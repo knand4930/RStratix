@@ -54,7 +54,10 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
   fs::create_directories(cfg_.data_dir);
   meta_ = std::make_unique<storage::MetaStore>(fs::path(cfg_.data_dir) / "meta" / "journal");
   schemas_ = std::make_shared<SchemaRegistry>((fs::path(cfg_.data_dir) / "meta" / "schemas.json").string());
-  tenants_ = std::make_unique<TenantStore>((fs::path(cfg_.data_dir) / "meta" / "tenants.json").string());
+  tenants_ = std::make_unique<TenantStore>((fs::path(cfg_.data_dir) / "meta" / "tenants.json").string(),
+      cfg_.unknown_tenant == "label" ? TenantStore::Unknown::label
+      : cfg_.unknown_tenant == "refuse" || !cfg_.cluster_secret.empty() || !cfg_.replication_peers.empty() ? TenantStore::Unknown::refuse
+                                                                                                          : TenantStore::Unknown::automatic);
   groups_ = std::make_unique<GroupCoordinator>(
       [this](const std::string& s) -> std::optional<std::uint32_t> {
         if (auto st = stream(s)) return st->partition_count();
@@ -765,30 +768,79 @@ void Broker::on_stream_append(const std::string& name, std::uint32_t p, std::uin
 void Broker::wire_queue(const std::shared_ptr<Queue>& q) {
   q->set_admission(admission_);
   q->set_meter(tenants_->meter_of(q->name()));
-  q->set_dead_letter([this](const QueueConfig& from, Message m, const std::string& reason) {
-    dead_letter(from, std::move(m), reason);
+  q->set_dead_letter([this, w = std::weak_ptr<Queue>(q)](const QueueConfig& from, Message m, const std::string& reason, std::uint64_t id) {
+    return dead_letter(w, from, std::move(m), reason, id);
   });
 }
 
-void Broker::dead_letter(const QueueConfig& from, Message m, const std::string& reason) {
-  m_dead.inc();
-  log::emit(log::Level::info, "delivery", "message dead-lettered",
-            {{"queue", from.name}, {"reason", reason}, {"msg_id", m.msg_id},
-             {"target", !from.dead_letter_queue.empty() ? from.dead_letter_queue : from.dead_letter_exchange}});
+// A replicated target is reached from every node through the transaction log: its leader may
+// be elsewhere, and an exchange may lead to several.
+Queue::DeadResult Broker::dead_letter(const std::weak_ptr<Queue>& source, const QueueConfig& from, Message m, const std::string& reason,
+                                      std::uint64_t id) {
+  using R = Queue::DeadResult;
+  auto count = [queue = from.name, target = !from.dead_letter_queue.empty() ? from.dead_letter_queue : from.dead_letter_exchange, reason,
+                msg_id = m.msg_id] {
+    m_dead.inc();
+    log::emit(log::Level::info, "delivery", "message dead-lettered", {{"queue", queue}, {"reason", reason}, {"msg_id", msg_id}, {"target", target}});
+  };
+  auto wait = [queue = from.name](const std::string& why) {
+    static std::atomic<std::int64_t> last{0};
+    auto now = now_ms();
+    if (auto l = last.load(); now - l > 5'000 && last.compare_exchange_strong(l, now))
+      log::emit(log::Level::warn, "delivery", "dead letters wait for their target", {{"queue", queue}, {"reason", why}});
+  };
+  std::vector<TxnItem> items;
+  bool local = false;
   if (!from.dead_letter_queue.empty() && from.dead_letter_queue != from.name) {
-    if (auto q = queue(from.dead_letter_queue)) {
-      if (auto r = queue_publish(q, std::move(m)); !r)
-        log::warn("dead-letter to queue {} failed: {}", from.dead_letter_queue, r.error().message);
-      return;
+    auto q = queue(from.dead_letter_queue);
+    if (!q && from.replicas > 1) {
+      wait("queue " + from.dead_letter_queue + " does not exist on this node");
+      return R::retry;
     }
-    log::warn("queue {}: dead-letter queue {} does not exist; dropping ({})", from.name, from.dead_letter_queue, reason);
-    return;
-  }
-  if (!from.dead_letter_exchange.empty()) {
+    if (!q || !q->replicated()) {
+      count();
+      if (!q)
+        log::warn("queue {}: dead-letter queue {} does not exist; dropping ({})", from.name, from.dead_letter_queue, reason);
+      else if (auto r = queue_publish(q, std::move(m)); !r)
+        log::warn("dead-letter to queue {} failed: {}", from.dead_letter_queue, r.error().message);
+      return R::stored;
+    }
+    items.push_back({true, from.dead_letter_queue, std::nullopt, m});
+  } else if (!from.dead_letter_exchange.empty()) {
     if (!from.dead_letter_routing_key.empty()) m.subject = from.dead_letter_routing_key;
-    if (auto r = publish_exchange(from.dead_letter_exchange, std::move(m)); !r)
-      log::warn("dead-letter via exchange {} failed: {}", from.dead_letter_exchange, r.error().message);
+    std::vector<std::string> visited;
+    if (auto r = route_exchange(from.dead_letter_exchange, m, 0, visited, &items)) local = r->queued.size() + r->stream_acks.size() > items.size();
+    if (items.empty()) {
+      count();
+      if (auto r = publish_exchange(from.dead_letter_exchange, std::move(m)); !r)
+        log::warn("dead-letter via exchange {} failed: {}", from.dead_letter_exchange, r.error().message);
+      return R::stored;
+    }
+  } else {
+    count();
+    return R::stored;
   }
+  auto ext = txn_extension_for(items);
+  if (!ext) {
+    wait("replication is not running");
+    return R::retry;
+  }
+  ext(std::move(items), [this, source, id, count, wait, local, exchange = from.dead_letter_exchange, replicated = from.replicas > 1,
+                         m = std::move(m)](Result<std::vector<TxnAck>> r) mutable {
+    bool stored = true;
+    if (r) {
+      count();
+      if (local) (void)publish_exchange(exchange, std::move(m));  // refuses the replicated ones, which have it
+    } else if (auto c = r.error().code; c == Errc::invalid_argument || c == Errc::limit_exceeded || (c == Errc::not_found && !replicated)) {
+      count();
+      log::warn("dead-letter refused by its target, dropping: {}", r.error().message);  // it would be every time
+    } else {
+      wait(r.error().message);
+      stored = false;
+    }
+    if (auto q = source.lock()) q->dead_letter_done(id, stored);
+  });
+  return R::waiting;
 }
 
 Result<void> Broker::open_queue_locked(const QueueConfig& cfg) {
@@ -1125,7 +1177,7 @@ Result<PublishResult> Broker::publish_exchange(const std::string& name, Message 
 }
 
 Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m, int depth,
-                                             std::vector<std::string>& visited) {
+                                             std::vector<std::string>& visited, std::vector<TxnItem>* plan) {
   PublishResult r;
   if (std::find(visited.begin(), visited.end(), name) != visited.end()) return r;  // cycle
   visited.push_back(name);
@@ -1139,6 +1191,11 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
     switch (b.kind) {
       case DestKind::queue:
         if (auto q = queue(b.destination)) {
+          if (plan) {
+            if (q->replicated()) plan->push_back({true, b.destination, std::nullopt, m});
+            r.queued.emplace_back(b.destination, 0);
+            break;
+          }
           auto s = queue_publish(q, m);
           if (s) r.queued.emplace_back(b.destination, *s);
           else r.errors.push_back(s.error());
@@ -1146,6 +1203,11 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
         break;
       case DestKind::stream:
         if (auto s = stream(b.destination)) {
+          if (plan) {
+            if (s->replicated()) plan->push_back({false, b.destination, std::nullopt, m});
+            r.stream_acks.push_back({b.destination, 0, 0, false});
+            break;
+          }
           // never waits for a Raft majority on an event loop (a stream of that name may
           // have been re-created as replicated after the binding)
           auto a = s->replicated() ? Result<PublishAck>(err(Errc::invalid_argument, "stream " + b.destination +
@@ -1156,7 +1218,7 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
         }
         break;
       case DestKind::exchange: {
-        auto sub = route_exchange(b.destination, m, depth + 1, visited);
+        auto sub = route_exchange(b.destination, m, depth + 1, visited, plan);
         if (sub) {
           r.queued.insert(r.queued.end(), sub->queued.begin(), sub->queued.end());
           r.stream_acks.insert(r.stream_acks.end(), sub->stream_acks.begin(), sub->stream_acks.end());
@@ -1168,8 +1230,8 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
   }
   if (!r.routed()) {
     auto ae = ex->config().alternate_exchange;
-    if (!ae.empty()) return route_exchange(ae, m, depth + 1, visited);
-    if (depth == 0) m_unroutable.inc();
+    if (!ae.empty()) return route_exchange(ae, m, depth + 1, visited, plan);
+    if (depth == 0 && !plan) m_unroutable.inc();
   }
   return r;
 }

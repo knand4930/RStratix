@@ -72,7 +72,7 @@ class Service {
  protected:
   virtual void on_start() = 0;  // throw to signal start failure
   virtual void on_stop() = 0;
-  std::int64_t beat_interval_ms_ = 1000;
+  std::atomic<std::int64_t> beat_interval_ms_{1000};
 
  private:
   std::string name_, type_, description_;

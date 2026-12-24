@@ -327,9 +327,72 @@ lost power, and gave up on `replicas.add`. The servers were healthy. `ClusterCli
 repeats `replicas.add` and `replicas.remove`, which is safe because repeating them changes
 nothing. It was then repeated on **one** machine, with
 kills only: 20 of 20 rounds, 15 leader kills, 4,547,660 messages and 142,976 jobs, none lost or
-doubled, copies equal, longest pause 3.2 s. **It has not been repeated on separate machines yet.**
+doubled, copies equal, longest pause 3.2 s. Repeated on separate machines on 2026-12-24: [below](#several-leaders-transactions-kafka-and-connectors-under-faults-0170-unreleased).
 
 **Found and fixed:** after a power loss, a node could be left with an empty `FORMAT` file and
 refuse to start. Small state files are now written to a temporary file, synced, renamed, and
 their directory synced. A node that finds an empty `FORMAT` from an older version starts
 with a warning.
+
+## Several leaders, transactions, Kafka and connectors under faults (0.17.0, unreleased)
+
+2026-12-24. Three m7a.medium (1 vCPU, 4 GB, gp3 disk with 125 MB/s), Ubuntu 24.04, one per
+availability zone, and a fourth machine for the clients. About every 6 s one node, chosen at
+random (in the first two rows: the leader), is killed, cut off from the network for some
+seconds, or loses power.
+
+| Test | Faults | Work | Lost | Doubled or partial |
+|---|---|---|---|---|
+| Stream with 6 leaders | 17 | 2,755,520 messages | 0 | 0 |
+| `publish_txn` over two streams and a queue | 20 | 28,801 transactions, 115,204 messages | 0 | 0 |
+| Kafka transactions: consume, write, commit offsets; one leader per topic | 24, and 14 worker restarts | 238,921 records, 13,328 commits, 2,219 aborts | 0 | 0 |
+| The same with `kafka_topic_leaders=3` | 19, and 10 worker restarts | 238,901 records, 11,811 commits, 1,966 aborts | 0 | 0 |
+| Kafka Streams 4.4, `exactly_once_v2` | 18, and 30 instance restarts | 71,600 records, 71,600 results | 0 | 0 |
+| File source to HTTP sink | 15, and 197 connector kills | 47,900 lines | 0 | 26 sent again with the same id, as documented |
+| Windows, two instances | 14, and 243 program kills | 166,864 messages, 130,189 results | 0 | 0 |
+
+Longest pause in acknowledged writes: 4.0 s for the stream, 4.9 s for transactions, both after a
+power loss.
+
+### Replacing every replica with 4 GiB of data
+
+Four machines of the same type; the stream has 6 leaders and starts with 4 GiB. In every round
+an empty node joins and the oldest one is removed. In 15 rounds the leader was also killed, cut
+off or lost power in the middle.
+
+| Rounds | Leader faults | Messages | Jobs | Lost | Doubled | Slowest round | Longest pause in writes |
+|---|---|---|---|---|---|---|---|
+| 20 of 20 | 15 | 5,928,140 | 164,306 | 0 | 0 | 70.6 s | **18.5 s** |
+
+The 18.5 s are too long and not explained yet: elsewhere on this page writes resume within 5 s.
+A fault that comes while a new node is still copying leaves fewer nodes that can form a
+majority, which is the first thing to look at.
+
+### Write throughput with several leaders
+
+**One leader is the fastest on these machines; the target of twice the throughput with several
+is not met.** 12 partitions, 12 producer connections, batches of 500, up to 4 batches under way
+on each, every write flushed to disk on two nodes before the answer. Messages per second:
+
+| Payload | Leaders | Before | Zeros limited |
+|---|---|---|---|
+| 100 B | 1 | 456,000–476,000 | 465,000–467,000 |
+| 100 B | 3 | 333,000–342,000 | **401,000–422,000** |
+| 100 B | 6 | 316,000–319,000 | **378,000** |
+| 1 KiB | 1 | 60,400–62,900 | not measured |
+| 1 KiB | 3 | 59,800–61,200 | not measured |
+| 1 KiB | 6 | 57,300–59,600 | not measured |
+
+- **The disk is the limit, not the processor.** During the runs the disks wrote 150–175 MB/s and
+  were busy all the time; the processors were 34–58 % busy. Each message is written twice on every
+  node, to the Raft log and to the partition. More leaders do not add disk bandwidth.
+- **Several leaders cost some.** Each has its own log, so there are more and smaller flushes.
+  With `replication_fsync=false`, 1 and 3 leaders reach the same 551,000 messages/s.
+- **Found and changed:** each log also writes zeros ahead of its end, which makes small flushes
+  cheap ([ENGINEERING.md](../ENGINEERING.md#9-storage-and-processor-features-measured)). At
+  full load those zeros took bandwidth from the data. They are now limited to 16 MiB/s per node
+  ("Zeros limited"): on average +22 % with 3 leaders and +19 % with 6, no change with one. The latency of single
+  messages did not change either (one at a time: 260/s, p50 3.8 ms; 24 at a time over 3
+  leaders: 3,950/s, p50 6.0 ms).
+- **When several leaders do help:** when the leader's processor or network is the limit rather
+  than the disk. This was not measured here.

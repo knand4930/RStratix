@@ -59,7 +59,7 @@ Result<TenantQuotas> TenantQuotas::from_json(const json::object& o) {
   return q;
 }
 
-TenantStore::TenantStore(std::string file) : file_(std::move(file)) { load(); }
+TenantStore::TenantStore(std::string file, Unknown unknown) : file_(std::move(file)), unknown_(unknown) { load(); }
 
 bool TenantStore::valid_name(std::string_view n) {
   if (n.empty() || n.size() > 64) return false;
@@ -71,6 +71,7 @@ bool TenantStore::valid_name(std::string_view n) {
 void TenantStore::load() {
   std::ifstream in(file_);
   if (!in) return;
+  used_ = true;
   std::string body((std::istreambuf_iterator<char>(in)), {});
   boost::system::error_code ec;
   auto v = json::parse(body, ec);
@@ -124,6 +125,7 @@ Result<void> TenantStore::create(const std::string& name, TenantQuotas q, std::s
   apply_quotas(t);
   t_[name] = std::move(t);
   count_ = t_.size();
+  used_ = true;
   return save();
 }
 
@@ -150,6 +152,14 @@ Result<void> TenantStore::remove(const std::string& name) {
 bool TenantStore::exists(const std::string& name) const {
   std::lock_guard lk(mu_);
   return t_.contains(name);
+}
+
+Result<bool> TenantStore::confines(const std::string& tenant) const {
+  if (tenant.empty()) return false;
+  std::lock_guard lk(mu_);
+  if (t_.contains(tenant)) return true;
+  if (unknown_ == Unknown::label || (unknown_ == Unknown::automatic && !used_)) return false;
+  return err(Errc::forbidden, "tenant " + tenant + " is not registered on this node (tenant.create; or unknown_tenant=label to accept it unconfined)");
 }
 
 std::vector<std::string> TenantStore::names() const {

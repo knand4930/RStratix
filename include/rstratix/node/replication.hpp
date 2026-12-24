@@ -86,6 +86,7 @@ class Replication {
   Replication& operator=(const Replication&) = delete;
 
   void start();  // throws on bind failure
+  void reload_tls();  // new connections between the nodes use the files as they are now; throws
   void stop();
 
   using Done = std::function<void(Result<void>)>;

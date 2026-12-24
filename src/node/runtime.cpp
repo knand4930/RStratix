@@ -24,6 +24,7 @@
 #include <set>
 
 #include "rstratix/common/clock.hpp"
+#include "rstratix/common/metrics.hpp"
 #include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
@@ -34,6 +35,7 @@
 
 namespace rstratix::node {
 namespace {
+auto& m_tls_expiry = metrics::Registry::global().gauge("rstratix_tls_certificate_expiry_seconds", "", "End of the listeners' certificate, in seconds since 1970 (0 = no TLS)");
 // Resident set size from /proc/self/statm (one small read; no allocator walk).
 std::uint64_t current_rss_bytes() {
   std::FILE* f = std::fopen("/proc/self/statm", "r");
@@ -186,7 +188,10 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
                                             ": anyone who can reach it can administer this node (set auth_required=true or auth_management=required)");
   make_bootstrap_token();
 
-  if (!cfg_.tls_cert.empty()) tls_ = net::make_server_tls(cfg_.tls_cert, cfg_.tls_key, cfg_.tls_ca, cfg_.tls_verify_client);
+  if (!cfg_.tls_cert.empty()) {
+    tls_ = net::make_server_tls(cfg_.tls_cert, cfg_.tls_key, cfg_.tls_ca, cfg_.tls_verify_client);
+    m_tls_expiry.set(net::tls_expiry(*tls_));
+  }
 
   tokens_->set_lockout({cfg_.auth_lockout_failures, cfg_.auth_lockout_ms});
   tokens_->set_password_params({cfg_.password_memory_kib, cfg_.password_iterations, 1});
@@ -668,8 +673,32 @@ Result<json::object> Runtime::restore_config(const std::string& name, const std:
   return json::object{{"applied", std::move(applied)}, {"restart_required", std::move(restart)}};
 }
 
+Result<void> Runtime::reload_tls(const std::string& actor) {
+  try {
+    if (tls_) {
+      net::reload_server_tls(*tls_);
+      m_tls_expiry.set(net::tls_expiry(*tls_));
+    }
+    if (repl_) repl_->reload_tls();
+  } catch (const std::exception& e) {
+    log::emit(log::Level::error, "security", "TLS certificates not reloaded, the previous ones stay in use", {{"error", e.what()}});
+    log::audit(actor, "tls.reload", {}, false);
+    return err(Errc::invalid_argument, std::string("TLS certificates not reloaded, the previous ones stay in use: ") + e.what());
+  }
+  log::audit(actor, "tls.reload", {}, true);
+  return {};
+}
+
 Result<json::object> Runtime::reload_config(const std::string& actor) {
   auto cur = config();
+  if (!cur.tls_cert.empty() || !cur.replication_tls_cert.empty()) {
+    if (auto r = reload_tls(actor); !r) return std::unexpected(r.error());
+    if (cur.config_file.empty() && cur.config_dir.empty()) {
+      if (auto r = auth_->reload(); !r) log::emit(log::Level::warn, "auth", "auth file reload failed", {{"error", r.error().message}});
+      ++security_epoch_;
+      return json::object{{"applied", json::array{"TLS certificates"}}, {"restart_required", json::array{}}};
+    }
+  }
   if (cur.config_file.empty() && cur.config_dir.empty())
     return err(Errc::conflict, "this node was not started with --config: nothing to reload (use config.set for runtime changes)");
   std::vector<std::string> argv_s{"rstratixd"};

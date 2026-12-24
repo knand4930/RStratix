@@ -677,6 +677,7 @@ int main(int argc, char** argv) {
       for (std::uint64_t i = 0; i < env_n("RSX_CONSUMERS", consumers); ++i) {
         auto c = rsx::connect("bench-worker");
         auto acker = c->ack_batcher(queue);
+        acker->linger(std::chrono::microseconds(env_n("RSX_LINGER_US", 0)));
         auto* cp = c.get();
         (void)c->consume(queue, static_cast<std::uint32_t>(env_n("RSX_PREFETCH", 500)), [&sink, acker, cp, rsx_batch, queue](rstratix::client::Delivery d) {
           sink.record(d.msg.payload.data(), d.msg.payload.size());
@@ -765,6 +766,7 @@ int main(int argc, char** argv) {
         Sem win(static_cast<std::ptrdiff_t>(plan.window));
         if (!jobs && rsx_batch) {  // events: adaptive subject batching (PUB_MULTI)
           auto prod = c->event_producer(1000, env_n("RSX_INFLIGHT", 4));
+          prod->linger(std::chrono::microseconds(env_n("RSX_LINGER_US", 0)));
           paced(plan, producers, [&](std::uint64_t) {
             win.acquire();
             rstratix::Message m;
@@ -774,6 +776,7 @@ int main(int argc, char** argv) {
           });
         } else if (jobs && rsx_batch) {
           auto prod = c->queue_producer(queue, 1000, env_n("RSX_INFLIGHT", 4));
+          prod->linger(std::chrono::microseconds(env_n("RSX_LINGER_US", 0)));
           paced(plan, producers, [&](std::uint64_t) {
             win.acquire();
             rstratix::Message m;

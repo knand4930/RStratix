@@ -302,6 +302,10 @@ gp3 is a network volume of an AWS virtual machine (ext4), NVMe the disk of a wor
   already did this with `fsync=always`; the Raft log, for which every replicated write
   waits, did not. It now writes 64 KiB to 1 MiB ahead, and nothing for appends from 256 KiB,
   which gain nothing.
+- **Limited: at most 16 MiB of zeros per second and node.** At full load with several leaders the
+  zeros took disk bandwidth from the data; the limit gained about 20 % there and changed nothing
+  at low load
+  ([measured](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)).
 - **Rejected: `O_DIRECT`** (3 to 5 % more) **and `io_uring`** (no gain, or slower). There is one
   append per flush, so there are no system calls to save.
 

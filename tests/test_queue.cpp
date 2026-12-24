@@ -103,7 +103,9 @@ TEST("queue/nack requeue, max deliveries, dead letter") {
   cfg.max_deliveries = 3;
   auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
   std::vector<std::pair<Message, std::string>> dead;
-  q->set_dead_letter([&](const QueueConfig&, Message msg, const std::string& why) { dead.emplace_back(msg, why); });
+  q->set_dead_letter([&](const QueueConfig&, Message msg, const std::string& why, std::uint64_t) {
+    dead.emplace_back(msg, why);
+    return Queue::DeadResult::stored; });
   Sink s;
   q->add_consumer(1, 1, s.fn());
   REQUIRE_OK(q->publish(m("poison")));
@@ -146,7 +148,9 @@ TEST("queue/delayed delivery and ttl expiry") {
   cfg.message_ttl_ms = 50;
   auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
   std::vector<std::string> dead;
-  q->set_dead_letter([&](const QueueConfig&, Message, const std::string& why) { dead.push_back(why); });
+  q->set_dead_letter([&](const QueueConfig&, Message, const std::string& why, std::uint64_t) {
+    dead.push_back(why);
+    return Queue::DeadResult::stored; });
   auto later = m("later");
   later.deliver_at_ms = now_ms() + 80;
   later.expires_at_ms = now_ms() + 10'000;
@@ -286,7 +290,9 @@ TEST("queue/retry state survives restart and compaction") {
   }
   auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
   std::vector<std::string> dead;
-  q->set_dead_letter([&](const QueueConfig&, Message msg, const std::string&) { dead.push_back(msg.payload); });
+  q->set_dead_letter([&](const QueueConfig&, Message msg, const std::string&, std::uint64_t) {
+    dead.push_back(msg.payload);
+    return Queue::DeadResult::stored; });
   auto got = q->pull(1, 2);
   CHECK_EQ(got.size(), 2u);
   for (auto& g : got) {
@@ -937,4 +943,60 @@ TEST("queue/adaptive prefetch leaves the work of a slow consumer to a fast one")
   auto fixed = finish(0), adaptive = finish(50);
   CHECK(fixed > 1.8);  // the slow consumer took 100 jobs of 20 ms
   CHECK(adaptive < fixed / 2);
+}
+
+TEST("queue/dead letters wait in the queue until their target has them") {
+  rtest::TempDir d;
+  auto cfg = qc("jobs", true);
+  cfg.dead_letter_queue = "dlq";
+  constexpr std::size_t kJobs = 20'000;
+  enum class Target { away, refuses, later, takes } target = Target::refuses;
+  std::vector<std::uint64_t> asked;
+  std::size_t stored = 0;
+  auto open = [&] {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    q->set_dead_letter([&, p = q.get()](const QueueConfig&, Message msg, const std::string& why, std::uint64_t id) {
+      CHECK_EQ(why, "rejected");
+      CHECK(msg.header("x-death-queue") != nullptr);
+      switch (target) {
+        case Target::away: return Queue::DeadResult::retry;
+        case Target::refuses: p->dead_letter_done(id, false); return Queue::DeadResult::waiting;  // before it returns
+        case Target::later: asked.push_back(id); return Queue::DeadResult::waiting;
+        case Target::takes: break;
+      }
+      ++stored;
+      return Queue::DeadResult::stored;
+    });
+    return q;
+  };
+  auto waiting = [](Queue& q) { return q.info().at("dead_letters_waiting").to_number<std::size_t>(); };
+  auto q = open();
+  std::vector<Message> ms(kJobs, m("x"));
+  for (auto& r : q->publish_batch(ms)) CHECK(r.has_value());
+  target = Target::later;  // the answers come at once, but not from inside the call
+  for (auto& g : q->pull(1, kJobs)) REQUIRE_OK(q->nack(g.tag, false));
+  CHECK_EQ(waiting(*q), kJobs);
+  CHECK_EQ(q->depth(), 0u);
+  CHECK(q->pull(1, 10).empty());         // nobody gets them any more
+  CHECK_EQ(asked.size(), std::size_t{1'000});  // no more than this at once
+  target = Target::refuses;
+  q->dead_letter_done(asked.front(), false);  // room for one: it is refused at once, so is the next, and so on
+  CHECK_EQ(waiting(*q), kJobs);
+  CHECK_EQ(stored, 0u);
+  for (auto id : asked) q->dead_letter_done(id, true);
+  CHECK_EQ(waiting(*q), kJobs - 1'000);
+  q->purge();
+  CHECK_EQ(waiting(*q), kJobs - 1'000);  // purge leaves those that are on their way
+  target = Target::away;
+  q->tick(now_ms() + 2'000);
+  CHECK_EQ(waiting(*q), kJobs - 1'000);
+  // a restart forgets how far they were: they are offered to consumers again, none is lost
+  q.reset();
+  q = open();
+  CHECK_EQ(q->depth(), kJobs - 1'000);
+  target = Target::takes;
+  for (auto& g : q->pull(1, kJobs)) REQUIRE_OK(q->nack(g.tag, false));
+  CHECK_EQ(stored, kJobs - 1'000);
+  CHECK_EQ(waiting(*q), 0u);
+  CHECK_EQ(q->next_seq(), kJobs);
 }

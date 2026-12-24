@@ -541,6 +541,83 @@ TEST("integration/client batching: queue batch, adaptive producer, ack batcher, 
   }));  // every batched ack landed
 }
 
+TEST("integration/linger: messages wait for company, full batches do not, none is forgotten") {
+  using namespace std::chrono_literals;
+  TestServer s;
+  auto c = s.client();
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "lq"}}}}));
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "ls"}, {"subjects", {"l.>"}}, {"partitions", 1}}}}));
+  auto msg = [](std::string p) {
+    Message m;
+    m.subject = "l.x";
+    m.payload = std::move(p);
+    return m;
+  };
+  auto ms = [](auto since) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count(); };
+  {
+    auto p = c->queue_producer("lq", 10, 4);
+    p->linger(300ms);
+    auto t0 = std::chrono::steady_clock::now();
+    auto one = p->publish(msg("alone"));
+    auto two = p->publish(msg("with it"));
+    REQUIRE_OK(one.get());
+    CHECK(ms(t0) >= 290);
+    CHECK_EQ(REQUIRE_OK(two.get()), 1u);  // in order, in one batch
+    t0 = std::chrono::steady_clock::now();
+    std::vector<std::future<Result<std::uint64_t>>> fs;
+    for (int i = 0; i < 20; ++i) fs.push_back(p->publish(msg("full")));
+    for (auto& f : fs) REQUIRE_OK(f.get());
+    CHECK(ms(t0) < 290);  // two full batches
+  }
+  {  // a dropped producer still sends
+    auto p = c->stream_producer("ls", 100, 4);
+    p->linger(50ms);
+    auto f = p->publish(msg("stream"));
+    p.reset();
+    CHECK_EQ(REQUIRE_OK(f.get()).offset, 0u);
+    auto e = c->event_producer(100, 4);
+    e->linger(50ms);
+    REQUIRE_OK(e->publish(msg("event")).get());
+    CHECK_EQ(REQUIRE_OK(c->fetch("ls", 0, 0, 10, 1 << 20, 0)).size(), 2u);
+  }
+  {  // many threads, rates that do not fill batches: every publish is confirmed once
+    auto p = c->queue_producer("lq", 50, 2);
+    p->linger(1ms);
+    std::atomic<int> ok{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 4; ++t)
+      ts.emplace_back([&] {
+        for (int i = 0; i < 500; ++i) {
+          p->publish(msg("m"), [&](Result<std::uint64_t> r) { ok += r.has_value(); });
+          if (i % 20 == 0) std::this_thread::sleep_for(1ms);
+        }
+      });
+    for (auto& t : ts) t.join();
+    CHECK(rtest::eventually([&] { return ok.load() == 2000; }));
+  }
+  {
+    auto w = s.client();
+    auto acker = w->ack_batcher("lq", 64);
+    acker->linger(20ms);
+    REQUIRE_OK(w->consume("lq", 300, [&](client::Delivery d) { acker->ack(d.tag); }));
+    CHECK(rtest::eventually([&] {
+      auto info = c->admin({{"op", "queue.info"}, {"name", "lq"}});
+      return info && info->as_object().at("ready").to_number<std::uint64_t>() == 0 &&
+             info->as_object().at("unacked").to_number<std::uint64_t>() == 0;
+    }));
+  }
+  {  // closed while a message waits: refused at once, not after the hour
+    auto c2 = s.client();
+    auto p = c2->queue_producer("lq", 100, 4);
+    p->linger(std::chrono::hours(1));
+    auto f = p->publish(msg("never sent"));
+    c2->close();
+    CHECK(f.wait_for(5s) == std::future_status::ready);
+    CHECK(!f.get().has_value());
+    CHECK(!p->publish(msg("after")).get().has_value());
+  }
+}
+
 TEST("integration/transactions: client publishes to a stream and a queue atomically") {
   TestServer s;
   auto c = s.client();

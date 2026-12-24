@@ -293,6 +293,7 @@ class Runtime {
   Result<json::object> restore_config(const std::string& name, const std::string& actor);
   // Re-reads config_file + config_dir: applies changed dynamic keys, reports the rest.
   Result<json::object> reload_config(const std::string& actor);
+  Result<void> reload_tls(const std::string& actor);  // reads the certificate files again
   static constexpr int kStorageFormat = 2;  // 2 = 1 with segments on a second volume (tier_dir)
 
  private:

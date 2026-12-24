@@ -5,6 +5,7 @@
 #include "fixture.hpp"
 #include "rstratix/broker/admin.hpp"
 #include "rstratix/common/json_util.hpp"
+#include "rstratix/net/http_client.hpp"
 
 using namespace rstratix;
 using namespace std::chrono_literals;
@@ -258,4 +259,60 @@ TEST("tenants/delivery rate and memory: queues, streams and pulls of a tenant sh
     auto i = root->admin({{"op", "tenant.info"}, {"name", "acme"}});
     return i && i->at("usage").at("memory_bytes").to_number<std::int64_t>() < 1000;  // the reply being written
   }, 5s));
+}
+
+// The tenant of a token may be registered on another node only: that must not free it.
+TEST("tenants/a tenant this node does not know: refused on a cluster and once tenants are in use") {
+  rtest::TempDir d;
+  auto file = (d.path / "tenants.json").string();
+  using Unknown = TenantStore::Unknown;
+  {
+    TenantStore t(file);
+    CHECK(!REQUIRE_OK(t.confines("")));
+    CHECK(!REQUIRE_OK(t.confines("acme")));  // no tenants anywhere: a label for statistics
+    REQUIRE_OK(t.create("acme", {}));
+    CHECK(REQUIRE_OK(t.confines("acme")));
+    CHECK(!REQUIRE_OK(t.confines("")));
+    CHECK(!t.confines("globex"));
+    REQUIRE_OK(t.remove("acme"));
+    CHECK(!t.confines("acme"));  // deleted: its tokens do not become free
+  }
+  CHECK(!TenantStore(file).confines("acme"));  // nor by a restart
+  CHECK(!REQUIRE_OK(TenantStore(file, Unknown::label).confines("acme")));
+  CHECK(!TenantStore((d.path / "none.json").string(), Unknown::refuse).confines("acme"));
+
+  auto authfile = d.path / "auth.json";
+  {
+    auto h = auth::hash_secret("pw", 1000);
+    std::ofstream f(authfile);
+    f << R"({"roles":{"all":{"publish":[">"],"subscribe":[">"],"consume":["*"],"manage":["*"]}},"users":[)"
+      << R"({"name":"acme-app","password":")" << h << R"(","roles":["all"],"tenant":"acme"},)"
+      << R"({"name":"root","password":")" << h << R"(","roles":["all"],"permissions":{"admin":true}}]})";
+  }
+  for (bool cluster : {true, false}) {
+    TestServer s([&](Config& c) {
+      c.auth_file = authfile.string();
+      if (cluster) c.cluster_secret = "test-secret-0123456789";
+    });
+    auto login = [&](const char* user) {
+      client::Options o;
+      o.user = user;
+      o.password = "pw";
+      o.port = s.tcp_port();
+      return client::Client::connect(o);
+    };
+    CHECK_EQ(login("acme-app").has_value(), !cluster);
+    auto web = [&] {
+      net::HttpClientRequest r{std::format("http://127.0.0.1:{}/api/v1/queues", s.http_port()), "GET", "", {}};
+      r.headers.emplace_back("Authorization", "Basic YWNtZS1hcHA6cHc=");  // acme-app:pw
+      return REQUIRE_OK(net::http_fetch(r)).status;
+    };
+    CHECK_EQ(web() == 401, cluster);
+    auto root = REQUIRE_OK(login("root"));
+    REQUIRE_OK(root->admin({{"op", "tenant.create"}, {"name", "acme"}}));
+    auto a = REQUIRE_OK(login("acme-app"));
+    CHECK(web() != 401);
+    REQUIRE_OK(a->admin({{"op", "queue.create"}, {"config", {{"name", "acme.q"}}}}));
+    CHECK(!a->admin({{"op", "queue.create"}, {"config", {{"name", "other"}}}}));
+  }
 }

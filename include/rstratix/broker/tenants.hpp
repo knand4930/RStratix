@@ -42,12 +42,18 @@ struct TenantUsage {
 
 class TenantStore {
  public:
-  explicit TenantStore(std::string file);
+  // What becomes of a login whose tenant is not registered here.
+  enum class Unknown : std::uint8_t { refuse, label, automatic };  // automatic: refuse once a tenant was registered
+  explicit TenantStore(std::string file, Unknown unknown = Unknown::automatic);
 
   Result<void> create(const std::string& name, TenantQuotas q, std::string description = {});
   Result<void> update(const std::string& name, TenantQuotas q);
   Result<void> remove(const std::string& name);
   bool exists(const std::string& name) const;
+  // Every login asks this: true = the principal is confined to its tenant's namespace, false
+  // = it has none. A tenant this node does not know is an error, not freedom: it may be
+  // registered on another node only, or be deleted.
+  Result<bool> confines(const std::string& tenant) const;
   std::vector<std::string> names() const;
   std::optional<TenantQuotas> quotas(const std::string& name) const;
   boost::json::object info(const std::string& name) const;  // definition + usage
@@ -91,6 +97,8 @@ class TenantStore {
   Result<void> check_locked(const std::string& name, Tenant& t, const char* what, std::uint64_t current, std::uint64_t add);
   static void apply_quotas(Tenant& t);
   std::string file_;
+  const Unknown unknown_;
+  bool used_ = false;  // a tenant was registered here once
   mutable std::mutex mu_;
   std::map<std::string, Tenant> t_;
   std::atomic<std::size_t> count_{0};  // no tenants: nothing to look up

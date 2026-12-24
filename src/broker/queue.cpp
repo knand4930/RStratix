@@ -461,6 +461,13 @@ void Queue::clear_state_locked(Entry& e) {
       --inflight_n_;
       release_consumer_slot_locked(e);
       break;
+    case State::dead:
+      if (e.timer != timers_.end()) timers_.erase(e.timer);
+      if (auto it = dead_.find(e.seq); it != dead_.end()) {
+        if (it->second.sent) --dead_sent_;
+        dead_.erase(it);
+      }
+      break;
     case State::none: break;
   }
   e.timer = timers_.end();
@@ -573,13 +580,7 @@ void Queue::remove_locked(std::uint64_t seq, Effects* fx, const char* reason) {
   }
   if (fx && reason) {
     try {
-      auto m = load_locked(e);
-      m.headers.emplace_back("x-death-reason", reason);
-      m.headers.emplace_back("x-death-queue", cfg_.name);
-      m.headers.emplace_back("x-delivery-count", std::to_string(e.deliveries));
-      m.deliver_at_ms = 0;
-      m.expires_at_ms = 0;
-      fx->dead.emplace_back(std::move(m), reason);
+      fx->dead.emplace_back(dead_message_locked(e, reason), reason);
     } catch (const std::exception& ex) {
       log::error("{}", ex.what());
     }
@@ -591,6 +592,128 @@ void Queue::remove_locked(std::uint64_t seq, Effects* fx, const char* reason) {
   journal_remove_locked(seq);
   entries_.erase(it);
   if (adm_) Admission::release(adm_->tasks);
+}
+
+Message Queue::dead_message_locked(const Entry& e, const char* reason) const {
+  auto m = load_locked(e);
+  m.headers.emplace_back("x-death-reason", reason);
+  m.headers.emplace_back("x-death-queue", cfg_.name);
+  m.headers.emplace_back("x-delivery-count", std::to_string(e.deliveries));
+  m.deliver_at_ms = 0;
+  m.expires_at_ms = 0;
+  return m;
+}
+
+// The end of a job in this queue. With somewhere to go it is only removed once it is stored
+// there: a crash, or a target that cannot take it now, does not lose it.
+void Queue::dead_locked(Entry& e, Effects& fx, const char* reason) {
+  if (!dead_letter_ || (cfg_.dead_letter_queue.empty() && cfg_.dead_letter_exchange.empty())) return remove_locked(e.seq, &fx, reason);
+  clear_state_locked(e);
+  ++dead_reasons_[reason];
+  if (std::string_view(reason) == "expired") m_expired.inc();
+  e.state = State::dead;
+  dead_[e.seq] = {reason};
+  dead_unsent_.push_back(e.seq);
+  dead_work_ = true;
+}
+
+// Hands over some of the dead letters that wait; false when there is nothing to do now.
+bool Queue::send_dead(Effects& fx) {
+  if (!dead_work_) return false;
+  struct Letter {
+    std::uint64_t id;
+    Message m;
+    std::string reason;
+  };
+  std::vector<Letter> out;
+  std::vector<std::uint64_t> stored, failed;
+  DeadLetterFn dl;
+  QueueConfig cfg;
+  {
+    std::lock_guard lk(mu_);
+    auto now = now_ms();
+    bool later = false;
+    for (auto& [id, l] : loose_) {
+      if (!l.retry_at) continue;
+      if (l.retry_at > now || out.size() >= 64) {
+        later = true;
+        continue;
+      }
+      l.retry_at = 0;
+      out.push_back({id, l.msg, l.reason});
+    }
+    while (!dead_unsent_.empty() && out.size() < 64 && dead_sent_ < kDeadWindow) {
+      auto seq = dead_unsent_.front();
+      dead_unsent_.pop_front();
+      auto d = dead_.find(seq);
+      if (d == dead_.end() || d->second.sent) continue;  // settled or taken back meanwhile
+      try {
+        out.push_back({seq, dead_message_locked(entries_.at(seq), d->second.reason), d->second.reason});
+      } catch (const std::exception& ex) {
+        log::error("{}", ex.what());
+        stored.push_back(seq);  // unreadable: nothing to hand over
+      }
+      d->second.sent = true;
+      ++dead_sent_;
+    }
+    dead_work_ = !dead_unsent_.empty() || later;
+    if (out.empty() && stored.empty()) return false;
+    dl = dead_letter_;
+    cfg = cfg_;
+  }
+  Sending here{this, &fx, sending_};
+  sending_ = &here;
+  for (auto& l : out) {
+    auto r = dl ? dl(cfg, std::move(l.m), l.reason, l.id) : DeadResult::stored;
+    if (r == DeadResult::stored) stored.push_back(l.id);
+    else if (r == DeadResult::retry) failed.push_back(l.id);
+  }
+  sending_ = here.outer;
+  settle_dead(stored, failed, fx);
+  return true;
+}
+
+void Queue::settle_dead(std::span<const std::uint64_t> stored, std::span<const std::uint64_t> failed, Effects& fx) {
+  std::lock_guard lk(mu_);
+  auto now = now_ms();
+  const bool mine = decides_locked();
+  auto held = [&](std::uint64_t id) -> Entry* {
+    auto it = entries_.find(id);
+    return it == entries_.end() || it->second.state != State::dead ? nullptr : &it->second;
+  };
+  for (auto id : stored) {
+    if (id & kLoose) {
+      loose_.erase(id);
+    } else if (auto* e = held(id)) {
+      if (!mine) {  // the copy that leads now decides, and does it again
+        clear_state_locked(*e);
+        make_ready_locked(*e);
+        continue;
+      }
+      remove_locked(id, nullptr, nullptr);
+      if (replicated_) removed_out_.push_back(id);
+    }
+  }
+  for (auto id : failed) {
+    if (id & kLoose) {
+      if (auto it = loose_.find(id); it != loose_.end()) it->second.retry_at = now + 1'000, dead_work_ = true;
+    } else if (auto* e = held(id)) {
+      if (auto& d = dead_.at(id); d.sent) d.sent = false, --dead_sent_;
+      if (e->timer == timers_.end()) e->timer = timers_.emplace(now + 1'000, id);
+    }
+  }
+  if (!stored.empty()) dispatch_locked(fx, now);  // room in the memory window
+}
+
+thread_local Queue::Sending* Queue::sending_ = nullptr;
+
+void Queue::dead_letter_done(std::uint64_t id, bool stored) {
+  std::span<const std::uint64_t> one(&id, 1), none;
+  for (auto* s = sending_; s; s = s->outer)
+    if (s->q == this) return settle_dead(stored ? one : none, stored ? none : one, *s->fx);
+  Effects fx;
+  settle_dead(stored ? one : none, stored ? none : one, fx);
+  run_effects(fx);
 }
 
 Queue::Consumer* Queue::consumer_locked(std::uint64_t id) {
@@ -632,9 +755,9 @@ void Queue::credit_ack_locked(const Entry& e, bool ok, bool timeout) {
 
 void Queue::requeue_locked(Entry& e, Effects& fx, std::int64_t delay_ms, std::int64_t now) {
   clear_state_locked(e);
-  if (cfg_.max_deliveries && e.deliveries >= cfg_.max_deliveries) {
+  if (cfg_.max_deliveries && e.deliveries >= cfg_.max_deliveries && decides_locked()) {
     ++dead_lettered_;
-    remove_locked(e.seq, &fx, "max_deliveries");
+    dead_locked(e, fx, "max_deliveries");
     return;
   }
   auto d = delay_ms >= 0 ? delay_ms : backoff_->delay_ms(std::max<std::uint32_t>(1, e.deliveries));
@@ -645,6 +768,15 @@ void Queue::requeue_locked(Entry& e, Effects& fx, std::int64_t delay_ms, std::in
 }
 
 void Queue::run_effects(Effects& fx) {
+  report_removals();
+  deliver(fx);
+  for (Effects more; send_dead(more); more = {}) {
+    report_removals();
+    deliver(more);
+  }
+}
+
+void Queue::report_removals() {
   if (replicated_) {
     std::vector<std::uint64_t> removed;
     std::vector<Retry> retries;
@@ -660,6 +792,9 @@ void Queue::run_effects(Effects& fx) {
     if (!removed.empty() && fn) fn(std::move(removed));
     if (!retries.empty() && rfn) rfn(std::move(retries));
   }
+}
+
+void Queue::deliver(Effects& fx) {
   for (auto& [fn, d] : fx.deliveries) {
     try {
       if (fn) (*fn)(std::move(d));
@@ -675,8 +810,29 @@ void Queue::run_effects(Effects& fx) {
       dl = dead_letter_;
       cfg = cfg_;
     }
-    if (dl)
-      for (auto& [m, reason] : fx.dead) dl(cfg, std::move(m), reason);
+    if (!dl) return;
+    const bool target = !cfg.dead_letter_queue.empty() || !cfg.dead_letter_exchange.empty();
+    for (auto& [m, reason] : fx.dead) {
+      if (!target) {
+        (void)dl(cfg, std::move(m), reason, 0);
+        continue;
+      }
+      std::uint64_t id;
+      {
+        std::lock_guard lk(mu_);
+        if (loose_.size() >= 10'000) {  // the target has been away for long: these are only in memory
+          if (loose_next_++ % 1'000 == 0) log::warn("queue {}: too many dead letters wait for their target; dropping", cfg.name);
+          continue;
+        }
+        id = kLoose | ++loose_next_;
+        loose_[id] = {m, reason, 0};
+      }
+      auto r = dl(cfg, std::move(m), reason, id);
+      if (r == DeadResult::waiting) continue;
+      std::lock_guard lk(mu_);
+      if (r == DeadResult::stored) loose_.erase(id);
+      else loose_[id].retry_at = now_ms() + 1'000, dead_work_ = true;
+    }
   }
 }
 
@@ -722,8 +878,7 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       auto& e = entries_.at(seq);
       if (e.expires_at && e.expires_at <= now) {
         ++it;
-        ++expired_;
-        remove_locked(seq, &fx, "expired");
+        if (decides_locked()) ++expired_, dead_locked(e, fx, "expired");
         continue;
       }
       std::shared_ptr<const Message> msgp;
@@ -1017,8 +1172,16 @@ void Queue::release_all() {
   {
     std::lock_guard lk(mu_);
     for (auto& c : consumers_) ids.push_back(c.id);
-    for (auto& [_, e] : entries_)
+    std::vector<std::uint64_t> dead;  // the copy that leads now sends them
+    for (auto& [seq, e] : entries_) {
       if (e.state == State::inflight && e.consumer == 0) owners.insert(e.owner);
+      if (e.state == State::dead) dead.push_back(seq);
+    }
+    for (auto seq : dead) {
+      auto& e = entries_.at(seq);
+      clear_state_locked(e);
+      make_ready_locked(e);
+    }
   }
   for (auto id : ids) remove_consumer(id);
   for (auto o : owners) remove_owner(o);
@@ -1056,8 +1219,7 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
         auto& e = entries_.at(seq);
         if (e.expires_at && e.expires_at <= now) {
           ++it;
-          ++expired_;
-          remove_locked(seq, &fx, "expired");
+          if (decides_locked()) ++expired_, dead_locked(e, fx, "expired");
           continue;
         }
         std::shared_ptr<const Message> msgp;
@@ -1191,7 +1353,7 @@ Result<void> Queue::nack(std::uint64_t tag, bool requeue, std::int64_t delay_ms,
     credit_ack_locked(it->second, false, false);
     if (!requeue) {
       ++dead_lettered_;
-      remove_locked(tag, &fx, "rejected");
+      dead_locked(it->second, fx, "rejected");
     } else {
       requeue_locked(it->second, fx, delay_ms, now);
     }
@@ -1310,6 +1472,11 @@ void Queue::tick(std::int64_t now) {
       if (e.state == State::delayed) {
         clear_state_locked(e);
         make_ready_locked(e);
+      } else if (e.state == State::dead) {  // its target could not take it: again
+        timers_.erase(e.timer);
+        e.timer = timers_.end();
+        dead_unsent_.push_back(seq);
+        dead_work_ = true;
       } else {  // ack wait expired -> redeliver
         credit_ack_locked(e, false, true);
         log::emit(log::Level::debug, "delivery", "ack wait expired, redelivering",
@@ -1318,14 +1485,17 @@ void Queue::tick(std::int64_t now) {
       }
     }
     // Expire messages at the head of each priority level (RabbitMQ semantics).
-    for (auto& [prio, set] : ready_) {
-      while (!set.empty()) {
-        auto& e = entries_.at(*set.begin());
-        if (!e.expires_at || e.expires_at > now) break;
-        ++expired_;
-        remove_locked(e.seq, &fx, "expired");
+    // On a replicated queue only the leader decides: a follower may be behind, and would
+    // expire (and dead-letter) jobs that were settled in time.
+    if (decides_locked())
+      for (auto& [prio, set] : ready_) {
+        while (!set.empty()) {
+          auto& e = entries_.at(*set.begin());
+          if (!e.expires_at || e.expires_at > now) break;
+          ++expired_;
+          dead_locked(e, fx, "expired");
+        }
       }
-    }
     std::erase_if(ready_, [](auto& kv) { return kv.second.empty(); });
     if (ack_dirty_ && ack_fd_ >= 0 && defaults_.fsync == FsyncPolicy::interval &&
         now - last_ack_sync_ >= defaults_.fsync_interval_ms) {
@@ -1367,7 +1537,7 @@ std::size_t Queue::purge() {
   std::lock_guard lk(mu_);
   std::vector<std::uint64_t> seqs;
   for (auto& [seq, e] : entries_)
-    if (e.state != State::inflight) seqs.push_back(seq);
+    if (e.state != State::inflight && e.state != State::dead) seqs.push_back(seq);
   for (auto s : seqs) remove_locked(s, nullptr, nullptr);
   std::erase_if(ready_, [](auto& kv) { return kv.second.empty(); });
   auto n = seqs.size();
@@ -1513,6 +1683,7 @@ json::object Queue::info() const {
   o["ready"] = ready_n_ + backlog_n_;  // includes messages waiting on disk (lazy window)
   o["delayed"] = delayed_n_;
   o["unacked"] = inflight_n_;
+  o["dead_letters_waiting"] = dead_.size() + loose_.size();  // for their target
   o["bytes"] = bytes_ + backlog_bytes_;
   o["in_memory"] = entries_.size();
   o["on_disk_backlog"] = backlog_n_;
@@ -1582,10 +1753,11 @@ json::array Queue::consumers_info() const {
 }
 
 // ------------------------------------------------------------------ replication
-void Queue::set_replicated(RemovedFn on_removed, RetryFn on_retry) {
+void Queue::set_replicated(RemovedFn on_removed, RetryFn on_retry, std::function<bool()> leads) {
   std::lock_guard lk(mu_);
   on_removed_ = std::move(on_removed);
   on_retry_ = std::move(on_retry);
+  leads_ = std::move(leads);
   replicated_ = true;
 }
 

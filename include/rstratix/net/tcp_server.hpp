@@ -232,6 +232,10 @@ class TcpServer {
 // Builds a TLS server context from PEM files; verify_client enables mutual TLS.
 std::shared_ptr<asio::ssl::context> make_server_tls(const std::string& cert, const std::string& key,
                                                    const std::string& ca, bool verify_client);
+// Reads the files of such a context again. New handshakes use what is read; open connections
+// are not touched. Throws when the files are not usable: then the old ones stay in use.
+void reload_server_tls(asio::ssl::context& ctx);
+std::int64_t tls_expiry(asio::ssl::context& ctx);  // of the certificate in use, seconds since 1970
 std::string peer_subject(SSL* ssl);
 
 }  // namespace rstratix::net

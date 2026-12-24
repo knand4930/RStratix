@@ -220,9 +220,10 @@ class Broker {
   void wire_queue(const std::shared_ptr<Queue>& q);
   void add_capture_locked(const std::string& target, const std::vector<std::string>& filters);
   void remove_capture_locked(const std::string& target);
-  void dead_letter(const QueueConfig& from, Message m, const std::string& reason);
+  Queue::DeadResult dead_letter(const std::weak_ptr<Queue>& source, const QueueConfig& from, Message m, const std::string& reason,
+                                std::uint64_t id);
   Result<PublishResult> route_exchange(const std::string& exchange, Message& m, int depth,
-                                       std::vector<std::string>& visited);
+                                       std::vector<std::string>& visited, std::vector<TxnItem>* plan = nullptr);  // plan: store nothing, list the replicated destinations
   void on_stream_append(const std::string& stream, std::uint32_t partition, std::uint64_t end);
   void tick_loop(std::stop_token st);
   void processing_loop(std::stop_token st);

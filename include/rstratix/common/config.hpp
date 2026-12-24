@@ -208,6 +208,7 @@ struct Config {
   std::string config_file, config_dir;     // where this configuration was loaded from (for reload)
 
   // authentication bootstrap
+  std::string unknown_tenant = "auto";  // a login whose tenant is not registered here: auto | refuse | label
   bool auth_required = false;   // require credentials even without an auth_file
   bool bootstrap_token = true;  // when auth is required and no admin exists, write a one-time super_admin token file
   std::size_t auth_history_size = 10'000;

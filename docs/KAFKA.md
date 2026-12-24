@@ -184,7 +184,7 @@ permission.
 - The metadata string of a committed offset is not kept.
 - `retention.ms` is unlimited unless set; Kafka's default is seven days.
 - Topic settings that are not in the table above are refused, instead of ignored.
-- Kafka Streams and Kafka Connect are untested.
+- Kafka Connect is untested.
 
 ## Tested with
 
@@ -194,9 +194,21 @@ Kafka 4.4's own tools and Java client, as external test programs:
 two group members, inspects, resets and deletes a group, and logs in with PLAIN and SCRAM. The unit tests
 (`rstratix_tests kafka/`) cover the protocol without Java, including damaged input,
 restarts, the loss of a leader, and transactions on three nodes. Exactly-once processing was
-tested with the Java client on three nodes on one machine, while a random one was killed
-every few seconds ([evidence](PRODUCTION-READINESS.md#reproducing-the-evidence)). Other clients (librdkafka and what builds on it) are
-expected to work, but have not been tested.
+tested with the Java client and with Kafka Streams on three machines, while nodes were killed,
+cut off or powered off every few seconds ([evidence](PRODUCTION-READINESS.md#reproducing-the-evidence)).
+
+Other clients, each on 2026-12-24 against three nodes with replicated topics (test programs not
+in the repository):
+
+| Client | Version | Tried |
+|---|---|---|
+| librdkafka, through confluent-kafka for Python | 2.16.0 | all five codecs, groups (also `cooperative-sticky`), transactions with offsets |
+| kafka-python | 3.0.13 | produce, groups, admin |
+| franz-go | 1.22.5 | produce, groups, consume-transform-produce transactions |
+| sarama | current on that day | produce, groups |
+| segmentio/kafka-go | 0.4.51 | produce, groups |
+| KafkaJS | 2.2.4 | produce, groups, transactions |
+| Kafka Streams | 4.4.0 | `exactly_once_v2`: repartition, table join, windows, state restored after kills |
 
 ## Watching it
 

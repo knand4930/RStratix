@@ -128,14 +128,26 @@ Done (v0.5):
     ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured));
   - Kafka Streams with exactly-once processing (`OffsetFetch` 6 and 7), and KafkaJS while
     other clients create topics;
+  - messages and acknowledgements that wait for others (`linger`, C++ client)
+    ([SCALING.md](SCALING.md#letting-messages-wait-for-others));
+  - fix: a commit of a Kafka transaction could crash the server, rarely;
+  - the cache runs with one thread, with several, or chooses itself
+    ([CACHE.md](CACHE.md));
+  - dead letters stay in their queue until the target has stored them, also on another node
+    ([REPLICATION.md](REPLICATION.md#dead-letters)); before, a leader change could lose them;
+  - a login whose tenant the node does not know is refused ([TENANTS.md](TENANTS.md#model));
+  - new TLS certificates without a restart ([OPERATIONS.md](OPERATIONS.md));
   - fix: a consumer could start from offsets that an open transaction was about to replace;
   - transactions no longer share one lock and leave no header on messages; stream counters
     survive restarts; `--version`; documentation in the release tarball.
 
 Next:
 
-- Finish both 24-hour soaks (single node, three nodes; started 2026-12-23), and rerun the broker comparison against
-  Kafka and NATS, on an idle machine.
+- Finish both 24-hour soaks (single node, three nodes; started 2026-12-23), and compare with
+  other brokers with copies on several machines.
+- One flush for all shards and streams of a node ([why](COMPETITIVE-GAPS.md#measured-performance)).
+- A stream partition that is read from the Raft log, so that a message is written once per node
+  instead of twice ([why](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)).
 - Subject capture on replicated streams.
 - Replicated queues: `queue.update` / `queue.purge`.
 - A choice of replicas per queue and stream (now: all of them);

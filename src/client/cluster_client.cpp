@@ -536,6 +536,9 @@ template Result<std::uint64_t> ClusterClient::with(const std::string&, bool, con
                                                    std::chrono::milliseconds);
 template Result<json::value> ClusterClient::with(const std::string&, bool, const std::function<Result<json::value>(Client&)>&,
                                                  std::chrono::milliseconds);
+using BatchAcks = std::vector<Result<std::uint64_t>>;
+template Result<BatchAcks> ClusterClient::with(const std::string&, bool, const std::function<Result<BatchAcks>(Client&)>&,
+                                               std::chrono::milliseconds);
 template Result<std::string> ClusterClient::with(const std::string&, bool, const std::function<Result<std::string>(Client&)>&,
                                                  std::chrono::milliseconds);
 

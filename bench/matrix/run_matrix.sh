@@ -9,7 +9,10 @@
 #
 #   bench/matrix/run_matrix.sh <out.jsonl> \
 #       BROKERS="rstratix rstratix-sync kafka nats-js nats-core redpanda rabbitmq pulsar" CPUS="1 2 4 8" RAMS="4" \
-#       WORKLOADS="events jobs" SIZES="256" RUNS=3 N=300000
+#       WORKLOADS="events jobs" SIZES="256" RUNS=3 N=300000 MODES="throughput latency" R=20000 T=8
+#
+# MODES: throughput (as fast as each client goes) and latency (R messages/s for T seconds, the
+# same rate for every broker; delivery latency is in the result).
 #
 # Durability classes (recorded per run in "durability"; reports keep them apart):
 #   ack-then-fsync<=50ms  RStratix (fsync interval 50 ms, its default), Kafka
@@ -18,6 +21,8 @@
 #                         queues (default), Pulsar (journalSyncData=true; standalone's
 #                         default false would never fsync the journal)
 #   memory                NATS core (no persistence)
+# RStratix options: RSX_SHARDS (shards of the queue), RSX_LINGER_US (how long its client lets
+# messages and acknowledgements wait for others, like the 2 ms of the Kafka and Pulsar clients).
 # Every non-default setting is recorded in the run's "broker_config" field. Failed starts
 # and runs are recorded, never skipped. P and C (producers, consumers) pass through to
 # brokerbench and are recorded.
@@ -32,6 +37,8 @@ RAMS=${RAMS:-"4"}
 WORKLOADS=${WORKLOADS:-"events jobs"}
 SIZES=${SIZES:-"256"}
 RUNS=${RUNS:-3}
+MODES=${MODES:-throughput}
+export R=${R:-10000} T=${T:-5}
 N=${N:-300000}
 CLIENT_CPUS=${CLIENT_CPUS:-"10-17"}
 DATA=${DATA:-/var/tmp/rsx-matrix}
@@ -94,7 +101,7 @@ start_broker() {
       local fs=interval
       [ "$b" = rstratix-sync ] && fs=always
       DUR=$([ $fs = always ] && echo fsync-before-ack || echo 'ack-then-fsync<=50ms')
-      CFG="standard profile, fsync=$fs$([ $fs = interval ] && echo ' (50 ms)'), auth off, shards=$RSX_SHARDS"
+      CFG="standard profile, fsync=$fs$([ $fs = interval ] && echo ' (50 ms)'), auth off, shards=$RSX_SHARDS, client linger ${RSX_LINGER_US:-0} us"
       "${run[@]}" "$RSXD" --profile=standard --fsync=$fs --data_dir="$dir" --tcp_port=17420 --http_port=17480 --auth_required=false --log_stderr=false \
         > "$dir/out.log" 2>&1 &
       wait_port 17420 ;;
@@ -208,9 +215,9 @@ proc_io() {  # read_bytes write_bytes of every process in the scope
 dev_ios() { local d; d=$(findmnt -no SOURCE --target "$DATA" | xargs basename | sed 's/p[0-9]*$//'); awk '{print $1+$5}' "/sys/block/$d/stat"; }
 lo_bytes() { awk '/ lo:/{gsub(":"," "); print $2+$10}' /proc/net/dev; }
 
-# run_one <broker> <workload> <size> <cpus> <ram> <run#>
+# run_one <broker> <workload> <size> <cpus> <ram> <run#> <mode>
 run_one() {
-  local b=$1 w=$2 size=$3 n=$4 gb=$5 r=$6 out res
+  local b=$1 w=$2 size=$3 n=$4 gb=$5 r=$6 mode=$7 out res
   if [ "$b" = nats-core ] && [ "$w" = jobs ]; then
     printf '{"broker":"%s","workload":"%s","cpus":%s,"ram_gb":%s,"payload_bytes":%s,"run":%s,"status":"unsupported","reason":"core NATS has no persistent work queue","meta":%s}\n' \
       "$b" "$w" "$n" "$gb" "$size" "$r" "$META" >> "$OUT"
@@ -221,7 +228,7 @@ run_one() {
   local c0 io0 d0 l0 oom0 thr0 t0 t1 peak=0 anon_peak=0 file_peak=0 swap_peak=0
   c0=$(cg_cpu_us); read -r rb0 wb0 < <(proc_io); d0=$(dev_ios); l0=$(lo_bytes); oom0=$(cg_oom); thr0=$(cg_throttled); t0=$(date +%s.%N)
   env $(bench_env "$b") N=$msgs SIZE="$size" RSX_SHARDS="$RSX_SHARDS" \
-    taskset -c "$CLIENT_CPUS" timeout 300 "$BB" "$(bb_name "$b")" "$w" throughput > "$DATA/bench.out" 2>&1 &
+    taskset -c "$CLIENT_CPUS" timeout 300 "$BB" "$(bb_name "$b")" "$w" "$mode" > "$DATA/bench.out" 2>&1 &
   local bp=$!
   while kill -0 $bp 2>/dev/null; do
     local cur a f s
@@ -243,12 +250,12 @@ run_one() {
   if [ -z "$res" ]; then status=failed; reason=$(tail -c 300 "$DATA/bench.out" | tr '\n"\\' '   '); res='{}'; fi
   [ $((oom1 - oom0)) -gt 0 ] && status=failed && reason="broker OOM-killed under ${gb}G"
   [ "$status" = ok ] && echo "$res" | grep -q '"complete":false' && status=incomplete
-  printf '{"broker":"%s","workload":"%s","cpus":%s,"cpuset":"%s","ram_gb":%s,"payload_bytes":%s,"run":%s,"status":"%s","reason":%s,"wall_s":%s,"broker_cpu_s":%s,"mem_peak_bytes":%s,"anon_peak_bytes":%s,"page_cache_peak_bytes":%s,"oom_kills":%s,"disk_read_bytes":%s,"disk_write_bytes":%s,"device_ios":%s,"loopback_bytes":%s,"cpu_throttled_periods":%s,"swap_peak_bytes":%s,"durability":"%s","producers":"%s","consumers":"%s","broker_config":%s,"client_cpus":"%s","result":%s,"meta":%s}\n' \
-    "$b" "$w" "$n" "$(cpuset "$n")" "$gb" "$size" "$r" "$status" "$(json_escape "$reason")" \
+  printf '{"broker":"%s","workload":"%s","mode":"%s","cpus":%s,"cpuset":"%s","ram_gb":%s,"payload_bytes":%s,"run":%s,"status":"%s","reason":%s,"wall_s":%s,"broker_cpu_s":%s,"mem_peak_bytes":%s,"anon_peak_bytes":%s,"page_cache_peak_bytes":%s,"oom_kills":%s,"disk_read_bytes":%s,"disk_write_bytes":%s,"device_ios":%s,"loopback_bytes":%s,"cpu_throttled_periods":%s,"swap_peak_bytes":%s,"durability":"%s","producers":"%s","consumers":"%s","broker_config":%s,"client_cpus":"%s","result":%s,"meta":%s}\n' \
+    "$b" "$w" "$mode" "$n" "$(cpuset "$n")" "$gb" "$size" "$r" "$status" "$(json_escape "$reason")" \
     "$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.6f", b-a}')" "$(awk -v a="$c0" -v b="$c1" 'BEGIN{printf "%.6f", (b-a)/1e6}')" "$peak" "$anon_peak" "$file_peak" "$((oom1 - oom0))" \
     "$((rb1 - rb0))" "$((wb1 - wb0))" "$((d1 - d0))" "$((l1 - l0))" "$((thr1 - thr0))" "$swap_peak" "$DUR" "${P:-default}" "${C:-default}" \
     "$(json_escape "$CFG")" "$CLIENT_CPUS" "$res" "$META" >> "$OUT"
-  echo "  $b $w ${size}B cpus=$n ram=${gb}G run $r: $status $(echo "$res" | grep -o '"end_to_end_rate_per_s":[0-9.e+E]*' | cut -d: -f2)"
+  echo "  $b $w $mode ${size}B cpus=$n ram=${gb}G run $r: $status $(echo "$res" | grep -o '"end_to_end_rate_per_s":[0-9.e+E]*' | cut -d: -f2)"
 }
 
 for b in $BROKERS; do
@@ -265,7 +272,9 @@ for b in $BROKERS; do
       env $(bench_env "$b") N=30000 taskset -c "$CLIENT_CPUS" timeout 120 "$BB" "$(bb_name "$b")" events throughput > /dev/null 2>&1
       for size in $SIZES; do
         for w in $WORKLOADS; do
-          for r in $(seq 1 "$RUNS"); do run_one "$b" "$w" "$size" "$n" "$gb" "$r"; done
+          for mode in $MODES; do
+            for r in $(seq 1 "$RUNS"); do run_one "$b" "$w" "$size" "$n" "$gb" "$r" "$mode"; done
+          done
         done
       done
       stop_broker

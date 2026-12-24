@@ -2,6 +2,7 @@
 // openssl CLI; the test is skipped (passes trivially) when openssl is unavailable.
 #include <cstdlib>
 #include <fstream>
+#include <thread>
 
 #include "fixture.hpp"
 #include "pki.hpp"
@@ -43,4 +44,63 @@ TEST("tls/server TLS with verification and mutual TLS identity") {
   client::Options bad = o;
   bad.tls_ca = p("client.pem");
   CHECK(!client::Client::connect(bad));
+}
+
+TEST("tls/new certificates without a restart: next handshakes use them, open connections stay") {
+  rtest::TempDir now, later;
+  if (!make_pki(now.path) || !make_pki(later.path)) {
+    std::cout << "        (skipped: openssl CLI not available)\n";
+    return;
+  }
+  auto p = [&](const char* f) { return (now.path / f).string(); };
+  auto ctx = net::make_server_tls(p("server.pem"), p("server.key"), p("ca.pem"), /*verify_client=*/true);
+  TestServer srv([](Config&) {}, ctx);
+  std::filesystem::copy_file(now.path / "ca.pem", now.path / "ca.old");
+  auto options = [&](const std::string& ca, const std::filesystem::path& who) {
+    client::Options o;
+    o.host = "localhost";
+    o.port = srv.tcp_port();
+    o.tls = true;
+    o.tls_ca = ca;
+    o.tls_cert = (who / "client.pem").string();
+    o.tls_key = (who / "client.key").string();
+    return o;
+  };
+  auto old_client = options(p("ca.old"), now.path), new_client = options((later.path / "ca.pem").string(), later.path);
+  auto open = REQUIRE_OK(client::Client::connect(old_client));
+  CHECK(!client::Client::connect(new_client));
+  CHECK(net::tls_expiry(*ctx) > now_ms() / 1000 + 3'600);
+
+  std::filesystem::copy_file(later.path / "server.pem", p("server.pem"), std::filesystem::copy_options::overwrite_existing);
+  bool threw = false;
+  try {
+    net::reload_server_tls(*ctx);  // the key belongs to the old certificate still
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  CHECK(threw);
+  REQUIRE_OK(client::Client::connect(old_client));
+  for (auto f : {"server.key", "ca.pem"})
+    std::filesystem::copy_file(later.path / f, p(f), std::filesystem::copy_options::overwrite_existing);
+  // while others connect all the time
+  std::atomic<bool> stop{false};
+  std::atomic<int> refused{0}, made{0};
+  std::vector<std::thread> ts;
+  for (int i = 0; i < 4; ++i)
+    ts.emplace_back([&] {
+      while (!stop) {
+        bool ok = client::Client::connect(old_client).has_value() || client::Client::connect(new_client).has_value();
+        ++(ok ? made : refused);
+      }
+    });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  for (int i = 0; i < 20; ++i) net::reload_server_tls(*ctx);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  stop = true;
+  for (auto& t : ts) t.join();
+  CHECK(made > 0);
+  CHECK_EQ(refused.load(), 0);
+  CHECK(!client::Client::connect(old_client));  // its CA and the server's certificate are both gone
+  REQUIRE_OK(client::Client::connect(new_client));
+  REQUIRE_OK(open->publish([] { Message m; m.subject = "still.here"; return m; }()));
 }

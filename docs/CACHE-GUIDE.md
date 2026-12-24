@@ -446,7 +446,8 @@ Set these in `rstratix.conf`, or change them while the node runs with
 | `cache_compact_max_entries` | `128` | see "Compact collections" above |
 | `cache_compact_max_value_bytes` | `64` | see "Compact collections" above |
 | `cache_shards` | `0` (automatic) | leave it alone unless support asks; needs a restart |
-| `cache_io_threads` | `0` (one per core) | event loops serving cache connections. Lower it, for example to half the cores, on a node where the broker also carries heavy traffic, so cache clients cannot take every core. Needs a restart. |
+| `cache_threading` | `auto` | `single` keeps the cache on one core, for small or shared machines; `multi` uses all its threads from the start. `auto` adds threads while the cache is busy. See [threading modes](CACHE.md#threading-modes). Needs a restart. |
+| `cache_io_threads` | `0` (one per core) | event loops serving cache connections; with `auto`, the most it may use. Lower it, for example to half the cores, on a node where the broker also carries heavy traffic, so cache clients cannot take every core. Needs a restart. |
 
 The same settings are editable in the dashboard's **Cache** section.
 

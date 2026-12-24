@@ -64,6 +64,7 @@ class BatchWindow {
     waited_ += static_cast<double>(n) * static_cast<double>(std::max<std::int64_t>(1, now_us - sent_us));
     if (stored_ >= window_ && replies_ >= 2 * max_in_flight_) round(now_us);
   }
+  std::size_t max_batch() const { return max_batch_; }
   // Messages that may be in flight at the moment.
   std::size_t limit() const { return target_us_ ? window_ : max_batch_ * max_in_flight_; }
 
@@ -124,6 +125,21 @@ class BatchWindow {
   bool ramp_ = true;  // at the start: doubled until messages wait
   std::int64_t grow_every_us_ = kGrowUs;
   std::int64_t grown_us_ = 0, shrunk_us_ = 0;  // when a test began
+};
+
+// Lets messages wait for company (Kafka's linger.ms). The producer asks before each batch;
+// a batch that is not full yet then leaves when the time is up. Messages that come while it
+// is running leave with it, so none waits longer than `us`.
+struct Linger {
+  std::int64_t us = 0;     // 0: off
+  std::size_t bytes = 0;   // of the messages waiting; counted while on
+  bool armed = false;      // a timer is running
+  bool due = false;        // the time is up: send what waits
+  // May `n` of `waiting` messages stay for now? Not when a batch is full, or when more wait
+  // than may leave: then waiting brings nothing.
+  bool holds(std::size_t n, std::size_t waiting, std::size_t max_batch) const {
+    return us && !due && n == waiting && waiting < max_batch && bytes < BatchWindow::kMaxBytes;
+  }
 };
 
 }  // namespace rstratix::client

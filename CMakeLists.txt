@@ -13,6 +13,7 @@ endif()
 option(RSTRATIX_FETCH_BOOST "Download Boost when no system Boost is found" ON)
 option(RSTRATIX_BUILD_TESTS "Build tests" ON)
 option(RSTRATIX_SANITIZE "Build with ASan+UBSan" OFF)
+option(RSTRATIX_TSAN "Build with ThreadSanitizer (data races, lock order)" OFF)
 option(RSTRATIX_STATIC_LIBSTDCXX "Link libstdc++/libgcc statically (portable packages for older distributions)" OFF)
 
 # ---------------------------------------------------------------- Boost
@@ -53,6 +54,11 @@ endif()
 if(RSTRATIX_SANITIZE)
   target_compile_options(rstratix_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(rstratix_options INTERFACE -fsanitize=address,undefined)
+endif()
+
+if(RSTRATIX_TSAN)
+  target_compile_options(rstratix_options INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
+  target_link_options(rstratix_options INTERFACE -fsanitize=thread)
 endif()
 
 # ---------------------------------------------------------------- hardware kernels (assembly)
@@ -158,7 +164,7 @@ target_link_libraries(rstratixd PRIVATE rstratix_server_lib rstratix_options)
 # broker CPU per message and +7-12% throughput in the broker benchmarks, from fewer
 # allocator stalls on the per-message paths. OFF or not found = glibc malloc.
 set(RSTRATIX_JEMALLOC "AUTO" CACHE STRING "Link rstratixd with jemalloc: AUTO | ON | OFF")
-if(NOT RSTRATIX_JEMALLOC STREQUAL "OFF" AND NOT RSTRATIX_SANITIZE)
+if(NOT RSTRATIX_JEMALLOC STREQUAL "OFF" AND NOT RSTRATIX_SANITIZE AND NOT RSTRATIX_TSAN)
   find_library(RSTRATIX_JEMALLOC_LIB NAMES jemalloc libjemalloc.so.2)
   if(RSTRATIX_JEMALLOC_LIB)
     target_link_libraries(rstratixd PRIVATE ${RSTRATIX_JEMALLOC_LIB})
@@ -259,6 +265,11 @@ if(RSTRATIX_BUILD_TESTS)
   # Independent parts, so that `ctest -j4` runs them side by side.
   foreach(shard RANGE 0 3)
     add_test(NAME rstratix_tests_${shard} COMMAND rstratix_tests --shard=${shard}/4)
+  endforeach()
+  # The cache suites again with each fixed threading mode (the runs above use auto).
+  foreach(mode single multi)
+    add_test(NAME rstratix_tests_cache_${mode} COMMAND rstratix_tests cache)
+    set_tests_properties(rstratix_tests_cache_${mode} PROPERTIES ENVIRONMENT RSTRATIX_TEST_CACHE=${mode})
   endforeach()
 endif()
 

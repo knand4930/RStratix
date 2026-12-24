@@ -1,0 +1,396 @@
+# Competitive gaps
+
+This report compares the RStratix source code of 2026-12-24 (branch commit `df5240d`) with
+Apache Kafka, Redpanda, NATS JetStream, RabbitMQ, Apache Pulsar, Redis and Valkey. It is for
+people who choose what to build next.
+
+**How it was made.** Every gap was checked in `src/` and `include/`. Line numbers are from
+that commit and will move. Facts about other products link to their official documentation.
+"Not checked" means exactly that. Defects marked **read, not reproduced** were found by
+reading the code and need a failing test first. What was closed since is marked **closed**
+or **partly closed**, with the tests that show it.
+
+## Summary
+
+- **Ahead in scope:** one server has streams, queues, exchanges, a Kafka gateway and a Redis-protocol cache. We know of no other product in this list that offers all of them in one server, but this was not checked feature by feature.
+- **Level:** Raft replication, dynamic membership, several leaders per stream, Kafka transactions on a cluster, S3 tiering, tenant quotas, priorities, delays, retry backoff and deduplication all exist in the code.
+- **Closed while this report was written:** batches that wait (`linger`), a crash of the Kafka transaction coordinator (below), dead letters for a replicated queue were lost (gap 1), a tenant's token was not confined on a node that did not know the tenant (first part of gap 2), and new certificates needed a restart (first part of gap 8).
+- **Behind on cluster-wide state:** tenants, schemas, exchanges and bindings live on one node.
+- **Behind on operations:** no upgrade gate, no backup of a running node, no automatic replacement of a dead replica.
+- **Behind on scale-out:** every replicated queue or stream has a copy on every voter, so more nodes do not add storage.
+- **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
+- **Not proven:** no 24-hour run has passed yet.
+
+## Measured performance
+
+One machine per run, brokers on 4 processors with 8 GB, compared only at the same durability
+([full report](benchmarks/comparison.md#comparison-of-2026-12-24), 180 runs, no message lost or
+doubled by any broker). Cache: [threading modes](benchmarks/cache.md#threading-modes-2026-12-24).
+
+| Measure | RStratix | Best other | Result |
+|---|---|---|---|
+| Events, 256 B | 1.12M/s | Kafka 359k/s | ahead, 3.1 times |
+| Events, 4 KiB | 178k/s | Kafka 217k/s | **behind**, Kafka +22 % |
+| Jobs, 256 B, one shard / 8 shards | 1.17M/s / 2.15M/s | Kafka, 8 partitions, 1.72M/s | **behind** with one shard, ahead with 8 (+25 %) |
+| Jobs, 4 KiB, one shard / 8 shards | 168k/s / 234k/s | Kafka, 8 partitions, 227k/s | **behind** with one shard, level with 8 |
+| Events, 256 B, flushed first | 171k/s | Redpanda 128k/s | ahead, +33 % |
+| Jobs, 256 B, flushed first | 253k/s | Redpanda 407k/s | **behind**, Redpanda +61 % |
+| Median delay, events at 20,000/s | 0.06 ms | Kafka 1.22 ms | ahead |
+| Processor time per million events at 20,000/s | 37.6 s, with `linger` 3.9 s | Kafka 10.0 s | **behind** by default, ahead with `linger` (added for this report) |
+| Cache, 200 connections, 4 threads | 524k/s | Valkey 451k/s, Redis 441k/s | ahead, +16 % and +19 % |
+| Cache, one thread, 200 connections | 124k/s | Redis 131k/s | **behind**, Redis +6 % |
+| Cache, memory of sorted sets, one thread | 80 MiB | Valkey 42 MiB | **behind**, 1.9 times |
+
+**What causes the losses, and what would close them:**
+
+- **Jobs that are flushed first.** Every shard and stream flushes a file of its own, so more shards
+  mean more flushes: 8 shards reach only 100k/s. Plan: one shared flush for a node, as its own
+  log or by grouping. Effort M. Risk: the recovery code changes. Accept when jobs with 256 B
+  exceed 400k/s on the same machine and the crash and power-loss tests still lose nothing.
+- **Messages of 4 KiB.** The cause was not measured. With events both use the same processor
+  time per message, so the first suspect is that one thread writes a partition. Plan: profile, then fix. Effort S to M. Accept at
+  Kafka's rate or better.
+- **Several leaders per stream** do not raise the throughput where the disk is the limit
+  ([measured](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)): each message is
+  written twice per node. Plan: read partitions from the Raft log. Effort L. Accept when at least 1.6
+  times fewer bytes reach the disk per message.
+- **Cache with one thread, and sorted sets.** Plan: profile the network loop; a compact form for small
+  sorted sets, as Redis has. Effort M. Accept when level with Redis within 2 %, and at most 1.2 times
+  Valkey's memory.
+
+**A crash found on the way.** The full test suite crashed once in a Kafka transaction test. The
+coordinator starts a commit for every partition from a loop, and the last commit could end, and
+free what the loop goes through, before the loop was over. The whole server went down with it. It is
+rare: 44 more runs of that test on the old code did not show it. The cause is known from the crash
+dump. The fix is in the function that waits for such answers, so it covers every use, and
+`kafka/await_callback…` fails without it every time.
+
+## Main gaps
+
+Risk is the risk of running production without it. Effort: **S** is up to a day or two, **M** is
+up to about two weeks, **L** is longer. These are estimates for one developer.
+
+| Order | Gap | Who has it | Risk | Effort |
+|---|---|---|---|---|
+| 1 | [Safe dead-lettering with replicated queues](#1-safe-dead-lettering-with-replicated-queues) | RabbitMQ | **closed** | – |
+| 2 | [Tenants and schemas shared by the cluster](#2-tenants-and-schemas-shared-by-the-cluster) | Redpanda, Pulsar (schemas); RabbitMQ (definitions) | medium (**partly closed**: logins fail closed) | M |
+| 3 | [A passed endurance run](#3-a-passed-endurance-run) | others: not checked | high | S code, days of running |
+| 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | high | M |
+| 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | high | M |
+| 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium | M (leaders S) |
+| 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | medium | M |
+| 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
+| 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | medium | L |
+| 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | medium | M |
+| 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium | L |
+| 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium | L |
+| 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium | M, replication L |
+| 14 | [Client libraries](#14-client-libraries) | others: not checked | medium | L |
+| 15 | [Avro and Protobuf schemas](#15-avro-and-protobuf-schemas) | Redpanda, Pulsar | low | M |
+
+### 1. Safe dead-lettering with replicated queues
+
+- **Status now:** **Closed.** The job stays in its queue, in a state of its own ("dead", delivered to nobody), until the target has stored it. Replicated targets are written through the transaction log, so the target's leader may be on any node, and an exchange with several replicated targets reaches all or none. Only the leader expires jobs. See [Dead letters](REPLICATION.md#dead-letters).
+- **What it was:** The removal was replicated first, and the message was then published through the local path, which refuses replicated queues. Only a warning was logged. Each follower also expired jobs by itself.
+- **Who does better:** RabbitMQ quorum queues have `dead-letter-strategy=at-least-once`. It needs `overflow=reject-publish`, and the default is at-most-once ([quorum queues](https://www.rabbitmq.com/docs/quorum-queues)).
+- **Gap:** Functional. A dead letter for a replicated queue is lost. A crash between removal and write loses one for any queue. Expiry can put a copy in the local dead-letter queue of each replica.
+- **Root cause:** Dead-lettering was written for one node. It is a callback after the removal, not a step with its own acknowledgement.
+- **Tests:** `cluster dead letters/…` (three nodes; refused, expired and routed jobs, each node stopped once) failed before the change and passes now. `rstratix-repltest --scenario deadletter` kills leaders while jobs are refused and expire: 93,100 dead letters through 24 kills in 60 s, all in the target, none twice. Its first run crashed two servers: answers that came back at once nested the calls until the stack was full. That is fixed and has a test of its own.
+- **Limits left:** At least once: a leader that dies between the two steps makes the next one send the job again, and the target recognises that by `msg_id` only. Exchanges are declared per node (gap 5).
+
+### 2. Tenants and schemas shared by the cluster
+
+- **Status now:** **Partly closed.** A login whose tenant the node does not know is refused on every protocol, on cluster members and wherever a tenant was ever registered (`unknown_tenant`, [TENANTS.md](TENANTS.md#model); test `tenants/a tenant this node does not know…`). Before, such a token was limited by its roles only. Still open: schemas and tenants are files on each node, `meta/schemas.json` and `meta/tenants.json`, and schema ids come from a local counter (`src/broker/schema.cpp:636`). Gossip carries tokens, users and roles only (`src/node/cluster.cpp:344-384`).
+- **Who does better:** Redpanda stores schemas in a replicated topic and any broker accepts writes ([schema registry](https://docs.redpanda.com/current/manage/schema-reg/schema-reg-overview/)). RabbitMQ keeps users, virtual hosts and policies as cluster-wide [definitions](https://www.rabbitmq.com/docs/definitions). Pulsar has a built-in [registry](https://pulsar.apache.org/docs/next/admin-api-schemas/).
+- **Gap:** Functional and security. Each tenant has to be created on every node. One schema id can mean different schemas on different nodes.
+- **Root cause:** Both stores are older than the metadata Raft group.
+- **Improvement:** Keep both in the metadata group.
+- **Architecture change:** New record types in `MetaSM` (`src/node/replication.cpp:1225-1320`), including its snapshot. Ids are assigned when the entry is applied.
+- **Plan:**
+  1. Fail closed for unknown tenants on all surfaces (done).
+  2. Add tenant records to the metadata group.
+  3. Add schema records and move id assignment.
+  4. Import existing files once, and report conflicts instead of guessing.
+- **Dependencies and risks:** Unknown metadata records are ignored by older versions, so gap 4 should come first or together. Failing closed can lock out a token that works today by accident; name this in the release notes.
+- **Tests:** Three nodes: create a tenant on one, log in on each other node over TCP, HTTP, UDP and Kafka. Register schemas on two nodes at once. Fail over and validate again.
+- **Acceptance criteria:** A tenant token reads or writes nothing outside its tenant on any node. After 1,000 schema registrations spread over three nodes, every id gives the same schema everywhere, also after a restart.
+
+### 3. A passed endurance run
+
+- **Status now:** Both 24-hour runs failed on 0.6.0, and the cause was changed in 0.7.0 ([reliability](benchmarks/reliability.md)). New runs are listed as running in [PRODUCTION-READINESS.md](PRODUCTION-READINESS.md).
+- **Who does better:** Not checked. No comparable published run was looked up for the other products.
+- **Gap:** Evidence, not a feature. Slow leaks, file growth and timer drift would not show in the short tests.
+- **Root cause:** The first runs stopped on an admission rule, and much code was added after them.
+- **Improvement:** One passed 24-hour run per release line, on separate machines, with the present feature set.
+- **Architecture change:** None.
+- **Plan:**
+  1. Finish the runs in progress.
+  2. Add Kafka transactions, streams with several leaders, tiering and the cache to the mix.
+  3. Repeat before each minor release.
+- **Dependencies and risks:** Needs machines that nothing else uses. A failure late in the run costs a full day.
+- **Tests:** The existing `soak` scenarios of `rstratix-scaletest` and `rstratix-chaostest`.
+- **Acceptance criteria:** 24 hours, three nodes, a SIGKILL every 5 minutes: 0 acknowledged messages lost, memory after hour 2 grows less than 5 %, no refused connections, open files stable.
+
+### 4. Feature gate for rolling upgrades
+
+- **Status now:** The docs say "Upgrade every node first" for several features ([REPLICATION.md](REPLICATION.md), [KAFKA.md](KAFKA.md)). Nothing enforces it. Queue and stream state machines skip entry types they do not know (`src/node/replication.cpp:183-235`, `390-447`). The Raft handshake has no version (`src/raft/transport.cpp:100-101`). Gossip already carries each member's version (`src/node/cluster.cpp:60-78`).
+- **Who does better:** RabbitMQ has [feature flags](https://www.rabbitmq.com/docs/feature-flags). Kafka finishes an upgrade with `kafka-features.sh upgrade` ([upgrade guide](https://kafka.apache.org/42/getting-started/upgrade/)).
+- **Gap:** Functional. If a new feature is used too early, an old replica skips the entry and its data differs from then on, without an error.
+- **Root cause:** Entry types were added one release at a time, with a rule in the docs in place of a check.
+- **Improvement:** A cluster feature level. New entry types are refused until every voter supports them. An unknown entry stops the replica instead of being skipped.
+- **Architecture change:** A `feature_level` record in the metadata group. Supported levels in the Raft handshake.
+- **Plan:**
+  1. Give each entry type the level that introduced it.
+  2. Exchange levels in the handshake.
+  3. Check before proposing.
+  4. Add `cluster features` and `cluster finalize` commands.
+  5. Stop and report on an unknown entry.
+- **Dependencies and risks:** Versions already released still skip silently, so the first gated release needs one last manual rule. Downgrade after finalizing is not possible.
+- **Tests:** Mixed clusters built from the last release and the present code. Use each gated feature before and after finalizing.
+- **Acceptance criteria:** In a mixed cluster every gated operation fails with a clear error. After an upgrade under load, checksums of all replicas are equal and 0 acknowledged messages are lost.
+
+### 5. Exchanges that reach replicated queues
+
+- **Status now:** Routing uses the local publish path, which refuses replicated queues; replicated streams are refused too (`src/broker/broker.cpp:1126-1160`). `bind` accepts a replicated queue although each publish to it will fail (`src/broker/broker.cpp:1063-1073`). Exchanges, bindings and pipelines are in the local journal. HTTP publish (`src/http/http_server.cpp:1260`) and federation (`src/node/federation.cpp:282`) into a replicated queue are refused. So are `queue.update` and `queue.purge` (`src/node/replication.cpp:1423-1424`).
+- **Who does better:** RabbitMQ replicates exchanges, bindings and policies to all nodes ([definitions](https://www.rabbitmq.com/docs/definitions)), and a client on any node reaches any queue ([clustering](https://www.rabbitmq.com/docs/clustering)).
+- **Gap:** Functional. An application must choose between routing and replication.
+- **Root cause:** Replication was added below the publish call for direct publishes only. `Broker` cannot reach the leader by itself.
+- **Improvement:** One publish function that handles local and replicated targets, used by exchanges, HTTP, federation and dead-lettering. Topology in the metadata group.
+- **Architecture change:** An asynchronous destination interface in `Broker`. Exchange, binding and pipeline records in `MetaSM`.
+- **Plan:**
+  1. Refuse the binding that cannot work, as a stopgap.
+  2. Add the publish hook, shared with gap 1.
+  3. Route replicated targets through it; use the transaction path when one message has several targets.
+  4. Replicate the topology.
+  5. Add purge and update entries for queues, like those for streams.
+- **Dependencies and risks:** Gap 4 for the new entries. A partial fan-out needs a clear rule: all targets or an error.
+- **Tests:** Direct, topic, fanout and headers exchanges with mixed targets. Leader change during fan-out. Declare on one node, publish on another.
+- **Acceptance criteria:** All exchange types deliver to replicated queues from any node. 0 acknowledged messages lost with 20 leader kills. A binding is usable on every node within 1 second.
+
+### 6. Automatic leader balancing and replica replacement
+
+- **Status now:** `balance()` handles only streams with several leaders and never their first group (`src/node/replication.cpp:2432-2470`). Queues and single-leader streams move only with a manual `replication.transfer` (`src/node/replication.cpp:1413-1421`). A dead replica stays until someone runs the add and remove commands (`src/node/replication.cpp:1700-1745`).
+- **Who does better:** Kafka moves leaders back by default ([broker configs](https://kafka.apache.org/44/configuration/broker-configs/)). Redpanda balances leaders by default; continuous balancing after a failure needs its enterprise licence ([cluster balancing](https://docs.redpanda.com/current/manage/cluster-maintenance/cluster-balancing/)). RabbitMQ has `rabbitmq-queues rebalance` and membership reconciliation ([quorum queues](https://www.rabbitmq.com/docs/quorum-queues)).
+- **Gap:** Functional. After a rolling restart, one node can lead most queues until a person acts. After a lost machine, the cluster runs with less safety.
+- **Root cause:** Balancing was built for one feature. There is no component that owns the desired state of the cluster.
+- **Improvement:** Balance all groups by leader count. Replace a replica after a set time if a spare node exists.
+- **Architecture change:** A small controller on the metadata leader. It uses the existing transfer and membership steps.
+- **Plan:**
+  1. Include single-leader streams and queues in `balance()`.
+  2. Limit to one move at a time, with a pause between moves.
+  3. Add a switch and a metric.
+  4. Add replacement with `replica_replace_after_ms`, off by default.
+- **Dependencies and risks:** Moves cause short pauses for publishers. Moving too eagerly is worse than not moving, so a difference of one must not start a move. Replacement needs a spare node.
+- **Tests:** 100 queues on three nodes, rolling restart, count leaders. Kill one node for good with a spare present. A node that flaps every 30 seconds.
+- **Acceptance criteria:** Within 2 minutes after a rolling restart, leader counts differ by at most 10 %. A dead replica is replaced within 10 minutes of the limit, with 0 lost messages. A stable cluster makes 0 moves in an hour.
+
+### 7. Backup of a running node
+
+- **Status now:** Backup takes the lock of the data directory and refuses if a node runs on it (`src/ops/backup.cpp:142-150`, `209-216`). There is no incremental backup and no backup of a single stream.
+- **Who does better:** NATS takes a snapshot of a live stream with its consumers ([backup](https://docs.nats.io/learn/backup-recovery/stream-backup-restore)). Redis saves in the background ([persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)). RabbitMQ exports definitions from a running node, without messages ([definitions](https://www.rabbitmq.com/docs/definitions)).
+- **Gap:** Functional. A consistent backup means downtime of the node, and of all nodes for a replicated cluster.
+- **Root cause:** The tool copies files and knows nothing about open segments, journals and Raft state.
+- **Improvement:** An online backup of one stream, one queue or the whole node, at a stated point in time.
+- **Architecture change:** A backup job inside the server. It pins closed segments with hard links, copies the active one up to a known offset, and writes a manifest with checksums.
+- **Plan:**
+  1. Online backup of one local stream with group offsets.
+  2. Queues, from a snapshot of their state.
+  3. Metadata and security records.
+  4. Replicated resources, from the leader at one commit index.
+  5. Incremental: only segments not in the last manifest.
+- **Dependencies and risks:** Hard links hold disk space until the backup ends. Security records in a backup need protection; see gap 8. Compaction must not rewrite pinned files.
+- **Tests:** Backup during full-rate publishing, restore, compare checksums. Kill the server during a backup. Restore into an empty cluster.
+- **Acceptance criteria:** Backup under load with 0 publish errors. The restored stream holds every record up to the manifest offset. An incremental backup copies only new segments.
+
+### 8. Certificate reload and encryption at rest
+
+- **Status now:** **Partly closed.** `SIGHUP` or `rstratix config reload` reads the certificate files of the listeners and of the replica connections again. Open connections stay, and unusable files leave the old ones active ([OPERATIONS.md](OPERATIONS.md#security); test `tls/new certificates without a restart…`, with clients connecting all the time). `rstratix_tls_certificate_expiry_seconds` shows the end date. Still open: QUIC needs a restart, files are not watched, there is no encryption of data files, and no key service support in `src/`.
+- **Who does better:** Redpanda watches certificate files and reloads them without a restart ([rotation](https://docs.redpanda.com/streaming/current/manage/kubernetes/security/tls/k-rotate-certificates/)). NATS encrypts JetStream files with ChaCha20-Poly1305 or AES-GCM and rotates keys with `prev_key` ([encryption at rest](https://docs.nats.io/running-a-nats-service/nats_admin/jetstream_admin/encryption_at_rest)). Pulsar clients can encrypt payloads end to end ([encryption](https://pulsar.apache.org/docs/next/security-encryption/)). Dynamic keystores in Kafka: not checked.
+- **Gap:** Functional. Rules that demand encryption by the application itself are not met; disk encryption below the file system is the workaround.
+- **Root cause:** The storage format has no place for a key id.
+- **Improvement:** Encrypt segments, journals and tier objects.
+- **Architecture change:** One data key per segment, wrapped by a master key, with the key id in the segment header.
+- **Plan:**
+  1. Reload certificates on the listeners and between replicas, with an expiry metric (done).
+  2. The same for QUIC.
+  3. Watch the files.
+  4. Design the encrypted segment format.
+  5. Encrypt streams, then queues, then Raft logs.
+- **Dependencies and risks:** A lost master key means lost data. Encryption costs CPU and rules out direct file-to-socket sends.
+- **Tests:** Search the disk for known plaintext. Rotate keys under load.
+- **Acceptance criteria:** With encryption on, no payload text is found in any data file.
+
+### 9. Replicas per queue and stream, with racks
+
+- **Status now:** `replicas` must equal the number of cluster voters (`src/node/replication.cpp:1387-1388`, `2679-2680`), with a maximum of 9. The number cannot change later (`src/broker/stream.cpp:650`). A search of `src/` finds no rack or zone setting for placement.
+- **Who does better:** RabbitMQ sets a group size per queue, 3 by default ([quorum queues](https://www.rabbitmq.com/docs/quorum-queues)). NATS sets replicas per [stream](https://docs.nats.io/nats-concepts/jetstream/streams) and places them by tag ([placement](https://docs.nats.io/learn/clustering/placement)). Kafka spreads replicas with `broker.rack` ([operations](https://kafka.apache.org/42/operations/basic-kafka-operations/)).
+- **Gap:** Functional. Five nodes store five copies of everything. Adding nodes adds write cost and no capacity.
+- **Root cause:** Each group takes its members from the cluster voter list, and every node is assumed to hold every resource.
+- **Improvement:** A member list per group, chosen at creation, with zones taken into account.
+- **Architecture change:** Large. Nodes must serve requests for resources they do not hold, by redirecting or forwarding. The metadata group stores placement.
+- **Plan:**
+  1. Store the member list in the metadata record; keep today's rule as the default.
+  2. Open a resource only on its members.
+  3. Redirect or forward everywhere else, including Kafka metadata.
+  4. Add a `zone` setting and a placement rule.
+  5. Allow a change of the replica count.
+- **Dependencies and risks:** Gaps 4 and 6. Any code that assumes a local copy will break: consumer groups, transactions, tiering, statistics. Do not start before gap 3 is closed.
+- **Tests:** Five nodes with three replicas: every operation from every node. Loss of a zone. Transactions across groups with different members.
+- **Acceptance criteria:** With six nodes and three replicas, stored bytes per node are half of a three-node cluster holding the same data, within 15 %. Loss of one of three zones loses 0 acknowledged messages.
+
+### 10. Login through OIDC or OAuth
+
+- **Status now:** RStratix has tokens, passwords, SCRAM, client certificates and roles. `src/` has no OIDC, OAuth, JWT, LDAP or Kerberos code. Kafka logins support PLAIN and SCRAM only. A plugin can add a provider (`include/rstratix/auth/auth.hpp:90-99`).
+- **Who does better:** [Kafka](https://kafka.apache.org/44/security/authentication-using-sasl/) has OAUTHBEARER. [RabbitMQ](https://www.rabbitmq.com/docs/oauth2) has OAuth 2. [Pulsar](https://pulsar.apache.org/docs/next/security-openid-connect/) validates OIDC tokens in the broker. [Redpanda](https://docs.redpanda.com/current/manage/security/authentication/) has OIDC and Kerberos with an enterprise licence. NATS can delegate through [auth callout](https://docs.nats.io/running-a-nats-service/configuration/securing_nats/auth_callout).
+- **Gap:** Functional. Companies with central login must manage a second set of accounts.
+- **Root cause:** The account system was built to work with no outside service.
+- **Improvement:** A built-in provider that checks signed tokens and maps claims to roles and tenants.
+- **Architecture change:** A provider behind the existing plugin interface, with a background key fetch. OAUTHBEARER in the Kafka gateway.
+- **Plan:**
+  1. Check RS256 and ES256 signatures with OpenSSL against a local key file.
+  2. Fetch and cache the issuer's keys.
+  3. Map claims to roles and tenant.
+  4. Add OAUTHBEARER.
+  5. Close or renew connections when a token expires.
+- **Dependencies and risks:** Gap 2, because a claim that names a tenant must be enforced on each node. Token checks are a common source of security bugs: fix the allowed algorithms, issuer and audience.
+- **Tests:** Expired, wrong audience, wrong issuer, `none` algorithm, unknown key id, key rotation, issuer offline. A standard Kafka client with OAUTHBEARER.
+- **Acceptance criteria:** All invalid tokens in the test set are refused. Logins continue for the cache time with the issuer offline. A key rotation needs no restart.
+
+### 11. Disaster recovery to a second cluster
+
+- **Status now:** Federation pulls streams from another cluster, with one source per link (`src/node/federation.cpp`, [FEDERATION.md](FEDERATION.md)). It does not copy consumer group positions, has no failover command, and cannot write into a replicated queue (`src/node/federation.cpp:282`).
+- **Who does better:** Kafka's MirrorMaker 2 copies topics, settings, group offsets and access rules ([geo-replication](https://kafka.apache.org/42/operations/geo-replication-cross-cluster-data-mirroring/)). Pulsar has geo-replication with replicated subscriptions ([geo-replication](https://pulsar.apache.org/docs/next/administration-geo/)). Redpanda Shadowing keeps offsets and can fail over one topic or all; it needs an enterprise licence ([failover](https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/failover/)).
+- **Gap:** Functional. After a switch, consumers do not know where to continue.
+- **Root cause:** Federation was built to move messages, not to keep a standby cluster.
+- **Improvement:** A standby mode for a link: same offsets, read-only target, copied group positions, and one command to take over.
+- **Architecture change:** A "mirror" state on a stream that refuses other writers. A group position feed next to the data feed.
+- **Plan:**
+  1. Add the mirror state and guarantee equal offsets.
+  2. Copy group positions, never ahead of the copied data.
+  3. Copy stream settings.
+  4. Add `federation promote` for one stream or all.
+  5. Report the lag in messages and seconds.
+- **Dependencies and risks:** Asynchronous copying loses the last messages in a disaster; the docs must say so. Two active sides after a wrong promotion need an epoch check. Gap 2 for tenants and schemas.
+- **Tests:** Cut the primary cluster under load, promote, resume consumers. Bring the old primary back. Compacted and trimmed streams.
+- **Acceptance criteria:** Loss after a promotion is not more than the reported lag. A resumed group skips 0 copied messages. Promotion of 100 streams takes less than 60 seconds.
+
+### 12. Compression kept on disk and on the wire
+
+- **Status now:** Kafka batches are unpacked on arrival (`src/kafka/record_batch.cpp:47-53`) and sent to consumers unpacked (`src/kafka/record_batch.cpp:103`). The record format has no compression flag, and all eight flag bits are used (`src/common/message.cpp:6-9`). Only decoders exist (`include/rstratix/common/decompress.hpp`). The native protocol, Raft traffic and S3 objects are not compressed.
+- **Who does better:** Kafka keeps the producer's compressed batch on disk and sends it on unchanged ([design](https://kafka.apache.org/42/design/design/)). NATS has S2 compression per stream ([stream API](https://docs.nats.io/reference/2.12/jetstream/api/stream/create)).
+- **Gap:** Functional. More disk, network and S3 use for data that compresses well. The effect on speed: measured, see above, if that section covers it.
+- **Root cause:** One record format for all protocols, stored one message at a time.
+- **Improvement:** Start where data is cold: compress closed segments and tier objects. Then compressed blocks in the live log.
+- **Architecture change:** A block format with a codec id and an index from offset to block. Offsets, indexes and compaction must work with blocks.
+- **Plan:**
+  1. Add LZ4 and Zstandard encoders.
+  2. Compress tier objects.
+  3. Compress closed local segments in the background.
+  4. Compress Raft append messages between nodes.
+  5. Consider passing Kafka batches through unchanged.
+- **Dependencies and risks:** Gap 4, because old versions cannot read the new blocks. Reading one message costs a block. In-house encoders need fuzzing. Many small independent payloads compress poorly.
+- **Tests:** Round trips for each codec, fuzzing, crash during rewrite, random reads, a mix of old and new segments.
+- **Acceptance criteria:** JSON test data uses at most 40 % of today's disk space. Publish speed falls less than 5 % with background compression. Damaged blocks are detected in 100 % of the fault tests.
+
+### 13. Cache that survives a restart
+
+- **Status now:** The cache is in memory on one node. `SAVE`, `BGSAVE` and `BGREWRITEAOF` return an error (`src/cache/resp.cpp:3185-3187`). There is no replication, no `REPLICAOF`, `WAIT` or `CLUSTER`.
+- **Who does better:** Redis has snapshots and an append-only file ([persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)), and asynchronous replicas ([replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/)). Redis and Valkey clusters split keys over 16,384 slots. Acknowledged writes can be lost there ([cluster spec](https://valkey.io/topics/cluster-spec/)).
+- **Gap:** Functional. A restart empties the cache, and the database behind it takes the full load. The cache is not suitable for data that exists nowhere else.
+- **Root cause:** It was designed as a cache only.
+- **Improvement:** Snapshots first. Then a warm standby copy.
+- **Architecture change:** Snapshots: a per-shard writer that does not stop the shard. Replication: a change feed per shard. The broker's own streams could carry it.
+- **Plan:**
+  1. Write a snapshot file per shard with checksums.
+  2. Load at start; skip expired keys.
+  3. Support `SAVE`, `BGSAVE`, `LASTSAVE` and a timer.
+  4. Add a change feed and a read-only standby.
+- **Dependencies and risks:** Memory use grows while a snapshot is written. Without `fork`, each shard needs its own consistent copy method. Users may take snapshots for durability; the docs must state the loss window.
+- **Tests:** All data types, SIGKILL during a snapshot, damaged file, a snapshot during heavy writes, expiry across a restart.
+- **Acceptance criteria:** After a clean restart 100 % of unexpired keys are back. After SIGKILL the last complete snapshot loads. The p99 latency during a snapshot is less than twice the normal value.
+
+### 14. Client libraries
+
+- **Status now:** The native protocol has a C++ client only ([ECOSYSTEM.md](ECOSYSTEM.md)). Other languages use Kafka clients, Redis clients, HTTP or WebSocket.
+- **Who does better:** Not checked in official lists for this report. The Kafka and Redis protocols are open to those projects' clients, which is why the gateways matter.
+- **Gap:** Functional. Queue features such as priorities, delays and per-message acknowledgement are out of reach of a Kafka client. HTTP pull does not check which node leads (`src/http/http_server.cpp:1267`).
+- **Root cause:** One team and one language. The protocol has no specification that others can test against.
+- **Improvement:** A C interface, then thin Python and Go packages. A set of protocol test vectors.
+- **Architecture change:** None in the server. A stable C interface over `ClusterClient`.
+- **Plan:**
+  1. Write the protocol specification with test vectors.
+  2. Build `librstratix` with a C interface.
+  3. Python package in a separate repository.
+  4. Go and Java, native, by demand.
+- **Dependencies and risks:** Each library is a long-term duty. The repository allows only a few languages, so packages belong elsewhere. A wrong C interface is hard to change.
+- **Tests:** The same conformance suite for each library: reconnect, leader change, redelivery, flow control.
+- **Acceptance criteria:** Python passes 100 % of the suite. 1 million messages with 10 leader kills: 0 lost. Installing and sending a first message takes one command and fewer than 15 lines.
+
+### 15. Avro and Protobuf schemas
+
+- **Status now:** The registry accepts JSON schemas only (`src/broker/schema.cpp:638`). `src/` has no Avro or Protobuf code.
+- **Who does better:** Redpanda has Avro, Protobuf and JSON ([schema registry](https://docs.redpanda.com/current/manage/schema-reg/schema-reg-overview/)). Pulsar has Avro, JSON and Protobuf ([schemas](https://pulsar.apache.org/docs/next/admin-api-schemas/)).
+- **Gap:** Functional. Kafka users with Avro or Protobuf need a separate registry.
+- **Root cause:** The registry was built for JSON payloads checked in the broker.
+- **Improvement:** Store and version the other formats first, with compatibility rules. Payload checks can follow.
+- **Architecture change:** A format interface in the registry: parse, compare, validate.
+- **Plan:**
+  1. Close gap 2, so ids are the same everywhere.
+  2. Add the format field and the interface.
+  3. Avro parsing and compatibility.
+  4. Protobuf.
+  5. The HTTP interface that common Kafka serializers expect.
+- **Dependencies and risks:** Gap 2 is required. The project avoids outside code, so both parsers would be written here and need fuzzing.
+- **Tests:** The public Avro and Protobuf compatibility cases. Standard serializers against the HTTP interface. Fuzzing.
+- **Acceptance criteria:** Unmodified Avro and Protobuf serializers register and read schemas. All compatibility cases give the expected answer. 24 hours of fuzzing without a crash.
+
+## Smaller gaps
+
+| Gap | Evidence in RStratix | Who has it | Risk | Effort |
+|---|---|---|---|---|
+| Cache scripting | `EVAL`, `SCRIPT`, `FUNCTION`, `FCALL` refused (`src/cache/resp.cpp:3338-3342`) | [Redis](https://redis.io/docs/latest/develop/programmability/eval-intro/) | medium | L |
+| `SLOWLOG` | not in the command table (`src/cache/resp.cpp:3136-3346`) | [Redis](https://redis.io/docs/latest/commands/slowlog/) | low | S |
+| Expiry of single hash fields | no `HEXPIRE` family in the same table | [Valkey 9.0](https://valkey.io/blog/hash-fields-expiration/) | low | M |
+| Cache access rules per user, keyspace notifications, client tracking | not in the same table | not checked | low | M |
+| Cache answers that hide missing work | `CLIENT NO-EVICT` says OK and does nothing; `COMMAND` returns an empty list (`src/cache/resp.cpp:422-434`) | not applicable | low | S |
+| Share groups | not in `supported_apis()` (`src/kafka/gateway.cpp:217-236`) | [Kafka 4.2](https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/) | low | L |
+| New consumer rebalance protocol | `ConsumerGroupHeartbeat` not in the same list | [Kafka 4.0](https://kafka.apache.org/43/operations/consumer-rebalance-protocol/) | medium | M |
+| Changing topic settings and access rules from Kafka tools | `AlterConfigs` and the ACL calls are not in the same list | not checked | medium | M |
+| Static group membership | absent from the join path (`src/kafka/gateway.cpp:1479`) | not checked | low | S |
+| Kafka fetch sessions | not kept (`src/kafka/gateway.cpp:1293-1299`) | not checked | low | M |
+| Reading from a nearby replica with Kafka clients | preferred replica is always -1 (`src/kafka/gateway.cpp:1356`) | not checked | low | S |
+| Large Kafka transactions | held in memory until commit, one coordinator ([KAFKA.md](KAFKA.md), `src/node/transactions.cpp`) | not checked | medium | M |
+| Read isolation for native transactions | noted as absent (`include/rstratix/node/transactions.hpp:16`) | not checked | low | M |
+| Consumer group over several replicated streams | refused if different nodes lead them (`src/node/replication.cpp:2818-2830`) | not checked | medium | M |
+| Leader count of a stream | fixed at creation (`src/broker/stream.cpp:651`) | not checked | medium | M |
+| Compaction together with tiering | refused (`src/broker/stream.cpp:109`) | not checked | low | M |
+| Subject capture on replicated queues, sharded replicated queues | refused (`src/broker/queue.cpp:123-128`) | not checked | medium | M |
+| Dropping the oldest message on a full replicated queue | always rejects (`src/broker/queue.cpp:1633`) | not checked | low | S |
+| Repeating scheduled messages | only one-time `deliver_at_ms` | not checked | low | M |
+| MQTT | no gateway in `src/` | [RabbitMQ](https://www.rabbitmq.com/docs/mqtt) | low | L |
+| Key-value API on streams | none; the cache is separate and not durable | [NATS](https://docs.nats.io/learn/key-value/under-the-hood) | low | M |
+| Connectors | only `file` source and `http` sink (`src/connect/builtin.cpp:143-144`) | [Kafka Connect](https://kafka.apache.org/42/kafka-connect/overview/) is the framework; connector lists not checked | medium | L |
+| State of windows and joins | in memory with a limit (`src/connect/processor.cpp:304`) | not checked | medium | L |
+| Traces for delivery and replication | spans for HTTP requests and publishes only (`src/ops/trace.cpp:215-226`) | not checked | low | S |
+| S3 login with instance roles | keys from a file or the environment only (`src/storage/object_store.cpp:54-73`) | not checked | medium | S |
+| Quotas for the whole cluster | tenant quotas count per node | nobody confirmed; Kafka's are [per broker](https://kafka.apache.org/42/design/design/) too | low | M |
+| Kubernetes operator, replicated Helm chart | the chart has one replica (`deploy/helm/rstratix/values.yaml:7-9`) | [RabbitMQ](https://www.rabbitmq.com/kubernetes/operator/operator-overview) | medium | M |
+
+## What not to copy
+
+- **A separate storage or coordination service.** One process with its own Raft is simpler to run. S3 tiering already separates cold data.
+- **Redis Cluster as it is.** Its asynchronous copies can lose acknowledged writes ([cluster spec](https://valkey.io/topics/cluster-spec/)). If the cache gets replicas, use the broker's own log.
+- **Redis stream commands (`XADD` and others).** RStratix has durable, replicated streams. A second kind of stream in memory would confuse users.
+- **Numbered cache databases.** Key prefixes and tenants do the same job.
+- **Connector plugins inside the broker process.** A faulty connector must not stop the broker. `rstratix-connect` is a separate program and should stay one.
+- **A Java runtime for Kafka Connect plugins.** It breaks the single-binary install. Kafka Connect can run beside RStratix through the gateway, but this is untested.
+- **Waiting for a distant region on each publish.** The round trip would be added to every acknowledgement. An asynchronous mirror with a visible lag fits better (gap 11).
+- **Moving data at each small imbalance.** Copying competes with live traffic. Move leaders first; move data only on failure or by command.
+- **All of AMQP.** It is a large protocol. Queues and exchanges are already open through the native protocol and HTTP. Decide again if users ask.
+
+## Suggested sequence
+
+1. **Correctness and safety:** gaps 1 to 4. No new features on the cluster before these.
+2. **Daily operation:** gaps 5 to 8.
+3. **Growth:** gap 9 after a passed endurance run, then 10 and 11.
+4. **Reach:** gaps 12 to 15, in the order users ask for them.

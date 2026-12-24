@@ -420,15 +420,19 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
   }
 
   std::string run_queue(client::Client& c, LinkState& st, std::stop_token stop, const std::string& remote) {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<client::Delivery> buf;
-    auto cid = c.consume(st.cfg.source, st.cfg.batch, [&](client::Delivery d) {
+    struct Inbox {  // shared: a delivery may still be on its way in when this function returns
+      std::mutex mu;
+      std::condition_variable cv;
+      std::deque<client::Delivery> buf;
+    };
+    auto inbox = std::make_shared<Inbox>();
+    auto& [mu, cv, buf] = *inbox;
+    auto cid = c.consume(st.cfg.source, st.cfg.batch, [inbox](client::Delivery d) {
       {
-        std::lock_guard lk(mu);
-        buf.push_back(std::move(d));
+        std::lock_guard lk(inbox->mu);
+        inbox->buf.push_back(std::move(d));
       }
-      cv.notify_one();
+      inbox->cv.notify_one();
     });
     if (!cid) return "remote consume: " + cid.error().message;
     std::string error;

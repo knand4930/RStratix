@@ -171,3 +171,22 @@ Three nodes on one virtual machine, replicated queue, producers that always have
 
 Producers now also end a batch at 960 KiB. Before, a batch of large messages could exceed what
 a broker with `max_payload` accepts, and lose the connection.
+
+### Letting messages wait for others
+
+At rates that do not fill batches by themselves, each message travels alone: the lowest delay,
+and the most processor time per message. `linger` (unreleased, C++ client) trades one for the
+other, as Kafka's `linger.ms` does:
+
+```cpp
+p->linger(std::chrono::milliseconds(2));      // queue, stream and event producers
+acker->linger(std::chrono::milliseconds(2));  // ack_batcher
+```
+
+- A message waits at most that long. A full batch leaves at once. `0` is the default.
+- Closing the client refuses what still waits. A producer that is dropped still sends it.
+- With `ack_batcher`, the prefetch must cover what arrives while acknowledgements wait.
+
+At 20,000 messages/s of 256 B, `linger` of 2 ms ([measured](benchmarks/comparison.md#letting-messages-wait)):
+events need 3.9 instead of 37.6 processor seconds per million on the broker, jobs 11.9 instead of 51.2. The
+median delay rises from 0.06 to 1.1 ms.

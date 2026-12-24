@@ -47,6 +47,13 @@ unsynced window.
    `tls_ca` and `tls_verify_client=true`, then map certificate subjects to users with
    `"tls_subject": "O=acme,CN=device-17"` (RFC 2253, most specific attribute first).
    Both listeners share the TLS context.
+   **New certificates need no restart:** replace the files and send `SIGHUP` (or call
+   `rstratix config reload`). The next handshakes use them; open connections stay as they are.
+   This covers the listeners and the connections between replicas
+   (`replication_tls_*`). If the files are not usable, for example a key that does not fit,
+   an error is logged and the old ones stay in use. QUIC (`quic_port`) still needs a restart.
+   `rstratix_tls_certificate_expiry_seconds` is the end of the certificate in use, for an
+   alert.
 3. **Rotating users or keys.** Edit the auth file and send `SIGHUP`, or `kill -HUP
    $(pidof rstratixd)`. Open connections keep their session; new ones use the new rules.
 4. **Multi-tenancy.** Give each tenant a role scoped to its own subject prefix
@@ -142,7 +149,7 @@ and for stream and queue publishes (native protocol), JSON-encoded.
   `trace_ca` names a CA bundle for `https`.
 - Spans are queued and sent by one thread. A slow or missing collector loses spans, counted
   by `rstratix_trace_spans_dropped_total`; it never delays a request.
-- Not traced yet: delivery to consumers, replication, and requests from Kafka clients.
+- Not traced yet: delivery to consumers and replication.
 
 ## Log retention
 
@@ -234,8 +241,9 @@ Everything above applies, and:
 - **Losing the node's disk** loses the list of its segments (`tiered.json`) with everything else:
   the store is no backup. A replica that is replaced copies everything from the others.
 
-**Tested** with Amazon S3 (100 MB, node killed 8 times during uploads) and with a small store in the
-tests that fails, hangs up and damages. Other stores are untested.
+**Tested** with Amazon S3 (100 MB, node killed 8 times during uploads), with MinIO, SeaweedFS,
+Garage and Zenko CloudServer (move, read back, delete), and with a small store in the tests that
+fails, hangs up and damages.
 
 Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`,
 `rstratix_tier_errors_total`, `rstratix_tier_requests_total`,
