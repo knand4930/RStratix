@@ -80,7 +80,7 @@ Every `resource_interval_ms` (1 s), each dimension is rated **ok**, **elevated**
 | fds | descriptors as a share of `RLIMIT_NOFILE` | `fd_high_pct` 85 / `fd_critical_pct` 95 |
 | connections | open connections as a share of the effective limit | `connections_high_pct` 90 / 100 |
 | network | traffic as a share of link speed (when known) | 85 / 95 |
-| disk_latency | 90th percentile of durable writes (`fdatasync`), smoothed; intervals with fewer than 4 are treated as quiet | `disk_latency_high_ms` 250 / `disk_latency_critical_ms` 1000 (0 = off) |
+| disk_latency | 90th percentile of durable writes (`fdatasync`), smoothed; a flush of more than 16 MiB counts with its time per 16 MiB, because it takes long on a fast disk too; intervals with fewer than 4 are treated as quiet | `disk_latency_high_ms` 250 / `disk_latency_critical_ms` 1000 (0 = off) |
 | replica_lag | Raft entries the slowest *live* follower is behind, over the queues and streams this node leads | `replica_lag_high` 10000 / `replica_lag_critical` 50000 (0 = off) |
 
 - **Rising:** a level rises immediately, because protection must not wait.

@@ -16,10 +16,13 @@
 #
 # Durability classes (recorded per run in "durability"; reports keep them apart):
 #   ack-then-fsync<=50ms  RStratix (fsync interval 50 ms, its default), Kafka
-#                         (log.flush.interval.ms=50), NATS JetStream (sync_interval 50ms)
+#                         (log.flush.interval.ms=50 and log.flush.scheduler.interval.ms=50:
+#                         without the second one Kafka never flushes on time), NATS JetStream (sync_interval 50ms)
 #   fsync-before-ack      rstratix-sync (fsync=always), Redpanda (default), RabbitMQ quorum
 #                         queues (default), Pulsar (journalSyncData=true; standalone's
 #                         default false would never fsync the journal)
+#   ack-no-fsync          rstratix-nosync (fsync=never), kafka-nosync (Kafka's defaults): the
+#                         system writes the data when it likes; a power failure loses it
 #   memory                NATS core (no persistence)
 # RStratix options: RSX_SHARDS (shards of the queue), RSX_LINGER_US (how long its client lets
 # messages and acknowledgements wait for others, like the 2 ms of the Kafka and Pulsar clients).
@@ -90,29 +93,33 @@ start_broker() {
   # measured instead of the confined instance: refuse and record the reason.
   local port
   # RStratix uses 17420, not 7420: an installed RStratix service may hold the default port
-  case $b in rstratix|rstratix-sync) port=17420 ;; kafka) port=19092 ;; nats-*) port=4222 ;; redpanda) port=29092 ;; rabbitmq) port=5772 ;; pulsar) port=26650 ;; esac
+  case $b in rstratix|rstratix-*sync) port=17420 ;; kafka|kafka-nosync) port=19092 ;; nats-*) port=4222 ;; redpanda) port=29092 ;; rabbitmq) port=5772 ;; pulsar) port=26650 ;; esac
   if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
     CFG="port $port already in use by another process"
     echo "port $port already in use by another process (not started)" > "$dir/out.log"
     return 1
   fi
   case $b in
-    rstratix|rstratix-sync)
+    rstratix|rstratix-*sync)
       local fs=interval
-      [ "$b" = rstratix-sync ] && fs=always
-      DUR=$([ $fs = always ] && echo fsync-before-ack || echo 'ack-then-fsync<=50ms')
+      DUR='ack-then-fsync<=50ms'
+      [ "$b" = rstratix-sync ] && fs=always && DUR=fsync-before-ack
+      [ "$b" = rstratix-nosync ] && fs=never && DUR=ack-no-fsync
       CFG="standard profile, fsync=$fs$([ $fs = interval ] && echo ' (50 ms)'), auth off, shards=$RSX_SHARDS, client linger ${RSX_LINGER_US:-0} us"
       "${run[@]}" "$RSXD" --profile=standard --fsync=$fs --data_dir="$dir" --tcp_port=17420 --http_port=17480 --auth_required=false --log_stderr=false \
         > "$dir/out.log" 2>&1 &
       wait_port 17420 ;;
-    kafka)
+    kafka|kafka-nosync)
       local heap=$((mb / 2 < 1024 ? mb / 2 : 1024))
+      local flush=(--override log.flush.interval.ms=50 --override log.flush.scheduler.interval.ms=50) how='flushed every 50 ms'
       DUR='ack-then-fsync<=50ms'
-      CFG="KRaft single node, heap ${heap}m, ActiveProcessorCount=$n, log.flush.interval.ms=50, message.max.bytes=2097152, producer acks=all"
+      [ "$b" = kafka-nosync ] && flush=() how='never flushed on time (default)' && DUR=ack-no-fsync
+      CFG="KRaft single node, heap ${heap}m, ActiveProcessorCount=$n, $how, message.max.bytes=2097152, producer acks=all"
       rm -rf "$dir"
       (cd "$ROOT/build/compare" && KAFKA_HEAP_OPTS="-Xms${heap}m -Xmx${heap}m" KAFKA_OPTS="-XX:ActiveProcessorCount=$n" \
-        "${run[@]}" "$KAFKA_HOME/bin/kafka-server-start.sh" "$KAFKA_PROPS" --override log.flush.interval.ms=50 --override message.max.bytes=2097152 > "$DATA/kafka.log" 2>&1 &)
-      wait_port 19092 60 ;;
+        "${run[@]}" "$KAFKA_HOME/bin/kafka-server-start.sh" "$KAFKA_PROPS" "${flush[@]}" --override message.max.bytes=2097152 > "$DATA/kafka.log" 2>&1 &)
+      wait_port 19092 60 || return 1
+      [ "$b" = kafka-nosync ] || sleep 32 ;;  # Kafka's flush schedule starts 30 s after the broker
     nats-js|nats-core)
       local lim=$((mb * 85 / 100))
       DUR=$([ "$b" = nats-js ] && echo 'ack-then-fsync<=50ms' || echo memory)
@@ -191,7 +198,7 @@ bench_env() {  # broker addresses for brokerbench
   [ "$1" = redpanda ] && k=127.0.0.1:29092
   echo KAFKA=$k NATS=nats://127.0.0.1:4222 RSTRATIX_URL=127.0.0.1:17420 RABBITMQ=127.0.0.1:5772 PULSAR=pulsar://127.0.0.1:26650
 }
-bb_name() { [ "$1" = rstratix-sync ] && echo rstratix || echo "$1"; }
+bb_name() { case $1 in rstratix-*) echo rstratix ;; kafka-*) echo kafka ;; *) echo "$1" ;; esac; }
 
 stop_broker() {
   systemctl --user stop "$UNIT.scope" 2>/dev/null

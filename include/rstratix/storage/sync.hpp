@@ -26,31 +26,60 @@
 
 namespace rstratix::storage {
 
+// Several requests of this size are done sooner than fewer large ones on network volumes
+// (AWS gp3: 512 KiB in 1.6 instead of 3.1 ms) and no later on local disks. The kernel does
+// not split what was written in one call, so writes must be cut at the same boundaries.
+inline constexpr std::uint64_t kSyncPiece = 64 << 10;
+inline constexpr std::uint64_t kSyncPiecesMax = 1 << 20;  // above this throughput counts: left to the kernel
+
+// How slow a flush shows the disk to be. A small one tells by its time. A large one takes long
+// on a fast disk too: it counts with its time per kLatencyBytes.
+inline constexpr std::uint64_t kLatencyBytes = 16 << 20;
+constexpr std::uint64_t disk_latency_us(std::uint64_t us, std::uint64_t bytes) {
+  return bytes <= kLatencyBytes ? us : static_cast<std::uint64_t>(static_cast<double>(us) * static_cast<double>(kLatencyBytes) / static_cast<double>(bytes));
+}
+
 // One durable file (a log's active segment, a queue's ack journal).
 class SyncHandle {
  public:
   explicit SyncHandle(std::string name) : name_(std::move(name)) {}
-  ~SyncHandle();
+  ~SyncHandle() = default;
   SyncHandle(const SyncHandle&) = delete;
   SyncHandle& operator=(const SyncHandle&) = delete;
 
   // Points the handle at a file (the handle keeps its own dup). -1 detaches: the owner
   // has flushed and closed the file, so every counted write is durable.
   void set_fd(int fd);
+  // Goes on with another file while the one before still has writes that are not durable:
+  // every later sync covers that one first. Counts as a write, also returned.
+  std::uint64_t rotate(int fd);
   // Counts one completed write (call after the write, under the writer's lock).
   std::uint64_t note_write() { return written_.fetch_add(1, std::memory_order_acq_rel) + 1; }
+  // The same for an appended file that now ends at byte `end` and is synced for every group
+  // of writes: lets a sync hand the new part to the device in kSyncPiece pieces.
+  std::uint64_t note_write(std::uint64_t end);
   std::uint64_t written() const { return written_.load(std::memory_order_acquire); }
   bool durable(std::uint64_t seq) const { return durable_.load(std::memory_order_acquire) >= seq; }
   // fdatasync covering every write counted so far. Returns 0 or an errno value.
   int sync_now();
+  // For writers that do not wait for each write: counts its bytes, and says how many are
+  // not known to be durable. keep_within waits, and syncs if it has to, until at most
+  // `limit` are left. Returns 0 or an errno value.
+  void note_bytes(std::uint64_t n) { bytes_.fetch_add(n, std::memory_order_acq_rel); }
+  std::uint64_t unsynced_bytes() const { return bytes_.load(std::memory_order_acquire) - bytes_durable_.load(std::memory_order_acquire); }
+  int keep_within(std::uint64_t limit);
   const std::string& name() const { return name_; }
 
  private:
   std::string name_;
-  std::mutex mu_;  // serializes set_fd and fdatasync of this file only
-  int fd_ = -1;
+  int sync_locked();  // holds sync_mu_
+  struct Fd;
+  std::mutex sync_mu_;  // one fdatasync at a time
+  std::mutex mu_;       // files_; never held during a sync
+  std::vector<std::shared_ptr<Fd>> files_;  // the current file last, before it those left by rotate()
   std::atomic<std::uint64_t> written_{0};
   std::atomic<std::uint64_t> durable_{0};
+  std::atomic<std::uint64_t> bytes_{0}, bytes_durable_{0};
 };
 
 struct SyncTicket {

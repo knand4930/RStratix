@@ -48,7 +48,9 @@ Each sample records:
 
 - **Equal durability profile, "fsync ≤ 50 ms":**
   - RStratix: fsync every 50 ms (its default);
-  - Kafka: `log.flush.interval.ms=50`;
+  - Kafka: `log.flush.interval.ms=50`. In the runs of December 2 and 3 this had no effect, because
+    `log.flush.scheduler.interval.ms` was missing: Kafka did not flush
+    ([details](comparison.md#two-corrections)). The script now sets both;
   - NATS JetStream: `sync_interval: 50ms`;
   - Redpanda: runs its default, fsync on every write. That is stricter, and the
     reports note it.

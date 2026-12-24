@@ -30,12 +30,16 @@ change at runtime. See [`config/rstratix.conf`](../config/rstratix.conf) for an 
 | `fsync` | Guarantee when the ack is sent | Typical use |
 |---|---|---|
 | `always` | on stable storage (`fdatasync`) before the ack | financial, ledger, task queues that must not lose work |
-| `interval` (default, `fsync_interval_ms=50`) | in the OS page cache; at most ~50 ms lost on power failure (none on a process crash) | general streaming |
+| `interval` (default, `fsync_interval_ms=50`) | in the OS page cache; a power failure loses about the last 50 ms, and never more than one segment (at most 256 MiB) when producers outrun the disk. A process crash loses nothing | general streaming |
 | `never` | page cache only, flushed by the OS | caches, metrics, replayable data |
 
 A process crash (SIGKILL, OOM) never loses acknowledged data in any mode, because the
 data is already in the kernel page cache. Only a power or kernel failure can lose the
 unsynced window.
+
+**Files named `*.log.lost`** after a power failure hold messages written after a part of the log that
+did not reach the disk. RStratix sets them aside, logs a warning and does not read them. With
+`fsync=always` none of them had been confirmed. Delete them when you do not want to examine them.
 
 ## Security
 

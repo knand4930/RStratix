@@ -35,8 +35,8 @@ served by that thread. Each now runs elsewhere.
 
 Still synchronous, deliberately:
 
-- **Sealing a segment when it rolls.** One `fdatasync` per `segment_bytes` (default
-  256 MiB) of data, under the log lock.
+- **Waiting for a disk that is too slow.** An append waits when two full segments are still being
+  flushed or, with `fsync=interval`, when one segment (at most 256 MiB) is not flushed.
 - **Metadata journal writes.** Stream or queue creation and token changes write a
   small `fsync`ed record. These are rare administrative events.
 - **The storage engine's `pwrite`.** It goes to the page cache and costs about a
@@ -260,7 +260,17 @@ Results on 2026-12-02, 20 kills per scenario:
 | `always` | 1,063,565, lost 0 | 0 / 0 | refused at the limit, broker up |
 
 `SIGKILL` keeps the page cache, so these runs prove crash consistency of the process, not
-survival of a power loss. With `fsync=interval` a power loss can lose up to one interval.
+survival of a power loss. The next section covers that.
+
+### Power cuts
+
+[bench/reliability/run_power_cut.sh](../bench/reliability/run_power_cut.sh) takes a device-mapper
+snapshot of the disk while the server writes at full load, without flushing anything first. The
+snapshot holds what a power cut at that moment would have left. A second server starts on it, and
+`rstratix-powertest` ([tools/powertest.cpp](../tools/powertest.cpp)) compares it with what the
+clients had been told.
+
+@@POWER@@
 
 **Bug found and fixed.** The first run found acknowledged jobs coming back after a
 restart:

@@ -130,6 +130,14 @@ TEST("sync/group commit: concurrent durable appends share fdatasync calls") {
   CHECK(calls <= static_cast<std::uint64_t>(kThreads * kEach));
 }
 
+TEST("sync/a large flush on a fast disk is no sign of a slow disk") {
+  constexpr std::uint64_t MiB = 1 << 20;
+  CHECK_EQ(storage::disk_latency_us(300'000, 4096), 300'000u);  // a small write that takes long: the disk is slow
+  CHECK_EQ(storage::disk_latency_us(300'000, 16 * MiB), 300'000u);
+  CHECK(storage::disk_latency_us(430'000, 256 * MiB) < 30'000u);     // 600 MB/s
+  CHECK(storage::disk_latency_us(5'400'000, 256 * MiB) > 250'000u);  // 50 MB/s: still counts as slow
+}
+
 TEST("sync/deferred durability: append returns at once, the ticket completes later") {
   rtest::TempDir d;
   storage::LogConfig lc;

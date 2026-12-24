@@ -83,7 +83,14 @@ class Segment {
   // new size (ext4: about 4.5 ms instead of 7.3 ms on this machine's NVMe). Readers never
   // see the zeros (reads stop at size_bytes()); seal() and close trim them.
   void zero_ahead(std::uint64_t upto, std::uint64_t chunk);
+  // Cuts writes at kSyncPiece boundaries (SyncHandle::note_write with an end).
+  void write_in_pieces(bool on) { pieces_ = on; }
   void seal();  // stop accepting writes, persist index, mmap for reads
+  // The same in steps, for a log that goes on with its next segment meanwhile: no more
+  // appends; data and index to disk (any thread, no lock); mapped, from here on sealed().
+  void close_appends();
+  void persist();
+  void finish_seal();
   void remove(bool keep_index = false);  // unlinks the files; readers that still hold the segment can finish
 
   // Returns the file position of the last indexed record with offset <= `offset`.
@@ -125,7 +132,7 @@ class Segment {
   std::size_t max_record_ = 0;
   std::uint64_t bytes_since_index_ = 0;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> index_;  // (offset, position)
-  bool sealed_ = false, moved_ = false, object_ = false;
+  bool pieces_ = false, closed_ = false, sealed_ = false, moved_ = false, object_ = false;
   mutable std::atomic<bool> failed_{false};  // the last read from the object store
   struct File;  // an open file of a moved segment
   std::shared_ptr<File> moved_file() const;

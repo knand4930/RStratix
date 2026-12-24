@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <fstream>
 #include <thread>
@@ -9,6 +10,7 @@
 #include "rstratix/storage/log.hpp"
 #include "rstratix/storage/meta_store.hpp"
 #include "rstratix/storage/partition_store.hpp"
+#include "rstratix/storage/sync.hpp"
 #include "test.hpp"
 
 using namespace rstratix;
@@ -28,6 +30,11 @@ LogConfig small() {
   c.segment_bytes = 4096;
   c.fsync = FsyncPolicy::never;
   c.index_interval = 256;
+  return c;
+}
+LogConfig tiny() {
+  auto c = small();
+  c.segment_bytes = 1024;
   return c;
 }
 fs::path last_segment(const fs::path& dir) {
@@ -124,6 +131,7 @@ TEST("storage/fsync=always writes zeros ahead: invisible to readers, recovered a
       CHECK_EQ(log->append(m), static_cast<std::uint64_t>(i));
     }
     CHECK(log->segment_count() >= 2);
+    log->flush();  // full segments are on disk, their index files written
     auto seg = last_segment(d.path);
     std::uintmax_t sealed_total = 0;  // sealed files were trimmed: their size is their data
     for (auto& e : fs::directory_iterator(d.path))
@@ -150,6 +158,192 @@ TEST("storage/fsync=always writes zeros ahead: invisible to readers, recovered a
     CHECK_EQ(back[300].payload, "after-crash");
   }
   CHECK(rec->verify().ok());
+}
+
+TEST("storage/a full segment is flushed in the background: reads, timestamps, retention and restart see one log") {
+  for (auto policy : {FsyncPolicy::never, FsyncPolicy::interval, FsyncPolicy::always}) {
+    rtest::TempDir d;
+    auto cfg = tiny();
+    cfg.fsync = policy;
+    {
+      auto log = Log::open(d.path, cfg);
+      std::atomic<bool> stop{false};
+      std::atomic<int> bad{0};
+      std::thread reader([&] {  // always a gapless prefix, also across segments not sealed yet
+        while (!stop) {
+          auto end = log->end_offset();
+          auto all = log->read(0, 1'000'000, 1 << 30);
+          if (all.size() < end) ++bad;
+          for (std::size_t i = 0; i < all.size(); ++i)
+            if (all[i].offset != i || all[i].payload != "p" + std::to_string(i)) ++bad;
+        }
+      });
+      for (int i = 0; i < 2000; ++i) {
+        auto m = msg("p" + std::to_string(i));
+        m.timestamp_ms = 1000 + i;
+        CHECK_EQ(log->append(m), static_cast<std::uint64_t>(i));
+        if (i % 97 == 0) CHECK_EQ(log->offset_for_timestamp(1000 + i / 2).value_or(~0ull), static_cast<std::uint64_t>(i / 2));
+      }
+      stop = true;
+      reader.join();
+      CHECK_EQ(bad.load(), 0);
+      CHECK(log->segment_count() > 10);
+      CHECK(log->verify().ok());
+      log->flush();
+      for (auto& e : fs::directory_iterator(d.path)) CHECK(e.path().extension() != ".rolling");
+      auto before = log->segment_count();
+      log->truncate_prefix(1500);
+      CHECK(log->segment_count() < before / 2);
+    }
+    auto log = Log::open(d.path, cfg);
+    CHECK_EQ(log->end_offset(), 2000u);
+    CHECK(log->verify().ok());
+  }
+}
+
+TEST("storage/a full segment is sealed by the tick when nothing more is written, whatever the fsync policy") {
+  for (auto policy : {FsyncPolicy::never, FsyncPolicy::interval, FsyncPolicy::always}) {
+    rtest::TempDir d, t;
+    auto cfg = tiny();
+    cfg.fsync = policy;
+    cfg.tier_dir = t.path / "tier";
+    cfg.tier_after_bytes = 1;
+    auto log = Log::open(d.path, cfg);
+    while (log->segment_count() < 2) {
+      auto m = msg("p");
+      log->append(m);
+    }
+    bool moved = false;  // only sealed segments move
+    for (int i = 0; i < 500 && !moved; ++i) {
+      log->tick(now_ms());
+      moved = log->move_segment(now_ms());
+      if (!moved) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(moved);
+  }
+}
+
+TEST("storage/a power failure while a full segment is flushed never leaves a gap in the log") {
+  rtest::TempDir d;
+  std::vector<fs::path> segs;
+  {
+    auto log = Log::open(d.path, tiny());
+    for (int i = 0; i < 300; ++i) {
+      auto m = msg("p" + std::to_string(i));
+      log->append(m);
+    }
+  }
+  for (auto& e : fs::directory_iterator(d.path))
+    if (e.path().extension() == ".log") segs.push_back(e.path());
+  std::ranges::sort(segs);
+  CHECK(segs.size() >= 4);
+  if (segs.size() < 4) return;
+  auto& hit = segs[segs.size() - 3];
+  auto mark = fs::path(hit).replace_extension(".rolling"), idx = fs::path(hit).replace_extension(".idx");
+  auto base = [](const fs::path& p) { return std::stoull(p.stem().string()); };
+  {  // the marker alone (complete on disk, the crash came before it was removed): nothing happens
+    std::ofstream{mark};
+    fs::remove(idx);
+    auto log = Log::open(d.path, tiny());
+    CHECK_EQ(log->end_offset(), 300u);
+    CHECK(!fs::exists(mark));
+    CHECK(log->verify().ok());
+  }
+  // its last bytes never reached the disk, the segments after it did
+  std::ofstream{mark};
+  fs::remove(idx);
+  fs::resize_file(hit, fs::file_size(hit) - 10);
+  auto log = Log::open(d.path, tiny());
+  auto end = base(segs[segs.size() - 2]) - 1;
+  CHECK_EQ(log->end_offset(), end);
+  auto all = log->read(0, 1000, 1 << 30);
+  CHECK_EQ(all.size(), end);
+  CHECK(fs::exists(fs::path(segs.back()).concat(".lost")));  // kept for inspection, not part of the log
+  CHECK(!fs::exists(mark));
+  auto m = msg("next");
+  CHECK_EQ(log->append(m), end);
+  log.reset();
+  log = Log::open(d.path, tiny());
+  CHECK_EQ(log->end_offset(), end + 1);
+  CHECK_EQ(log->read(end, 1).at(0).payload, "next");
+}
+
+TEST("storage/fsync=always: writes cut at piece boundaries keep every byte, across segments and a crash") {
+  rtest::TempDir d, crash;
+  LogConfig cfg;
+  cfg.fsync = FsyncPolicy::always;
+  cfg.segment_bytes = 3 << 20;
+  auto body = [](std::uint64_t i) {
+    // around 0, the in-place limit (4 KiB), one piece (64 KiB) and several of them
+    static constexpr std::size_t sizes[] = {0, 1, 300, 4095, 4096, 5000, 65'500, 65'536, 65'537, 131'072, 200'003};
+    std::string s(sizes[i % std::size(sizes)] + i % 3, '\0');
+    for (std::size_t k = 0; k < s.size(); ++k) s[k] = static_cast<char>(i * 31 + k * 7 + k / 251);
+    return s;
+  };
+  std::uint64_t n = 0;
+  auto check = [&](const Log& log) {
+    CHECK_EQ(log.end_offset(), n);
+    CHECK(log.verify().ok());
+    std::uint64_t i = 0;
+    while (i < n) {
+      auto got = log.read(i, 100, 4 << 20);
+      if (got.empty()) break;
+      for (auto& m : got) {
+        CHECK(m.offset == i && m.payload == body(i));
+        ++i;
+      }
+    }
+    CHECK_EQ(i, n);
+  };
+  {
+    auto log = Log::open(d.path, cfg);
+    for (std::size_t count : {1, 2, 11, 40, 3, 100, 1, 25}) {
+      std::vector<Message> batch;
+      for (std::size_t k = 0; k < count; ++k) batch.push_back(msg(body(n + k)));
+      CHECK_EQ(log->append(batch), n);
+      n += count;
+    }
+    CHECK(log->segment_count() >= 2);
+    check(*log);
+    log->flush();
+    for (auto& e : fs::directory_iterator(d.path)) fs::copy(e.path(), crash.path / e.path().filename());
+  }
+  check(*Log::open(d.path, cfg));
+  check(*Log::open(crash.path, cfg));
+}
+
+TEST("storage/a sync covers the file before a change of files first") {
+  rtest::TempDir d;
+  auto open = [&](const char* n) { return ::open((d.path / n).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644); };
+  int a = open("a"), b = open("b");
+  SyncHandle h("test");
+  h.set_fd(a);
+  auto first = h.note_write();
+  auto turn = h.rotate(b);
+  auto second = h.note_write();
+  CHECK(!h.durable(first));
+  CHECK_EQ(h.sync_now(), 0);
+  CHECK(h.durable(first) && h.durable(turn) && h.durable(second));
+  // a writer that does not wait for each write is held within a number of bytes
+  h.note_bytes(100);
+  (void)h.note_write();
+  CHECK_EQ(h.keep_within(100), 0);
+  CHECK_EQ(h.unsynced_bytes(), 100u);
+  h.note_bytes(1);
+  (void)h.note_write();
+  CHECK_EQ(h.keep_within(100), 0);
+  CHECK_EQ(h.unsynced_bytes(), 0u);
+  // the old file cannot be synced: nothing written later is reported durable either
+  int p[2];
+  CHECK_EQ(::pipe(p), 0);
+  h.set_fd(p[1]);
+  (void)h.note_write();
+  h.rotate(b);
+  auto third = h.note_write();
+  CHECK(h.sync_now() != 0);
+  CHECK(!h.durable(third));
+  h.set_fd(-1);
+  for (int fd : {a, b, p[0], p[1]}) ::close(fd);
 }
 
 TEST("storage/reopen recovers state and index") {
@@ -404,6 +598,7 @@ TEST("storage/tier: old segments move, stay readable, survive a restart, and exp
   CHECK_EQ(before.size(), std::size_t{600});
   auto size = log->size_bytes();
   auto segments = log->segment_count();
+  log->flush();  // full segments are sealed
   while (log->move_segment(now_ms())) {}
   CHECK(log->tier_info().segments > 5);
   CHECK_EQ(logs_in(d.path) + logs_in(cfg.tier_dir), segments);
@@ -423,6 +618,7 @@ TEST("storage/tier: old segments move, stay readable, survive a restart, and exp
 
   // By age: everything sealed goes, the segment being written stays.
   log->set_tiering(1, 0);
+  log->flush();  // full segments are sealed
   while (log->move_segment(now_ms())) {}
   CHECK_EQ(logs_in(d.path), std::size_t{1});
   // Retention removes the oldest, from the tier too.
@@ -451,6 +647,7 @@ TEST("storage/tier: a volume that is missing or damaged gives errors, never a ga
     log->append(m);
   }
   auto before = payloads(*log);
+  log->flush();  // full segments are sealed
   while (log->move_segment(now_ms())) {}
   log.reset();
   auto throws = [&](std::uint64_t at) {
@@ -503,6 +700,7 @@ TEST("storage/tier: a crash at any step of a move leaves one complete copy") {
       auto m = msg(std::to_string(i) + std::string(90, 'x'));
       log->append(m);
     }
+    log->flush();  // full segments are sealed
     auto before = payloads(*log);
     auto name = Segment::file_name(0, ".log"), idx = Segment::file_name(0, ".idx");
     fs::copy(d.path / name, keep.path / name);

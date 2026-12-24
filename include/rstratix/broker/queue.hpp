@@ -273,10 +273,13 @@ class Queue {
   };
   std::uint32_t credit_locked(const Consumer& c) const;  // jobs it may hold (0 = no limit)
   Consumer* consumer_locked(std::uint64_t id);
+  struct AckClock;  // one reading of the clocks for a batch of acknowledgements
+  void credit_ack_locked(const Entry& e, bool ok, bool timeout, AckClock& at);
   void credit_ack_locked(const Entry& e, bool ok, bool timeout);
   struct Effects {
     std::vector<std::pair<std::shared_ptr<const DeliverFn>, Delivery>> deliveries;
     std::vector<std::pair<Message, std::string>> dead;
+    std::vector<std::shared_ptr<const Message>> settled;  // freed after the lock is released
   };
 
   Queue() = default;
@@ -310,7 +313,9 @@ class Queue {
   void journal_remove_locked(std::uint64_t seq);
   void journal_range_locked(std::uint64_t from, std::uint64_t to);  // [from, to) settled
   static std::string range_record(std::uint64_t from, std::uint64_t to);
-  Entry& index_locked(Message& m, std::size_t bytes, std::int64_t enqueued_at, std::int64_t now);
+  Entry& index_locked(Message& m, std::size_t bytes, std::int64_t enqueued_at, std::int64_t now) { return index_locked(m, nullptr, bytes, enqueued_at, now); }
+  // `made`: `m` in the shared form the queue keeps, when the caller has made it already.
+  Entry& index_locked(Message& m, std::shared_ptr<Message> made, std::size_t bytes, std::int64_t enqueued_at, std::int64_t now);
   void refill_locked(std::int64_t now);
   bool windowed() const { return store_ && cfg_.lazy && cfg_.memory_window; }
   std::uint64_t window_limit() const { return windowed() ? cfg_.memory_window : ~0ull; }
@@ -339,7 +344,12 @@ class Queue {
   std::uint64_t memory_ = 0;  // sum of Entry::memory
   bool journal_batch_ = false;  // ack_batch: journal records collected, written once
   std::string journal_buf_;
+  std::vector<std::uint64_t> journal_seqs_;  // removals of the batch
+  std::uint64_t ack_pos_ = 0, ack_zeroed_ = 0;  // end of the journal's records; end of the zeros after them
   void flush_journal_locked();
+  void journal_write_locked(std::string_view rec);
+  void trim_journal();
+  static std::string remove_record(std::uint64_t seq);
   double proc_avg_us_ = 0;  // delivery-to-ack moving average
   std::uint64_t proc_samples_ = 0;  // group commit for the ack journal
   bool ack_dirty_ = false;

@@ -21,27 +21,54 @@ covers more processor and memory limits and larger messages.
 
 ## Comparison of 2026-12-24
 
-RStratix (development version 0.17) and five other brokers on one AWS machine, NATS with and
-without JetStream. 180 runs.
+RStratix (development version 0.17) and five other brokers on one kind of AWS machine, NATS with and
+without JetStream. RStratix, Kafka and Redpanda were measured again in the evening (120 runs), after
+RStratix's storage was made faster and **a mistake in Kafka's setup was corrected** ([below](#two-corrections)).
+The other rows are from the morning (180 runs in all).
 **No broker lost or doubled a message.**
 
 **Where RStratix is ahead**
 
-- Small events: 1.12M/s, 3 times Kafka. With every write flushed before the confirmation,
-  171,000/s, a third more than Redpanda.
-- Delay at 20,000 messages/s: the lowest p50 and p99 of its class in all four workloads. (Kafka
-  has the lower p99.9 with 4 KiB events, 3.5 against 14 ms.)
-- Memory: 7 to 51 MiB, against 1 GiB for Kafka and 1.5 to 5.4 GiB for Redpanda (given 6.4 GiB).
+- Small events: 1.13M/s, 3.3 times Kafka. With every write flushed before the confirmation,
+  211,000/s, 65 % more than Redpanda.
+- Small jobs through one queue: 1.72M/s, Kafka's topic with 8 partitions 1.27M. Flushed before the
+  confirmation 426,000/s, Redpanda with 8 partitions 402,000.
+- Delay at 20,000 messages/s: the lowest p50 and p99 of its class in all four workloads.
+- Memory at that rate: 6 to 23 MiB, against 0.7 to 1.1 GiB for Kafka and 1.5 to 5.4 GiB for Redpanda
+  (given 6.4 GiB).
 
 **Where it is behind**
 
-- **Jobs through one queue:** 1.17M/s, Kafka's topic with 8 partitions 1.72M. A queue with 8
-  shards reaches 2.15M ([below](#more-shards)).
-- **4 KiB messages:** Kafka is 22 % (events) and 35 % (jobs, one shard) faster.
-- **Jobs that are flushed before the confirmation:** Redpanda is 60 % (256 B) and 29 % (4 KiB) faster.
-- **Events of 4 KiB that are flushed first:** Pulsar is 6 % faster.
-- **Processor time at a steady, moderate rate:** about 3 to 5 times Kafka's, because messages leave one
-  by one. The new `linger` option trades this for delay ([below](#letting-messages-wait)).
+- **4 KiB events:** Kafka is 37 % faster. Both were set to flush every 50 ms, but RStratix makes
+  producers wait once 256 MiB are not on disk, and this disk takes about 150,000 such messages per
+  second. If neither flushes, the gap is 3 % (events) and 12 % (jobs).
+- **4 KiB jobs that are flushed before the confirmation:** Redpanda is 25 % faster.
+- **4 KiB events that are flushed first:** Pulsar is 8 % faster.
+- **Several shards with `fsync=always`** are slower than one ([below](#more-shards)).
+- **Processor time at a steady, moderate rate:** about 2 to 5 times Kafka's, because messages leave one
+  by one. The `linger` option trades this for delay ([below](#letting-messages-wait)).
+
+### Two corrections
+
+- **Kafka did not flush.** The earlier runs set only `log.flush.interval.ms=50`. Kafka checks that
+  time only as often as `log.flush.scheduler.interval.ms` says, and its default is never. A trace of
+  its flush calls showed none for the topic's files. The new runs set both, and start after the 30 s
+  that Kafka waits before the first check. All older Kafka rows on this page and in
+  [scaling/](scaling/) are therefore **not flushed** rows.
+- **RStratix changed** between the two runs. Full segments are flushed in the background, a batch of
+  acknowledgements is one write, and locks are held for less time. A flush that takes long
+  because it is large no longer counts as a slow disk. What a power failure can take did not
+  grow ([tests](../ENGINEERING.md#power-cuts)).
+
+| Messages per second | Morning | Evening | |
+|---|---|---|---|
+| jobs, 256 B | 1.17M | 1.72M | +47 % |
+| jobs, 256 B, `fsync=always` | 253k | 426k | +68 % |
+| events, 256 B, `fsync=always` | 171k | 211k | +24 % |
+| jobs, 4 KiB | 168k | 179k | +7 % |
+| jobs, 4 KiB, `fsync=always` | 119k | 123k | +3 % |
+| events, 4 KiB | 178k | 181k | +2 % |
+| events, 4 KiB, `fsync=always` | 71k | 70k | −1 % |
 
 ### Setup
 
@@ -50,7 +77,7 @@ without JetStream. 180 runs.
   processors 0–3 with 8 GB, clients on 4–7, over loopback.
 - **Versions:** Kafka 4.4.0, Redpanda 26.3.1, NATS 2.15.3, RabbitMQ 4.0.5, Pulsar 5.0.1.
 - **Durability:** brokers are compared only within a class. The first confirms and flushes within
-  50 ms (Kafka and NATS set to that). The second flushes before it confirms (RabbitMQ with
+  50 ms (Kafka and NATS set to that). A third, measured for RStratix and Kafka only, never flushes by itself. The second flushes before it confirms (RabbitMQ with
   quorum queues, Pulsar with `journalSyncData`). One node each, no copies.
 - **Workloads:** *events* are 1 producer and 2 subscribers that each get everything; *jobs* 4 producers
   and 4 workers that share. Up to 1,000 unconfirmed messages per producer.
@@ -65,14 +92,17 @@ Messages per second, lowest and highest run in brackets.
 | Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
 |---|---|---|---|---|
 | *Confirmed first, on disk within 50 ms* | | | | |
-| RStratix | **1.12M [1.11M–1.14M]** | 178k [176k–178k] | 1.17M [1.16M–1.20M] | 168k [167k–168k] |
-| Kafka | 359k [351k–375k] | **217k [215k–236k]** | **1.72M [1.62M–1.75M]** | **227k [206k–230k]** |
+| RStratix | **1.13M [1.13M–1.14M]** | 181k [176k–183k] | **1.72M [1.66M–1.77M]** | 179k [178k–181k] |
+| Kafka | 344k [341k–351k] | **248k [233k–248k]** | 1.27M [1.17M–1.31M] | 177k [175k–215k] |
 | NATS JetStream | 110k [110k–111k] | 58k [57k–59k] | 76k [75k–76k] | 46k [45k–46k] |
 | *On disk before the confirmation* | | | | |
-| RStratix `fsync=always` | **171k [170k–171k]** | 71k [70k–72k] | 253k [253k–256k] | 119k [117k–119k] |
-| Redpanda | 128k [126k–130k] | 51k [49k–54k] | **407k [401k–408k]** | **154k [149k–155k]** |
+| RStratix `fsync=always` | **211k [208k–214k]** | 70k [69k–70k] | **426k [422k–427k]** | 123k [119k–126k] |
+| Redpanda | 128k [125k–129k] | 50k [50k–51k] | 402k [401k–406k] | **153k [144k–154k]** |
 | RabbitMQ | 19k [19k–19k] | 13k [13k–14k] | 44k [44k–44k] | 32k [32k–32k] |
 | Pulsar | 119k [117k–119k] | **75k [75k–75k]** | 242k [241k–249k] | 81k [81k–83k] |
+| *Confirmed first, never flushed by the broker* | | | | |
+| RStratix `fsync=never` | **1.14M [1.14M–1.15M]** | 202k [202k–204k] | **1.78M [1.77M–1.84M]** | 202k [202k–204k] |
+| Kafka, its defaults | 366k [344k–366k] | **209k [206k–220k]** | 1.60M [1.58M–1.66M] | **226k [213k–238k]** |
 | *Memory only* | | | | |
 | NATS core | 1.67M [1.55M–1.73M] | 409k [403k–413k] | – | – |
 
@@ -83,11 +113,11 @@ From sending to the consumer: p50 / p99 / p99.9 in ms.
 | Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
 |---|---|---|---|---|
 | *Confirmed first, on disk within 50 ms* | | | | |
-| RStratix | **0.06 / 0.34 / 1.32** | **0.08 / 0.95 / 14** | **0.05 / 0.88 / 1.55** | **0.06 / 1.44 / 11** |
-| Kafka | 1.22 / 2.27 / 3.39 | 1.34 / 2.49 / 3.49 | 1.87 / 76 / 148 | 1.93 / 78 / 151 |
+| RStratix | **0.06 / 0.24 / 1.27** | **0.07 / 0.67 / 1.59** | **0.05 / 0.88 / 1.60** | **0.06 / 1.32 / 1.87** |
+| Kafka | 1.29 / 3.50 / 6.61 | 1.36 / 4.21 / 7.88 | 1.97 / 78 / 150 | 2.09 / 77 / 150 |
 | NATS JetStream | 13 / 25 / 29 | 14 / 29 / 32 | 50 / 99 / 183 | 50 / 103 / 183 |
 | *On disk before the confirmation* | | | | |
-| RStratix `fsync=always` | **0.49 / 1.55 / 5.50** | **1.97 / 6.34 / 13** | **1.49 / 5.05 / 10** | **3.01 / 12 / 18** |
+| RStratix `fsync=always` | **0.49 / 1.51 / 5.47** | **0.97 / 5.92 / 12** | **0.58 / 3.35 / 9.08** | **1.07 / 9.72 / 13** |
 | Redpanda | 4.43 / 6.60 / 7.88 | 7.80 / 13 / 21 | 7.12 / 75 / 146 | 7.59 / 75 / 147 |
 | RabbitMQ | 50 / 64 / 81 † | 75 / 98 / 110 † | 6.83 / 10 / 12 | 15 / 38 / 72 |
 | Pulsar | 12 / 18 / 22 | 15 / 24 / 31 | 12 / 18 / 21 | 15 / 23 / 29 |
@@ -104,14 +134,14 @@ Processor seconds of the broker per million messages, at 20,000 messages/s:
 | Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
 |---|---|---|---|---|
 | *Confirmed first, on disk within 50 ms* | | | | |
-| RStratix | 37.6 | 49.9 | 51.2 | 57.4 |
-| Kafka | **10.0** | **10.3** | **17.9** | **21.1** |
+| RStratix | 37.2 | 49.9 | 50.6 | 57.7 |
+| Kafka | **22.1** | **10.5** | **22.1** | **24.2** |
 | NATS JetStream | 30.2 | 38.6 | 53.9 | 64.6 |
 | *On disk before the confirmation* | | | | |
-| RStratix `fsync=always` | 9.6 | **9.9** | 14.5 | **13.8** |
+| RStratix `fsync=always` | 9.4 | **12.1** | 21.6 | 19.8 |
 | Redpanda | 10.9 | 14.5 | 33.9 | 37.0 |
 | RabbitMQ | 72.6 | 114.8 | 67.1 | 75.9 |
-| Pulsar | **8.9** | 15.1 | **11.7** | 17.9 |
+| Pulsar | **8.9** | 15.1 | **11.7** | **17.9** |
 | *Memory only* | | | | |
 | NATS core | 11.7 | 13.4 | – | – |
 
@@ -120,12 +150,12 @@ The same at full speed:
 | Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
 |---|---|---|---|---|
 | *Confirmed first, on disk within 50 ms* | | | | |
-| RStratix | **1.1** | 7.1 | 1.5 | 8.4 |
-| Kafka | 2.7 | **7.0** | **0.8** | **5.2** |
+| RStratix | **1.1** | **6.3** | 1.3 | 7.3 |
+| Kafka | 2.3 | 6.7 | 1.3 | **5.9** |
 | NATS JetStream | 13.5 | 29.1 | 22.1 | 37.7 |
 | *On disk before the confirmation* | | | | |
-| RStratix `fsync=always` | **1.3** | **8.5** | 3.0 | 10.0 |
-| Redpanda | 1.7 | 8.9 | 1.8 | **9.3** |
+| RStratix `fsync=always` | **1.3** | **7.4** | 1.7 | **7.2** |
+| Redpanda | 1.7 | 8.8 | 1.8 | 9.4 |
 | RabbitMQ | 73.0 | 115.0 | 39.3 | 60.0 |
 | Pulsar | 2.6 | 12.6 | **1.6** | 11.5 |
 | *Memory only* | | | | |
@@ -137,11 +167,11 @@ Peak memory at 20,000 messages/s in MiB, without the page cache. Kafka's heap wa
 | Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
 |---|---|---|---|---|
 | *Confirmed first, on disk within 50 ms* | | | | |
-| RStratix | **7** | **36** | **12** | **35** |
-| Kafka | 1,002 | 1,032 | 1,012 | 1,038 |
+| RStratix | **8** | **15** | **6** | **14** |
+| Kafka | 714 | 1,121 | 1,117 | 1,125 |
 | NATS JetStream | 111 | 1,315 | 34 | 94 |
 | *On disk before the confirmation* | | | | |
-| RStratix `fsync=always` | **10** | **51** | **10** | **24** |
+| RStratix `fsync=always` | **7** | **23** | **7** | **19** |
 | Redpanda | 1,500 | 4,589 | 1,600 | 5,536 |
 | RabbitMQ | 309 | 429 | 342 | 644 |
 | Pulsar | 539 | 1,763 | 813 | 1,877 |
@@ -154,10 +184,10 @@ A queue with 8 shards, like Kafka's 8 partitions (messages per second):
 
 | | 1 shard | 8 shards | 8 shards, `linger` 2 ms | Kafka, 8 partitions | Redpanda, 8 partitions |
 |---|---|---|---|---|---|
-| 256 B | 1.17M | **2.15M** [2.10M–2.19M] | **2.42M** [2.36M–2.42M] | 1.72M | |
-| 4 KiB | 168k | 234k [135k–271k] | not measured | 227k | |
-| 256 B, `fsync=always` | 253k | 100k | not measured | | **407k** |
-| 4 KiB, `fsync=always` | 119k | 49k | not measured | | **154k** |
+| 256 B | 1.72M | **2.40M** [2.39M–2.42M] | 2.42M [2.36M–2.42M], morning | 1.27M | |
+| 4 KiB | 179k | **227k** [224k–229k] | not measured | 177k | |
+| 256 B, `fsync=always` | **426k** | 169k | not measured | | 402k |
+| 4 KiB, `fsync=always` | 123k | 71k | not measured | | **153k** |
 
 - Shards let more processors work on one queue. Order then holds per key, not for the whole queue.
 - **With `fsync=always` use one shard.** Each shard flushes a file of its own, and the volume can only
@@ -166,7 +196,7 @@ A queue with 8 shards, like Kafka's 8 partitions (messages per second):
 
 ### Letting messages wait
 
-`linger` lets a message, or an acknowledgement, wait up to 2 ms for others, as Kafka's client
+These rows are all from the morning, so Kafka was not flushing. `linger` lets a message, or an acknowledgement, wait up to 2 ms for others, as Kafka's client
 does ([how](../SCALING.md#letting-messages-wait-for-others)). 256 B at 20,000 messages/s:
 
 | | Events: processor s per million | p50 / p99 / p99.9, ms | Jobs: processor s per million | p50 / p99 / p99.9, ms |
@@ -228,7 +258,7 @@ brokers, so the cross-broker ratios below are still the 0.6.0 ones.
 |---|---|---|---|---|
 | RStratix | git commit in each result line | C++ client (this repository) | ack-then-fsync≤50ms | standard profile, fsync every 50 ms (default) |
 | RStratix (`rstratix-sync`) | same | same | fsync-before-ack | `fsync=always` |
-| Apache Kafka | 4.4.0 (KRaft, single node) | librdkafka 2.16.0 | ack-then-fsync≤50ms | `log.flush.interval.ms=50`; producer `acks=all`, `linger.ms=2`; heap min(1 GB, RAM/2) |
+| Apache Kafka | 4.4.0 (KRaft, single node) | librdkafka 2.16.0 | meant as ack-then-fsync≤50ms, in fact never flushed ([why](#two-corrections)) | `log.flush.interval.ms=50`; producer `acks=all`, `linger.ms=2`; heap min(1 GB, RAM/2) |
 | Redpanda | 26.3.1 | librdkafka 2.16.0 | fsync-before-ack | its own instance in production mode; `--smp N --memory 80%` |
 | RabbitMQ | 4.0.5 (Erlang 27) | rabbitmq-c 0.15.0 | fsync-before-ack | its own node; quorum queues, persistent messages, publisher confirms; `+S N:N` |
 | NATS JetStream | 2.15.3 | nats.c 3.15.0 | ack-then-fsync≤50ms | file store, `sync_interval: 50ms` |

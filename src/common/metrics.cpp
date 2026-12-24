@@ -18,10 +18,10 @@ std::uint64_t Histogram::slot_bound_us(std::size_t slot) noexcept {
   return low + (slot % 4 + 1) * (low >> 2);
 }
 
-void Histogram::observe_us(std::uint64_t us) noexcept {
-  b_[slot_of(us)].fetch_add(1, std::memory_order_relaxed);
-  count_.fetch_add(1, std::memory_order_relaxed);
-  sum_.fetch_add(us, std::memory_order_relaxed);
+void Histogram::observe_us(std::uint64_t us, std::uint64_t times) noexcept {
+  b_[slot_of(us)].fetch_add(times, std::memory_order_relaxed);
+  count_.fetch_add(times, std::memory_order_relaxed);
+  sum_.fetch_add(us * times, std::memory_order_relaxed);
 }
 
 std::uint64_t Histogram::quantile_us(double q) const noexcept { return snapshot().quantile_us(q); }

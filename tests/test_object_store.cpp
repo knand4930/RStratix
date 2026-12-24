@@ -152,6 +152,7 @@ void fill(Log& log, int from, int to, std::size_t size = 90) {
     m.timestamp_ms = 1000 + i;
     log.append(m);
   }
+  log.flush();  // full segments are sealed
 }
 bool complete(Log& log, int n, std::size_t size = 90) {
   int i = 0;

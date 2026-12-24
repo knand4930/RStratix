@@ -1,6 +1,7 @@
 #include "rstratix/broker/queue.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -187,6 +188,7 @@ Queue::~Queue() {
     Admission::release(adm_->workers, consumers_.size());
   }
   if (ack_fd_ >= 0) {
+    trim_journal();
     ::fdatasync(ack_fd_);
     if (ack_sync_) ack_sync_->set_fd(-1);
     ::close(ack_fd_);
@@ -196,10 +198,52 @@ Queue::~Queue() {
 void Queue::open_ack_journal() {
   if (ack_fd_ >= 0) ::close(ack_fd_);
   auto p = dir_ / "acks.wal";
-  ack_fd_ = ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-  if (ack_fd_ < 0) throw std::system_error(errno, std::generic_category(), "open " + p.string());
+  ack_fd_ = ::open(p.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+  struct stat st {};
+  if (ack_fd_ < 0 || ::fstat(ack_fd_, &st) != 0) throw std::system_error(errno, std::generic_category(), "open " + p.string());
+  ack_pos_ = static_cast<std::uint64_t>(st.st_size);  // recovery has removed whatever followed the last record
+  ack_zeroed_ = 0;
   if (!ack_sync_) ack_sync_ = std::make_shared<storage::SyncHandle>(p.string());
   ack_sync_->set_fd(ack_fd_);
+}
+
+// Removes the space written ahead, so that the file ends with its last record.
+void Queue::trim_journal() {
+  if (ack_zeroed_ > ack_pos_ && ::ftruncate(ack_fd_, static_cast<off_t>(ack_pos_)) != 0)
+    log::warn("queue {}: ack journal not trimmed: {}", cfg_.name, std::strerror(errno));
+  ack_zeroed_ = 0;
+}
+
+// Writes at the end of the journal. With fsync=always zeros are kept written ahead, so that
+// a flush does not have to commit a new file size as well (recovery stops at the zeros).
+void Queue::journal_write_locked(std::string_view rec) {
+  auto put = [&](std::string_view data, std::uint64_t pos) {
+    while (!data.empty()) {
+      auto n = ::pwrite(ack_fd_, data.data(), data.size(), static_cast<off_t>(pos));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      data.remove_prefix(static_cast<std::size_t>(n));
+      pos += static_cast<std::uint64_t>(n);
+    }
+    return true;
+  };
+  if (defaults_.fsync == FsyncPolicy::always && defaults_.write_ahead_bytes && ack_pos_ + rec.size() > ack_zeroed_) {
+    static const std::string zeros(256 << 10, '\0');
+    auto from = std::max(ack_pos_, ack_zeroed_);
+    if (put(zeros, from)) ack_zeroed_ = from + zeros.size();  // otherwise: slower, not wrong
+  }
+  if (put(rec, ack_pos_)) ack_pos_ += rec.size();
+  else log::error("queue {}: ack journal write failed: {}", cfg_.name, std::strerror(errno));
+  ack_dirty_ = true;
+  auto wseq = ack_sync_->note_write();
+  if (defaults_.fsync == FsyncPolicy::always) {
+    // Never fsync under the queue lock. A network caller (DeferScope) replies once the
+    // ack is durable; internal removals (expiry, TTL) are flushed by the sync threads
+    // without waiting — losing one in a power failure only means a redelivery.
+    if (auto* d = storage::DeferScope::current()) d->add({ack_sync_, wseq});
+    else storage::SyncService::instance().request({{ack_sync_, wseq}}, [](int) {});
+    ack_dirty_ = false;
+  }
 }
 
 // Ack journal record: [u64 seq][u32 crc32c(seq)]
@@ -251,12 +295,24 @@ void Queue::recover() {
     }
   }
   if (pos != data.size()) {
-    log::emit(log::Level::warn, "storage", "queue ack journal recovery: truncating corrupt tail",
+    bool ahead = data.find_first_not_of('\0', pos) == std::string::npos;  // space written ahead: nothing lost
+    log::emit(ahead ? log::Level::info : log::Level::warn, "storage",
+              ahead ? "queue ack journal recovery: removing space written ahead" : "queue ack journal recovery: truncating corrupt tail",
               {{"queue", cfg_.name}, {"bytes", std::to_string(data.size() - pos)}});
     if (::truncate(p.c_str(), static_cast<off_t>(pos)) != 0)
       throw std::system_error(errno, std::generic_category(), "truncate ack journal");
   }
   open_ack_journal();
+  // Ranges may overlap (a purge covers earlier acknowledgements): join them.
+  for (auto it = ranges.begin(); it != ranges.end();) {
+    auto next = std::next(it);
+    if (next == ranges.end() || next->first > it->second) {
+      it = next;
+      continue;
+    }
+    it->second = std::max(it->second, next->second);
+    ranges.erase(next);
+  }
 
   // compact() moves the store's start only logically (whole segments are deleted later);
   // the journal's floor record restores it, so settled messages below it stay settled.
@@ -281,15 +337,17 @@ void Queue::recover() {
     }
     auto batch = store_->read(off, 4096, 16 << 20);
     if (batch.empty()) break;
+    std::uint64_t settled_to = 0;
     for (auto& m : batch) {
+      if (m.offset < settled_to) continue;
       if (entries_.size() >= limit) {
         off = m.offset;
         full = true;
         break;
       }
-      if (range_end(m.offset) != m.offset) {  // a settled range starts inside this batch
-        off = m.offset;
-        break;
+      if (auto j = range_end(m.offset); j != m.offset) {  // settled, up to there
+        off = settled_to = j;
+        continue;
       }
       off = m.offset + 1;
       if (removed.contains(m.offset)) continue;
@@ -340,7 +398,7 @@ void Queue::recover() {
 }
 
 // Indexes a stored message in memory (ready or delayed); takes its payload unless lazy.
-Queue::Entry& Queue::index_locked(Message& m, std::size_t bytes, std::int64_t enqueued_at, std::int64_t now) {
+Queue::Entry& Queue::index_locked(Message& m, std::shared_ptr<Message> made, std::size_t bytes, std::int64_t enqueued_at, std::int64_t now) {
   Entry e;
   e.seq = m.offset;
   e.prio = std::min(m.priority, cfg_.max_priority);
@@ -356,7 +414,7 @@ Queue::Entry& Queue::index_locked(Message& m, std::size_t bytes, std::int64_t en
       pending_retry_.erase(rt);
     }
   e.memory = sizeof(Entry) + 128 + (cfg_.lazy ? 0 : bytes);  // the entry, its index nodes, the message
-  if (!cfg_.lazy) e.msg = std::make_shared<Message>(std::move(m));
+  if (!cfg_.lazy) e.msg = made ? std::move(made) : std::make_shared<Message>(std::move(m));
   auto [it, _] = entries_.emplace(e.seq, std::move(e));
   bytes_ += it->second.bytes;
   memory_ += it->second.memory;
@@ -378,11 +436,12 @@ void Queue::refill_locked(std::int64_t now) {
     auto batch = store_->read(read_pos_, want, 16 << 20);
     if (batch.empty()) break;
     for (auto& m : batch) {
+      if (m.offset < read_pos_) continue;  // in a settled range
       while (!skip_ranges_.empty() && skip_ranges_.begin()->second <= m.offset) skip_ranges_.erase(skip_ranges_.begin());
       if (!skip_ranges_.empty() && skip_ranges_.begin()->first <= m.offset) {
         read_pos_ = skip_ranges_.begin()->second;
         skip_ranges_.erase(skip_ranges_.begin());
-        break;  // read again from the end of the settled range
+        continue;
       }
       if (entries_.size() >= limit) break;
       read_pos_ = m.offset + 1;
@@ -424,7 +483,8 @@ void Queue::arm_lease_locked(Entry& e, std::int64_t deadline) {
 void Queue::make_ready_locked(Entry& e) {
   e.state = State::ready;
   e.timer = timers_.end();
-  ready_[e.prio].insert(e.seq);
+  auto& set = ready_[e.prio];
+  set.insert(set.end(), e.seq);  // mostly the newest: placed without a search
   ++ready_n_;
 }
 
@@ -505,20 +565,36 @@ Message Queue::load_locked(const Entry& e) const {
   return std::move(v[0]);
 }
 
+// Ends a batch: its records in one write with one flush. Neighbouring removals become one
+// range record.
 void Queue::flush_journal_locked() {
+  journal_batch_ = false;
+  if (!journal_seqs_.empty()) {
+    std::ranges::sort(journal_seqs_);
+    for (std::size_t i = 0, j; i < journal_seqs_.size(); i = j) {
+      for (j = i + 1; j < journal_seqs_.size() && journal_seqs_[j] <= journal_seqs_[j - 1] + 1;) ++j;
+      if (journal_seqs_[j - 1] == journal_seqs_[i]) journal_buf_ += remove_record(journal_seqs_[i]);
+      else journal_buf_ += range_record(journal_seqs_[i], journal_seqs_[j - 1] + 1);
+    }
+    journal_seqs_.clear();
+  }
   if (journal_buf_.empty() || ack_fd_ < 0) return;
-  if (::write(ack_fd_, journal_buf_.data(), journal_buf_.size()) != static_cast<ssize_t>(journal_buf_.size()))
-    log::error("queue {}: ack journal write failed: {}", cfg_.name, std::strerror(errno));
+  journal_write_locked(journal_buf_);
   journal_buf_.clear();
 }
 
-void Queue::journal_remove_locked(std::uint64_t seq) {
-  if (ack_fd_ < 0) return;
+std::string Queue::remove_record(std::uint64_t seq) {
   std::string rec;
   Writer w(rec);
   w.fixed(seq);
   w.fixed(crc32c(0, rec.data(), 8));
-  journal_append_locked(rec);
+  return rec;
+}
+
+void Queue::journal_remove_locked(std::uint64_t seq) {
+  if (ack_fd_ < 0) return;
+  if (journal_batch_) journal_seqs_.push_back(seq);
+  else journal_append_locked(remove_record(seq));
 }
 
 std::string Queue::range_record(std::uint64_t from, std::uint64_t to) {
@@ -551,22 +627,8 @@ void Queue::journal_retry_locked(const Entry& e, std::int64_t at) {
 }
 
 void Queue::journal_append_locked(std::string_view rec) {
-  if (journal_batch_ && defaults_.fsync != FsyncPolicy::always) {
-    // fsync=always writes immediately: a sync ticket must never precede its data.
-    journal_buf_ += rec;  // written once by flush_journal_locked() (batch acks)
-  } else if (::write(ack_fd_, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size())) {
-    log::error("queue {}: ack journal write failed: {}", cfg_.name, std::strerror(errno));
-  }
-  ack_dirty_ = true;
-  auto wseq = ack_sync_->note_write();
-  if (defaults_.fsync == FsyncPolicy::always) {
-    // Never fsync under the queue lock. A network caller (DeferScope) replies once the
-    // ack is durable; internal removals (expiry, TTL) are flushed by the sync threads
-    // without waiting — losing one in a power failure only means a redelivery.
-    if (auto* d = storage::DeferScope::current()) d->add({ack_sync_, wseq});
-    else storage::SyncService::instance().request({{ack_sync_, wseq}}, [](int) {});
-    ack_dirty_ = false;
-  }
+  if (journal_batch_) journal_buf_ += rec;  // written once by flush_journal_locked()
+  else journal_write_locked(rec);
 }
 
 void Queue::remove_locked(std::uint64_t seq, Effects* fx, const char* reason) {
@@ -734,10 +796,29 @@ void Queue::set_meter(std::shared_ptr<TenantMeter> m) {
   if (meter_) meter_->queued.fetch_add(static_cast<std::int64_t>(memory_), std::memory_order_relaxed);
 }
 
+struct Queue::AckClock {
+  std::int64_t us = mono_us(), ms = now_ms();
+  // Deliveries of one batch took equally long: counted together.
+  std::uint64_t took = 0, times = 0;
+  void processed(std::uint64_t t) {
+    if (t != took) flush(), took = t;
+    ++times;
+  }
+  void flush() {
+    if (times) m_processing.observe_us(took, std::exchange(times, 0));
+  }
+  ~AckClock() { flush(); }
+};
+
 void Queue::credit_ack_locked(const Entry& e, bool ok, bool timeout) {
+  AckClock at;
+  credit_ack_locked(e, ok, timeout, at);
+}
+
+void Queue::credit_ack_locked(const Entry& e, bool ok, bool timeout, AckClock& at) {
   if (ok && e.delivered_at_us) {
-    auto us = static_cast<double>(std::max<std::int64_t>(0, mono_us() - e.delivered_at_us));
-    m_processing.observe_us(static_cast<std::uint64_t>(us));
+    auto us = static_cast<double>(std::max<std::int64_t>(0, at.us - e.delivered_at_us));
+    at.processed(static_cast<std::uint64_t>(us));
     proc_avg_us_ = proc_samples_ ? proc_avg_us_ * 0.9 + us * 0.1 : us;  // per-queue moving average (consumer scaling)
     ++proc_samples_;
   }
@@ -746,8 +827,8 @@ void Queue::credit_ack_locked(const Entry& e, bool ok, bool timeout) {
   else m_nacked.inc();
   if (auto* c = consumer_locked(e.consumer)) {
     if (cfg_.prefetch_target_ms && !timeout && e.delivered_at_us)
-      c->window.completed(mono_us(), e.delivered_at_us, cfg_.prefetch_target_ms * 1000ll, c->prefetch);
-    if (ok) ++c->acked, c->last_ack_at = now_ms();
+      c->window.completed(at.us, e.delivered_at_us, cfg_.prefetch_target_ms * 1000ll, c->prefetch);
+    if (ok) ++c->acked, c->last_ack_at = at.ms;
     else if (timeout) ++c->timeouts;
     else ++c->nacked;
   }
@@ -796,6 +877,7 @@ void Queue::report_removals() {
 
 void Queue::deliver(Effects& fx) {
   for (auto& [fn, d] : fx.deliveries) {
+    d.queue = name_;  // left out under the lock
     try {
       if (fn) (*fn)(std::move(d));
     } catch (const std::exception& e) {
@@ -866,6 +948,18 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
     }
   } token{meter_ && meter_->delivery.limited() ? meter_.get() : nullptr};
   std::size_t skipped = 0;
+  const auto at_us = mono_us();
+  struct Waited {  // messages that waited equally long are counted together
+    std::uint64_t us = 0, times = 0;
+    void add(std::uint64_t t) {
+      if (t != us) flush(), us = t;
+      ++times;
+    }
+    void flush() {
+      if (times) m_delivery_latency.observe_us(us, std::exchange(times, 0));
+    }
+    ~Waited() { flush(); }
+  } waited;
   for (auto& [prio, set] : ready_) {
     for (auto it = set.begin(); it != set.end();) {
       if (!any_credit()) return;
@@ -901,7 +995,7 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       --ready_n_;
       token.held = false;  // used
       if (meter_) meter_->delivered.fetch_add(1, std::memory_order_relaxed);
-      if (cfg_.prefetch_target_ms && !c.in_flight) c.window.busy(mono_us());
+      if (cfg_.prefetch_target_ms && !c.in_flight) c.window.busy(at_us);
       e.state = State::inflight;
       e.consumer = c.id;
       e.owner = c.owner;
@@ -913,14 +1007,14 @@ void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
       if (over_bytes(c)) views[static_cast<std::size_t>(idx)] = ConsumerView{c.id, 1, 1};  // byte budget used up
       ++inflight_n_;
       if (cfg_.ack_wait_ms > 0) arm_lease_locked(e, now + cfg_.ack_wait_ms);
-      e.delivered_at_us = mono_us();
+      e.delivered_at_us = at_us;
       e.lease_start = now;
       ++delivered_;
       ++c.delivered;
       c.last_delivery_at = now;
       m_consumed.inc();
-      if (msgp->timestamp_ms && now >= msgp->timestamp_ms) m_delivery_latency.observe_us(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
-      fx.deliveries.emplace_back(c.fn, Delivery{cfg_.name, seq, c.id, e.deliveries, e.deliveries > 1, std::move(msgp)});
+      if (msgp->timestamp_ms && now >= msgp->timestamp_ms) waited.add(static_cast<std::uint64_t>(now - msgp->timestamp_ms) * 1000);
+      fx.deliveries.emplace_back(c.fn, Delivery{{}, seq, c.id, e.deliveries, e.deliveries > 1, std::move(msgp)});
     }
   }
 }
@@ -1045,6 +1139,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
       bool stored = true;
       // Plain durable queues write to the store without holding the queue lock (the log
       // has its own); dedup, lazy windows and replication keep the single-lock path.
+      std::vector<std::shared_ptr<Message>> made;
       bool unlocked = store_ && !dedup_.enabled() && !windowed() && !replicated_;
       try {
         if (unlocked) {
@@ -1052,9 +1147,14 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
           pending_pub_n_ += pending_n;
           pending_pub_bytes_ += pending_bytes;
           auto* store = store_.get();
+          const bool keeps = !cfg_.lazy;
           lk.unlock();
           try {
             store->append(std::span<Message>(batch));  // one write for the whole batch
+            if (keeps) {
+              made.reserve(batch.size());
+              for (auto& m : batch) made.push_back(std::make_shared<Message>(std::move(m)));
+            }
           } catch (...) {
             lk.lock();
             pending_pub_n_ -= pending_n, pending_pub_bytes_ -= pending_bytes;
@@ -1076,7 +1176,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
       }
       if (stored) {
         for (std::size_t k = 0; k < batch.size(); ++k) {
-          auto& m = batch[k];
+          auto& m = made.empty() ? batch[k] : *made[k];
           auto seq = m.offset;
           next_seq_ = std::max(next_seq_, seq + 1);
           if (!m.msg_id.empty()) dedup_.record(m.msg_id, 0, seq, now);
@@ -1088,7 +1188,7 @@ std::vector<Result<std::uint64_t>> Queue::publish_batch(std::vector<Message> ms)
             backlog_bytes_ += sizes[accepted[k]];
             continue;
           }
-          index_locked(m, sizes[accepted[k]], now, now);
+          index_locked(m, made.empty() ? nullptr : std::move(made[k]), sizes[accepted[k]], now, now);
           read_pos_ = seq + 1;
         }
       }
@@ -1305,11 +1405,13 @@ Result<void> Queue::ack(std::uint64_t tag, bool multiple, std::uint64_t owner) {
       for (auto& [seq, e] : entries_)
         if (seq < tag && e.state == State::inflight && e.consumer == owner_c && e.owner == owner_o) tags.push_back(seq);
     }
+    journal_batch_ = true;
     for (auto t : tags) {
       if (auto e = entries_.find(t); e != entries_.end()) credit_ack_locked(e->second, true, false);
       remove_locked(t, nullptr, nullptr);
       ++acked_;
     }
+    flush_journal_locked();
     last_activity_ = now_ms();
     dispatch_locked(fx, last_activity_);
   }
@@ -1325,16 +1427,18 @@ std::size_t Queue::ack_batch(std::span<const std::uint64_t> tags, std::uint64_t 
   {
     std::lock_guard lk(mu_);
     journal_batch_ = true;
+    AckClock at;
+    fx.settled.reserve(tags.size());
     for (auto tag : tags) {
       auto it = entries_.find(tag);
       if (it == entries_.end() || it->second.state != State::inflight) continue;
       if (owner && it->second.owner != owner) continue;  // not this connection's lease
-      credit_ack_locked(it->second, true, false);
+      credit_ack_locked(it->second, true, false, at);
+      if (it->second.msg) fx.settled.push_back(std::move(it->second.msg));
       remove_locked(tag, nullptr, nullptr);
       ++acked_;
       ++n;
     }
-    journal_batch_ = false;
     flush_journal_locked();
     last_activity_ = now_ms();
     dispatch_locked(fx, last_activity_);
@@ -1870,7 +1974,6 @@ void Queue::apply_settle(std::span<const std::uint64_t> seqs) {
         ++acked_;
       }
     }
-    journal_batch_ = false;
     flush_journal_locked();
     dispatch_locked(fx, now_ms());
   }
@@ -2024,7 +2127,6 @@ void Queue::import_range(std::uint64_t from, std::uint64_t to, std::vector<Chunk
         journal_append_locked(retry_record(it.seq, it.deliveries, 0));
       }
     }
-    journal_batch_ = false;
     flush_journal_locked();
     // 3. what this copy is missing: appended in sequence order, settled gaps as tombstones
     if (store_ && from <= next_seq_ && next_seq_ < to) {

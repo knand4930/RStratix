@@ -13,6 +13,7 @@
 #include "rstratix/broker/queue.hpp"
 #include "rstratix/client/batch_window.hpp"
 #include "rstratix/common/clock.hpp"
+#include "rstratix/storage/sync.hpp"
 #include "test.hpp"
 
 using namespace rstratix;
@@ -265,6 +266,83 @@ TEST("queue/durable recovery keeps only unacked") {
   q->compact();
   auto seq = REQUIRE_OK(q->publish(m("next")));
   CHECK_EQ(seq, 5u);  // sequence continues after recovery
+}
+
+TEST("queue/batch acks: one journal write, scattered and neighbouring tags survive a crash with fsync=always") {
+  for (auto policy : {FsyncPolicy::interval, FsyncPolicy::always}) {
+    rtest::TempDir d, crash;
+    auto log = lc();
+    log.fsync = policy;
+    log.write_ahead_bytes = 64 << 10;
+    std::set<std::string> want;
+    {
+      auto q = REQUIRE_OK(Queue::open(qc("batch", true), d.path, log));
+      std::vector<Message> ms;
+      for (int i = 0; i < 10'000; ++i) ms.push_back(m("m" + std::to_string(i))), want.insert("m" + std::to_string(i));
+      for (auto& r : q->publish_batch(std::move(ms))) CHECK(r.has_value());
+      auto got = q->pull(1, 10'000);
+      CHECK_EQ(got.size(), 10'000u);
+      std::vector<std::uint64_t> tags;
+      auto send = [&] {
+        storage::DeferScope ds;
+        CHECK_EQ(q->ack_batch(tags, 1), tags.size());
+        auto t = ds.take();
+        CHECK_EQ(t.size(), policy == FsyncPolicy::always ? 1u : 0u);  // one flush for the whole batch
+        for (auto& x : t) CHECK_EQ(storage::SyncService::instance().wait(x), 0);
+        tags.clear();
+      };
+      for (std::size_t i = got.size(); i-- > 0;) {  // backwards, with holes: runs of 1 to 6
+        if (i % 7 == 3 || (i / 100) % 5 == 4) continue;
+        if (i > 9'000 && i % 2) continue;
+        tags.push_back(got[i].tag);
+        want.erase(got[i].message().payload);
+        if (tags.size() == 250) send();
+      }
+      send();
+      for (auto& e : std::filesystem::recursive_directory_iterator(d.path))  // the files as a crash leaves them
+        if (e.is_regular_file()) {
+          auto to = crash.path / std::filesystem::relative(e.path(), d.path);
+          std::filesystem::create_directories(to.parent_path());
+          std::filesystem::copy_file(e.path(), to);
+        }
+    }
+    for (auto* dir : {&d, &crash}) {
+      auto left_over = want;
+      for (int round = 0; round < 3; ++round) {
+        auto q = REQUIRE_OK(Queue::open(qc("batch", true), dir->path, log));
+        CHECK_EQ(q->depth(), left_over.size());
+        std::set<std::string> have;
+        auto left = q->pull(1, 20'000);
+        for (auto& g : left) have.insert(g.message().payload);
+        CHECK(have == left_over);
+        // acknowledgements written behind the recovered end of the journal count as well
+        if (left.empty()) continue;
+        REQUIRE_OK(q->ack(left.front().tag));
+        left_over.erase(left.front().message().payload);
+      }
+    }
+  }
+}
+
+TEST("queue/a purge over batch acks beyond the memory window leaves nothing behind") {
+  rtest::TempDir d;
+  auto cfg = qc("over", true);
+  cfg.lazy = true;
+  cfg.memory_window = 50;
+  {
+    auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+    for (int i = 0; i < 500; ++i) REQUIRE_OK(q->publish(m("p")));
+    std::vector<std::uint64_t> beyond;
+    for (std::uint64_t i = 200; i < 220; ++i) beyond.push_back(i);
+    q->apply_settle(beyond);  // a range inside the one the purge writes
+    CHECK_EQ(q->depth(), 480u);
+    q->purge();
+    CHECK_EQ(q->depth(), 0u);
+  }
+  auto q = REQUIRE_OK(Queue::open(cfg, d.path, lc()));
+  CHECK_EQ(q->depth(), 0u);
+  REQUIRE_OK(q->publish(m("next")));
+  CHECK_EQ(q->pull(1, 10).size(), 1u);
 }
 
 TEST("queue/retry state survives restart and compaction") {

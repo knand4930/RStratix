@@ -191,6 +191,8 @@ target_link_libraries(rstratix PRIVATE rstratix_client rstratix_options)
 
 add_executable(rstratix-crashtest tools/crashtest.cpp)  # persistence reliability under SIGKILL / disk full
 target_link_libraries(rstratix-crashtest PRIVATE rstratix_client rstratix_options)
+add_executable(rstratix-powertest tools/powertest.cpp)  # what is left after a power cut (bench/reliability/run_power_cut.sh)
+target_link_libraries(rstratix-powertest PRIVATE rstratix_client rstratix_options)
 add_executable(rstratix-scaletest tools/scaletest.cpp)  # queue depth 10M-100M, 100-1,000 connections
 target_link_libraries(rstratix-scaletest PRIVATE rstratix_client rstratix_options)
 add_executable(rstratix-benchreport tools/benchreport.cpp)  # scaling matrix -> CSV/JSON/Markdown/SVG

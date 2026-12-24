@@ -398,10 +398,10 @@ void ResourceManager::measure_locked(std::int64_t now) {
   auto& reg = metrics::Registry::global();
   auto net_in = reg.counter("rstratix_net_bytes_in_total").value(), net_out = reg.counter("rstratix_net_bytes_out_total").value();
   // Durable writes: 90th percentile of this interval, the slower of the group-commit and
-  // segment syncs. A few syncs say little, so an interval with under 4 counts as quiet.
+  // segment syncs, large ones per 16 MiB. A few syncs say little, so an interval with under 4 counts as quiet.
   double sync_ms = 0;
   {
-    static metrics::Histogram* h[2] = {&reg.histogram("rstratix_group_commit_sync_seconds"), &reg.histogram("rstratix_fsync_seconds")};
+    static metrics::Histogram* h[2] = {&reg.histogram("rstratix_disk_latency_seconds"), &reg.histogram("rstratix_fsync_seconds")};
     for (int i = 0; i < 2; ++i) {
       auto s = h[i]->snapshot();
       if (last_tick_)

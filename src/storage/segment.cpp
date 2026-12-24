@@ -18,6 +18,7 @@
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/storage/object_store.hpp"
+#include "rstratix/storage/sync.hpp"
 
 namespace rstratix::storage {
 
@@ -40,12 +41,28 @@ void pwrite_all(int fd, const char* p, std::size_t n, std::uint64_t pos, const s
     n -= static_cast<std::size_t>(w);
   }
 }
-void pwritev_all(int fd, std::span<const iovec> pieces, std::uint64_t pos, const std::string& what) {
+// cut: no write call crosses a multiple of kSyncPiece.
+void pwritev_all(int fd, std::span<const iovec> pieces, std::uint64_t pos, const std::string& what, bool cut) {
   std::vector<iovec> v(pieces.begin(), pieces.end());
   std::size_t i = 0;
   while (i < v.size()) {
     int cnt = static_cast<int>(std::min<std::size_t>(v.size() - i, IOV_MAX));
+    std::size_t* short_len = nullptr;  // the piece cut for this call, and its full length
+    std::size_t full = 0;
+    if (cut) {
+      std::size_t room = kSyncPiece - pos % kSyncPiece;
+      for (int k = 0; k < cnt; ++k) {
+        auto& len = v[i + static_cast<std::size_t>(k)].iov_len;
+        if (len >= room) {
+          short_len = &len, full = std::exchange(len, room);
+          cnt = k + 1;
+          break;
+        }
+        room -= len;
+      }
+    }
     auto w = ::pwritev(fd, v.data() + i, cnt, static_cast<off_t>(pos));
+    if (short_len) *short_len = full;
     if (w < 0) {
       if (errno == EINTR) continue;
       throw_errno(what);
@@ -86,10 +103,10 @@ void Segment::trim_zeros() {
 
 void Segment::zero_ahead(std::uint64_t upto, std::uint64_t chunk) {
   if (sealed_ || upto <= zeroed_end_) return;
-  static const std::string zeros(1 << 20, '\0');
+  static const std::string zeros(kSyncPiece, '\0');
   auto from = std::max(size_, zeroed_end_), to = std::max(upto, from) + chunk;
   for (auto pos = from; pos < to;) {
-    auto n = std::min<std::uint64_t>(zeros.size(), to - pos);
+    auto n = std::min<std::uint64_t>(zeros.size() - pos % zeros.size(), to - pos);
     pwrite_all(fd_, zeros.data(), n, pos, "write " + path_.string());
     pos += n;
   }
@@ -185,15 +202,20 @@ ScanResult Segment::scan(std::vector<RecordInfo>* out) const {
 }
 
 void Segment::append(std::string_view framed, const std::vector<RecordInfo>& infos) {
-  if (sealed_) throw std::logic_error("append to sealed segment");
-  pwrite_all(fd_, framed.data(), framed.size(), size_, "write " + path_.string());
+  if (sealed_ || closed_) throw std::logic_error("append to sealed segment");
+  if (pieces_ && framed.size() > kSyncPiece) {
+    iovec one{const_cast<char*>(framed.data()), framed.size()};
+    pwritev_all(fd_, {&one, 1}, size_, "write " + path_.string(), true);
+  } else {
+    pwrite_all(fd_, framed.data(), framed.size(), size_, "write " + path_.string());
+  }
   for (auto& ri : infos) index_record(ri);
   size_ += framed.size();
 }
 
 void Segment::append(std::span<const iovec> pieces, std::size_t bytes, const std::vector<RecordInfo>& infos) {
-  if (sealed_) throw std::logic_error("append to sealed segment");
-  pwritev_all(fd_, pieces, size_, "write " + path_.string());
+  if (sealed_ || closed_) throw std::logic_error("append to sealed segment");
+  pwritev_all(fd_, pieces, size_, "write " + path_.string(), pieces_);
   for (auto& ri : infos) index_record(ri);
   size_ += bytes;
 }
@@ -208,10 +230,24 @@ void Segment::flush() {
 
 void Segment::seal() {
   if (sealed_) return;
+  close_appends();
+  persist();
+  finish_seal();
+}
+
+void Segment::close_appends() {
   trim_zeros();
+  closed_ = true;
+}
+
+void Segment::persist() {
   flush();
-  sealed_ = true;
   write_index(dir_);
+}
+
+void Segment::finish_seal() {
+  if (sealed_) return;
+  sealed_ = true;
   map_file();
 }
 

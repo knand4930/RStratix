@@ -105,6 +105,12 @@ class Log {
  private:
   Log() = default;
   Segment& roll_if_needed(std::size_t incoming);
+  // A full segment whose data and index are still on their way to disk while appends go on
+  // in the next one. A marker file says so, for recovery after a power failure.
+  struct Roll;
+  std::vector<std::shared_ptr<Roll>> rolls_;
+  bool rolling_locked(const Segment& s) const;
+  void finish_rolls_locked(std::size_t keep);  // seals those that are on disk; waits while more than `keep` are not
   void flush_locked();
 
   std::filesystem::path dir_;

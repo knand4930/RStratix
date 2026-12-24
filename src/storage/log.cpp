@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <charconv>
 #include <system_error>
 #include <algorithm>
@@ -29,25 +30,49 @@ namespace json = boost::json;
 
 namespace {
 constexpr const char* kTieredFile = "tiered.json";
+constexpr const char* kRollMark = ".rolling";
+constexpr std::uint64_t kMaxUnsynced = 256 << 20;
+constexpr std::size_t kMaxRolls = 2;  // further ones wait for the disk
 }
+
+struct Log::Roll {
+  std::shared_ptr<Segment> seg;
+  fs::path mark;
+  std::mutex mu;
+  std::atomic<bool> done{false};
+
+  void finish() {
+    std::lock_guard lk(mu);
+    if (done) return;
+    seg->persist();
+    std::error_code ec;
+    fs::remove(mark, ec);  // only now: the segment is complete on disk
+    done = true;
+  }
+};
 
 std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
   std::unique_ptr<Log> l(new Log());
   l->dir_ = dir;
   l->cfg_ = cfg;
   fs::create_directories(dir);
-  std::vector<std::uint64_t> bases;
+  std::vector<std::uint64_t> bases, rolling;
+  auto number = [](const fs::path& p) -> std::optional<std::uint64_t> {
+    std::uint64_t b = 0;
+    auto stem = p.stem().string();
+    auto [end, ec] = std::from_chars(stem.data(), stem.data() + stem.size(), b);
+    if (ec != std::errc{} || end != stem.data() + stem.size()) return std::nullopt;
+    return b;
+  };
   for (auto& e : fs::directory_iterator(dir)) {
     auto name = e.path().filename().string();
     if (name.ends_with(".cleaned") || name.ends_with(".tmp")) {
       fs::remove(e.path());  // interrupted compaction / index write
       continue;
     }
-    if (e.path().extension() != ".log") continue;
-    std::uint64_t b = 0;
-    auto stem = e.path().stem().string();
-    auto [p, ec] = std::from_chars(stem.data(), stem.data() + stem.size(), b);
-    if (ec == std::errc{} && p == stem.data() + stem.size()) bases.push_back(b);
+    auto ext = e.path().extension();
+    if (ext != ".log" && ext != kRollMark) continue;
+    if (auto b = number(e.path())) (ext == ".log" ? bases : rolling).push_back(*b);
   }
   // Segments on the second tier. A local file that is listed is the rest of a move that
   // was interrupted after its copy had been verified.
@@ -84,9 +109,30 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
   std::sort(bases.begin(), bases.end());
   for (std::size_t i = 0; i < bases.size(); ++i) {
     bool last = i + 1 == bases.size();
-    auto seg = Segment::open(dir, bases[i], /*recover=*/last, cfg.index_interval, cfg.max_record_bytes);
+    bool rolled = std::ranges::find(rolling, bases[i]) != rolling.end();
+    auto seg = Segment::open(dir, bases[i], /*recover=*/last || rolled, cfg.index_interval, cfg.max_record_bytes);
+    if (rolled && !last && seg->next_offset() < bases[i + 1]) {
+      // A power failure while this segment was still being flushed took its end, but not
+      // everything after it. Nothing behind the gap was ever reported durable (syncs go in
+      // order), and a log has no gap: replicas and consumers rely on that. Set aside.
+      for (auto j = i + 1; j < bases.size(); ++j) {
+        auto from = dir / Segment::file_name(bases[j], ".log");
+        fs::rename(from, dir / Segment::file_name(bases[j], ".log.lost"));
+        std::error_code ec;
+        fs::remove(dir / Segment::file_name(bases[j], ".idx"), ec);
+        log::emit(log::Level::warn, "storage", "segment recovery: written after a segment whose end was lost in a power failure; set aside",
+                  {{"segment", from.string()}, {"log_ends_at", std::to_string(seg->next_offset())}});
+      }
+      sync_directory(dir);
+      bases.resize(i + 1);
+      last = true;
+    }
     if (!last && !seg->sealed()) seg->seal();
     l->segs_.emplace(bases[i], std::move(seg));
+  }
+  for (auto b : rolling) {
+    std::error_code ec;
+    fs::remove(dir / Segment::file_name(b, kRollMark), ec);
   }
   // The last segment takes the appends: it is always a local one.
   if (l->segs_.empty() || l->segs_.rbegin()->second->moved()) {
@@ -113,11 +159,49 @@ Log::~Log() {
 Segment& Log::roll_if_needed(std::size_t incoming) {
   auto& active = *segs_.rbegin()->second;
   if (active.size_bytes() == 0 || active.size_bytes() + incoming <= cfg_.segment_bytes) return active;
-  active.seal();
+  finish_rolls_locked(kMaxRolls - 1);
+  // The full segment is flushed by a sync thread: appends do not wait for up to
+  // segment_bytes to reach the disk. The marker is created before the next segment, so
+  // whenever a crash leaves that one behind, it leaves the marker too.
+  auto roll = std::make_shared<Roll>();
+  roll->seg = segs_.rbegin()->second;
   auto base = active.next_offset();
-  auto [it, _] = segs_.emplace(base, Segment::open(dir_, base, true, cfg_.index_interval, cfg_.max_record_bytes));
-  sync_->set_fd(it->second->fd());  // the sealed segment was flushed by seal()
+  roll->mark = dir_ / Segment::file_name(active.base_offset(), kRollMark);
+  if (int fd = ::open(roll->mark.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644); fd >= 0) ::close(fd);
+  else throw std::system_error(errno, std::generic_category(), "open " + roll->mark.string());
+  std::shared_ptr<Segment> next = Segment::open(dir_, base, true, cfg_.index_interval, cfg_.max_record_bytes);
+  // A handle of its own: the full file does not wait for a flush of the next one.
+  auto own = std::make_shared<SyncHandle>(active.path().string());
+  own->set_fd(active.fd());
+  own->note_bytes(std::min(sync_->unsynced_bytes(), active.size_bytes()));
+  sync_->rotate(next->fd());
+  active.close_appends();
+  auto seq = own->note_write();
+  auto [it, _] = segs_.emplace(base, std::move(next));
+  rolls_.push_back(roll);
+  SyncService::instance().request({{std::move(own), seq}}, [roll](int err) {
+    if (err) return;  // reported by the sync thread; tried again when the segment is sealed
+    try {
+      roll->finish();
+    } catch (const std::exception& e) {
+      log::error("sealing {}: {}", roll->seg->path().string(), e.what());
+    }
+  });
   return *it->second;
+}
+
+bool Log::rolling_locked(const Segment& s) const {
+  return std::ranges::any_of(rolls_, [&](auto& r) { return r->seg.get() == &s; });
+}
+
+void Log::finish_rolls_locked(std::size_t keep) {
+  while (!rolls_.empty()) {
+    auto& r = *rolls_.front();
+    if (!r.done && rolls_.size() <= keep) return;
+    r.finish();
+    r.seg->finish_seal();
+    rolls_.erase(rolls_.begin());
+  }
 }
 
 std::uint64_t Log::append(std::span<Message> msgs, bool keep_offsets) {
@@ -173,7 +257,13 @@ std::uint64_t Log::append(std::span<Message> msgs, bool keep_offsets) {
       mark = scratch_.size();
     }
   }
+  // fsync=interval when producers are faster than the disk: they wait for it here, so that a
+  // power failure never takes more than one segment (at most kMaxUnsynced) of confirmed data.
+  if (cfg_.fsync == FsyncPolicy::interval)
+    if (int e = sync_->keep_within(std::min<std::uint64_t>(cfg_.segment_bytes, kMaxUnsynced)))
+      throw std::system_error(e, std::generic_category(), "fdatasync " + dir_.string());
   auto& seg = roll_if_needed(total);
+  seg.write_in_pieces(cfg_.fsync == FsyncPolicy::always);
   if (cfg_.fsync == FsyncPolicy::always && cfg_.write_ahead_bytes)
     seg.zero_ahead(seg.size_bytes() + total, std::min<std::uint64_t>(cfg_.write_ahead_bytes, cfg_.segment_bytes));
   auto base_pos = seg.size_bytes();
@@ -191,7 +281,8 @@ std::uint64_t Log::append(std::span<Message> msgs, bool keep_offsets) {
     seg.append(iov, total, infos);
   }
   dirty_ = true;
-  auto seq = sync_->note_write();
+  sync_->note_bytes(total);
+  auto seq = cfg_.fsync == FsyncPolicy::always ? sync_->note_write(seg.size_bytes()) : sync_->note_write();
   if (scratch_.capacity() > (8u << 20)) std::string().swap(scratch_);
   if (cfg_.fsync == FsyncPolicy::always) {
     // Group commit, never under the log lock: a network caller (DeferScope) completes
@@ -211,6 +302,7 @@ void Log::advance_to(std::uint64_t offset) {
   std::unique_lock lk(mu_);
   auto& active = *segs_.rbegin()->second;
   if (offset <= active.next_offset()) return;
+  finish_rolls_locked(0);
   auto fresh = Segment::open(dir_, offset, true, cfg_.index_interval, cfg_.max_record_bytes);
   bool empty = active.record_count() == 0;
   if (!empty) active.seal();
@@ -237,8 +329,9 @@ std::vector<Message> Log::read(std::uint64_t from, std::size_t max_msgs, std::si
       if (it == segs_.end()) return out;
       seg = it->second;
       if (!seg->sealed()) {  // still written to
-        read_segment(*seg, from, max_msgs, max_bytes, bytes, out);
-        return out;
+        if (!read_segment(*seg, from, max_msgs, max_bytes, bytes, out) || std::next(it) == segs_.end()) return out;
+        from = seg->next_offset();  // full, being flushed: go on with the one after it
+        continue;
       }
     }
     // Sealed: nothing changes any more. A slow disk or tier does not hold up the writers.
@@ -313,7 +406,9 @@ std::optional<std::uint64_t> Log::offset_for_timestamp(std::int64_t ts) const {
   for (auto& seg : sealed)
     if (auto o = find(*seg)) return o;
   lk.lock();
-  if (auto& active = *segs_.rbegin()->second; active.record_count() && active.max_timestamp() >= ts) return find(active);
+  for (auto& [_, seg] : segs_)  // the one written to, and any before it that is not sealed yet
+    if (!seg->sealed() && seg->record_count() && seg->max_timestamp() >= ts)
+      if (auto o = find(*seg)) return o;
   return std::nullopt;
 }
 
@@ -337,6 +432,7 @@ std::size_t Log::segment_count() const {
 }
 
 void Log::flush_locked() {
+  finish_rolls_locked(0);
   if (!dirty_) return;
   segs_.rbegin()->second->flush();
   dirty_ = false;
@@ -349,10 +445,11 @@ void Log::flush() {
 }
 
 void Log::tick(std::int64_t now) {
-  if (cfg_.fsync != FsyncPolicy::interval) return;
   std::uint64_t seq;
   {
     std::unique_lock lk(mu_);
+    finish_rolls_locked(kMaxRolls);
+    if (cfg_.fsync != FsyncPolicy::interval) return;
     if (!dirty_ || now - last_flush_ms_ < cfg_.fsync_interval_ms) return;
     dirty_ = false;
     last_flush_ms_ = now;
@@ -378,7 +475,7 @@ std::size_t Log::enforce_retention(std::int64_t now) {
     auto& oldest = *segs_.begin()->second;
     bool by_size = cfg_.retention_bytes && total > cfg_.retention_bytes;
     bool by_age = cfg_.retention_ms && oldest.max_timestamp() < now - cfg_.retention_ms;
-    if (!by_size && !by_age) break;
+    if ((!by_size && !by_age) || rolling_locked(oldest)) break;
     total -= oldest.size_bytes();
     if (oldest.moved()) moved.push_back(segs_.begin()->second);
     else oldest.remove();
@@ -395,7 +492,8 @@ std::size_t Log::truncate_prefix(std::uint64_t offset) {
   std::vector<std::shared_ptr<Segment>> moved;
   std::unique_lock lk(mu_);
   std::size_t removed = 0;
-  while (segs_.size() > 1 && segs_.begin()->second->next_offset() <= offset) {
+  finish_rolls_locked(kMaxRolls);
+  while (segs_.size() > 1 && segs_.begin()->second->next_offset() <= offset && !rolling_locked(*segs_.begin()->second)) {
     if (auto& oldest = segs_.begin()->second; oldest->moved()) moved.push_back(oldest);
     else oldest->remove();
     segs_.erase(segs_.begin());
@@ -540,6 +638,7 @@ void Log::destroy() {
 
 std::size_t Log::compact() {
   std::unique_lock lk(mu_);
+  finish_rolls_locked(0);
   // Pass 1: newest offset per key across the whole log.
   std::unordered_map<std::string, std::uint64_t> latest;
   std::string buf;

@@ -2,7 +2,7 @@
 
 ## Test suites
 
-`./build/rstratix_tests [filter]` runs everything (267 tests). The optional argument is a
+`./build/rstratix_tests [filter]` runs everything (330 tests). The optional argument is a
 substring filter, for example `./build/rstratix_tests queue`. `--shard=i/n` runs every n-th
 test, so that parts can run side by side; `ctest --test-dir build -j4` does so with four. Set `RSTRATIX_TEST_LOG=1`
 for debug and audit output.
@@ -10,9 +10,9 @@ for debug and audit output.
 | Suite | File | Covers |
 |---|---|---|
 | common | `tests/test_common.cpp` | CRC-32C vectors, varint / zig-zag, message codec (including every truncation point), config precedence and validation, metrics exposition |
-| storage | `tests/test_storage.cpp` | multi-segment append/read, reopen, torn-tail truncation, mid-record corruption, size/age retention, prefix truncation, compaction (and recovery of compacted segments), time index, memory backend, metadata journal, second storage tier (moves, crash at each step, damaged copy, missing volume) |
+| storage | `tests/test_storage.cpp` | multi-segment append/read, reopen, torn-tail truncation, full segments flushed in the background, a power failure in the middle of that, mid-record corruption, size/age retention, prefix truncation, compaction (and recovery of compacted segments), time index, memory backend, metadata journal, second storage tier (moves, crash at each step, damaged copy, missing volume) |
 | subject | `tests/test_subject.cpp` | `*` `>` `#` matching, subject mapping, trie with queue groups |
-| queue | `tests/test_queue.cpp` | prefetch / credit, nack → max-deliveries → DLQ, priorities, delays, TTL, ack-wait redelivery with backoff, consumer cancel, overflow policies, key_shared, durable and lazy recovery, dedup |
+| queue | `tests/test_queue.cpp` | prefetch / credit, nack → max-deliveries → DLQ, priorities, delays, TTL, ack-wait redelivery with backoff, consumer cancel, overflow policies, key_shared, durable and lazy recovery, batches of acknowledgements after a crash, dedup |
 | stream | `tests/test_stream.cpp` | key partitioning and order, dedup across restart, batch, limits, sealed, purge, partition growth, memory streams |
 | exchange | `tests/test_exchange.cpp` | direct / topic / fanout / headers (all / any / presence), consistent-hash stability and weighting |
 | groups | `tests/test_consumer_group.cpp` | assignor balance, sticky, failover, cooperative rebalance, ownership fencing, session expiry, exclusive groups, offset persistence |
@@ -45,6 +45,7 @@ for debug and audit output.
 
 | Tool | Scenarios |
 |---|---|
+| `rstratix-powertest` | not installed, built with the sources; used by [run_power_cut.sh](../bench/reliability/run_power_cut.sh): power cuts at full load; with `fsync=always` nothing confirmed is lost and no confirmed ack comes back, with `interval` the log has no gap |
 | `rstratix-crashtest` | SIGKILL during stream publishing, queue publishing and acking, and disk full (`RLIMIT_FSIZE`): nothing acknowledged lost, no acked job returned |
 | `rstratix-scaletest` | `depth` (10M–100M queued jobs, restart, exactly-once drain), `concurrency` (100–1,000+ connections), `soak` (per-minute stats for hours), `tenants` (latency of a steady tenant while another one floods the broker, with and without a limit; fails above `--max-rise`) |
 | `rstratix-cachebench` | load generator for the RStratix cache (Redis protocol): threads × connections, pipelining, SET:GET ratio, value size, skewed keys, collection workloads, authentication; reports ops/s, p50/p99/p99.9, GET hit rate and server CPU per request. `bench/cache/run.sh` runs builds side by side, for example the last release against the current one, with optional memory limit and eviction policy ([benchmarks/cache.md](benchmarks/cache.md)) |

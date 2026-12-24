@@ -108,8 +108,12 @@ the SSE4.2 instruction when the CPU has it.
 - **Appends.** A batch is framed into one buffer and written with a single positional
   `pwrite` at the segment end, then indexed every `index_interval_bytes`. Segments roll
   at `segment_bytes`.
-- **Durability.** `fsync=always` calls `fdatasync` before acknowledging. `interval` calls
-  it at most every `fsync_interval_ms`, from the append path or the tick thread. `never`
+- **Changing segments.** A full segment is flushed and indexed by a sync thread while appends go
+  on in the next one; at most two wait like this. A marker file, `<base>.rolling`, exists until
+  the full segment is on disk.
+- **Durability.** `fsync=always` calls `fdatasync` before acknowledging. `interval` starts one every
+  `fsync_interval_ms` from the tick thread. If producers are faster than the disk, they wait once
+  one segment (at most 256 MiB) is not flushed. `never`
   leaves flushing to the OS. Each stream and queue can override the policy.
 - **Reads.** Sealed segments are `mmap`ed read-only (`MADV_SEQUENTIAL`); the active
   segment is read with `pread`. A read seeks through the sparse index, then scans a
@@ -117,7 +121,9 @@ the SSE4.2 instruction when the CPU has it.
 - **Crash recovery.** On open, the last segment is always rescanned. A torn or corrupt
   tail is truncated at the last intact record. Sealed segments trust their `.idx` only if
   its CRC and the recorded log size both match; otherwise they are rescanned.
-  Interrupted index writes or compactions (`*.tmp`, `*.cleaned`) are removed. The
+  If a power failure took the end of a segment that still had its marker, the segments after it
+  are renamed to `.log.lost`: a log never has a gap, and nothing in them had been reported as
+  flushed. Interrupted index writes or compactions (`*.tmp`, `*.cleaned`) are removed. The
   SIGKILL test in `tests/test_fault.cpp` checks that no acknowledged append is lost.
 - **Retention.** By bytes, by age, by message count (`max_msgs`), by consumer interest
   (`retention=interest` truncates below the slowest committed group offset), or by
@@ -140,7 +146,8 @@ the SSE4.2 instruction when the CPU has it.
 
 A queue's messages go into its own partition log (sequence number = offset). Removals
 (ack, term, expiry, dead-letter, drop) go into `acks.wal` as `[u64 seq][u32 crc]`
-records. Recovery replays the log, skips removed sequence numbers and restores
+records. A batch of acknowledgements is one write, with neighbours merged into one range record.
+With `fsync=always` the journal keeps 256 KiB of zeros ahead, as the log does. Recovery replays the log, skips removed sequence numbers and restores
 everything else as ready (or delayed, if `deliver_at` is still in the future). Periodic
 compaction truncates the log below the lowest live sequence and rewrites the ack
 journal. In `lazy` mode only metadata stays in RAM; payloads are read back from the log

@@ -53,7 +53,7 @@ class Gauge {
 class Histogram {
  public:
   static constexpr std::size_t kBuckets = 24, kSlots = (kBuckets + 1) * 4;
-  void observe_us(std::uint64_t us) noexcept;
+  void observe_us(std::uint64_t us, std::uint64_t times = 1) noexcept;
   std::uint64_t count() const noexcept { return count_.load(std::memory_order_relaxed); }
   std::uint64_t sum_us() const noexcept { return sum_.load(std::memory_order_relaxed); }
   std::uint64_t bucket(std::size_t i) const noexcept {
