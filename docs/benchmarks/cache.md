@@ -78,6 +78,16 @@ unless stated. Median of 3 runs of 5 s; the runs of one scenario take turns.
 | p50 / p99 / p99.99, ms | 0.015 / 0.024 / 0.17 | 0.015 / 0.022 / 0.16 | 0.015 / 0.022 / 0.16 | 0.017 / 0.025 / 0.86 | 0.027 / 0.045 / 0.26 | 0.017 / 0.025 / 0.20 | 0.018 / 0.026 / 0.17 |
 | Processors used | 0.44 | 0.44 | 0.43 | 0.48 | 0.86 | 0.48 | 0.44 |
 
+**45 minutes under constant eviction** (`cache_max_memory` 256 MiB; strings of 64 and 700 bytes and
+hashes; [bench/cache/soak.sh](../../bench/cache/soak.sh)), both servers at the same time:
+
+| Mode | Processors | Commands | Evicted keys | Memory after 5–10 min | Last 15 min | Writes refused |
+|---|---|---|---|---|---|---|
+| `single` | 1 | 299M | 98M | 289 MiB | 294 MiB, flat | 0 |
+| `auto` | 3 | 989M | 328M | 294 MiB | 300 MiB, flat | 0 |
+
+Memory grew by about 2 % in the first 30 minutes and then stayed level. A run of a day has not been done.
+
 One run each for hashes, sorted sets and eviction: read differences under 5 % there as equal.
 Connections and load come from the same machine, so a network adds its delay to every
 column. Reproduce with [bench/cache/run.sh](../../bench/cache/run.sh).

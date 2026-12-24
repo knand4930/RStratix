@@ -46,7 +46,7 @@ be produced again or is backed up.
 | Overload control: disk latency, replica lag | Lightly tested | disk latency tested with injected values; replica lag not tested with a slow replica |
 | Adaptive prefetch | Verified | `prefetch_target_ms`, off by default |
 | Dynamic batching | Lightly tested | `target_ms` and `linger` of the C++ client, off by default; measured on one machine |
-| Cache threading: `auto`, `single`, `multi` | Verified | every cache test in each mode, and no data race reported by ThreadSanitizer in any mode ([CACHE.md](CACHE.md#threading-modes)) |
+| Cache threading: `auto`, `single`, `multi` | Verified | every cache test in each mode, and no data race reported by ThreadSanitizer in any mode ([CACHE.md](CACHE.md#threading-modes)); 45 minutes under eviction with level memory, no run of a day |
 | Dead letters | Verified | stay in their queue until the target has them, also a replicated one; 93,100 through 24 leader kills on one machine, none lost or doubled. At least once |
 | Tenant isolation | Verified | a login whose tenant the node does not know is refused; tenants are created on each node |
 | TLS certificates | Verified | reloaded without a restart, except QUIC |
