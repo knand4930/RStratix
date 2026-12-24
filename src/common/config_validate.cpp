@@ -177,6 +177,8 @@ ConfigReport Config::validate() const {
       }
     }
   }
+  if (cache_threading == "single" && cache_io_threads > 1)
+    err("cache_threading=single serves the cache with one thread: leave cache_io_threads at 0 (or 1), or use multi");
   if (quic_port || udp_port) {
     auto b = listener("broker");
     if (!b.enabled) err("quic_port and udp_port belong to the broker listener: they need tcp_enabled=true");

@@ -134,11 +134,32 @@ class TcpServer {
 
   // Cache connections (Redis protocol) are moved off the shared broker I/O pool onto
   // dedicated event loops, one single-threaded io_context per thread ("thread per core",
-  // no shared scheduler queue). The loops start with the first cache connection;
-  // cache_io_threads sets their number (0 = the node's core budget).
+  // no shared scheduler queue). The loops start with the first cache connection.
+  // cache_threading decides how many there are:
+  //   single  one, which also removes expired keys (the cache has no other thread then)
+  //   multi   cache_io_threads (0 = the node's core budget), connections spread evenly
+  //   auto    one at first; twice as many whenever the running ones are over 70 % busy (up
+  //           to the same number), half as many after 5 s in which half would be under
+  //           35 % busy. Connections move at their next request.
   void set_core_budget(std::function<unsigned()> fn) { core_budget_ = std::move(fn); }
-  // Executor of the next cache loop (round robin); null when the dedicated loops are off.
-  asio::any_io_executor cache_executor();
+  // Use the loops of another listener of this node instead of own ones.
+  void share_cache_loops(TcpServer* with) { loops_of_ = with; }
+  // Where cache connection number `slot` (cache_slot()) belongs; null executor when the
+  // loops are off. `create` starts the first loops.
+  struct CacheHome {
+    asio::any_io_executor ex;
+    unsigned loop = 0;
+    std::uint64_t epoch = 0;
+  };
+  CacheHome cache_home(std::uint64_t slot, bool create);
+  std::uint64_t cache_slot() { return cache_loops().loop_rr_.fetch_add(1, std::memory_order_relaxed); }
+  // Changes whenever cache_home() may answer differently.
+  std::uint64_t cache_epoch() { return cache_loops().loop_epoch_.load(std::memory_order_relaxed); }
+  // auto: spreads the connections over n loops now (at most the node's number); the load
+  // decides again from there. Tests use it to move connections at chosen moments.
+  void set_cache_loops(unsigned n);
+  // Loops in use now (auto: those that connections are spread over).
+  unsigned cache_loops_active() const { return cache_loops().active_.load(std::memory_order_relaxed); }
   // Stops and joins the cache loops (node shutdown, after the broker I/O pool stopped).
   void stop_cache_loops();
   unsigned cache_loop_count() const;
@@ -187,12 +208,25 @@ class TcpServer {
   struct CacheLoop {
     asio::io_context ctx{1};
     asio::executor_work_guard<asio::io_context::executor_type> work{ctx.get_executor()};
+    asio::steady_timer tick{ctx}, expiry{ctx};  // first loop only
     std::thread thread;
+    double cpu_s = 0;  // thread CPU time at the last tick
   };
+  TcpServer& cache_loops() { return loops_of_ ? *loops_of_ : *this; }
+  const TcpServer& cache_loops() const { return loops_of_ ? *loops_of_ : *this; }
+  void add_loops_locked(unsigned upto);
+  void set_active_locked(unsigned n, const char* why);
+  void watch_load(CacheLoop& first);   // auto: every 100 ms
+  void remove_expired(CacheLoop& first);  // single
+  TcpServer* loops_of_ = nullptr;
   std::function<unsigned()> core_budget_;
   mutable std::mutex loops_mu_;
   std::vector<std::unique_ptr<CacheLoop>> loops_;
-  std::atomic<std::size_t> loop_rr_{0};
+  std::atomic<unsigned> active_{0};  // written under loops_mu_; INFO reads it without
+  unsigned max_loops_ = 0;
+  unsigned busy_ticks_ = 0, idle_ticks_ = 0;
+  std::chrono::steady_clock::time_point last_tick_{};
+  std::atomic<std::uint64_t> loop_rr_{0}, loop_epoch_{1};
 };
 
 // Builds a TLS server context from PEM files; verify_client enables mutual TLS.

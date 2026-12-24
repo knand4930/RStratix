@@ -183,8 +183,15 @@ const std::vector<Field>& fields() {
       boolean("cache_enabled", &Config::cache_enabled, false, "serve the cache: Redis protocol on the broker port and /api/v1/cache"),
       num("cache_max_memory", &Config::cache_max_memory, true, "cache memory limit, e.g. 2GB (0 = a quarter of max_memory, or of RAM)"),
       str("cache_eviction_policy", &Config::cache_eviction_policy, true, "over cache_max_memory: noeviction (refuse writes) | allkeys-lru | allkeys-lfu | allkeys-random | volatile-lru | volatile-lfu | volatile-random | volatile-ttl"),
-      num("cache_shards", &Config::cache_shards, false, "cache shards, each with its own lock and table (0 = 8 per core, at least 64)"),
-      num("cache_io_threads", &Config::cache_io_threads, false, "event loops serving cache (Redis protocol) connections, one thread each (0 = the node's core budget); started with the first cache connection"),
+      {{"cache_threading", "auto (one event loop, more while it is busy) | single (one thread, no locks between commands) | multi (cache_io_threads event loops)", false},
+       [](Config& c, const std::string& v) {
+         if (v != "auto" && v != "single" && v != "multi") return false;
+         c.cache_threading = v;
+         return true;
+       },
+       [](const Config& c) { return c.cache_threading; }},
+      num("cache_shards", &Config::cache_shards, false, "cache shards, each with its own table and, unless cache_threading is single, its own lock (0 = 8 per core, at least 64; single: 16)"),
+      num("cache_io_threads", &Config::cache_io_threads, false, "event loops serving cache (Redis protocol) connections, one thread each: the number with cache_threading=multi, the most with auto (0 = the node's core budget); started with the first cache connection"),
       num("cache_max_value_bytes", &Config::cache_max_value_bytes, true, "largest cache value (default 512 MiB)"),
       num("cache_eviction_samples", &Config::cache_eviction_samples, true, "keys compared per eviction (more = closer to exact LRU / LFU, slower writes when full)"),
       num("cache_lfu_log_factor", &Config::cache_lfu_log_factor, true, "LFU counter growth: higher = more accesses needed to count as frequent"),

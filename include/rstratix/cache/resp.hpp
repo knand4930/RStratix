@@ -58,6 +58,8 @@ class RespSession {
   ~RespSession();  // ends its subscriptions
   RespSession(const RespSession&) = delete;
   RespSession& operator=(const RespSession&) = delete;
+  // The connection has moved to another transport object. Not while subscribed.
+  void set_hooks(Hooks h);
 
   // Executes one command and appends its reply to `out`. Returns false when the
   // connection must close after the reply (QUIT).

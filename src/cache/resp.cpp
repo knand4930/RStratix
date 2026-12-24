@@ -3357,6 +3357,11 @@ RespSession::RespSession(Cache& cache, Hooks hooks, bool auth_required, auth::Pr
 
 RespSession::~RespSession() { unsubscribe_all(); }
 
+void RespSession::set_hooks(Hooks h) {
+  h_ = std::move(h);
+  if (sink_) sink_->push = h_.push;  // kept from an earlier subscription
+}
+
 std::size_t RespSession::subscriptions(bool shard) const {
   if (!sink_) return 0;
   return shard ? sink_->names[2].size() : sink_->names[0].size() + sink_->names[1].size();

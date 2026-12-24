@@ -46,7 +46,7 @@ std::string safe_dir(const std::string& n) {
 }  // namespace
 
 Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
-  cache_ = std::make_unique<cache::Cache>(cfg_.cache_shards);
+  cache_ = std::make_unique<cache::Cache>(cfg_.cache_shards, cfg_.cache_threading == "single");
   apply_cache_settings();
   if (cfg_.cache_enabled) cache_->start();
   register_builtin_strategies();

@@ -14,7 +14,16 @@
 // deletes the expired ones. Over the memory limit, writes evict keys chosen by sampling
 // (approximated LRU / LFU / random / soonest TTL, like the policies of Redis), or are refused
 // with noeviction. Memory is counted by the allocator's real block sizes.
+//
+// Threads. Every call is safe from any thread, in both modes:
+//   shared  each shard has its own lock, so commands on different shards run in parallel.
+//   single  one thread is expected to do nearly all the work. One lock (the gate) covers the
+//           whole cache; that thread takes it once per batch of commands (Cache::Hold), and
+//           the calls inside only count. Expired keys are removed by that thread too
+//           (expire_slice), so the cache needs no thread of its own. Calls from other threads
+//           (the HTTP API, TLS connections) wait for the batch to end.
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -102,6 +111,7 @@ struct Stats {
   std::uint64_t expired = 0, evicted = 0, oom_rejections = 0;
   std::uint64_t table_slots = 0;
   unsigned shards = 0;
+  bool single = false;
   Policy policy = Policy::allkeys_lru;
 };
 
@@ -134,7 +144,8 @@ enum class ExpireCond : std::uint8_t { always, nx, xx, gt, lt };
 class Cache {
  public:
   // shards: 0 = automatic (a power of two, at least 64).
-  explicit Cache(unsigned shards = 0);
+  // single: see "Threads" above; 0 shards are then 16, which only keep a table's growth short.
+  explicit Cache(unsigned shards = 0, bool single = false);
   ~Cache();
   Cache(const Cache&) = delete;
   Cache& operator=(const Cache&) = delete;
@@ -143,6 +154,22 @@ class Cache {
   Settings settings() const;
   void start();  // background expiry; idempotent
   void stop();   // stops the background thread; the data stays readable
+  bool single() const { return gate_ != nullptr; }
+  // Holds the whole cache for the calling thread (single mode; otherwise it does nothing).
+  // Calls to the cache inside it are not interleaved with other threads'.
+  class Hold {
+   public:
+    explicit Hold(Cache& c);
+    ~Hold();
+    Hold(const Hold&) = delete;
+    Hold& operator=(const Hold&) = delete;
+
+   private:
+    Cache& c_;
+  };
+  // Active expiry in small steps, for an event loop that removes expired keys itself: works
+  // for about `budget`, goes on where the last call stopped, true when a pass is complete.
+  bool expire_slice(std::chrono::microseconds budget);
 
   // ---- strings. Values are handed to `out` while the key is locked: copy them out there.
   // get: false when missing (or expired).
@@ -230,6 +257,7 @@ class Cache {
   static bool glob(std::string_view pattern, std::string_view s, bool nocase = false);
 
   struct Shard;  // opaque (src/cache/cache.cpp)
+  struct Gate;
 
  private:
   friend struct CacheAccess;
@@ -240,7 +268,10 @@ class Cache {
   void account(Shard& s, std::int64_t delta);
   std::uint32_t lru_now() const { return clock_s_.load(std::memory_order_relaxed); }
 
+  void expire_shard(Shard& s, int rounds);
+  std::unique_ptr<Gate> gate_;  // single mode; declared before the shards, whose locks use it
   std::vector<std::unique_ptr<Shard>> shards_;
+  std::size_t expire_at_ = 0;  // expire_slice: the next shard
   unsigned shard_bits_ = 0;
   std::atomic<std::int64_t> used_{0};
   std::atomic<std::uint32_t> clock_s_{0};

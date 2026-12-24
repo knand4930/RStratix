@@ -1,7 +1,13 @@
 // Cache front ends: the RESP parser, RESP on the broker port next to the binary protocol,
 // authentication and capabilities, and the HTTP cache API.
 #include <boost/json.hpp>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
 #include <set>
+#include <thread>
 
 #include "fixture.hpp"
 #include "node_fixture.hpp"
@@ -540,6 +546,7 @@ TEST("cache-resp/HTTP cache API: keys, TTL, scan, stats, flush and capabilities"
 TEST("cache-resp/cache connections move to their own event loops") {
   TestNode n([](Config& c) {
     c.auth_required = true;
+    c.cache_threading = "multi";
     c.cache_io_threads = 3;
   });
   auto* tcp = n.rt->tcp();
@@ -792,4 +799,290 @@ TEST("cache-resp/Pub/Sub and SORT stay inside a tenant's namespace") {
   CHECK(t.cmd({"SORT", "acme.l", "BY", "other.w_*"}).str.starts_with("NOPERM"));
   CHECK(t.cmd({"SORT", "acme.l", "GET", "other.o_*"}).str.starts_with("NOPERM"));
   CHECK(t.cmd({"SORT", "acme.l", "STORE", "other.d"}).str.starts_with("NOPERM"));
+}
+
+// ---------------------------------------------------------------- threading modes
+namespace {
+
+// Everything a client can see of one command, as text (nested replies included).
+std::string show(const Reply& r) {
+  std::string o(1, r.type);
+  if (r.is_null()) return "null";
+  if (r.elems.empty() && !std::strchr("*%~>", r.type)) return o + (r.type == ':' ? std::to_string(r.num) : r.str);
+  o += "[";
+  for (auto& e : r.elems) o += show(e) + " ";
+  return o + "]";
+}
+
+const char* const kModes[] = {"single", "multi", "auto"};
+
+}  // namespace
+
+TEST("cache-resp/modes: every kind of command answers the same in each threading mode") {
+  std::vector<std::vector<std::string>> script = {
+      {"SET", "s", "1"}, {"INCRBY", "s", "41"}, {"GET", "s"}, {"APPEND", "s", "x"}, {"INCR", "s"}, {"GETRANGE", "s", "0", "1"}, {"SETRANGE", "s", "5", "zz"},
+      {"MSET", "a", "1", "b", "2", "c", "3"}, {"MGET", "a", "b", "nope", "c"}, {"MSETNX", "a", "9", "d", "9"}, {"EXISTS", "a", "b", "d"},
+      {"SET", "t", "v", "EX", "100"}, {"TTL", "t"}, {"PERSIST", "t"}, {"TTL", "t"}, {"EXPIRE", "t", "0"}, {"GET", "t"},
+      {"RPUSH", "l", "1", "2", "3", "4"}, {"LRANGE", "l", "0", "-1"}, {"LPOP", "l", "2"}, {"LMOVE", "l", "l2", "LEFT", "RIGHT"}, {"LINSERT", "l", "BEFORE", "4", "x"}, {"LLEN", "l"},
+      {"HSET", "h", "f", "1", "g", "2"}, {"HINCRBY", "h", "f", "5"}, {"HGET", "h", "f"}, {"HDEL", "h", "g"}, {"HLEN", "h"}, {"HGET", "s", "f"},
+      {"SADD", "x1", "a", "b", "c"}, {"SADD", "x2", "b", "c", "d"}, {"SINTERCARD", "2", "x1", "x2"}, {"SINTERSTORE", "x3", "x1", "x2"}, {"SCARD", "x3"}, {"SISMEMBER", "x3", "a"},
+      {"ZADD", "z", "1", "a", "2", "b", "3", "c"}, {"ZRANGE", "z", "0", "-1", "WITHSCORES"}, {"ZINCRBY", "z", "5", "a"}, {"ZRANK", "z", "a"}, {"ZPOPMIN", "z"}, {"ZRANGESTORE", "z2", "z", "0", "-1"}, {"ZCARD", "z2"},
+      {"RENAME", "a", "a2"}, {"COPY", "a2", "a3"}, {"GET", "a3"}, {"TYPE", "z"}, {"OBJECT", "ENCODING", "h"}, {"DEL", "a2", "a3", "none"},
+      {"SETBIT", "bits", "7", "1"}, {"BITCOUNT", "bits"}, {"PFADD", "hll", "a", "b"}, {"PFCOUNT", "hll"}, {"GEOADD", "geo", "13.361389", "38.115556", "p"}, {"GEOHASH", "geo", "p"},
+      {"MULTI"}, {"SET", "m", "1"}, {"INCR", "m"}, {"LPUSH", "m", "x"}, {"MGET", "m", "b"}, {"EXEC"}, {"MULTI"}, {"NOSUCH"}, {"EXEC"}, {"MULTI"}, {"SET", "m", "7"}, {"DISCARD"}, {"GET", "m"},
+      {"BLPOP", "l", "1"}, {"BLPOP", "empty", "0.01"}, {"PUBLISH", "ch", "nobody"}, {"GET"}, {"DBSIZE"}, {"FLUSHALL"}, {"DBSIZE"}, {"NOSUCH", "x"}};
+  std::vector<std::string> want;
+  for (auto* mode : kModes)
+    for (int proto : {2, 3}) {
+      TestNode n([&](Config& c) { c.auth_required = false, c.cache_threading = mode; });
+      RespConn r(n.rt->tcp_port());
+      r.cmd({"HELLO", proto == 3 ? "3" : "2"});
+      std::vector<std::string> got;
+      std::string all;  // the same script again as one pipeline
+      for (auto& c : script) {
+        std::string raw = "*" + std::to_string(c.size()) + "\r\n";
+        for (auto& a : c) raw += "$" + std::to_string(a.size()) + "\r\n" + a + "\r\n";
+        r.send_raw(raw);
+        got.push_back(show(r.read()));
+        all += raw;
+      }
+      r.send_raw(all);
+      for (std::size_t i = 0; i < script.size(); ++i) {
+        auto again = show(r.read());
+        if (again != got[i]) throw rtest::Failure(std::string(mode) + ": pipelined " + script[i][0] + " answered " + again + ", alone " + got[i]);
+      }
+      static std::map<int, std::vector<std::string>> first;
+      if (!first.contains(proto)) first[proto] = got;
+      for (std::size_t i = 0; i < script.size(); ++i)
+        if (got[i] != first[proto][i])
+          throw rtest::Failure(std::string(mode) + ": " + script[i][0] + " answered " + got[i] + " instead of " + first[proto][i]);
+      auto info = r.cmd({"INFO", "server"}).str;
+      CHECK(info.find(std::string("cache_threading:") + mode + "\r\n") != std::string::npos);
+    }
+}
+
+TEST("cache-resp/modes: transfers, eviction and other threads at once keep every invariant") {
+  for (auto* mode : kModes) {
+    TestNode n([&](Config& c) {
+      c.auth_required = false, c.cache_threading = mode, c.cache_io_threads = std::string_view(mode) == "single" ? 0 : 4;
+      c.cache_max_memory = 24 << 20, c.cache_eviction_policy = "volatile-lru";  // accounts have no expiry: only the filler is evicted
+    });
+    auto port = n.rt->tcp_port();
+    constexpr int kAccounts = 16, kStart = 1000;
+    {
+      RespConn r(port);
+      for (int i = 0; i < kAccounts; ++i) r.cmd({"SET", "acc" + std::to_string(i), std::to_string(kStart)});
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<int> torn{0}, sums{0}, bad{0}, popped{0}, pushed{0};
+    std::vector<std::thread> ts;
+    auto run = [&](auto fn) {
+      ts.emplace_back([&, fn] {
+        try {
+          fn();
+        } catch (const std::exception&) {
+          ++bad;
+        }
+      });
+    };
+    for (int t = 0; t < 4; ++t)  // transfers in MULTI / EXEC, one packet each
+      run([&, t] {
+        RespConn r(port);
+        std::minstd_rand rng(static_cast<unsigned>(t + 1));
+        while (!stop) {
+          auto a = "acc" + std::to_string(rng() % kAccounts), b = "acc" + std::to_string(rng() % kAccounts), v = std::to_string(rng() % 50);
+          r.send_raw(RespConn::encode({"MULTI"}) + RespConn::encode({"DECRBY", a, v}) + RespConn::encode({"INCRBY", b, v}) + RespConn::encode({"EXEC"}));
+          for (int i = 0; i < 3; ++i) r.read();
+          if (r.read().elems.size() != 2) ++bad;
+        }
+      });
+    for (int t = 0; t < 2; ++t)  // readers: no half transfer is ever visible
+      run([&] {
+        RespConn r(port);
+        std::string q = "*" + std::to_string(kAccounts + 1) + "\r\n$4\r\nMGET\r\n";
+        for (int i = 0; i < kAccounts; ++i) {
+          auto k = "acc" + std::to_string(i);
+          q += "$" + std::to_string(k.size()) + "\r\n" + k + "\r\n";
+        }
+        while (!stop) {
+          r.send_raw(q);
+          auto m = r.read();
+          long long s = 0;
+          for (auto& e : m.elems) s += e.is_null() ? -1000000 : std::stoll(e.str);
+          if (s != 1LL * kAccounts * kStart) ++torn;
+          ++sums;
+        }
+      });
+    for (int t = 0; t < 2; ++t)  // filler over the memory limit: evictions all the time
+      run([&, t] {
+        RespConn r(port);
+        std::string v(4000, 'f');
+        for (int i = 0; !stop; ++i)
+          if (r.cmd({"SET", "fill" + std::to_string(t) + "-" + std::to_string(i % 20000), v, "PX", i % 2 ? "100000" : "50"}).type != '+') ++bad;
+      });
+    run([&] {  // blocking pops woken by pushes from another connection
+      RespConn r(port);
+      while (!stop)
+        if (!r.cmd({"BLPOP", "jobs", "0.05"}).is_null()) ++popped;
+    });
+    run([&] {
+      RespConn r(port);
+      while (!stop) r.cmd({"RPUSH", "jobs", "j"}), ++pushed, std::this_thread::sleep_for(2ms);
+    });
+    run([&] {  // threads outside the cache's own loops: the HTTP API and the metrics page
+      while (!stop) {
+        if (n.api("PUT", "/api/v1/cache/keys/web", {}, {{"value", "1"}, {"ttl_ms", 1000}}).first != 200) ++bad;
+        if (n.api("GET", "/api/v1/cache", {}).first != 200 || n.api("GET", "/metrics", {}).first != 200) ++bad;
+      }
+    });
+    if (std::string_view(mode) == "auto")  // connections move between loops all the while
+      run([&] {
+        for (unsigned i = 0; !stop; ++i) n.rt->tcp()->set_cache_loops(1u << (i % 3)), std::this_thread::sleep_for(20ms);
+      });
+    std::this_thread::sleep_for(1500ms);
+    stop = true;
+    for (auto& t : ts) t.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK_EQ(torn.load(), 0);
+    CHECK(sums.load() > 50);
+    auto st = n.rt->broker().cache().stats();
+    CHECK(st.evicted > 0);
+    CHECK(st.used_memory < (28ull << 20));
+    RespConn r(port);
+    long long left = r.cmd({"LLEN", "jobs"}).num;
+    CHECK_EQ(popped.load() + left, static_cast<long long>(pushed.load()));
+  }
+}
+
+TEST("cache-resp/modes: single uses one thread, which also removes expired keys") {
+  auto threads = [] {
+    std::multiset<std::string> names;
+    for (auto& t : std::filesystem::directory_iterator("/proc/self/task")) {
+      std::ifstream f(t.path() / "comm");
+      std::string s;
+      std::getline(f, s);
+      if (s.starts_with("rsx-cache")) names.insert(s);
+    }
+    return names.size();
+  };
+  auto before = threads();
+  TestNode n([](Config& c) { c.auth_required = false, c.cache_threading = "single", c.cache_expiry_interval_ms = 20; });
+  auto& cache = n.rt->broker().cache();
+  CHECK(cache.single());
+  CHECK_EQ(cache.shard_count(), 16u);
+  // before the first client: the cache removes expired keys by itself
+  cache.set("early", "1", {.expire_at_ms = now_ms() + 30});
+  CHECK(rtest::eventually([&] { return cache.stats().keys == 0; }, 3s));
+  std::vector<std::unique_ptr<RespConn>> cs;
+  for (int i = 0; i < 5; ++i) cs.push_back(std::make_unique<RespConn>(n.rt->tcp_port())), cs.back()->cmd({"PING"});
+  CHECK_EQ(n.rt->tcp()->cache_loop_count(), 1u);
+  CHECK_EQ(threads(), before + 1);
+  std::string all;
+  for (int i = 0; i < 20000; ++i) all += RespConn::encode({"SET", "e" + std::to_string(i), "v", "PX", "100"});
+  cs[0]->send_raw(all);
+  for (int i = 0; i < 20000; ++i) cs[0]->read();
+  CHECK_EQ(cs[1]->cmd({"SET", "stays", "1"}).type, '+');
+  CHECK(rtest::eventually([&] { return cache.stats().keys == 1; }, 5s));  // nobody asked for them
+  // a calling thread that holds the cache keeps the others out until it is done
+  std::atomic<bool> done{false};
+  std::thread other;
+  {
+    cache::Cache::Hold h(cache);
+    other = std::thread([&] { cs[2]->cmd({"SET", "late", "1"}), done = true; });
+    std::this_thread::sleep_for(50ms);
+    CHECK(!done);
+    CHECK(!cache.exists("late"));
+  }
+  other.join();
+  CHECK(cache.exists("late"));
+  n.rt->stop();
+  CHECK_EQ(threads(), before);
+}
+
+TEST("cache-resp/modes: auto moves connections between loops and keeps their state") {
+  TestNode n([](Config& c) { c.auth_required = true, c.cache_threading = "auto", c.cache_io_threads = 4; });
+  auto* tcp = n.rt->tcp();
+  auto boot = n.bootstrap_token();
+  auto made = n.api("POST", "/api/v1/tokens", boot, {{"name", "app"}, {"roles", {"cache_client"}}});
+  auto app = tok_of(made.second);
+  std::vector<std::unique_ptr<RespConn>> cs;
+  for (int i = 0; i < 8; ++i) {
+    cs.push_back(std::make_unique<RespConn>(n.rt->tcp_port()));
+    CHECK_EQ(cs.back()->cmd({"HELLO", "3", "AUTH", "default", app}).type, '%');
+  }
+  CHECK_EQ(tcp->cache_loops_active(), 1u);
+  auto all = [&](std::string_view v) {  // two rounds: a connection moves after a reply
+    for (int k = 0; k < 2; ++k)
+      for (auto& c : cs) {
+        CHECK_EQ(c->cmd({"SET", "k", v}).str, std::string("OK"));
+        CHECK_EQ(c->cmd({"GET", "k"}).str, std::string(v));
+      }
+  };
+  all("one");
+  // state that must survive: a transaction being queued, WATCH, the client's name, RESP3
+  cs[1]->cmd({"CLIENT", "SETNAME", "worker"});
+  cs[1]->cmd({"MULTI"});
+  CHECK_EQ(cs[1]->cmd({"SET", "q", "1"}).str, std::string("QUEUED"));
+  cs[2]->cmd({"WATCH", "w"});
+  tcp->set_cache_loops(4);
+  CHECK_EQ(tcp->cache_loops_active(), 4u);
+  CHECK_EQ(cs[1]->cmd({"INCR", "q"}).str, std::string("QUEUED"));
+  CHECK_EQ(cs[1]->cmd({"INCR", "q"}).str, std::string("QUEUED"));
+  CHECK_EQ(cs[1]->cmd({"EXEC"}).elems.back().num, 3);
+  CHECK_EQ(cs[1]->cmd({"CLIENT", "GETNAME"}).str, std::string("worker"));
+  CHECK_EQ(cs[1]->cmd({"GET", "none"}).type, '_');
+  cs[2]->cmd({"PING"});
+  cs[3]->cmd({"SET", "w", "changed"});
+  cs[2]->cmd({"MULTI"});
+  cs[2]->cmd({"SET", "w", "mine"});
+  CHECK(cs[2]->cmd({"EXEC"}).is_null());
+  all("four");
+  // a subscriber stays where it is and misses nothing; after it unsubscribed it moves, and a
+  // later subscription works from its new loop
+  cs[5]->cmd({"SUBSCRIBE", "ch"});
+  for (unsigned l : {1u, 2u, 4u}) {
+    tcp->set_cache_loops(l);
+    cs[5]->cmd({"PING"});
+    CHECK_EQ(cs[4]->cmd({"PUBLISH", "ch", std::to_string(l)}).num, 1);
+    CHECK_EQ(cs[5]->read().elems.at(2).str, std::to_string(l));
+  }
+  cs[5]->cmd({"UNSUBSCRIBE", "ch"});
+  tcp->set_cache_loops(1);
+  all("back");
+  cs[5]->cmd({"SUBSCRIBE", "ch"});
+  CHECK_EQ(cs[4]->cmd({"PUBLISH", "ch", "again"}).num, 1);
+  CHECK_EQ(cs[5]->read().elems.at(2).str, std::string("again"));
+  CHECK_EQ(tcp->connections(), 8u);
+  // moved connections are still closed when their token is revoked
+  tcp->set_cache_loops(4);
+  auto id = std::string(made.second.as_object().at("id").as_string());
+  CHECK_EQ(n.api("POST", "/api/v1/tokens/" + id + "/revoke", boot).first, 200u);
+  for (auto& c : cs) CHECK(c->closed_by_peer(5s));
+  CHECK(rtest::eventually([&] { return tcp->connections() == 0u; }, 5s));
+}
+
+TEST("cache-resp/modes: auto adds loops under load and gives them up again") {
+  TestNode n([](Config& c) { c.auth_required = false, c.cache_threading = "auto", c.cache_io_threads = 2; });
+  auto* tcp = n.rt->tcp();
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> ts;
+  std::string batch, one = RespConn::encode({"GET", "k"});
+  for (int i = 0; i < 500; ++i) batch += one;
+  for (int t = 0; t < 4; ++t)
+    ts.emplace_back([&] {
+      RespConn r(n.rt->tcp_port());
+      char buf[8192];
+      std::thread rd([&] {
+        boost::system::error_code ec;
+        while (!ec) r.s.read_some(asio::buffer(buf), ec);
+      });
+      while (!stop) r.send_raw(batch);
+      r.s.shutdown(asio::ip::tcp::socket::shutdown_both);
+      rd.join();
+    });
+  bool grew = rtest::eventually([&] { return tcp->cache_loops_active() == 2u; }, 20s);
+  stop = true;
+  for (auto& t : ts) t.join();
+  CHECK(grew);
+  CHECK(rtest::eventually([&] { return tcp->cache_loops_active() == 1u; }, 15s));
 }

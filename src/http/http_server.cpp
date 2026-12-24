@@ -750,6 +750,8 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
                                           {"evicted", st.evicted},
                                           {"oom_rejections", st.oom_rejections},
                                           {"shards", st.shards},
+                                          {"threading", st.single ? "single" : b_.config().cache_threading},
+                                          {"threads", metrics::Registry::global().gauge("rstratix_cache_threads").value()},
                                           {"table_slots", st.table_slots},
                                           {"commands", metrics::Registry::global().counter("rstratix_cache_commands_total").value()},
                                           {"connections", metrics::Registry::global().gauge("rstratix_cache_connections").value()}});

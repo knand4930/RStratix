@@ -198,25 +198,72 @@ inline void cpu_relax() noexcept {
 thread_local const void* tl_txn = nullptr;
 thread_local char tl_txn_token;
 
+// Waits for f and sets it.
+inline void spin_acquire(std::atomic<bool>& f) noexcept {
+  for (unsigned spins = 0;; ++spins) {
+    if (!f.exchange(true, std::memory_order_acquire)) return;
+    while (f.load(std::memory_order_relaxed)) {
+      if (++spins < 4096) cpu_relax();
+      else std::this_thread::yield(), spins = 0;
+    }
+  }
+}
+
+// Single mode: one recursive lock for the whole cache. The thread that holds it (through
+// Cache::Hold) passes every further lock() with one comparison and a plain counter.
+struct alignas(64) Cache::Gate {
+  void lock() noexcept {
+    if (mine()) return void(++depth_);
+    spin_acquire(f_);
+    owner_.store(&tl_txn_token, std::memory_order_relaxed);
+    depth_ = 1;
+  }
+  bool try_lock() noexcept {
+    if (mine()) return ++depth_, true;
+    if (f_.load(std::memory_order_relaxed) || f_.exchange(true, std::memory_order_acquire)) return false;
+    owner_.store(&tl_txn_token, std::memory_order_relaxed);
+    depth_ = 1;
+    return true;
+  }
+  void unlock() noexcept {
+    if (--depth_) return;
+    owner_.store(nullptr, std::memory_order_relaxed);
+    f_.store(false, std::memory_order_release);
+  }
+
+ private:
+  // Only this thread ever writes its own token here, so a stale value is never mistaken for it.
+  bool mine() const noexcept { return owner_.load(std::memory_order_relaxed) == &tl_txn_token; }
+  std::atomic<bool> f_{false};
+  std::atomic<const void*> owner_{nullptr};
+  unsigned depth_ = 0;  // under the lock
+};
+
 class SpinLock {
  public:
+  void use(Cache::Gate* g) noexcept { gate_ = g; }  // before the cache is shared
   void lock() noexcept {
+    if (gate_) return gate_->lock();
     if (tl_txn && owner_.load(std::memory_order_relaxed) == tl_txn) return;
     raw_lock();
   }
   bool try_lock() noexcept {
+    if (gate_) return gate_->try_lock();
     if (tl_txn && owner_.load(std::memory_order_relaxed) == tl_txn) return true;
     return !f_.load(std::memory_order_relaxed) && !f_.exchange(true, std::memory_order_acquire);
   }
   void unlock() noexcept {
+    if (gate_) return gate_->unlock();
     if (tl_txn && owner_.load(std::memory_order_relaxed) == tl_txn) return;
     f_.store(false, std::memory_order_release);
   }
   void txn_acquire(const void* tok) noexcept {
+    if (gate_) return gate_->lock();
     raw_lock();
     owner_.store(tok, std::memory_order_relaxed);
   }
   void txn_release() noexcept {
+    if (gate_) return gate_->unlock();
     owner_.store(nullptr, std::memory_order_relaxed);
     f_.store(false, std::memory_order_release);
   }
@@ -224,15 +271,8 @@ class SpinLock {
  private:
   std::atomic<bool> f_{false};
   std::atomic<const void*> owner_{nullptr};
-  void raw_lock() noexcept {
-    for (unsigned spins = 0;; ++spins) {
-      if (!f_.exchange(true, std::memory_order_acquire)) return;
-      while (f_.load(std::memory_order_relaxed)) {
-        if (++spins < 4096) cpu_relax();
-        else std::this_thread::yield(), spins = 0;
-      }
-    }
-  }
+  Cache::Gate* gate_ = nullptr;
+  void raw_lock() noexcept { spin_acquire(f_); }
 };
 thread_local std::vector<std::size_t> tl_txn_shards;
 
@@ -406,7 +446,8 @@ std::string_view type_name(Type t) {
   return "none";
 }
 
-Cache::Cache(unsigned shards) {
+Cache::Cache(unsigned shards, bool single) : gate_(single ? new Gate : nullptr) {
+  if (shards == 0 && single) shards = 16;
   if (shards == 0) {
     unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     shards = std::max(64u, std::bit_ceil(hw * 8));
@@ -421,6 +462,7 @@ Cache::Cache(unsigned shards) {
     s->mask = kMinCap - 1;
     s->rng = next_rand(seed) | 1;
     s->index = i;
+    s->mu.use(gate_.get());
     s->bytes = static_cast<std::int64_t>(kMinCap * sizeof(std::uint64_t));
     s->published = s->bytes;
     used_ += s->bytes;
@@ -430,6 +472,13 @@ Cache::Cache(unsigned shards) {
 }
 
 Cache::~Cache() { stop(); }
+
+Cache::Hold::Hold(Cache& c) : c_(c) {
+  if (c_.gate_) c_.gate_->lock();
+}
+Cache::Hold::~Hold() {
+  if (c_.gate_) c_.gate_->unlock();
+}
 
 void Cache::configure(const Settings& s) {
   std::lock_guard lk(cfg_mu_);
@@ -1568,44 +1617,57 @@ Stats Cache::stats() const {
   st.max_memory = max_memory_.load(std::memory_order_relaxed);
   st.oom_rejections = oom_rejections_.load(std::memory_order_relaxed);
   st.shards = static_cast<unsigned>(shards_.size());
+  st.single = single();
   st.policy = static_cast<Policy>(policy_.load(std::memory_order_relaxed));
   return st;
 }
 
 void Cache::active_expire_cycle() {
   clock_s_.store(static_cast<std::uint32_t>(now_ms() / 1000), std::memory_order_relaxed);
-  auto start = std::chrono::steady_clock::now();
-  for (auto& sp : shards_) {
-    auto& s = *sp;
-    std::lock_guard lk(s.mu);
-    for (int round = 0; round < 16 && s.ttl; ++round) {
-      auto now = now_ms();
-      std::size_t sampled = 0, expired = 0;
-      for (int attempt = 0; attempt < 20 && s.ttl; ++attempt) {
-        std::size_t i = next_rand(s.rng) & s.mask;
-        for (std::size_t step = 0; step < 16; ++step, i = (i + 1) & s.mask) {
-          auto v = s.slots[i];
-          if (!v || !(hdr(ptr_of(v))->flags & kTTL)) continue;
-          ++sampled;
-          if (exp_of(ptr_of(v)) <= now) {
-            remove_at(*this, s, i, RSX_ACCT);
-            ++s.expired, ++expired;
-          }
-          break;
+  for (auto& s : shards_) expire_shard(*s, 16);
+}
+
+bool Cache::expire_slice(std::chrono::microseconds budget) {
+  auto until = std::chrono::steady_clock::now() + budget;
+  if (expire_at_ == 0) clock_s_.store(static_cast<std::uint32_t>(now_ms() / 1000), std::memory_order_relaxed);
+  while (expire_at_ < shards_.size()) {
+    expire_shard(*shards_[expire_at_++], 64);
+    if (std::chrono::steady_clock::now() >= until) break;
+  }
+  if (expire_at_ < shards_.size()) return false;
+  expire_at_ = 0;
+  return true;
+}
+
+// At most rounds * 20 keys looked at; ends early when few of them are expired.
+void Cache::expire_shard(Shard& s, int rounds) {
+  std::lock_guard lk(s.mu);
+  for (int round = 0; round < rounds && s.ttl; ++round) {
+    auto now = now_ms();
+    std::size_t sampled = 0, expired = 0;
+    for (int attempt = 0; attempt < 20 && s.ttl; ++attempt) {
+      std::size_t i = next_rand(s.rng) & s.mask;
+      for (std::size_t step = 0; step < 16; ++step, i = (i + 1) & s.mask) {
+        auto v = s.slots[i];
+        if (!v || !(hdr(ptr_of(v))->flags & kTTL)) continue;
+        ++sampled;
+        if (exp_of(ptr_of(v)) <= now) {
+          remove_at(*this, s, i, RSX_ACCT);
+          ++s.expired, ++expired;
         }
-      }
-      if (expired * 4 <= sampled) break;  // under a quarter expired: next shard
-    }
-    // shrink tables that emptied out (keeps memory proportional to the keys)
-    if (s.cap() > kMinCap && s.size * 8 < s.cap()) {
-      std::size_t want = std::max(kMinCap, std::bit_ceil(s.size * 2 + 1));
-      if (want < s.cap()) {
-        std::size_t old = s.cap();
-        rehash(s, want);
-        account(s, -static_cast<std::int64_t>((old - want) * sizeof(std::uint64_t)));
+        break;
       }
     }
-    if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(25)) start = std::chrono::steady_clock::now();
+    if (expired * 4 <= sampled) break;  // under a quarter expired: next shard
+  }
+  // shrink tables that emptied out (keeps memory proportional to the keys)
+  if (s.cap() > kMinCap && s.size * 8 < s.cap()) {
+    std::size_t want = std::max(kMinCap, std::bit_ceil(s.size * 2 + 1));
+    if (want < s.cap()) {
+      std::size_t old = s.cap();
+      rehash(s, want);
+      account(s, -static_cast<std::int64_t>((old - want) * sizeof(std::uint64_t)));
+    }
   }
 }
 

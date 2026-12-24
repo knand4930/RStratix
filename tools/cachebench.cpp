@@ -15,6 +15,9 @@
 // which shows how well an eviction policy keeps the requested keys.
 // --hot P makes P% of requests go to 1% of the keys (skewed load). --server-pid reports the
 // server's CPU seconds during the measured window (/proc/<pid>/stat), and CPU µs per request.
+// --rate N sends N requests per second in total instead of as many as possible: latency at a
+// given load. The client threads then poll without sleeping, so give each its own CPU. A
+// request that is late because its connection was still waiting counts from its due time.
 // Latency is per request: the time from sending a batch to receiving the reply that completes
 // it. Prints a human summary and one RESULT {json} line.
 #include <arpa/inet.h>
@@ -57,6 +60,7 @@ struct Opts {
   bool prefill = false;
   int hot = 0;  // percent of requests to the hottest 1% of keys
   int server_pid = 0;
+  double rate = 0;  // requests per second over all threads; 0 = as fast as possible
 };
 
 // Log-scale latency histogram: 64 sub-buckets per power of two of nanoseconds (~1% error).
@@ -298,14 +302,22 @@ void client_thread(const Opts& o, int tid, ThreadResult& r) {
     ev.data.u64 = i;
     epoll_ctl(ep, EPOLL_CTL_ADD, c.fd, &ev);
   }
+  std::vector<std::size_t> ready;  // --rate: connections waiting for their turn
+  std::size_t next_ready = 0;
+  auto gap = std::chrono::nanoseconds(o.rate ? static_cast<std::int64_t>(1e9 * o.threads * o.pipeline / o.rate) : 0);
+  auto due = Clock::now() + gap * tid / std::max(1, o.threads);
   for (auto& c : cs) {
+    if (o.rate) {
+      ready.push_back(static_cast<std::size_t>(&c - cs.data()));
+      continue;
+    }
     fill(c);
     flush(c);
   }
   std::vector<epoll_event> evs(256);
   char buf[1 << 16];
   while (g_phase.load(std::memory_order_relaxed) != 2) {
-    int n = epoll_wait(ep, evs.data(), static_cast<int>(evs.size()), 100);
+    int n = epoll_wait(ep, evs.data(), static_cast<int>(evs.size()), o.rate ? 0 : 100);
     for (int k = 0; k < n; ++k) {
       auto& c = cs[evs[static_cast<std::size_t>(k)].data.u64];
       for (;;) {
@@ -331,10 +343,19 @@ void client_thread(const Opts& o, int tid, ThreadResult& r) {
           r.hist.add(static_cast<std::uint64_t>(ns), static_cast<std::uint64_t>(o.pipeline));
           r.ops += static_cast<std::uint64_t>(o.pipeline);
         }
-        fill(c);
+        if (!o.rate) fill(c);
+        else ready.push_back(static_cast<std::size_t>(&c - cs.data()));
       }
       if (c.out_off < c.out.size()) flush(c);
     }
+    while (o.rate && next_ready < ready.size() && Clock::now() >= due) {
+      auto& c = cs[ready[next_ready++]];
+      fill(c);
+      c.sent_at = due;
+      due += gap;
+      flush(c);
+    }
+    if (next_ready == ready.size()) ready.clear(), next_ready = 0;
   }
   for (auto& c : cs) ::close(c.fd);
   ::close(ep);
@@ -359,7 +380,7 @@ double proc_cpu_s(int pid) {
 void usage() {
   std::puts(
       "usage: rstratix-cachebench [--host H] [--port P] [--threads T] [--conns C per thread] [--pipeline N]\n"
-      "                           [--seconds S] [--warmup S] [--ratio SET:GET] [--keys K] [--value BYTES]\n"
+      "                           [--seconds S] [--warmup S] [--rate OPS] [--ratio SET:GET] [--keys K] [--value BYTES]\n"
       "                           [--hot PCT] [--prefill] [--auth TOKEN] [--prefix STR] [--server-pid PID]\n"
       "                           [--workload kv|lpush|list|sadd|set|hset|hash|zadd|zset|lrange|incr]");
 }
@@ -401,6 +422,7 @@ int main(int argc, char** argv) {
       if (std::find_if(std::begin(known), std::end(known), [&](const char* k) { return o.workload == k; }) == std::end(known))
         return std::fprintf(stderr, "unknown workload %s\n", o.workload.c_str()), usage(), 2;
     }
+    else if (a == "--rate") o.rate = std::stod(val());
     else if (a == "--auth") o.auth = val();
     else if (a == "--prefix") o.prefix = val();
     else if (a == "--server-pid") o.server_pid = std::stoi(val());
@@ -461,19 +483,19 @@ int main(int argc, char** argv) {
               o.pipeline, o.workload.c_str(), o.set_ratio, o.get_ratio, static_cast<unsigned long long>(o.keys), o.value,
               o.hot ? ", skewed" : "");
   if (hit >= 0) std::printf("  GET hit rate %.2f %%\n", hit);
-  std::printf("  %.0f ops/s   p50 %.3f ms   p99 %.3f ms   p99.9 %.3f ms   errors %llu%s\n", ops, all.hist.quantile_us(0.5) / 1000,
-              all.hist.quantile_us(0.99) / 1000, all.hist.quantile_us(0.999) / 1000, static_cast<unsigned long long>(all.errors),
+  std::printf("  %.0f ops/s   p50 %.3f ms   p99 %.3f ms   p99.9 %.3f ms   p99.99 %.3f ms   errors %llu%s\n", ops, all.hist.quantile_us(0.5) / 1000,
+              all.hist.quantile_us(0.99) / 1000, all.hist.quantile_us(0.999) / 1000, all.hist.quantile_us(0.9999) / 1000, static_cast<unsigned long long>(all.errors),
               all.failed ? ("   FAILED: " + all.error).c_str() : "");
   if (o.server_pid)
     std::printf("  server CPU %.2f s (%.2f cores), %.2f us per request\n", cpu, cpu / secs, all.ops ? cpu * 1e6 / static_cast<double>(all.ops) : 0);
   std::printf(
       "RESULT {\"workload\":\"%s\",\"nulls\":%llu,\"get_hit_pct\":%.3f,\"threads\":%d,\"conns_per_thread\":%d,\"pipeline\":%d,\"set\":%d,\"get\":%d,\"keys\":%llu,\"value\":%zu,\"hot\":%d,"
-      "\"seconds\":%.3f,\"ops\":%llu,\"ops_per_s\":%.0f,\"p50_ms\":%.4f,\"p99_ms\":%.4f,\"p999_ms\":%.4f,\"errors\":%llu,"
+      "\"seconds\":%.3f,\"ops\":%llu,\"ops_per_s\":%.0f,\"p50_ms\":%.4f,\"p99_ms\":%.4f,\"p999_ms\":%.4f,\"p9999_ms\":%.4f,\"errors\":%llu,"
       "\"server_cpu_s\":%.3f,\"server_cores\":%.3f,\"server_us_per_op\":%.4f,\"ok\":%s}\n",
       o.workload.c_str(), static_cast<unsigned long long>(all.nulls), hit, o.threads, o.conns, o.pipeline, o.set_ratio, o.get_ratio,
       static_cast<unsigned long long>(o.keys), o.value, o.hot, secs,
       static_cast<unsigned long long>(all.ops), ops, all.hist.quantile_us(0.5) / 1000, all.hist.quantile_us(0.99) / 1000,
-      all.hist.quantile_us(0.999) / 1000, static_cast<unsigned long long>(all.errors), cpu, cpu / secs,
+      all.hist.quantile_us(0.999) / 1000, all.hist.quantile_us(0.9999) / 1000, static_cast<unsigned long long>(all.errors), cpu, cpu / secs,
       all.ops ? cpu * 1e6 / static_cast<double>(all.ops) : 0, all.failed || all.errors ? "false" : "true");
   return all.failed ? 1 : 0;
 }

@@ -502,6 +502,7 @@ void Runtime::build_listeners() {
     task_tcp_ = std::make_unique<net::TcpServer>(io_, *broker_, *auth_, tlc.tls ? tls_ : nullptr);
     setup_tcp(*task_tcp_, tlc);
     task_tcp_->set_classes({"task"});
+    task_tcp_->share_cache_loops(tcp_.get());
     listeners_.push_back({"task-listener", "tcp", {"task"}, tlc, tlc.tls && tls_, nullptr, task_tcp_.get()});
   }
   // HTTP surfaces grouped by host:port; each group is one listener (and one service).

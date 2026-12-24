@@ -35,6 +35,7 @@ struct TestNode {
     cfg.suspect_after_ms = 600;
     cfg.dead_after_ms = 1200;
     cfg.retention_check_ms = 200;
+    if (auto* m = std::getenv("RSTRATIX_TEST_CACHE")) cfg.cache_threading = m;  // the cache suites run in each mode
     if (tweak) tweak(cfg);
     rt = std::make_unique<rstratix::node::Runtime>(cfg);
     rt->start();

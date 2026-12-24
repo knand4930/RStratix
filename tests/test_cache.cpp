@@ -14,6 +14,11 @@ using namespace rstratix::cache;
 using namespace std::chrono_literals;
 
 namespace {
+// RSTRATIX_TEST_CACHE=single: the same tests on a single-threaded cache.
+const bool kSingle = [] {
+  auto* m = std::getenv("RSTRATIX_TEST_CACHE");
+  return m && std::string_view(m) == "single";
+}();
 std::optional<std::string> get(Cache& c, std::string_view k) {
   std::string v;
   if (!c.get(k, [&](std::string_view x) { v.assign(x); })) return std::nullopt;
@@ -22,7 +27,7 @@ std::optional<std::string> get(Cache& c, std::string_view k) {
 }  // namespace
 
 TEST("cache/set get del exists, overwrite in place and with a new size") {
-  Cache c(4);
+  Cache c(4, kSingle);
   CHECK(!get(c, "a"));
   CHECK(c.set("a", "1") == Status::ok);
   CHECK_EQ(*get(c, "a"), std::string("1"));
@@ -43,7 +48,7 @@ TEST("cache/set get del exists, overwrite in place and with a new size") {
 }
 
 TEST("cache/NX XX GET KEEPTTL options") {
-  Cache c(4);
+  Cache c(4, kSingle);
   CHECK(c.set("k", "v", {.nx = true}) == Status::ok);
   CHECK(c.set("k", "w", {.nx = true}) == Status::not_set);
   CHECK(c.set("missing", "w", {.xx = true}) == Status::not_set);
@@ -64,7 +69,7 @@ TEST("cache/NX XX GET KEEPTTL options") {
 }
 
 TEST("cache/expiry: lazy, active, EXPIRE conditions, PERSIST") {
-  Cache c(4);
+  Cache c(4, kSingle);
   CHECK(c.set("x", "1", {.expire_at_ms = now_ms() + 50}) == Status::ok);
   CHECK(c.pttl("x") > 0);
   std::this_thread::sleep_for(80ms);
@@ -96,7 +101,7 @@ TEST("cache/expiry: lazy, active, EXPIRE conditions, PERSIST") {
 }
 
 TEST("cache/INCR family, APPEND, STRLEN, GETRANGE, SETRANGE, GETDEL, GETEX") {
-  Cache c(4);
+  Cache c(4, kSingle);
   std::int64_t r = 0;
   CHECK(c.incr_by("n", 5, r) == Status::ok && r == 5);
   CHECK(c.incr_by("n", -7, r) == Status::ok && r == -2);
@@ -133,7 +138,7 @@ TEST("cache/INCR family, APPEND, STRLEN, GETRANGE, SETRANGE, GETDEL, GETEX") {
 }
 
 TEST("cache/MSET MSETNX are atomic across shards") {
-  Cache c(16);
+  Cache c(16, kSingle);
   bool done = false;
   std::vector<std::pair<std::string_view, std::string_view>> kv{{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}};
   CHECK(c.mset(kv, false, done) == Status::ok && done);
@@ -145,7 +150,7 @@ TEST("cache/MSET MSETNX are atomic across shards") {
 }
 
 TEST("cache/SCAN returns every key once without resizes; KEYS-style glob") {
-  Cache c(8);
+  Cache c(8, kSingle);
   for (int i = 0; i < 5000; ++i) CHECK(c.set("user:" + std::to_string(i), "v") == Status::ok);
   for (int i = 0; i < 100; ++i) CHECK(c.set("order:" + std::to_string(i), "v") == Status::ok);
   std::map<std::string, int> seen;
@@ -166,7 +171,7 @@ TEST("cache/SCAN returns every key once without resizes; KEYS-style glob") {
 }
 
 TEST("cache/memory accounting returns to the baseline; flush frees everything") {
-  Cache c(8);
+  Cache c(8, kSingle);
   auto base = c.used_memory();
   for (int i = 0; i < 100'000; ++i) CHECK(c.set("k" + std::to_string(i), std::string(100, 'v')) == Status::ok);
   auto full = c.used_memory();
@@ -187,7 +192,7 @@ TEST("cache/memory accounting returns to the baseline; flush frees everything") 
 
 TEST("cache/eviction keeps memory under cache_max_memory; noeviction refuses") {
   for (auto pol : {Policy::allkeys_lru, Policy::allkeys_lfu, Policy::allkeys_random}) {
-    Cache c(8);
+    Cache c(8, kSingle);
     Settings s;
     s.max_memory = 8 << 20;
     s.policy = pol;
@@ -199,7 +204,7 @@ TEST("cache/eviction keeps memory under cache_max_memory; noeviction refuses") {
     CHECK(st.keys > 10'000);
   }
   {  // LRU keeps a hot key that is read between writes
-    Cache c(4);
+    Cache c(4, kSingle);
     Settings s;
     s.max_memory = 4 << 20;
     s.policy = Policy::allkeys_lru;
@@ -215,7 +220,7 @@ TEST("cache/eviction keeps memory under cache_max_memory; noeviction refuses") {
     CHECK(get(c, "hot"));
   }
   {  // volatile-ttl evicts the soonest-expiring keys and never a key without TTL
-    Cache c(4);
+    Cache c(4, kSingle);
     Settings s;
     s.max_memory = 4 << 20;
     s.policy = Policy::volatile_ttl;
@@ -226,7 +231,7 @@ TEST("cache/eviction keeps memory under cache_max_memory; noeviction refuses") {
     CHECK(c.stats().evicted > 0);
   }
   {
-    Cache c(4);
+    Cache c(4, kSingle);
     Settings s;
     s.max_memory = 2 << 20;
     s.policy = Policy::noeviction;
@@ -241,7 +246,7 @@ TEST("cache/eviction keeps memory under cache_max_memory; noeviction refuses") {
 }
 
 TEST("cache/concurrent writers and readers agree with a per-thread reference") {
-  Cache c(64);
+  Cache c(64, kSingle);
   constexpr int T = 8, N = 50'000;
   std::atomic<int> bad{0};
   std::vector<std::thread> ts;
@@ -277,7 +282,7 @@ TEST("cache/concurrent writers and readers agree with a per-thread reference") {
 }
 
 TEST("cache/randomized operations match a reference map (deletes exercise backward shifting)") {
-  Cache c(1);  // one shard: long probe chains
+  Cache c(1, kSingle);  // one shard: long probe chains
   std::map<std::string, std::string> ref;
   std::mt19937_64 rng(42);
   for (int i = 0; i < 300'000; ++i) {
@@ -532,7 +537,7 @@ TEST("cache/sorted set object matches a reference (ranks, score ranges, removal)
 }
 
 TEST("cache/collections: keys, wrong types, emptied keys disappear, memory is returned, RENAME and COPY") {
-  cache::Cache c(4);
+  cache::Cache c(4, kSingle);
   auto base = c.stats().used_memory;
   CHECK(c.with("h", cache::Type::hash, cache::Access::create, [&](cache::Obj* o) {
           for (int i = 0; i < 1000; ++i) static_cast<cache::HashObj*>(o)->map().put("f" + std::to_string(i), std::string(50, 'x'));
@@ -574,7 +579,7 @@ TEST("cache/collections: keys, wrong types, emptied keys disappear, memory is re
 }
 
 TEST("cache/entry blocks: every size class, growth past the slab limit, moves between shards") {
-  Cache c(8);
+  Cache c(8, kSingle);
   auto base = c.used_memory();
   // every size from 1 byte to past the slab limit (224), with and without expiry
   for (std::size_t n = 1; n <= 1300; n += 7) {
@@ -623,7 +628,7 @@ TEST("cache/entry blocks: every size class, growth past the slab limit, moves be
 }
 
 TEST("cache/large collections: fields of every size, rewrites, sorted-set ranks, RENAME and COPY") {
-  Cache c(8);
+  Cache c(8, kSingle);
   auto base = c.used_memory();
   auto val = [](int i, int round) { return std::string(static_cast<std::size_t>((i * 37 + round * 101) % 1400 + 1), static_cast<char>('a' + (i + round) % 26)); };
   // fields from 1 byte to past 1 KiB

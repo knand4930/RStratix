@@ -103,6 +103,9 @@ class Registry {
   };
   mutable std::mutex mu_;
   std::map<std::string, Family> families_;
+  // Held while collectors run, so that one is not running once it was removed. Apart from mu_:
+  // a collector takes other locks (the cache's), whose holders may look a metric up.
+  mutable std::mutex col_mu_;
   std::map<std::uint64_t, std::function<void(std::string&)>> collectors_;
   std::uint64_t next_collector_ = 1;
 };

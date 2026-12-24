@@ -96,20 +96,20 @@ Histogram& Registry::histogram(const std::string& name, const std::string& label
 }
 
 std::uint64_t Registry::add_collector(std::function<void(std::string&)> fn) {
-  std::lock_guard lk(mu_);
+  std::lock_guard lk(col_mu_);
   auto id = next_collector_++;
   collectors_.emplace(id, std::move(fn));
   return id;
 }
 
 void Registry::remove_collector(std::uint64_t id) {
-  std::lock_guard lk(mu_);
+  std::lock_guard lk(col_mu_);
   collectors_.erase(id);
 }
 
 std::string Registry::render_prometheus() const {
   std::string out;
-  std::lock_guard lk(mu_);
+  std::unique_lock lk(mu_);
   for (auto& [name, f] : families_) {
     if (!f.help.empty()) out += std::format("# HELP {} {}\n", name, f.help);
     out += std::format("# TYPE {} {}\n", name, f.type);
@@ -128,6 +128,8 @@ std::string Registry::render_prometheus() const {
       out += std::format("{}_count{} {}\n", name, wrap(l), h->count());
     }
   }
+  lk.unlock();
+  std::lock_guard cl(col_mu_);
   for (auto& [_, c] : collectors_) c(out);
   return out;
 }
