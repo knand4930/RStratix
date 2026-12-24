@@ -15,6 +15,9 @@
 //   snapshot  [u32 len][u32 crc][index, term, voters, data], replaced atomically
 //             (write tmp, fdatasync, rename, fsync dir).
 //
+// While a node runs, the log file ends in zeros written ahead of the appends (zero_ahead in
+// storage.cpp says why). load() cuts them off after a crash, and so does the destructor.
+//
 // Durability: with fsync=true every save() ends with exactly one fdatasync, so an
 // acknowledged Raft write survives power loss of any minority. With fsync=false the
 // data reaches only the page cache: a process crash loses nothing, but a simultaneous
@@ -64,12 +67,14 @@ class DiskStorage {
   DiskStorage(std::string dir, bool fsync);
   void append_reset(std::string& buf, std::uint64_t index);
   void write_snapshot(const Snapshot& s);
+  void zero_ahead(std::uint64_t n);  // before an append of n bytes that will be flushed
 
   std::string dir_;
   bool fsync_;
   int fd_ = -1;
   bool loaded_ = false;
   std::uint64_t log_size_ = 0;
+  std::uint64_t zeroed_end_ = 0;         // file bytes [log_size_, zeroed_end_) are zeros we wrote
   std::uint64_t base_ = 0;               // log entries start at base_ + 1
   std::vector<std::uint64_t> offsets_;   // file offset of entry base_ + 1 + i
   HardState hs_;

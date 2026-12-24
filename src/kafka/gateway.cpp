@@ -195,6 +195,10 @@ std::optional<std::string> set_topic_config(json::object& c, const std::string& 
     auto n = number(1);
     if (!n) return bad();
     c[k == "segment.bytes" ? "segment_bytes" : "max_msg_size"] = *n;
+  } else if (k == "rstratix.leaders") {
+    auto n = number(1);
+    if (!n) return bad();
+    c["leaders"] = *n;
   } else if (k == "cleanup.policy") {
     if (v == "delete") c["compact"] = false;
     else if (v == "compact" || v == "compact,delete" || v == "delete,compact") c["compact"] = true;
@@ -216,7 +220,7 @@ const std::vector<ApiRange>& supported_apis() {
   // v0-2 carry message formats that are not supported and are refused.
   static const std::vector<ApiRange> v = {
       {Api::produce, 3, 8, 0},          {Api::fetch, 4, 11, 4},           {Api::list_offsets, 1, 5, 1},
-      {Api::metadata, 0, 8, 0},         {Api::offset_commit, 2, 6, 2},    {Api::offset_fetch, 1, 5, 1},
+      {Api::metadata, 0, 8, 0},         {Api::offset_commit, 2, 6, 2},    {Api::offset_fetch, 1, 7, 1},
       {Api::find_coordinator, 0, 2, 0}, {Api::join_group, 0, 4, 0},       {Api::heartbeat, 0, 2, 0},
       {Api::leave_group, 0, 2, 0},      {Api::sync_group, 0, 2, 0},       {Api::describe_groups, 0, 4, 0},
       {Api::list_groups, 0, 2, 0},      {Api::sasl_handshake, 0, 1, 0},   {Api::api_versions, 0, 3, 0},
@@ -791,7 +795,9 @@ class Conn final : public net::SessionBase {
     });
   }
   json::object new_topic(const std::string& name, std::int32_t partitions) const {
-    return {{"name", name}, {"partitions", partitions}, {"replicas", replica_count()}, {"producer_sequences", true}, {"dedup_window_ms", 0}};
+    json::object o{{"name", name}, {"partitions", partitions}, {"replicas", replica_count()}, {"producer_sequences", true}, {"dedup_window_ms", 0}};
+    if (auto n = std::min<std::int64_t>(c_->o.topic_leaders, partitions); n > 1 && replica_count() > 1 && !name.starts_with("__")) o["leaders"] = n;
+    return o;
   }
 
   awaitable<void> metadata(In& in, std::int16_t v) {
@@ -807,6 +813,17 @@ class Conn final : public net::SessionBase {
       for (auto& nm : names)
         if (!b_.stream(nm) && legal_topic(nm) && !nm.starts_with("__") && who("management").can_manage(nm))
           (void)co_await admin({{"op", "stream.create"}, {"config", new_topic(nm, static_cast<std::int32_t>(c_->o.auto_create_partitions))}});
+    }
+    // A topic just created is there before its first leader is elected. Some clients that
+    // list all topics fail as a whole when one of them has no leader (KafkaJS).
+    if (auto* R = srv_.replication()) {
+      auto fresh = [&](const std::string& nm) {
+        auto s = topic(nm);
+        for (std::uint32_t p = 0; s && p < s->partition_count(); ++p)
+          if (R->partition_leader(nm, p).fresh) return true;
+        return false;
+      };
+      for (auto until = mono_us() + 3'000'000; !closed_ && mono_us() < until && std::ranges::any_of(names, fresh);) co_await pause(20'000);
     }
     if (v >= 3) out_.i32(0);
     auto brokers = c_->brokers(local_);
@@ -828,10 +845,9 @@ class Conn final : public net::SessionBase {
       out_.str(nm);
       if (v >= 1) out_.boolean(internal(nm));
       std::uint32_t parts = code ? 0 : s->partition_count();
-      std::int32_t leader = c_->self_id();
-      if (!code && R) leader = static_cast<std::int32_t>(R->stream_leader(nm).id);
       out_.count(parts);
       for (std::uint32_t p = 0; p < parts; ++p) {
+        auto leader = R ? static_cast<std::int32_t>(R->partition_leader(nm, p).id) : c_->self_id();
         out_.i16(leader > 0 ? ec::none : ec::leader_not_available);
         out_.i32(p);
         out_.i32(leader > 0 ? leader : -1);
@@ -889,7 +905,7 @@ class Conn final : public net::SessionBase {
       }
       ts.push_back(std::move(t));
     }
-    in.i32();
+    const auto until = mono_us() + std::clamp<std::int64_t>(in.i32(), 0, 10'000) * 1000;
     bool validate = v >= 1 && in.boolean();
     for (auto& t : ts) {
       auto fail = [&](std::int16_t c, std::string w) { t.code = c, t.why = std::move(w); };
@@ -907,6 +923,18 @@ class Conn final : public net::SessionBase {
       else if (b_.stream(t.name)) fail(ec::topic_already_exists, "topic " + t.name + " already exists");
       else if (!validate)
         if (auto e = admin_error(co_await admin({{"op", "stream.create"}, {"config", std::move(cfg)}}))) fail(admin_code(*e), e->message);
+    }
+    // The leaders of a replicated topic are elected after it was created. Clients take the
+    // answer to mean that they can write, and some give up when there is no leader yet.
+    if (auto* R = srv_.replication(); R && !validate) {
+      auto led = [&](const T& t) {
+        if (t.code) return true;
+        auto s = b_.stream(t.name);
+        for (std::uint32_t p = 0; s && p < s->partition_count(); ++p)
+          if (!R->partition_leader(t.name, p).id) return false;
+        return s != nullptr;
+      };
+      while (!closed_ && mono_us() < until && !std::ranges::all_of(ts, led)) co_await pause(20'000);
     }
     if (v >= 2) out_.i32(0);
     out_.count(ts.size());
@@ -1003,6 +1031,7 @@ class Conn final : public net::SessionBase {
                 {"min.insync.replicas", std::to_string(replica_count() / 2 + 1), false},
                 {"retention.bytes", lim(c.retention_bytes), c.retention_bytes != 0},
                 {"retention.ms", lim(c.retention_ms), c.retention_ms != 0},
+                {"rstratix.leaders", std::to_string(c.leaders), c.leaders != 1},
                 {"segment.bytes", std::to_string(c.segment_bytes ? c.segment_bytes : b_.config().segment_bytes), c.segment_bytes != 0}};
         }
       } else if (r.type == 4) {
@@ -1176,7 +1205,7 @@ class Conn final : public net::SessionBase {
 
   // What the stream would refuse has to be found now: after the commit is decided it is too late.
   static std::optional<std::pair<std::int16_t, std::string>> refuses_txn(rstratix::Stream& s, const Batch& b, std::uint32_t part) {
-    if (auto no = s.read_refusal(); no || !s.replicator() || !s.replicator()->leading()) return {{ec::not_leader, "another replica leads this topic"}};
+    if (auto r = s.replicator(); !r || !r->leading(part)) return {{ec::not_leader, "another replica leads this topic"}};
     if (!s.config().producer_sequences)
       return {{ec::invalid_txn_state, "transactions on a cluster need a topic with producer_sequences (topics created by Kafka clients have it)"}};
     auto ms = b.messages;
@@ -1192,6 +1221,8 @@ class Conn final : public net::SessionBase {
                         std::vector<storage::SyncTicket>& durable) {
     auto n = static_cast<std::int64_t>(b.messages.size());
     for (auto& m : b.messages) m.subject = name;
+    // The producer's sequence is checked against what the partition's leader knows.
+    if (auto rep = s->replicator(); s->replicated() && (!rep || !rep->leading(part))) co_return slot.fail(ec::not_leader, "another replica leads this partition");
     std::int64_t base = -1;
     struct Claim {  // whatever happens, the producer's state is released
       Sequences& q;
@@ -1291,7 +1322,7 @@ class Conn final : public net::SessionBase {
           auto p = static_cast<std::uint32_t>(w.index);
           std::int64_t start = -1, end = -1;
           std::vector<Message> ms;
-          if (!code && s->read_refusal()) code = ec::not_leader;
+          if (!code && !s->leads_or_follows(p)) code = ec::not_leader;
           if (!code) {
             start = static_cast<std::int64_t>(s->start_offset(p));
             end = static_cast<std::int64_t>(s->end_offset(p));
@@ -1392,7 +1423,7 @@ class Conn final : public net::SessionBase {
         std::int16_t code = !allowed ? ec::topic_authorization_failed
                             : !s || p < 0 || static_cast<std::uint32_t>(p) >= s->partition_count() ? ec::unknown_topic
                                                                                                    : ec::none;
-        if (!code && s->read_refusal()) code = ec::not_leader;
+        if (!code && !s->leads_or_follows(static_cast<std::uint32_t>(p))) code = ec::not_leader;
         std::int64_t at = -1, t = -1;
         auto up = static_cast<std::uint32_t>(p);
         if (!code && ts == -1) at = static_cast<std::int64_t>(s->end_offset(up));
@@ -1571,14 +1602,52 @@ class Conn final : public net::SessionBase {
     }
   }
 
+  // Fields of a request whose later versions are "flexible": lengths + 1 as varints, and
+  // tagged fields, of which none is needed here.
+  struct Flex {
+    In& in;
+    Out& out;
+    bool on;
+    void tags() {
+      if (!on) return;
+      for (auto n = in.uvarint(); n; --n) in.uvarint(), in.raw(in.uvarint());
+    }
+    std::optional<std::string> nstr() {
+      if (!on) return in.nstr();
+      auto n = in.uvarint();
+      if (!n) return std::nullopt;
+      return std::string(in.raw(n - 1));
+    }
+    std::string str() { return nstr().value_or(""); }
+    std::int64_t count() {  // -1 = null
+      if (!on) return in.count();
+      auto n = in.uvarint();
+      if (n > in.remaining() + 1) throw DecodeError("kafka: bad array length");
+      return static_cast<std::int64_t>(n) - 1;
+    }
+    void out_tags() {
+      if (on) out.i8(0);
+    }
+    void out_count(std::size_t n) { on ? out.uvarint(n + 1) : out.count(n); }
+    void out_str(std::string_view s) {
+      if (!on) return out.str(s);
+      out.uvarint(s.size() + 1);
+      out.b += s;
+    }
+  };
+
+  // Version 7 adds `require_stable`; here every answer is stable, see below.
   awaitable<void> offset_fetch(In& in, std::int16_t v) {
-    auto group = in.str();
-    auto n = in.count();
+    Flex f{in, out_, v >= 6};
+    f.tags();  // of the request header
+    auto group = f.str();
+    auto n = f.count();
     std::vector<Offs> ts;
-    for (std::int32_t i = 0; i < n; ++i) {
+    for (std::int64_t i = 0; i < n; ++i) {
       Offs t;
-      t.topic = in.str();
-      for (auto k = in.count(); k > 0; --k) t.parts.emplace_back(in.i32(), -1, 0);
+      t.topic = f.str();
+      for (auto k = f.count(); k > 0; --k) t.parts.emplace_back(in.i32(), -1, 0);
+      f.tags();
       ts.push_back(std::move(t));
     }
     auto e = co_await group_check(group);
@@ -1605,20 +1674,24 @@ class Conn final : public net::SessionBase {
             else if (auto it = have.find({t.topic, static_cast<std::uint32_t>(p)}); it != have.end()) o = static_cast<std::int64_t>(it->second);
           }
     }
+    f.out_tags();  // of the response header
     if (v >= 3) out_.i32(0);
-    out_.count(ts.size());
+    f.out_count(ts.size());
     for (auto& t : ts) {
-      out_.str(t.topic);
-      out_.count(t.parts.size());
+      f.out_str(t.topic);
+      f.out_count(t.parts.size());
       for (auto& [p, o, err] : t.parts) {
         out_.i32(p);
         out_.i64(o);
         if (v >= 5) out_.i32(-1);
-        out_.str("");
+        f.out_str("");
         out_.i16(e ? e : err);
+        f.out_tags();
       }
+      f.out_tags();
     }
     if (v >= 2) out_.i16(e);
+    f.out_tags();
   }
 
   // Groups with members here, plus those that only have offsets.
@@ -1774,49 +1847,32 @@ class Conn final : public net::SessionBase {
     out_.i16(e);
   }
   awaitable<void> txn_offset_commit(In& in, std::int16_t v) {
-    bool flex = v >= 3;  // the compact encoding: lengths + 1 as varints, tagged fields
-    auto tags = [&] {
-      if (!flex) return;
-      for (auto n = in.uvarint(); n; --n) in.uvarint(), in.raw(in.uvarint());
-    };
-    auto nstr = [&]() -> std::optional<std::string> {
-      if (!flex) return in.nstr();
-      auto n = in.uvarint();
-      if (!n) return std::nullopt;
-      return std::string(in.raw(n - 1));
-    };
-    auto str = [&] { return nstr().value_or(""); };
-    auto count = [&]() -> std::int64_t {
-      if (!flex) return in.count();
-      auto n = in.uvarint();
-      if (n > in.remaining() + 1) throw DecodeError("kafka: bad array length");
-      return static_cast<std::int64_t>(n) - 1;
-    };
-    tags();  // of the request header
-    auto tid = scoped(str());
-    auto group = str();
+    Flex f{in, out_, v >= 3};
+    f.tags();  // of the request header
+    auto tid = scoped(f.str());
+    auto group = f.str();
     auto pid = in.i64();
     auto epoch = in.i16();
     std::int32_t gen = -1;
     std::string member;
     if (v >= 3) {
       gen = in.i32();
-      member = str();
-      nstr();
+      member = f.str();
+      f.nstr();
     }
     std::vector<Offs> ts;
-    for (auto n = count(); n > 0; --n) {
+    for (auto n = f.count(); n > 0; --n) {
       Offs t;
-      t.topic = str();
-      for (auto k = count(); k > 0; --k) {
+      t.topic = f.str();
+      for (auto k = f.count(); k > 0; --k) {
         auto p = in.i32();
         auto o = in.i64();
         if (v >= 2) in.i32();
-        nstr();
-        tags();
+        f.nstr();
+        f.tags();
         t.parts.emplace_back(p, o, 0);
       }
-      tags();
+      f.tags();
       ts.push_back(std::move(t));
     }
     std::int16_t e = who("consumer").can_consume(group) ? ec::none : ec::group_authorization_failed;
@@ -1837,21 +1893,16 @@ class Conn final : public net::SessionBase {
       if (!e && srv_.replication()) e = co_await c_->coordinator();
     }
     if (e) refuse(ts, e);
-    if (!flex) {
-      out_.i32(0);
-      co_return write_offsets(ts);
-    }
-    out_.i8(0);  // tagged fields of the response header
+    f.out_tags();  // of the response header
     out_.i32(0);
-    out_.uvarint(ts.size() + 1);
+    f.out_count(ts.size());
     for (auto& t : ts) {
-      out_.uvarint(t.topic.size() + 1);
-      out_.b += t.topic;
-      out_.uvarint(t.parts.size() + 1);
-      for (auto& [p, o, code] : t.parts) out_.i32(p), out_.i16(code), out_.i8(0);
-      out_.i8(0);
+      f.out_str(t.topic);
+      f.out_count(t.parts.size());
+      for (auto& [p, o, code] : t.parts) out_.i32(p), out_.i16(code), f.out_tags();
+      f.out_tags();
     }
-    out_.i8(0);
+    f.out_tags();
   }
 
   std::optional<auth::ScramServer> scram_;

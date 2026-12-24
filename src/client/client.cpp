@@ -448,8 +448,8 @@ Result<std::uint64_t> Client::ack_batch(const std::string& queue, const std::vec
   return rd.varint();
 }
 
-std::shared_ptr<Client::QueueProducer> Client::queue_producer(const std::string& queue, std::size_t max_batch, std::size_t max_in_flight) {
-  return std::shared_ptr<QueueProducer>(new QueueProducer(*this, queue, max_batch, max_in_flight));
+std::shared_ptr<Client::QueueProducer> Client::queue_producer(const std::string& queue, std::size_t max_batch, std::size_t max_in_flight, std::uint32_t target_ms) {
+  return std::shared_ptr<QueueProducer>(new QueueProducer(*this, queue, max_batch, max_in_flight, target_ms));
 }
 
 std::shared_ptr<Client::AckBatcher> Client::ack_batcher(const std::string& queue, std::size_t max_batch) {
@@ -469,13 +469,28 @@ std::future<Result<std::uint64_t>> Client::QueueProducer::publish(Message m) {
   return f;
 }
 
+std::size_t Client::QueueProducer::in_flight_limit() {
+  std::lock_guard lk(mu_);
+  return window_.limit();
+}
+
+std::size_t Client::StreamProducer::in_flight_limit() {
+  std::lock_guard lk(mu_);
+  return window_.limit();
+}
+
+std::size_t Client::EventProducer::in_flight_limit() {
+  std::lock_guard lk(mu_);
+  return window_.limit();
+}
+
 // Sends while the in-flight window has room; otherwise messages wait in q_ and join the
 // next batch when a reply frees a slot (batching driven by back-pressure, no timers).
 void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
-  while (in_flight_ < max_in_flight_ && !q_.empty()) {
+  while (auto n = window_.next(q_.size())) {
+    n = BatchWindow::fit(q_, n);
     // Encoded straight from the pending queue: no intermediate vector, no extra moves.
     std::vector<Done> dones;
-    auto n = std::min(max_batch_, q_.size());
     dones.reserve(n);
     std::string body(kFrameHeader, '\0');  // header written in place when sent
     body.reserve(kFrameHeader + queue_.size() + 16 + n * (q_.front().first.payload.size() + 32));
@@ -487,10 +502,12 @@ void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
       dones.push_back(std::move(q_.front().second));
       q_.pop_front();
     }
-    ++in_flight_;
+    const auto sent = mono_us();
+    window_.sent(n);
     lk.unlock();
     auto self = shared_from_this();
-    c_.call_async_framed(Op::PUB_QUEUE_BATCH, std::move(body), [self, dones = std::move(dones)](Result<std::string> r) mutable {
+    c_.call_async_framed(Op::PUB_QUEUE_BATCH, std::move(body), [self, sent, dones = std::move(dones)](Result<std::string> r) mutable {
+      const auto now = mono_us();
       auto parsed = r ? parse_queue_batch_reply(*r) : std::unexpected(r.error());
       for (std::size_t i = 0; i < dones.size(); ++i) {
         if (!parsed) dones[i](std::unexpected(parsed.error()));
@@ -498,7 +515,7 @@ void Client::QueueProducer::pump(std::unique_lock<std::mutex>& lk) {
         else dones[i](err(Errc::internal, "short batch reply"));
       }
       std::unique_lock lk2(self->mu_);
-      --self->in_flight_;
+      self->window_.done(dones.size(), sent, now, parsed.has_value());
       self->pump(lk2);
     });
     lk.lock();
@@ -535,8 +552,8 @@ Result<std::vector<proto::PubAckBody::StreamAck>> parse_stream_batch_reply(const
 }
 }  // namespace
 
-std::shared_ptr<Client::StreamProducer> Client::stream_producer(const std::string& stream, std::size_t max_batch, std::size_t max_in_flight) {
-  return std::shared_ptr<StreamProducer>(new StreamProducer(*this, stream, max_batch, max_in_flight));
+std::shared_ptr<Client::StreamProducer> Client::stream_producer(const std::string& stream, std::size_t max_batch, std::size_t max_in_flight, std::uint32_t target_ms) {
+  return std::shared_ptr<StreamProducer>(new StreamProducer(*this, stream, max_batch, max_in_flight, target_ms));
 }
 
 void Client::StreamProducer::publish(Message m, Done done) {
@@ -554,10 +571,10 @@ std::future<Result<Client::StreamProducer::Ack>> Client::StreamProducer::publish
 
 // Same back-pressure batching as QueueProducer::pump.
 void Client::StreamProducer::pump(std::unique_lock<std::mutex>& lk) {
-  while (in_flight_ < max_in_flight_ && !q_.empty()) {
+  while (auto n = window_.next(q_.size())) {
+    n = BatchWindow::fit(q_, n);
     std::vector<Message> msgs;
     std::vector<Done> dones;
-    auto n = std::min(max_batch_, q_.size());
     msgs.reserve(n);
     dones.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -565,10 +582,12 @@ void Client::StreamProducer::pump(std::unique_lock<std::mutex>& lk) {
       dones.push_back(std::move(q_.front().second));
       q_.pop_front();
     }
-    ++in_flight_;
+    const auto sent = mono_us();
+    window_.sent(n);
     lk.unlock();
     auto self = shared_from_this();
-    c_.call_async(Op::PUB_BATCH, encode_stream_batch(stream_, msgs), [self, dones = std::move(dones)](Result<std::string> r) mutable {
+    c_.call_async(Op::PUB_BATCH, encode_stream_batch(stream_, msgs), [self, sent, dones = std::move(dones)](Result<std::string> r) mutable {
+      const auto now = mono_us();
       auto parsed = r ? parse_stream_batch_reply(self->stream_, *r) : std::unexpected(r.error());
       for (std::size_t i = 0; i < dones.size(); ++i) {
         if (!parsed) dones[i](std::unexpected(parsed.error()));
@@ -576,15 +595,15 @@ void Client::StreamProducer::pump(std::unique_lock<std::mutex>& lk) {
         else dones[i](err(Errc::internal, "short batch reply"));
       }
       std::unique_lock lk2(self->mu_);
-      --self->in_flight_;
+      self->window_.done(dones.size(), sent, now, parsed.has_value());
       self->pump(lk2);
     });
     lk.lock();
   }
 }
 
-std::shared_ptr<Client::EventProducer> Client::event_producer(std::size_t max_batch, std::size_t max_in_flight) {
-  return std::shared_ptr<EventProducer>(new EventProducer(*this, max_batch, max_in_flight));
+std::shared_ptr<Client::EventProducer> Client::event_producer(std::size_t max_batch, std::size_t max_in_flight, std::uint32_t target_ms) {
+  return std::shared_ptr<EventProducer>(new EventProducer(*this, max_batch, max_in_flight, target_ms));
 }
 
 void Client::EventProducer::publish(Message m, Done done) {
@@ -602,9 +621,9 @@ std::future<Result<std::uint32_t>> Client::EventProducer::publish(Message m) {
 
 // Same back-pressure batching as QueueProducer::pump.
 void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
-  while (in_flight_ < max_in_flight_ && !q_.empty()) {
+  while (auto n = window_.next(q_.size())) {
+    n = BatchWindow::fit(q_, n);
     std::vector<Done> dones;
-    auto n = std::min(max_batch_, q_.size());
     dones.reserve(n);
     std::string body(kFrameHeader, '\0');
     body.reserve(kFrameHeader + 16 + n * (q_.front().first.payload.size() + q_.front().first.subject.size() + 32));
@@ -615,10 +634,12 @@ void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
       dones.push_back(std::move(q_.front().second));
       q_.pop_front();
     }
-    ++in_flight_;
+    const auto sent = mono_us();
+    window_.sent(n);
     lk.unlock();
     auto self = shared_from_this();
-    c_.call_async_framed(Op::PUB_MULTI, std::move(body), [self, dones = std::move(dones)](Result<std::string> r) mutable {
+    c_.call_async_framed(Op::PUB_MULTI, std::move(body), [self, sent, dones = std::move(dones)](Result<std::string> r) mutable {
+      const auto now = mono_us();
       std::vector<Result<std::uint32_t>> res;
       if (r) {
         try {
@@ -640,7 +661,7 @@ void Client::EventProducer::pump(std::unique_lock<std::mutex>& lk) {
         else dones[i](err(Errc::internal, "short batch reply"));
       }
       std::unique_lock lk2(self->mu_);
-      --self->in_flight_;
+      self->window_.done(dones.size(), sent, now, r.has_value());
       self->pump(lk2);
     });
     lk.lock();

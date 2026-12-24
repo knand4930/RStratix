@@ -202,6 +202,7 @@ ConfigReport Config::validate() const {
   if (kafka_port) {
     if (!listener("broker").enabled) err("kafka_port belongs to the broker listener: it needs tcp_enabled=true");
     if (kafka_port == tcp_port || kafka_port == http_port) err("kafka_port must differ from tcp_port and http_port");
+    if (kafka_topic_leaders < 1 || kafka_topic_leaders > 64) err("kafka_topic_leaders must be 1 to 64");
     if (kafka_max_txn_bytes < 1024) err("kafka_max_txn_bytes must be at least 1024");
   }
   if (!tls_cert.empty() && tls_key.empty()) err("tls_cert is set but tls_key is missing");

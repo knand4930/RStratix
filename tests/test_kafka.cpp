@@ -1,5 +1,6 @@
 // The Kafka protocol listener: decompression, record batches, group coordination, and the
 // whole gateway through a small client that speaks the wire protocol.
+#include <array>
 #include <boost/asio.hpp>
 #include <fstream>
 #include <openssl/evp.h>
@@ -224,6 +225,28 @@ class Kc {  // one connection
     auto at = in.i64();
     in.i32(), in.str();
     return {in.i16(), at};
+  }
+  // Version 7, compact encoding, as Kafka Streams asks. `all`: every partition of the group.
+  std::pair<std::int16_t, std::int64_t> fetch_offset7(const std::string& group, const std::string& t, bool all = false) {
+    Out o;
+    auto str = [&](const std::string& s) { o.uvarint(s.size() + 1), o.b += s; };
+    o.i8(0), str(group);
+    if (all) o.uvarint(0);
+    else o.uvarint(2), str(t), o.uvarint(2), o.i32(0), o.i8(0);
+    o.boolean(true), o.i8(0);
+    auto r = call(Api::offset_fetch, 7, o);
+    In in(r);
+    in.i8(), in.i32();
+    if (in.uvarint() != 2) return {in.i16(), -2};
+    CHECK_EQ(std::string(in.raw(in.uvarint() - 1)), t);
+    CHECK_EQ(in.uvarint(), 2u);
+    in.i32();
+    auto at = in.i64();
+    in.i32(), in.uvarint();
+    auto code = in.i16();
+    in.i8(), in.i8(), in.i16(), in.i8();
+    CHECK_EQ(in.remaining(), 0u);
+    return {code, at};
   }
   std::int64_t committed(const std::string& group, const std::string& t) {
     Out o;
@@ -592,6 +615,8 @@ TEST("kafka/transactions: invisible before the commit, abort, fencing, offsets, 
     CHECK_EQ(c.fetch("a", 0, 0).values(), "x0,x1");
     CHECK_EQ(c.fetch("b", 0, 0).values(), "y0");
     CHECK_EQ(c.committed("g", "in"), 7);
+    CHECK(c.fetch_offset7("g", "in") == (std::pair<std::int16_t, std::int64_t>{0, 7}));
+    CHECK(c.fetch_offset7("g", "in", true) == (std::pair<std::int16_t, std::int64_t>{0, 7}));
 
     CHECK_EQ(c.add_partition("tx", p, "a", 0), 0);
     CHECK_EQ(c.produce("a", 0, batch(recs("gone", 3), with(2)), "tx").code, 0);
@@ -695,6 +720,12 @@ TEST("kafka/cluster: producers, groups and offsets survive the loss of a leader"
   }, 20s));
   CHECK_EQ(conn(0)->create("one", 1, 1), ec::invalid_replication_factor);
 
+  // The answer came when the topic could be written: nothing to wait for.
+  CHECK(std::ranges::any_of(std::array{0, 1, 2}, [&](int i) {
+    auto s = t.stream(i, "t");
+    auto r = s ? s->replicator() : nullptr;
+    return r && r->leading();
+  }));
   int l = t.leader("t");
   auto c = conn(l);
   CHECK_EQ(c->produce("t", 0, batch(recs("a", 3), {5, 0, 0})).base, 0);

@@ -9,6 +9,7 @@
 #include <random>
 
 #include <format>
+#include <future>
 #include <set>
 
 #include "rstratix/broker/subject.hpp"
@@ -705,7 +706,7 @@ Result<std::vector<Message>> Broker::fetch(const std::string& name, std::uint32_
                                            std::size_t max_msgs, std::size_t max_bytes) const {
   auto s = stream(name);
   if (!s) return err(Errc::not_found, "unknown stream " + name);
-  if (auto e = s->read_refusal()) return std::unexpected(std::move(*e));
+  if (auto e = s->read_refusal(p)) return std::unexpected(std::move(*e));
   return s->fetch(p, offset, max_msgs, max_bytes);
 }
 
@@ -1580,8 +1581,36 @@ void Broker::truncate_txn_log() {
   txn_cv_.notify_all();
 }
 
+void Broker::set_txn_extension(TxnExtension fn) {
+  std::lock_guard lk(txn_mu_);
+  txn_ext_ = std::move(fn);
+}
+
+Broker::TxnExtension Broker::txn_extension_for(const std::vector<TxnItem>& items) const {
+  {
+    std::lock_guard lk(txn_mu_);
+    if (!txn_ext_) return nullptr;
+  }
+  for (auto& it : items) {
+    if (it.queue) {
+      if (auto q = queue(it.name); !q || !q->replicated()) continue;
+    } else if (auto s = stream(it.name); !s || !s->replicated()) {
+      continue;
+    }
+    std::lock_guard lk(txn_mu_);
+    return txn_ext_;
+  }
+  return nullptr;
+}
+
 Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> items, std::vector<TxnOffset> offsets) {
   if (items.empty() && offsets.empty()) return std::vector<TxnAck>{};
+  if (auto ext = txn_extension_for(items); ext && offsets.empty()) {
+    auto p = std::make_shared<std::promise<Result<std::vector<TxnAck>>>>();
+    auto f = p->get_future();
+    ext(std::move(items), [p](Result<std::vector<TxnAck>> r) { p->set_value(std::move(r)); });
+    return f.get();
+  }
   std::uint64_t id;
   std::vector<std::shared_ptr<std::mutex>> queue_mus;  // by queue name: one order for everyone
   {
@@ -1627,14 +1656,13 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
     if (it.queue) {
       auto q = queue(it.name);
       if (!q) return err(Errc::not_found, std::format("item {}: unknown queue {}", i, it.name));
-      if (q->replicated()) return err(Errc::invalid_argument, std::format("item {}: queue {} is replicated; transactions cover local queues only", i, it.name));
+      if (q->replicated()) return err(Errc::invalid_argument, std::format("item {}: queue {} is replicated, and replication is not running here", i, it.name));
       qs[it.name] = q;
     } else {
       auto s = stream(it.name);
       if (!s) return err(Errc::not_found, std::format("item {}: unknown stream {}", i, it.name));
       if (s->replicated())
-        return err(Errc::invalid_argument, std::format("item {}: stream {} is replicated; transactions cover local streams only (a batch "
-                                                       "published to a replicated stream is atomic by itself)", i, it.name));
+        return err(Errc::invalid_argument, std::format("item {}: stream {} is replicated, and replication is not running here", i, it.name));
       auto c = s->config();
       if (c.sealed) return err(Errc::rejected, std::format("item {}: stream {} is sealed", i, it.name));
       if (c.max_msg_size && it.msg.payload.size() > c.max_msg_size)

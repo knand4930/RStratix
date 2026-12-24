@@ -521,7 +521,7 @@ awaitable<std::int16_t> ClusterTransactions::deliver(std::string topic, std::uin
   auto* R = h_.replication();
   if (!R) co_return ec::not_leader;
   if (!R->is_replicated_stream(topic)) co_return ec::unknown_topic;
-  auto l = R->stream_leader(topic);
+  auto l = R->partition_leader(topic, partition);
   if (l.local) co_return co_await publish(std::move(topic), partition, std::move(ms));
   if (!l.id || l.id == R->id()) co_return ec::not_leader;
   std::string req;

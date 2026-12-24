@@ -139,3 +139,35 @@ One node is bounded by its process and kernel limits. The measured costs:
 
 Connections scale out across nodes. Queued work does not need a connection per task, so
 millions of tasks are held by queues and streams, not by sockets.
+
+## 6. Producers that size their batches
+
+Unreleased (0.17), C++ client. A busy batching producer keeps `max_batch × max_in_flight`
+messages (4,000 by default) at the broker, and each waits for all those before it. Most of that
+wait gains nothing. With a target the producer finds the right amount itself:
+
+```cpp
+auto p = client->queue_producer("jobs", 1000, 4, /*target_ms=*/20);
+```
+
+- `target_ms` is how long a message may wait behind others, on top of the time the broker needs
+  anyway. `max_batch × max_in_flight` stays the upper limit. `0` (default) keeps the fixed size.
+- The producer measures the time to the reply. It doubles or halves the amount now and then, to
+  tell its own queue from a slow disk or a long way.
+- `in_flight_limit()` tells an application how many messages are useful now.
+- It works for `queue_producer`, `stream_producer` and `event_producer`.
+- With many producers on one busy broker each sees little effect of its own changes, and adapts slowly.
+
+Three nodes on one virtual machine, replicated queue, producers that always have more to send
+(2026-12-24). Delay is from `publish()` to the confirmation:
+
+| Producers, message size | Batches | Messages/s | Median delay | p99 |
+|---|---|---|---|---|
+| 4, 200 B | fixed | 95,214 | 187 ms | 324 ms |
+| 4, 200 B | `target_ms = 20` | 90,317 | 52 ms | 173 ms |
+| 4, 200 B | `target_ms = 5` | 89,585 | 42 ms | 117 ms |
+| 1, 10 kB | fixed | 2,166 | 2,237 ms | 2,439 ms |
+| 1, 10 kB | `target_ms = 20` | 2,035 | 52 ms | 343 ms |
+
+Producers now also end a batch at 960 KiB. Before, a batch of large messages could exceed what
+a broker with `max_payload` accepts, and lose the connection.

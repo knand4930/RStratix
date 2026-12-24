@@ -144,6 +144,7 @@ add_library(rstratix_server_lib
   src/raft/transport.cpp
   src/raft/group.cpp
   src/node/replication.cpp
+  src/node/transactions.cpp
   src/node/federation.cpp
 )
 target_link_libraries(rstratix_server_lib PUBLIC rstratix_core rstratix_client OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
@@ -241,6 +242,8 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_schema.cpp
     tests/test_tenants.cpp
     tests/test_replicated_stream.cpp
+    tests/test_partition_leaders.cpp
+    tests/test_cluster_txn.cpp
     tests/test_transports.cpp
     tests/test_exactly_once.cpp
     tests/test_kafka.cpp

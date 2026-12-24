@@ -262,7 +262,10 @@ Status in 0.14:
   then marks the transaction finished. Repeats are recognised by producer sequence numbers.
   No markers are written to the topics, and readers need no filter.
 - Checkpoints of the state let the stream be cut off behind them.
-- `publish_txn` across replicated streams and queues is not available yet.
+- **`publish_txn` on a cluster:** the transaction is one record in the replicated stream
+  `__transactions`, whose leader applies it to the destinations in the order of the log. Each
+  destination keeps the log position of the last transaction applied in its replicated state,
+  so a repeat by the next leader changes nothing.
 
 ## 7. Security (implemented)
 

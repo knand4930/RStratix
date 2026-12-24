@@ -22,7 +22,8 @@ replication needs the cluster layer, and transactions need replication.
 ## Phase 2: data plane hardening (next)
 - Per-batch compression (zstd, lz4, snappy) negotiated in `CONNECT`, stored compressed.
 - Raw-batch fetch with `sendfile` / `splice` from sealed segments (true zero-copy).
-- `io_uring` file I/O backend; `O_DIRECT` option for segments.
+- `io_uring` and `O_DIRECT`: measured, no gain for appends
+  ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)).
 - OpenTelemetry tracing: spans for publish, route, persist and deliver, with W3C
   context propagation.
 - Schema registry: versioned subjects, JSON Schema / Avro / Protobuf, compatibility
@@ -119,6 +120,14 @@ Done (v0.5):
   - replicated streams and replica changes tested on separate machines;
   - state files survive a power loss at any moment;
   - Kafka transactions on a cluster ([KAFKA.md](KAFKA.md#transactions-in-a-cluster));
+  - several leaders for one stream, and `publish_txn` on replicated streams and queues
+    ([REPLICATION.md](REPLICATION.md#several-leaders-for-one-stream));
+  - producers that size their batches by the measured delay
+    ([SCALING.md](SCALING.md#6-producers-that-size-their-batches));
+  - replicated writes wait about a third as long for the disk
+    ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured));
+  - Kafka Streams with exactly-once processing (`OffsetFetch` 6 and 7), and KafkaJS while
+    other clients create topics;
   - fix: a consumer could start from offsets that an open transaction was about to replace;
   - transactions no longer share one lock and leave no header on messages; stream counters
     survive restarts; `--version`; documentation in the release tarball.
@@ -127,8 +136,8 @@ Next:
 
 - Finish both 24-hour soaks (single node, three nodes; started 2026-12-23), and rerun the broker comparison against
   Kafka and NATS, on an idle machine.
-- A leader per partition instead of per stream; subject capture and `publish_txn` on replicated streams.
-- Replicated queues: `queue.update` / `queue.purge`; transactions on replicated queues.
+- Subject capture on replicated streams.
+- Replicated queues: `queue.update` / `queue.purge`.
 - A choice of replicas per queue and stream (now: all of them);
   ack levels `leader` and `quorum`.
 - The full ordered roadmap is in [FEATURE-AUDIT.md](FEATURE-AUDIT.md).
@@ -168,7 +177,8 @@ Next:
   transaction.
 - Done (v0.17): Kafka transactions with epochs and consumer offsets, on one node and on a
   cluster (replicated coordinator).
-- Next: `publish_txn` on replicated streams and queues.
+- Done (v0.17): `publish_txn` on replicated streams and queues.
+- Next: read isolation for `publish_txn`.
 
 ## Phase 6: interoperability and ecosystem
 - Done: Kafka wire protocol ([KAFKA.md](KAFKA.md)).

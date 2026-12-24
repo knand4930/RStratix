@@ -1,6 +1,7 @@
 // Replicas added and removed while the cluster serves: nothing acknowledged is lost, every
 // copy ends up equal, and the new members carry the cluster on their own.
 #include <atomic>
+#include <limits>
 #include <set>
 #include <thread>
 
@@ -276,8 +277,25 @@ TEST("membership/a node that is behind in everything learns the new replicas bef
     }, 20s);
   };
   t.stop(2);
-  jobs(0, 500);
-  t.start(2);  // it gets the queue as a snapshot that names its source
+  // It gets the queue as a snapshot that names its source, once the log it misses is gone.
+  // The leader keeps the log for a while for a replica that it has just heard from.
+  auto log_of = [&](const char* k) {  // of the one that is behind: the leader is one of the two
+    auto least = std::numeric_limits<std::uint64_t>::max();
+    for (int i : {0, 1}) {
+      auto st = REQUIRE_OK(t.direct(i)->admin({{"op", "replication.status"}})).as_object();
+      least = std::min(least, st["queues"].as_object()["q"].as_object()[k].to_number<std::uint64_t>());
+    }
+    return least;
+  };
+  REQUIRE_OK(c->publish_queue("q", msg("first", "x")));
+  const auto had = log_of("last_index");  // node 3 has no more than this
+  int n = 0;
+  CHECK(rtest::eventually([&] {
+    jobs(n, 100);
+    n += 100;
+    return log_of("snapshot_index") > had;
+  }, 30s));
+  t.start(2);
   CHECK(same(0, 2));
   t.stop(2);
   // As if it had been killed before that copy was complete.
@@ -297,7 +315,7 @@ TEST("membership/a node that is behind in everything learns the new replicas bef
     t.stop(i);
   }
   c = t.client();
-  jobs(500, 50);
+  jobs(n, 50);
   t.start(2);
   CHECK(same(3, 2));
   CHECK(t.finished(2, {2, 3, 4}));

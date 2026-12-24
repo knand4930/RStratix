@@ -14,6 +14,11 @@
 //                       offsets, truncations and configuration changes. One batch is one
 //                       entry, so it is stored completely or not at all, on every partition.
 //
+//   a stream with `leaders` > 1 has that many groups. The first is the one above, for
+//                       the partitions p with p % leaders == 0; the others replicate only
+//                       the publishes and truncations of theirs. Leadership of the others
+//                       is moved between the replicas until each has its share.
+//
 // The leader of a queue's group serves it: publishes are checked there (dedup, limits),
 // proposed, and acknowledged once a majority has them; consumers attach there; acks are
 // applied locally and acknowledged once the settlement is committed. Other replicas answer
@@ -92,10 +97,13 @@ class Replication {
     bool local = false;
     std::uint64_t id = 0;
     std::string address;  // client address, empty when unknown
+    bool fresh = false;  // partition_leader(): this node has not known one since the stream was opened
   };
   Leader leader(const std::string& queue) const;
   Error not_leader(const std::string& queue) const;
   Leader stream_leader(const std::string& stream) const;
+  Leader partition_leader(const std::string& stream, std::uint32_t partition) const;  // takes its writes
+  std::uint32_t stream_leaders(const std::string& stream) const;  // the stream's `leaders`; 0: not replicated
   Leader metadata_leader() const;              // creates and deletes replicated resources
   std::uint64_t id() const;                    // this node
   // Still joining, or removed: it does not know which queues and streams exist now.
@@ -104,6 +112,7 @@ class Replication {
 
   void create_queue(QueueConfig cfg, Done done);  // through the metadata group
   void delete_queue(const std::string& name, Done done);
+  Result<void> create_stream(boost::json::object config);  // on the metadata leader; blocks
   void publish(const std::string& queue, std::vector<Message> ms, PublishDone done);
   // Replicates settlements already applied on the leader (acks); done once committed.
   void settle(const std::string& queue, std::vector<std::uint64_t> seqs, Done done);
@@ -113,7 +122,8 @@ class Replication {
   bool is_replicated_stream(const std::string& stream) const;
   // Why this node cannot serve the stream's writes and consumer groups (nullopt = it leads).
   std::optional<Error> stream_refusal(const std::string& stream) const;
-  // All or nothing, across partitions. `admit`: see raft::Group::propose; with it, a
+  // All or nothing, across the partitions of one leader. Any replica takes it: with several
+  // leaders, each gets its part of the batch, and `admit` is not asked. `admit`: see raft::Group::propose; with it, a
   // message whose id is still in flight is refused instead of waiting for the outcome
   // (waiting would let later messages overtake it).
   void publish_stream(const std::string& stream, std::vector<Message> ms, std::optional<std::uint32_t> partition, StreamDone done,
@@ -127,11 +137,37 @@ class Replication {
 
   // -------- requests between services of the replicas (over the replication links)
   using Request = std::function<void(std::string request, std::function<void(std::string)> reply)>;  // on a transport thread: must not block
-  void set_request_handler(Request h);
+  enum class Service : std::uint8_t { kafka, transactions };
+  void set_request_handler(Request h, Service s = Service::kafka);
   // `cb` gets the answer, or nullopt when none came in time (the request may have been
   // carried out). It runs once, on any thread.
-  void ask(std::uint64_t replica, std::string request, std::chrono::milliseconds timeout, std::function<void(std::optional<std::string>)> cb);
+  void ask(std::uint64_t replica, std::string request, std::chrono::milliseconds timeout, std::function<void(std::optional<std::string>)> cb,
+           Service s = Service::kafka);
 
+  // -------- transactions (node/transactions.cpp): the messages of committed transactions
+  // for one queue, or for the partitions of one leader of a stream. They must come in the
+  // order of the transaction log: whatever is not above the mark that the destination
+  // keeps has been applied, is skipped by every replica, and is answered with kTxnApplied.
+  // `log`: group of the log stream (another one if it was ever created again).
+  static constexpr std::uint64_t kTxnApplied = ~0ull;
+  struct TxnTarget {
+    bool queue = false;
+    std::string name;
+    std::uint32_t group = 0;  // streams: partition % leaders
+    auto operator<=>(const TxnTarget&) const = default;
+  };
+  struct TxnPiece {
+    std::uint64_t txn = 0;
+    std::uint32_t partition = 0;
+    Message msg;
+  };
+  void apply_transactions(const TxnTarget& to, std::uint64_t log, std::uint64_t upto, std::vector<TxnPiece> pieces, StreamDone done);
+  std::uint64_t stream_group(const std::string& stream) const;
+  // Streams that only the server writes.
+  static constexpr std::string_view kTransactionsStream = "__transactions";
+  static bool internal(std::string_view stream) {
+    return stream == kTransactionsStream || stream == "__kafka_transactions" || stream == "__kafka_offsets";
+  }
   boost::json::object status() const;
   // Raft entries the slowest live follower is behind, over the groups this node leads.
   std::uint64_t max_follower_lag() const;

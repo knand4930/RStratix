@@ -41,8 +41,12 @@ persisted for replay and queued for workers.
 >   ([docs/OPERATIONS.md](docs/OPERATIONS.md#tiered-storage)).
 > - **Tenant limits** for memory and delivery rate, on every protocol
 >   ([docs/TENANTS.md](docs/TENANTS.md)).
-> - **Kafka transactions on a cluster**, with consumer offsets
->   ([docs/KAFKA.md](docs/KAFKA.md#transactions-in-a-cluster)).
+> - **Transactions on a cluster:** `publish_txn` over replicated streams and queues
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#transactions)), and Kafka transactions with
+>   consumer offsets ([docs/KAFKA.md](docs/KAFKA.md#transactions-in-a-cluster)). Kafka Streams
+>   works with exactly-once processing.
+> - **Several leaders for one stream**, so that more than one node takes its writes
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#several-leaders-for-one-stream)).
 > - **QUIC and UDP.** The binary protocol over QUIC (`quic_port`, OpenSSL 3.5 or newer), and
 >   publish-only datagrams (`udp_port`) ([docs/PROTOCOL.md](docs/PROTOCOL.md#quic)).
 >
@@ -309,7 +313,7 @@ messages.
 | Built-in job queue: acks, retries, delays, priorities, dead letters | **RStratix** |
 | Jobs throughput | **RStratix with sharded queues**: 16 shards 1.27M jobs/s against Kafka's 1.13M (alternating runs); Kafka uses less CPU per message |
 | Events (fan-out) throughput with persistence | **RStratix** (768k/s, against 361k for Kafka and 308k for Redpanda); Kafka uses less CPU per message |
-| Replication across nodes | Kafka / Redpanda / NATS JetStream, whose stream replication is proven in production. RStratix replicates queues and whole streams (3 nodes, Raft); all partitions of a stream share one leader |
+| Replication across nodes | Kafka / Redpanda / NATS JetStream, whose stream replication is proven in production. RStratix replicates queues and streams with Raft; every node holds a copy of everything |
 | Maturity, ecosystem | Kafka / Redpanda / NATS; RStratix is new and not yet proven in production |
 
 **In a real application.**

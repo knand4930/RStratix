@@ -47,6 +47,11 @@ struct StreamConfig {
   std::size_t max_producers = 10'000;  // remembered per partition; the longest idle go first
   // 1 = this node only; the cluster's replica count = every node holds a copy (Raft).
   std::uint32_t replicas = 1;
+  // Replicated: how many leaders the partitions are spread over (partition p has leader
+  // number p % leaders). 1 = one node leads the stream, and a batch is stored as a whole.
+  // More: every node takes a share of the writes, and a batch is a whole per leader only.
+  // Fixed when the stream is created.
+  std::uint32_t leaders = 1;
   bool follower_reads = false;        // replicated: any replica answers fetches (may lag the leader)
   std::string partitioner = "hash";
   boost::json::object partitioner_params;
@@ -81,9 +86,12 @@ class Stream {
     virtual Result<std::vector<PublishAck>> publish(std::vector<Message> ms, std::optional<std::uint32_t> partition) = 0;
     // Leader: removes everything below the given offsets on every replica.
     virtual void truncate(std::vector<std::pair<std::uint32_t, std::uint64_t>> upto) = 0;
+    // Leads the stream: its configuration and consumer groups.
     virtual bool leading() const = 0;
-    // Why this replica cannot serve reads now (nullopt = it can).
-    virtual std::optional<Error> read_refusal() const = 0;
+    virtual bool leading(std::uint32_t partition) const = 0;  // takes the writes of this partition
+    // Why this replica cannot serve reads now (nullopt = it can). The node that leads the
+    // stream also reads partitions that others lead, for its consumer groups.
+    virtual std::optional<Error> read_refusal(std::optional<std::uint32_t> partition) const = 0;
     virtual boost::json::object describe() const = 0;  // role, leader, replicas (stream.info)
   };
   static Result<std::unique_ptr<Stream>> open(StreamConfig cfg, const std::filesystem::path& dir,
@@ -145,7 +153,9 @@ class Stream {
   bool replicated() const { return replicated_; }
   void set_replicator(std::shared_ptr<Replicator> r);
   std::shared_ptr<Replicator> replicator() const;
-  std::optional<Error> read_refusal() const;  // nullopt = reads are served here
+  std::optional<Error> read_refusal(std::optional<std::uint32_t> partition = std::nullopt) const;  // nullopt = reads are served here
+  // This node leads the partition, or any replica may be read: what Kafka clients expect.
+  bool leads_or_follows(std::uint32_t partition) const;
   // Checks everything that could refuse the messages, stamps them and picks partitions.
   Result<std::vector<std::uint32_t>> prepare_replicated(std::vector<Message>& ms, std::optional<std::uint32_t> partition) const;
   // The stored message that makes `m` a duplicate, if any.

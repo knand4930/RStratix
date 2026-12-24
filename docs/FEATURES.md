@@ -48,8 +48,8 @@ documented feature sets in general terms, not a version-by-version audit.
 | 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; consume-transform-produce transactions for Kafka clients, also on a cluster (0.17); windows and joins with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | `dedup`, `pipeline`, `broker` |
 | 20 | At-least-once | ● | ● | ● | ● | ● | ✅ | queues, groups |
 | 21 | At-most-once | ● | ● | ● | ● | ● | ✅ core subjects, fire-and-forget publish | |
-| 47 | Transactional messaging | – | ● | ● | ● | ○ | ✅ atomic publish to several streams and queues (`publish_txn`, op 16): all-or-nothing, crash-safe through a transaction log. No read isolation; local queues only | `broker` |
-| 48 | Distributed transactions | – | ● | ● | ● | – | 🟡 Kafka clients on replicated topics (0.17, [KAFKA.md](KAFKA.md#transactions-in-a-cluster)); not for `publish_txn` | `kafka/cluster_transactions` |
+| 47 | Transactional messaging | – | ● | ● | ● | ○ | ✅ atomic publish to several streams and queues (`publish_txn`, op 16): all-or-nothing, crash-safe through a transaction log. No read isolation; since 0.17 also on replicated streams and queues | `broker` |
+| 48 | Distributed transactions | – | ● | ● | ● | – | ✅ (0.17) `publish_txn` over replicated streams and queues ([REPLICATION.md](REPLICATION.md#transactions)); Kafka clients on replicated topics ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)) | `node/transactions`, `kafka/cluster_transactions` |
 | – | Publisher confirms | ● | ● | ● | ● | ● | ✅ per-publish ack with offsets | `tcp_server` |
 
 ## 3. Storage and data lifecycle
@@ -100,7 +100,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 39 | Consumer load balancing | ✅ 4 dispatch policies + 4 assignors, pluggable | `strategies` |
 | 44 | Compression | ⏳ (zstd / lz4 per batch; codec negotiated in CONNECT) | |
 | 62 | Zero-copy transfer | 🟡 mmap sealed segments, coalesced writes; large payloads (≥ `zero_copy_min_bytes`) read in place, written with `pwritev` and shared by all subscribers with gathered writes; sendfile ⏳ | `segment`, `log`, `tcp_server`, `broker` |
-| 63 | Batch processing | ✅ batch append (one write), batch fetch, pipeline batches; queue batch publish and batch ack; the C++ client batches automatically (`queue_producer`, `stream_producer`, `ack_batcher`) | `log`, `PUB_BATCH`, `PUB_QUEUE_BATCH`, `Q_ACK_BATCH` |
+| 63 | Batch processing | ✅ batch append (one write), batch fetch, pipeline batches; queue batch publish and batch ack; the C++ client batches automatically (`queue_producer`, `stream_producer`, `ack_batcher`), and sizes its batches by the measured delay with `target_ms` (0.17) | `log`, `PUB_BATCH`, `PUB_QUEUE_BATCH`, `Q_ACK_BATCH` |
 | 64 | Asynchronous I/O | ✅ Asio + C++20 coroutines | `net`, `http` |
 | 65 | Connection pooling / multiplexing | 🟡 one connection multiplexes all ops with correlation ids; client pool ⏳ | `client` |
 | – | NUMA / CPU pinning | 🟡 `cpu_affinity`; NUMA-local memory ⏳ | `server/main` |

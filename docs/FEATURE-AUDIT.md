@@ -31,7 +31,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Feature | Status | Evidence / gap |
 |---|---|---|
 | Replicated queues | **Exists** | `node/replication.cpp`: Raft group per queue, metadata group, failover tested with real processes and on three separate machines ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)) |
-| Replicated stream storage | **Exists** (0.16) | one Raft group per stream (`node/replication.cpp`), test `replicated stream/*`. **Gap:** the partitions of a stream share one leader |
+| Replicated stream storage | **Exists** (0.16) | one Raft group per stream (`node/replication.cpp`), test `replicated stream/*`; since 0.17 up to 64 per stream (`leaders`), test `partition leaders/*` |
 | Dynamic cluster membership | **Exists** (0.17) | `rsxctl replicas add / remove` ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)): new replicas copy first and vote later, one group at a time, through leader failures; tests `membership/*`, `rstratix-repltest --scenario membership`. **Gap:** tested on one host; every replica holds every queue and stream |
 | Automatic client reconnection and leader discovery | **Exists** (0.16, C++) | `client/cluster_client.cpp`: endpoint list, follows `not_leader`, bounded backoff with jitter, restores subscriptions, consumers and groups. **Gap:** other languages |
 | Automatic failover | **Partial** | broker side: yes (about 0.8 s on one host; 1.1–1.7 s across machines after a leader kill, 2.5 s write pause after power loss of the leader's machine). The client detects a dead server within `dead_peer_timeout` (2 s); `ClusterClient` then reconnects |
@@ -57,7 +57,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Transaction recovery after a crash | **Exists** | transaction log replay, test `broker/transactions: recovery…` |
 | Atomic transaction visibility | **Missing** | consumers can see part of a transaction before the rest is written |
 | Kafka transactions on replicated streams | **Exists** (0.17) | `kafka/cluster_transactions.cpp`: replicated coordinator, epochs, offsets, applied by the next coordinator after a failure ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)) |
-| `publish_txn` on replicated streams and queues | **Missing** | refused explicitly |
+| `publish_txn` on replicated streams and queues | **Exists** (0.17) | `node/transactions.cpp`: one record in a replicated log is the commit, applied by its leader or the next one; tests `cluster transactions/*`, `rstratix-repltest --scenario txn` |
 | Idempotent publishing / duplicate detection | **Exists** | `broker/dedup.cpp`: message-id window, survives restarts, replicated; producer sequences without a time limit (0.16) |
 | Replication ack semantics | **Exists** | majority commit before the reply; quorum loss refuses writes (tested) |
 
@@ -68,9 +68,9 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Binary protocol | **Exists** | length-prefixed binary frames with varints (`net/codec.cpp`); batch ops. **Gap:** no compression |
 | Schema registry, versions, compatibility | **Partial** | JSON Schema: registry with versions, ids, compatibility policies (backward, forward, full, transitive, none), deletion, retention, broker-side and client-side validation ([SCHEMAS.md](SCHEMAS.md)). **Gap:** Protocol Buffers, Avro, cluster replication of the registry |
 | Client SDKs in other languages | **Missing** | C++ client only; the plan is a C ABI library for FFI bindings ([ECOSYSTEM.md](ECOSYSTEM.md)) |
-| Kafka wire compatibility | **Exists** (0.17) | `kafka/`: produce, fetch, groups, administration, idempotence, transactions (one node and cluster), PLAIN and SCRAM; tested with Kafka 4.4's tools and Java client ([KAFKA.md](KAFKA.md)). **Gap:** other client libraries are untested |
+| Kafka wire compatibility | **Exists** (0.17) | `kafka/`: produce, fetch, groups, administration, idempotence, transactions (one node and cluster), PLAIN and SCRAM; tested with Kafka 4.4's tools and Java client ([KAFKA.md](KAFKA.md)). also with Kafka Streams, librdkafka, kafka-python, franz-go, sarama, kafka-go and KafkaJS |
 | Multi-tenant namespaces and quotas | **Exists** | registered tenants confine principals to `<tenant>.` in every authorization check; soft and hard quotas (connections, consumers, queues, streams, storage, message size, in-flight soft) and a per-tenant publish rate ([TENANTS.md](TENANTS.md)). Since 0.17 also memory and delivery rate, on every protocol. **Gap:** limits hold per node, not per cluster |
-| Adaptive overload control | **Partial** | CPU, memory, disk space, descriptors, and since 0.17 disk latency and replica lag; the delay grows under critical pressure and is released gradually ([SCALING.md](SCALING.md)). Adaptive prefetch since 0.17 (`prefetch_target_ms`). **Gap:** dynamic batching |
+| Adaptive overload control | **Partial** | CPU, memory, disk space, descriptors, and since 0.17 disk latency and replica lag; the delay grows under critical pressure and is released gradually ([SCALING.md](SCALING.md)). Adaptive prefetch (`prefetch_target_ms`) and dynamic batching in the C++ client (`target_ms`) since 0.17. **Gap:** other client languages |
 
 ## Gap check by area (2026-12-23, version 0.15.0)
 
@@ -78,7 +78,7 @@ Each area of the platform checked against the code. "Planned" names the mileston
 
 | Area | Status | Exists | Gap (planned) |
 |---|---|---|---|
-| Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk | all partitions of a stream have one leader; no subject capture or `publish_txn` on replicated streams |
+| Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk; since 0.17 several leaders per stream and `publish_txn` | no subject capture on replicated streams |
 | Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | replacing a dead machine is a command, not automatic |
 | Partition assignment and rebalancing | **Partial** | consumer-group assignment with cooperative rebalance | no placement controller that moves partitions or leaders between nodes (M3) |
 | Multi-region and disaster recovery | **Partial** | federation pull links with exact stream resume | no push mode; no automatic cross-region promotion |
@@ -93,7 +93,7 @@ Each area of the platform checked against the code. "Planned" names the mileston
 | Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent`, OTLP span export for requests and publishes, p99.9 and p99.99 (0.17), alerts, dashboard | no spans for delivery and replication |
 | Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0; both were started again on 2026-12-23 and have not finished ([reliability.md](benchmarks/reliability.md)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
 | Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran), `rstratix-connect` (0.17): file source, HTTP sink, windows, joins and look-ups with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | other connectors; state larger than memory; Kafka Streams is untested |
-| Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | no AVX2 / AVX-512 variants chosen at run time |
+| Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | AVX2 and AVX-512 variants of the compute kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 
 ## Roadmap
 
@@ -109,7 +109,7 @@ performance matters, and documentation.
 | M3 | Replicated streams | M2 | one Raft group per partition, replicated consumer-group offsets, chunked resync of log segments |
 | M4 | Scheduler | M3 (ownership through Raft) | cron with seconds, timezones (IANA), calendars, misfire policies (fire once, skip, catch up), durable schedules, ownership by the metadata leader, cancel and pause |
 | M5 | Worker manager | M1 | worker heartbeats, abandoned-job recovery tied to the worker session, capability matching (worker tags against job requirements), graceful drain, per-job execution trace |
-| M6 | Overload controller (**done in 0.17**, except dynamic batching) | — | Normal, Throttle and Protect states from CPU, memory, disk, I/O latency, backlog and replica lag; producer throttling through the token bucket; adaptive prefetch; per-queue and per-tenant quotas; gradual recovery |
+| M6 | Overload controller (**done in 0.17**) | — | Normal, Throttle and Protect states from CPU, memory, disk, I/O latency, backlog and replica lag; producer throttling through the token bucket; adaptive prefetch; per-queue and per-tenant quotas; gradual recovery |
 | M7 | Atomic transaction visibility | M3 | commit markers and `read_committed` consumers for streams; queue jobs released at commit; transactions on replicated queues |
 | M8 | Quarantine and domain rate limits | M5 | quarantine view, inspect and replay API; per-key delivery rate limits in queue dispatch |
 | M9 | ~~Namespaces and quotas~~ | – | done: [TENANTS.md](TENANTS.md) |

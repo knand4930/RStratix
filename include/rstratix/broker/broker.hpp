@@ -114,9 +114,10 @@ class Broker {
   // is the commit point, and applied. After a crash, recovery re-applies whatever part
   // of a committed transaction is missing (stored records carry a transaction tag that
   // clients never see), so a committed transaction is never half applied. Consumers may
-  // observe its messages before all of them are written (no read isolation). Replicated
-  // queues and streams are not supported in transactions (a publish_batch to a replicated
-  // stream is atomic by itself).
+  // observe its messages before all of them are written (no read isolation).
+  // On a cluster, when the destinations are replicated, the transaction goes through a
+  // replicated log instead (node/transactions.hpp). Local and replicated destinations
+  // cannot be mixed.
   // Concurrent transactions share the log's fdatasync (group commit). Those writing to
   // the same queue run one after another; streams need no such lock.
   struct TxnItem {
@@ -138,6 +139,11 @@ class Broker {
     std::uint64_t offset = 0;
   };
   Result<std::vector<TxnAck>> publish_txn(std::vector<TxnItem> items, std::vector<TxnOffset> offsets = {});
+  using TxnDone = std::function<void(Result<std::vector<TxnAck>>)>;
+  using TxnExtension = std::function<void(std::vector<TxnItem>, TxnDone)>;
+  void set_txn_extension(TxnExtension fn);  // null removes
+  // The one to call, without blocking, when a destination is replicated (null: none is).
+  TxnExtension txn_extension_for(const std::vector<TxnItem>& items) const;
   std::uint64_t txn_recovered() const { return txn_recovered_; }
 
   // -------- schema registry (JSON Schema; streams/queues opt in with schema_subject)
@@ -246,7 +252,7 @@ class Broker {
   // transactions
   // txn_mu_ guards the fields below for short moments only; the log is truncated when no
   // transaction is between its log record and its last applied message.
-  std::mutex txn_mu_;
+  mutable std::mutex txn_mu_;
   std::condition_variable txn_cv_;
   std::size_t txn_active_ = 0;
   bool txn_truncating_ = false;
@@ -256,6 +262,7 @@ class Broker {
   std::shared_ptr<storage::SyncHandle> txn_sync_;
   int txn_fd_ = -1;
   std::uint64_t txn_bytes_ = 0, txn_next_ = 0, txn_recovered_ = 0;
+  TxnExtension txn_ext_;  // txn_mu_
   std::set<std::pair<bool, std::string>> txn_touched_;  // destinations since the last truncation
   void open_txn_log();
   void recover_txns(const std::string& data);

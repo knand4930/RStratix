@@ -1604,7 +1604,7 @@ std::uint64_t Queue::next_seq() const {
   return next_seq_;
 }
 
-std::vector<std::optional<Result<std::uint64_t>>> Queue::prepare_replicated(std::vector<Message>& ms) {
+std::vector<std::optional<Result<std::uint64_t>>> Queue::prepare_replicated(std::vector<Message>& ms, bool committed) {
   std::vector<std::optional<Result<std::uint64_t>>> out(ms.size());
   std::lock_guard lk(mu_);
   auto now = now_ms();
@@ -1625,15 +1625,15 @@ std::vector<std::optional<Result<std::uint64_t>>> Queue::prepare_replicated(std:
         continue;
       }
     }
-    if (auto v = validate_message(schemas_.get(), cfg_.schema_subject, m); !v) {
+    if (auto v = validate_message(schemas_.get(), cfg_.schema_subject, m); !v && !committed) {
       out[i] = std::unexpected(v.error());
       continue;
     }
     auto sz = m.approx_bytes();
     // Replicated queues refuse when full (overflow=reject_publish): dropping or
     // dead-lettering would have to be decided identically on every node.
-    if ((cfg_.max_length && ready_n_ + delayed_n_ + backlog_n_ + pending_n >= cfg_.max_length) ||
-        (cfg_.max_length_bytes && bytes_ + backlog_bytes_ + pending_bytes + sz > cfg_.max_length_bytes)) {
+    if (!committed && ((cfg_.max_length && ready_n_ + delayed_n_ + backlog_n_ + pending_n >= cfg_.max_length) ||
+                       (cfg_.max_length_bytes && bytes_ + backlog_bytes_ + pending_bytes + sz > cfg_.max_length_bytes))) {
       out[i] = err(Errc::rejected, "queue is full");
       continue;
     }

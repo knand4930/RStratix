@@ -92,7 +92,8 @@ message header `<Name>: v`.
 node's `tier_dir`, [OPERATIONS.md](OPERATIONS.md#tiered-storage)), `retention_bytes`, `retention_ms`, `max_msgs`,
 `max_msg_size`, `retention` (`limits`|`interest`), `compact`, `dedup_window_ms`,
 `dedup_max_entries`, `partitioner`, `partitioner_params`, `segment_bytes`, `fsync`,
-`deny_purge`, `sealed`, `producer_sequences`, `max_producers`, `replicas`, `follower_reads`.
+`deny_purge`, `sealed`, `producer_sequences`, `max_producers`, `replicas`, `follower_reads`,
+`leaders` ([several leaders](REPLICATION.md#several-leaders-for-one-stream)).
 
 Stream deduplication: a message with a `msg_id` seen within `dedup_window_ms` is not stored
 again, and its result carries `duplicate: true` with the original partition and offset. This

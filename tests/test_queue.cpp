@@ -2,6 +2,8 @@
 #include <array>
 #include <condition_variable>
 #include <deque>
+#include <format>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -9,6 +11,7 @@
 #include <thread>
 
 #include "rstratix/broker/queue.hpp"
+#include "rstratix/client/batch_window.hpp"
 #include "rstratix/common/clock.hpp"
 #include "test.hpp"
 
@@ -794,6 +797,99 @@ TEST("queue/adaptive prefetch finds what a consumer can work on, whatever its sp
   CHECK(fast < 700);          // 20,000/s x 22 ms = 440
   auto [capped, _] = simulate(8, 1000, 1, 100, 60'000, 4);
   CHECK(capped <= 4);  // never above the prefetch
+}
+
+namespace {
+// `producers` that always have more to send, to a broker that stores everything that has
+// arrived with one flush of `flush` ms plus `each` ms per message; the way there and back
+// takes `rtt`. Returns the messages stored per second and their average time from sending
+// to the reply in ms, over the second half of `total` ms.
+std::pair<double, double> produce(int producers, double flush, double each, double rtt, std::uint32_t target, double total) {
+  struct Batch {
+    std::size_t from, n;
+    double sent;
+  };
+  std::vector<client::BatchWindow> ws(static_cast<std::size_t>(producers), client::BatchWindow(1000, 4, target));
+  std::multimap<double, Batch> arriving, replies;  // by time
+  auto us = [](double ms) { return static_cast<std::int64_t>(ms * 1000); };
+  auto send = [&](std::size_t i, double now) {
+    while (auto n = ws[i].next(1'000'000)) {
+      ws[i].sent(n);
+      arriving.emplace(now + rtt / 2, Batch{i, n, now});
+    }
+  };
+  for (std::size_t i = 0; i < ws.size(); ++i) send(i, 1);
+  double broker = 1, waited = 0;
+  std::size_t stored = 0;
+  while (broker < total) {
+    // Every reply up to the moment the broker looks for work, and what is sent on it.
+    while (!replies.empty() && (arriving.empty() || replies.begin()->first <= std::max(broker, arriving.begin()->first))) {
+      auto [now, b] = *replies.begin();
+      replies.erase(replies.begin());
+      ws[b.from].done(b.n, us(b.sent), us(now), true);
+      if (now > total / 2) stored += b.n, waited += static_cast<double>(b.n) * (now - b.sent);
+      send(b.from, now);
+    }
+    if (arriving.empty()) throw std::runtime_error("every producer stopped");
+    broker = std::max(broker, arriving.begin()->first);
+    std::vector<Batch> now;
+    auto end = arriving.upper_bound(broker);
+    for (auto it = arriving.begin(); it != end; ++it) now.push_back(it->second);
+    arriving.erase(arriving.begin(), end);
+    broker += flush;
+    for (auto& b : now) broker += static_cast<double>(b.n) * each;
+    for (auto& b : now) replies.emplace(broker + rtt / 2, b);
+  }
+  return {static_cast<double>(stored) / (total / 2) * 1000, waited / static_cast<double>(stored)};
+}
+}  // namespace
+
+TEST("queue/a producer with a target keeps the broker busy without a long wait there") {
+  struct Case {
+    int producers;
+    double flush, each, rtt;
+    std::uint32_t target;
+    double least_share, most_ms;  // of the rate of the fixed window; average wait
+  };
+  for (auto c : {Case{1, 5, 0.01, 1, 20, 0.7, 40}, Case{4, 5, 0.01, 1, 20, 0.7, 60},
+                 // The flush alone takes longer than the target.
+                 Case{1, 8, 0.01, 1, 5, 0.4, 25}, Case{4, 8, 0.01, 1, 5, 0.4, 35},
+                 // 1,000 per second: here the fixed window makes a message wait for seconds.
+                 Case{1, 0, 1, 1, 20, 0.9, 60},
+                 // Far away, fast.
+                 Case{1, 0.1, 0.001, 50, 20, 0.6, 80}}) {
+    auto [fixed_rate, fixed_wait] = produce(c.producers, c.flush, c.each, c.rtt, 0, 60'000);
+    auto [rate, wait] = produce(c.producers, c.flush, c.each, c.rtt, c.target, 60'000);
+    std::cout << std::format("    {} producers, flush {} ms, {} us each, {} ms away, target {} ms: {:.0f}/s after {:.1f} ms (fixed {:.0f}/s after {:.1f} ms)\n",
+                             c.producers, c.flush, c.each * 1000, c.rtt, c.target, rate, wait, fixed_rate, fixed_wait);
+    CHECK(rate >= c.least_share * fixed_rate);
+    CHECK(wait <= c.most_ms);
+  }
+}
+
+TEST("queue/a producer cuts batches at the frame size, and never waits with nothing in flight") {
+  std::deque<std::pair<Message, int>> q(10);
+  for (auto& [m, _] : q) m.payload.assign(300 << 10, 'x');
+  CHECK_EQ(client::BatchWindow::fit(q, 10), 3u);
+  q[0].first.payload.assign(5 << 20, 'x');
+  CHECK_EQ(client::BatchWindow::fit(q, 10), 1u);  // a large one goes alone
+  for (std::uint32_t target : {0u, 1u, 50u}) {
+    client::BatchWindow w(7, 3, target);
+    std::int64_t now = 1;
+    for (std::size_t waiting : {1u, 2u, 50u, 1u, 9u, 1000u}) {
+      CHECK(w.next(waiting) > 0);
+      std::vector<std::size_t> out;
+      while (auto n = w.next(waiting)) {
+        CHECK(n <= 7);
+        w.sent(n);
+        out.push_back(n);
+        waiting -= n;
+      }
+      CHECK(out.size() <= 3);
+      for (auto n : out) w.done(n, now, now + 900, true);
+      now += 1000;
+    }
+  }
 }
 
 TEST("queue/adaptive prefetch leaves the work of a slow consumer to a fast one") {

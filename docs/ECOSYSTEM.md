@@ -8,7 +8,7 @@ and what is planned. Nothing here claims support that has not been tested.
 
 | Client | Status |
 |---|---|
-| **C++** (`include/rstratix/client/client.hpp`) | Complete. It covers: publish, batch publish, adaptive producers (`queue_producer`, `stream_producer`); stream fetch, offsets, subscriptions; queue consume, `get`, ack, nack, term, renew, batch ack (`ack_batcher`), cancel, pause, drain; consumer groups; transactions (`publish_txn`); the schema cache; admin calls; TLS and mutual TLS; tokens and passwords |
+| **C++** (`include/rstratix/client/client.hpp`) | Complete. It covers: publish, batch publish, adaptive producers (`queue_producer`, `stream_producer`; `target_ms` [limits the delay](SCALING.md#6-producers-that-size-their-batches)); stream fetch, offsets, subscriptions; queue consume, `get`, ack, nack, term, renew, batch ack (`ack_batcher`), cancel, pause, drain; consumer groups; transactions (`publish_txn`); the schema cache; admin calls; TLS and mutual TLS; tokens and passwords |
 | HTTP / WebSocket | Complete for management and simple publishing and consuming (`docs/API.md`); usable from any language |
 | Other languages | None in this repository |
 

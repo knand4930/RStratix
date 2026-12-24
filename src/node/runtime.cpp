@@ -462,7 +462,9 @@ void Runtime::build_listeners() {
     tcp_->set_quic(std::move(q));
   }
   if (cfg_.udp_port) tcp_->set_udp(cfg_.udp_port);
-  if (cfg_.kafka_port) tcp_->set_kafka({cfg_.kafka_port, cfg_.kafka_advertised, cfg_.kafka_auto_create_partitions, cfg_.kafka_max_txn_bytes});
+  if (cfg_.kafka_port)
+    tcp_->set_kafka({.port = cfg_.kafka_port, .advertised = cfg_.kafka_advertised,
+                     .auto_create_partitions = cfg_.kafka_auto_create_partitions, .max_txn_bytes = cfg_.kafka_max_txn_bytes, .topic_leaders = cfg_.kafka_topic_leaders});
   federation_ = std::make_unique<Federation>(*broker_, fs::path(cfg_.data_dir) / "meta" / "federation.json", node_id_);
   if (cfg_.replication_id) {
     if (cfg_.cluster_secret.empty()) throw std::runtime_error("replication needs cluster_secret (authenticates the Raft transport)");
@@ -953,7 +955,11 @@ void Runtime::build_services() {
 void Runtime::start() {
   if (started_.exchange(true)) return;
   services_.start_all();
-  if (repl_) repl_->start();  // after the broker opened its queues
+  if (repl_) {
+    repl_->start();  // after the broker opened its queues
+    txns_ = std::make_unique<ReplicatedTransactions>(*broker_, *repl_);
+    broker_->set_txn_extension([this](std::vector<Broker::TxnItem> items, Broker::TxnDone done) { txns_->publish(std::move(items), std::move(done)); });
+  }
   federation_->start();
   services_.start_supervisor(1000);
   log::emit(log::Level::info, "node", "node started",
@@ -967,6 +973,8 @@ void Runtime::stop() {
     log::emit(log::Level::info, "node", "graceful shutdown started");
     set_draining(true);
     if (tcp_) tcp_->set_replication(nullptr);
+    broker_->set_txn_extension(nullptr);
+    if (txns_) txns_->stop();
     if (repl_) repl_->stop();
     federation_->stop();
     services_.stop_all();

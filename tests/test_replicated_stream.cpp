@@ -176,10 +176,8 @@ TEST("replicated stream/what is not supported is refused with a reason") {
   mem["config"].as_object()["storage"] = "memory";
   CHECK(!c->admin(mem));
   REQUIRE_OK(c->admin(create("orders")));
-  auto l = t.direct(t.leader("orders"));
   Message m;
   m.payload = "p";
-  CHECK(!l->publish_txn({{false, "orders", -1, m}}));
   // without a majority a write fails instead of being acknowledged
   auto lead = t.leader("orders");
   auto d = t.direct(lead);

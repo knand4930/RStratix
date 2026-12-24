@@ -125,6 +125,7 @@ const std::vector<Field>& fields() {
       num("kafka_port", &Config::kafka_port, false, "TCP port for Kafka clients on tcp_host, TLS like the broker listener (0 = off)"),
       str("kafka_advertised", &Config::kafka_advertised, false, "address given to Kafka clients: host:port, in a cluster 1=host:port,2=... (empty = automatic)"),
       num("kafka_auto_create_partitions", &Config::kafka_auto_create_partitions, false, "partitions of topics created on first use by Kafka clients (0 = do not create)"),
+      num("kafka_topic_leaders", &Config::kafka_topic_leaders, false, "in a cluster: nodes that share the partitions of a topic created by Kafka clients, at most its partitions (1 = one leads them all)"),
       num("kafka_max_txn_bytes", &Config::kafka_max_txn_bytes, false, "largest open Kafka transaction, held in memory until its commit"),
       boolean("tcp_enabled", &Config::tcp_enabled, false, "enable binary protocol listener"),
       str("http_host", &Config::http_host, false, "HTTP/WebSocket listen address"),

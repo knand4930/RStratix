@@ -35,6 +35,8 @@ std::uint64_t random64() {
   static thread_local std::mt19937_64 g{std::random_device{}()};
   return g();
 }
+// A stream may have several leaders: where a partition is served is remembered by itself.
+std::string partition_of(const std::string& stream, std::uint32_t p) { return "s:" + stream + '\x01' + std::to_string(p); }
 }  // namespace
 
 ClusterClient::ClusterClient(ClusterOptions o) : o_(std::move(o)), endpoints_(o_.endpoints) {
@@ -210,9 +212,15 @@ Result<T> ClusterClient::with(const std::string& resource, bool idempotent, cons
   return std::unexpected(last);
 }
 
+Result<std::vector<Client::TxnAck>> ClusterClient::publish_txn(std::vector<Client::TxnItem> items) {
+  for (auto& it : items)
+    if (it.msg.msg_id.empty()) it.msg.msg_id = next_id();
+  return with<std::vector<Client::TxnAck>>("txn", true, [&](Client& c) { return c.publish_txn(items); }, o_.retry_timeout);
+}
+
 Result<proto::PubAckBody> ClusterClient::publish_stream(const std::string& stream, Message m, std::optional<std::uint32_t> partition) {
   if (m.msg_id.empty()) m.msg_id = next_id();
-  return with<proto::PubAckBody>("s:" + stream, true, [&](Client& c) { return c.publish_stream(stream, m, partition); }, o_.retry_timeout);
+  return with<proto::PubAckBody>(partition ? partition_of(stream, *partition) : "s:" + stream, true, [&](Client& c) { return c.publish_stream(stream, m, partition); }, o_.retry_timeout);
 }
 
 Result<std::vector<proto::PubAckBody::StreamAck>> ClusterClient::publish_batch(const std::string& stream, std::vector<Message> msgs) {
@@ -224,12 +232,12 @@ Result<std::vector<proto::PubAckBody::StreamAck>> ClusterClient::publish_batch(c
 
 Result<std::vector<Message>> ClusterClient::fetch(const std::string& stream, std::uint32_t partition, std::uint64_t offset, std::uint32_t max_msgs,
                                                   std::uint32_t max_bytes, std::uint32_t wait_ms) {
-  return with<std::vector<Message>>("s:" + stream, true,
+  return with<std::vector<Message>>(partition_of(stream, partition), true,
                                     [&](Client& c) { return c.fetch(stream, partition, offset, max_msgs, max_bytes, wait_ms); }, o_.retry_timeout);
 }
 
 Result<Offsets> ClusterClient::offsets(const std::string& stream, std::uint32_t partition, std::int64_t ts) {
-  return with<Offsets>("s:" + stream, true, [&](Client& c) { return c.offsets(stream, partition, ts); }, o_.retry_timeout);
+  return with<Offsets>(partition_of(stream, partition), true, [&](Client& c) { return c.offsets(stream, partition, ts); }, o_.retry_timeout);
 }
 
 Result<void> ClusterClient::run_group_consumer(const GroupConsumerOptions& o, const std::function<bool(const Message&, std::uint32_t)>& handler,
@@ -309,7 +317,7 @@ Result<json::value> ClusterClient::admin(const json::object& req) {
 bool ClusterClient::settling(const std::string& resource, const Error& e) {
   if (e.code != Errc::not_found) return false;
   std::lock_guard lk(mu_);
-  auto it = created_.find(resource);
+  auto it = created_.find(resource.substr(0, resource.find('\x01')));
   return it != created_.end() && Clock::now() - it->second <= kSettling;
 }
 

@@ -22,11 +22,14 @@ kafka_port = 9092
 | `kafka_port` | 0 (off) | TCP port, on `tcp_host`. Uses TLS when the broker listener does |
 | `kafka_advertised` | automatic | the address clients are told to use: `host:port`, or in a cluster `1=host:port,2=host:port,3=host:port` by `replication_id` |
 | `kafka_auto_create_partitions` | 0 (never) | topics created on first use get this many partitions |
+| `kafka_topic_leaders` | 1 | in a cluster: leaders of a new topic, see [below](#several-leaders-for-one-topic) |
 | `kafka_max_txn_bytes` | 64 MiB | largest open transaction; its records are held in memory until the commit |
 | `auth_scram_iterations` | 0 (off) | SCRAM logins, see [below](#authentication) |
 
 `kafka_advertised` is needed when clients reach the server through NAT, a proxy or a name:
 a Kafka client connects first to its `bootstrap.servers`, then to the advertised address.
+In a cluster it is also needed when the nodes use different `kafka_port`s: without it a node
+assumes that the others use its own port.
 
 ## Supported APIs and versions
 
@@ -47,12 +50,12 @@ log says `UNSUPPORTED_VERSION` with the API and version). An unknown version of
 | Heartbeat | 0–2 | | AddOffsetsToTxn ² | 0–2 |
 | LeaveGroup | 0–2 | | EndTxn ² | 0–2 |
 | OffsetCommit | 2–6 | | TxnOffsetCommit ² | 0–3 |
-| OffsetFetch | 1–5 | | DescribeGroups | 0–4 |
+| OffsetFetch | 1–7 | | DescribeGroups | 0–4 |
 | ListGroups | 0–2 | | DeleteGroups | 0–1 |
 
 ¹ Advertised from 0, because librdkafka looks for version 0 to recognise a broker;
 versions 0–2 are refused.
-² Single node only; a cluster does not offer them.
+² In a cluster, see [below](#transactions-in-a-cluster).
 
 Record batches must have format v2 (Kafka 0.11 and later). Their CRC-32C is checked.
 gzip, snappy, lz4 and zstd batches are decompressed by RStratix's own decoders.
@@ -109,9 +112,26 @@ recognised only within its deduplication window.
   the cluster's replica count (or -1); any other is refused. Replicas that are added later
   get a copy too, and clients see them as brokers.
 - Streams that exist on one node only are not shown to Kafka clients.
-- All partitions of a topic have the same leader.
+- All partitions of a topic have the same leader, unless it was created with
+  [several](#several-leaders-for-one-topic).
+- Creating a topic is answered when its leaders are elected (after 10 s at the latest), and a
+  list of topics waits up to 3 s for the first leader of a new one.
 - The node leading `__kafka_offsets` coordinates every consumer group. When it fails, the
   committed offsets are on the others; members join again.
+
+### Several leaders for one topic
+
+With one leader, one node takes all writes of a topic. `kafka_topic_leaders = N` spreads the
+partitions of new topics over up to N leaders on different nodes. For one topic, set
+`rstratix.leaders` when creating it:
+
+```bash
+kafka-topics.sh --bootstrap-server n1:9092 --create --topic events --partitions 12 --config rstratix.leaders=6
+```
+
+- Clients need no change: they send to the leader of each partition, as with Kafka.
+- The number cannot be changed later, and is at most the number of partitions.
+- What it costs, and what else changes: [REPLICATION.md](REPLICATION.md#several-leaders-for-one-stream).
 
 ### Transactions in a cluster
 

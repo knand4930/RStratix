@@ -58,6 +58,7 @@ struct Config {
   std::uint16_t kafka_port = 0;  // TCP port for Kafka clients (0 = off)
   std::string kafka_advertised;  // address told to Kafka clients: host:port, or 1=host:port,2=...
   std::uint32_t kafka_auto_create_partitions = 0;  // topics created on first use get this many (0 = never)
+  std::uint32_t kafka_topic_leaders = 1;           // `leaders` of replicated topics created by Kafka clients
   std::size_t kafka_max_txn_bytes = 64 << 20;      // largest open Kafka transaction (held in memory)
   std::string http_host = "127.0.0.1";
   std::uint16_t http_port = 7480;

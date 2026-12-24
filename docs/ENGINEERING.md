@@ -277,3 +277,59 @@ The journal now records the compaction floor, and recovery restores it (regressi
 The same work made retry state durable: a queue's delivery count and next attempt time
 are journaled on every requeue. A job that keeps failing across broker restarts is still
 dead-lettered at `max_deliveries`.
+
+## 9. Storage and processor features, measured
+
+Unreleased (0.17). Rule: a variant is added only where a benchmark gains at least 10 %.
+Measured on 2026-12-24.
+
+### Appends that must reach the disk
+
+One writer appends and flushes; flushes per second (test program not in the repository):
+
+| Method | 4 KiB, gp3 | 64 KiB, gp3 | 4 KiB, NVMe | 64 KiB, NVMe |
+|---|---|---|---|---|
+| file grows, `fdatasync` | 261 | 290 | 306 | 303 |
+| space reserved with `fallocate` | 225 | 307 | 311 | 293 |
+| **zeros written ahead** | **1,246** | **1,004** | **421** | **428** |
+| zeros ahead and `O_DIRECT` | 1,278 | 1,046 | 441 | 435 |
+| zeros ahead and `io_uring` (linked write and flush) | 896 | 419 | 436 | 417 |
+
+gp3 is a network volume of an AWS virtual machine (ext4), NVMe the disk of a workstation (ext4).
+
+- **Adopted: zeros written ahead in the Raft log.** A flush that makes a file longer also
+  commits the file system's journal; one that overwrites written blocks does not. Segments
+  already did this with `fsync=always`; the Raft log, for which every replicated write
+  waits, did not. It now writes 64 KiB to 1 MiB ahead, and nothing for appends from 256 KiB,
+  which gain nothing.
+- **Rejected: `O_DIRECT`** (3 to 5 % more) **and `io_uring`** (no gain, or slower). There is one
+  append per flush, so there are no system calls to save.
+
+Effect on a replicated queue, three nodes on one virtual machine with one gp3 volume, 200-byte jobs:
+
+| | Before | After |
+|---|---|---|
+| One publisher, one job at a time: median | 2.66 ms | 0.96 ms |
+| 16 publishers, one job at a time each | 1,650 jobs/s | 5,400 jobs/s |
+| Batches of 1,000 | 96,000 jobs/s | 93,700 jobs/s (the zeros are written too) |
+
+### Compute kernels with AVX2 and AVX-512
+
+The same C++ kernels, compiled for each instruction set, results identical bit for bit
+(AVX2). Time per call at 1,000 samples, AMD Zen 4:
+
+| Kernel | baseline | AVX2 | AVX-512 |
+|---|---|---|---|
+| summary | 1,408 ns | 1,409 ns | 1,326 ns |
+| linreg | 2,498 ns | 2,512 ns | 2,169 ns |
+| zscore | 100 ns | 102 ns | 103 ns |
+| ewma | 1,589 ns | 1,588 ns | 1,591 ns |
+| quantiles | 2,888 ns | 2,795 ns | 2,980 ns |
+
+**Rejected.** Only `linreg` gains 13 % with AVX-512. A kernel takes about 5 ns of the 250 ns that a
+message costs in the `aggregate` processor, so nobody would notice.
+
+### Memory of the nearest processor (NUMA)
+
+**Not done:** no machine with more than one NUMA node was available, and nothing is added
+without a measurement. `cpu_affinity` pins the I/O and cache threads.

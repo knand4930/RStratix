@@ -225,6 +225,7 @@ void UdpServer::frame(const proto::FrameView& f, const std::string& token, const
   if (auto* R = srv_.replication()) {
     std::vector<Message> one;
     if (f.op == Op::PUB_STREAM && R->is_replicated_stream(dest)) {
+      if (Replication::internal(dest)) return to->error(corr, {Errc::forbidden, "stream " + dest + " is written by the server only"});
       one.push_back(std::move(m));
       return R->publish_stream(dest, std::move(one), part, [to, corr](Result<std::vector<PublishAck>> a) {
         if (!a) return to->error(corr, a.error());

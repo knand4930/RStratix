@@ -42,6 +42,7 @@ json::object StreamConfig::to_json() const {
   o["producer_sequences"] = producer_sequences;
   o["max_producers"] = max_producers;
   o["replicas"] = replicas;
+  if (leaders > 1) o["leaders"] = leaders;
   o["follower_reads"] = follower_reads;
   o["partitioner"] = partitioner;
   o["partitioner_params"] = partitioner_params;
@@ -86,6 +87,12 @@ Result<StreamConfig> StreamConfig::from_json(const json::object& o) {
   c.max_producers = jsonu::num<std::size_t>(o, "max_producers", 10'000);
   if (c.producer_sequences && !c.max_producers) return err(Errc::invalid_argument, "max_producers must be >= 1");
   c.replicas = std::max<std::uint32_t>(1, jsonu::num<std::uint32_t>(o, "replicas", 1));
+  c.leaders = std::max<std::uint32_t>(1, jsonu::num<std::uint32_t>(o, "leaders", 1));
+  if (c.leaders > 1) {
+    if (c.replicas < 2) return err(Errc::invalid_argument, "leaders needs a replicated stream (replicas > 1)");
+    if (c.leaders > c.partitions) return err(Errc::invalid_argument, "leaders must not exceed partitions");
+    if (c.leaders > 64) return err(Errc::invalid_argument, "leaders must not exceed 64");
+  }
   c.follower_reads = jsonu::boolean(o, "follower_reads", false);
   if (c.replicas > 1) {
     if (std::any_of(c.subjects.begin(), c.subjects.end(), [&](auto& s) { return s != c.name; }))
@@ -641,6 +648,7 @@ Result<void> Stream::update(const StreamConfig& next) {
   if (next.name != cfg_.name) return err(Errc::invalid_argument, "stream name cannot change");
   if (next.storage != cfg_.storage) return err(Errc::invalid_argument, "storage backend cannot change");
   if (next.replicas != cfg_.replicas) return err(Errc::invalid_argument, "replicas cannot change; create a new stream");
+  if (next.leaders != cfg_.leaders) return err(Errc::invalid_argument, "leaders cannot change; create a new stream");
   if (next.partitions < cfg_.partitions)
     return err(Errc::invalid_argument, "partition count can only increase (key ordering would break)");
   if (next.partitioner != cfg_.partitioner || next.partitioner_params != cfg_.partitioner_params) {
@@ -718,9 +726,15 @@ std::shared_ptr<Stream::Replicator> Stream::replicator() const {
   return replicator_;
 }
 
-std::optional<Error> Stream::read_refusal() const {
+bool Stream::leads_or_follows(std::uint32_t p) const {
+  if (!replicated_) return true;
+  auto r = replicator();
+  return r && (r->leading(p) || (config().follower_reads && !r->read_refusal(p)));
+}
+
+std::optional<Error> Stream::read_refusal(std::optional<std::uint32_t> p) const {
   if (!replicated_) return std::nullopt;
-  if (auto r = replicator()) return r->read_refusal();
+  if (auto r = replicator()) return r->read_refusal(p);
   return Error{Errc::unavailable, "replicated stream: replication is not running on this node (starting, stopping or not configured)"};
 }
 
@@ -741,7 +755,9 @@ Result<std::vector<std::uint32_t>> Stream::prepare_replicated(std::vector<Messag
         return err(Errc::limit_exceeded, "message exceeds max_record_bytes");
       if (auto c = check_sequence_locked(m, partition.has_value()); !c) return std::unexpected(c.error());
       if (!m.timestamp_ms) m.timestamp_ms = now;
-      out.push_back(partition ? *partition : select_locked(m));
+      // With several leaders a repeated id must reach the leader that knows it.
+      if (cfg_.leaders > 1 && !partition && m.key.empty() && !m.msg_id.empty()) out.push_back(crc32c(m.msg_id) % static_cast<std::uint32_t>(parts_.size()));
+      else out.push_back(partition ? *partition : select_locked(m));
     }
   } catch (const std::exception& e) {
     return err(Errc::internal, std::string("partition selection failed: ") + e.what());

@@ -21,6 +21,7 @@
 #include "rstratix/broker/broker.hpp"
 #include "rstratix/node/federation.hpp"
 #include "rstratix/node/replication.hpp"
+#include "rstratix/node/transactions.hpp"
 #include "rstratix/common/config.hpp"
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/http/http_server.hpp"
@@ -312,6 +313,7 @@ class Runtime {
   bool unclean_ = false;
   std::string bootstrap_path_;
   std::unique_ptr<Broker> broker_;
+  std::unique_ptr<ReplicatedTransactions> txns_;  // outlives repl_, which may still answer it
   std::unique_ptr<Replication> repl_;  // Raft-replicated queues (replication_id != 0)
   std::unique_ptr<Federation> federation_;  // links pulling remote streams/queues
   std::shared_ptr<auth::TokenStore> tokens_;

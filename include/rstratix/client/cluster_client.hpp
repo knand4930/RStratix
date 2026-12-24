@@ -36,6 +36,10 @@ class ClusterClient {
 
   // ---- streams. A message without msg_id gets one, so that a retry is recognised
   // (within the stream's dedup_window_ms; keep it longer than retry_timeout).
+  // All messages are stored or none, on replicated streams and queues. Messages without an
+  // id get one, so that a transaction whose answer was lost is not stored twice when it is
+  // sent again (streams with deduplication, queues with dedup_window_ms).
+  Result<std::vector<Client::TxnAck>> publish_txn(std::vector<Client::TxnItem> items);
   Result<proto::PubAckBody> publish_stream(const std::string& stream, Message m, std::optional<std::uint32_t> partition = std::nullopt);
   Result<std::vector<proto::PubAckBody::StreamAck>> publish_batch(const std::string& stream, std::vector<Message> msgs);
   Result<std::vector<Message>> fetch(const std::string& stream, std::uint32_t partition, std::uint64_t offset, std::uint32_t max_msgs = 1000,

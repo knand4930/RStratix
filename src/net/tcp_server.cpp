@@ -19,6 +19,7 @@
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
+#include "rstratix/kafka/async.hpp"
 #include "rstratix/net/protocol.hpp"
 #include "rstratix/ops/sysinfo.hpp"
 #include "rstratix/ops/trace.hpp"
@@ -1146,8 +1147,25 @@ class Session final : public SessionBase {
     auto span = trace::start_publish(st, ms);
     if (auto* R = srv_.replication(); R && R->is_replicated_stream(st)) {
       auto self = std::static_pointer_cast<Session>(shared_from_this());
+      if (gate && R->stream_leaders(st) > 1) {
+        // Its parts go to several nodes: only waiting for each publish keeps the next one
+        // behind it.
+        auto res = co_await kafka::await_callback<Result<std::vector<PublishAck>>>([&](auto cb) { R->publish_stream(st, std::move(ms), part, std::move(cb)); });
+        if (span) res ? span->ok() : span->fail(res.error().message);
+        if (!res) {
+          reply_err(corr, res.error());
+          co_return;
+        }
+        closer.g = nullptr;
+        send_stream_acks(corr, std::move(*res), batch);
+        co_return;
+      }
       std::function<bool()> admit;
       if (gate) admit = [gate] { return !gate->load(); };
+      if (Replication::internal(st)) {
+        reply_err(corr, {Errc::forbidden, "stream " + st + " is written by the server only"});
+        co_return;
+      }
       closer.g = nullptr;
       R->publish_stream(st, std::move(ms), part, [self, corr, batch, gate, span](Result<std::vector<PublishAck>> res) {
         if (span) res ? span->ok() : span->fail(res.error().message);
@@ -1523,7 +1541,9 @@ class Session final : public SessionBase {
         }
         // It waits for the transaction log: not on this thread, which serves other clients.
         Result<std::vector<Broker::TxnAck>> res = err(Errc::unavailable, "");
-        try {
+        if (auto ext = b_.txn_extension_for(items)) {
+          res = co_await kafka::await_callback<Result<std::vector<Broker::TxnAck>>>([&](auto cb) { ext(std::move(items), std::move(cb)); });
+        } else try {
           res = co_await exec::offload("transaction", [this, items = std::move(items)]() mutable { return b_.publish_txn(std::move(items)); });
         } catch (const exec::Overloaded& e) {
           res = err(Errc::unavailable, e.what());
@@ -1644,7 +1664,7 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown stream/partition"});
           break;
         }
-        if (auto no = s->read_refusal()) {
+        if (auto no = s->read_refusal(part)) {
           reply_err(f.corr, *no);
           break;
         }

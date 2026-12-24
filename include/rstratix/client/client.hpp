@@ -18,6 +18,7 @@
 #include "rstratix/broker/errors.hpp"
 #include "rstratix/common/message.hpp"
 #include "rstratix/broker/schema.hpp"
+#include "rstratix/client/batch_window.hpp"
 #include "rstratix/net/protocol.hpp"
 
 namespace rstratix::client {
@@ -189,18 +190,22 @@ class Client {
   class StreamProducer;
   class EventProducer;
   class AckBatcher;
-  // Adaptive batching producer for one queue: a message is sent at once while fewer than
-  // `max_in_flight` batches await the broker (no added latency at low load); under load,
-  // messages accumulate while batches are in flight and travel as one PUB_QUEUE_BATCH.
-  // The client must outlive the producer.
-  // Adaptive batching for subject publishes (PUB_MULTI): streams capturing the subjects
-  // get one batched write, subscribers get every message. Done -> subscribers reached.
-  std::shared_ptr<EventProducer> event_producer(std::size_t max_batch = 1000, std::size_t max_in_flight = 4);
-  // Same adaptive batching for a stream (PUB_BATCH): each batch is stored all-or-nothing.
-  std::shared_ptr<StreamProducer> stream_producer(const std::string& stream, std::size_t max_batch = 1000,
-                                                  std::size_t max_in_flight = 4);
+  // Batching producers: a message is sent at once while fewer than `max_in_flight` batches
+  // await the broker (no added latency at low load); under load, messages accumulate while
+  // batches are in flight and travel together. A batch also ends at BatchWindow::kMaxBytes.
+  // `target_ms` > 0 makes the batches dynamic: the producer measures how fast the broker
+  // stores, and keeps only as much in flight as leaves a message waiting there for about
+  // that long behind others; max_batch * max_in_flight stays the upper limit. See
+  // batch_window.hpp. The client must outlive the producer.
   std::shared_ptr<QueueProducer> queue_producer(const std::string& queue, std::size_t max_batch = 1000,
-                                                std::size_t max_in_flight = 4);
+                                                std::size_t max_in_flight = 4, std::uint32_t target_ms = 0);
+  // For a stream (PUB_BATCH): each batch is stored all-or-nothing.
+  std::shared_ptr<StreamProducer> stream_producer(const std::string& stream, std::size_t max_batch = 1000,
+                                                  std::size_t max_in_flight = 4, std::uint32_t target_ms = 0);
+  // For subject publishes (PUB_MULTI): streams capturing the subjects get one batched
+  // write, subscribers get every message. Done -> subscribers reached.
+  std::shared_ptr<EventProducer> event_producer(std::size_t max_batch = 1000, std::size_t max_in_flight = 4,
+                                                std::uint32_t target_ms = 0);
   // Batching acknowledger: acks queued while the I/O thread is busy go out as one
   // Q_ACK_BATCH (fire-and-forget; a lost ack only means a redelivery).
   std::shared_ptr<AckBatcher> ack_batcher(const std::string& queue, std::size_t max_batch = 1000);
@@ -253,18 +258,18 @@ class Client::QueueProducer : public std::enable_shared_from_this<Client::QueueP
   // `done` runs on the client's I/O thread once the batch is stored (must not block).
   void publish(Message m, Done done);
   std::future<Result<std::uint64_t>> publish(Message m);
+  std::size_t in_flight_limit();  // messages; moves with `target_ms`
 
  private:
   friend class Client;
-  QueueProducer(Client& c, std::string queue, std::size_t max_batch, std::size_t max_in_flight)
-      : c_(c), queue_(std::move(queue)), max_batch_(std::max<std::size_t>(1, max_batch)), max_in_flight_(std::max<std::size_t>(1, max_in_flight)) {}
+  QueueProducer(Client& c, std::string queue, std::size_t max_batch, std::size_t max_in_flight, std::uint32_t target_ms)
+      : c_(c), queue_(std::move(queue)), window_(max_batch, max_in_flight, target_ms) {}
   void pump(std::unique_lock<std::mutex>& lk);
   Client& c_;
   std::string queue_;
-  std::size_t max_batch_, max_in_flight_;
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;
-  std::size_t in_flight_ = 0;
+  BatchWindow window_;  // mu_
 };
 
 // Client-side schema handling: schemas are fetched once and cached compiled.
@@ -293,18 +298,18 @@ class Client::StreamProducer : public std::enable_shared_from_this<Client::Strea
   // `done` runs on the client's I/O thread once the batch is stored (must not block).
   void publish(Message m, Done done);
   std::future<Result<Ack>> publish(Message m);
+  std::size_t in_flight_limit();  // messages; moves with `target_ms`
 
  private:
   friend class Client;
-  StreamProducer(Client& c, std::string stream, std::size_t max_batch, std::size_t max_in_flight)
-      : c_(c), stream_(std::move(stream)), max_batch_(std::max<std::size_t>(1, max_batch)), max_in_flight_(std::max<std::size_t>(1, max_in_flight)) {}
+  StreamProducer(Client& c, std::string stream, std::size_t max_batch, std::size_t max_in_flight, std::uint32_t target_ms)
+      : c_(c), stream_(std::move(stream)), window_(max_batch, max_in_flight, target_ms) {}
   void pump(std::unique_lock<std::mutex>& lk);
   Client& c_;
   std::string stream_;
-  std::size_t max_batch_, max_in_flight_;
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;
-  std::size_t in_flight_ = 0;
+  BatchWindow window_;  // mu_
 };
 
 class Client::EventProducer : public std::enable_shared_from_this<Client::EventProducer> {
@@ -312,17 +317,17 @@ class Client::EventProducer : public std::enable_shared_from_this<Client::EventP
   using Done = std::function<void(Result<std::uint32_t>)>;
   void publish(Message m, Done done);  // m.subject is required
   std::future<Result<std::uint32_t>> publish(Message m);
+  std::size_t in_flight_limit();  // messages; moves with `target_ms`
 
  private:
   friend class Client;
-  EventProducer(Client& c, std::size_t max_batch, std::size_t max_in_flight)
-      : c_(c), max_batch_(std::max<std::size_t>(1, max_batch)), max_in_flight_(std::max<std::size_t>(1, max_in_flight)) {}
+  EventProducer(Client& c, std::size_t max_batch, std::size_t max_in_flight, std::uint32_t target_ms)
+      : c_(c), window_(max_batch, max_in_flight, target_ms) {}
   void pump(std::unique_lock<std::mutex>& lk);
   Client& c_;
-  std::size_t max_batch_, max_in_flight_;
   std::mutex mu_;
   std::deque<std::pair<Message, Done>> q_;
-  std::size_t in_flight_ = 0;
+  BatchWindow window_;  // mu_
 };
 
 class Client::AckBatcher : public std::enable_shared_from_this<Client::AckBatcher> {

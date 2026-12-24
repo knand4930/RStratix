@@ -17,9 +17,12 @@ namespace asio = boost::asio;
 
 // Below the range the kernel gives to outgoing connections, and starting at a random place:
 // a port must still be free when a stopped node comes back on it, also when several test
-// processes run at once.
+// processes run at once. Each port is reserved for this process by a UDP socket on the same
+// number, which does not hinder TCP: otherwise a client of a stopped node could reach the
+// cluster of another process.
 inline std::vector<int> free_ports(int n) {
-  asio::io_context io;
+  static asio::io_context io;
+  static std::vector<asio::ip::udp::socket> reserved;
   std::vector<int> out;
   std::random_device rd;
   for (int p = 20000 + static_cast<int>(rd() % 12000); static_cast<int>(out.size()) < n; p = p >= 32000 ? 20000 : p + 1) {
@@ -27,7 +30,13 @@ inline std::vector<int> free_ports(int n) {
     boost::system::error_code ec;
     a.open(asio::ip::tcp::v4(), ec);
     a.bind({asio::ip::make_address("127.0.0.1"), static_cast<std::uint16_t>(p)}, ec);
-    if (!ec) out.push_back(p);
+    if (ec) continue;
+    asio::ip::udp::socket u(io);
+    u.open(asio::ip::udp::v4(), ec);
+    u.bind({asio::ip::make_address("127.0.0.1"), static_cast<std::uint16_t>(p)}, ec);
+    if (ec) continue;
+    reserved.push_back(std::move(u));
+    out.push_back(p);
   }
   return out;
 }

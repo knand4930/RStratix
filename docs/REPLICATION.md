@@ -153,8 +153,7 @@ Limits in this release:
 - **Overflow:** a full replicated queue refuses publishes (`reject_publish`), whatever
   `overflow` is set to.
 - **Subject capture:** replicated queues take direct publishes only.
-- **Not yet supported:** `queue.update`, `queue.purge`, and transactions on replicated
-  queues.
+- **Not yet supported:** `queue.update` and `queue.purge`.
 - **Consumers after failover:** a consumer still attached to an old leader that lost
   leadership gets errors on ack, and on `Q_PREFETCH`. It should reconnect to the leader
   named in the error (`ClusterClient` does).
@@ -169,8 +168,9 @@ rsxctl admin '{"op":"stream.info","name":"orders"}'      # "replication": role, 
 rsxctl admin '{"op":"replication.transfer","kind":"stream","name":"orders","to":3}'
 ```
 
-- **One Raft group per stream.** One node leads all its partitions. A batch is stored
-  completely or not at all, across partitions, and offsets are the same on every node.
+- **One leader per stream, unless [you ask for more](#several-leaders-for-one-stream).** One
+  Raft group and one node lead all its partitions. A batch is stored completely or not at
+  all, across partitions, and offsets are the same on every node.
 - **Acknowledged** means a majority has the message in its Raft log. An acknowledged message
   survives the loss of any one of three nodes.
 - **Duplicates** are recognised after a failover as before it. A new leader first applies
@@ -194,11 +194,61 @@ Limits of replicated streams:
   the stream follows the cluster: it gets a copy on every replica that is added, and
   creating it again with the old number is still accepted. An unreplicated stream cannot be converted: create a new one and copy.
 - `storage` must be `file`.
-- They take direct publishes only: no subject capture, no exchange bindings, no
-  `publish_txn`. Kafka clients can use transactions on them
-  ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)). Pipelines and federation links can write to them.
+- They take direct publishes only: no subject capture and no exchange bindings. Pipelines,
+  federation links and [transactions](#transactions) can write to them.
 - **Every node must run 0.16 or later before the first replicated stream is created.** Older
   versions do not know the entries.
+
+## Several leaders for one stream
+
+Unreleased (0.17). With one leader, one machine takes all writes of a stream. `leaders` spreads
+its partitions over several:
+
+```bash
+rsxctl admin '{"op":"stream.create","config":{"name":"events","partitions":12,"leaders":6,"replicas":3}}'
+rsxctl admin '{"op":"stream.info","name":"events"}'      # "replication": "partition_leaders"
+```
+
+- **How it works.** Partition `p` belongs to Raft group `p mod leaders`. Each group has its own
+  leader. The nodes spread the leaders evenly, also after a failure. Group 0 keeps the
+  configuration and the consumer groups.
+- **When it helps:** when one machine's processor, disk or network is the limit. A stream that
+  one machine can handle gets no faster.
+- **Clients** may publish to any replica, which passes each part on to its leader.
+  `ClusterClient` and Kafka clients go to the right leader directly.
+- **A batch is stored completely or not at all per leader, not across leaders.** If a part
+  fails, the error says that a part of the batch was stored. Give messages a `msg_id` and send
+  the batch again: what is there is not stored twice.
+- **Messages with a `msg_id` but no key** go to a partition chosen by the id, so that a repeat
+  finds the first one.
+- **Ordered publishing** (`ordered_publish`) waits for each publish on such a stream.
+- **Fixed at creation:** 1 (default) to 64, and at most the number of partitions.
+
+> **Upgrade every node first.** Older versions do not know these streams.
+
+## Transactions
+
+Unreleased (0.17). `publish_txn` stores messages in several replicated streams and queues: all of
+them or none.
+
+- **How it works.** The whole transaction is one record in the replicated stream
+  `__transactions`; when a majority has it, it is decided. The node leading that stream then
+  writes the parts to their destinations. If it fails, the next one goes on. Every
+  destination remembers the last transaction it applied, so none is applied twice.
+- **Answer:** the client is told when every part is stored. If the leader changes meanwhile,
+  the result is an error that says the outcome is unknown. Give the messages a `msg_id` and
+  send the transaction again: it is stored once.
+- **No read isolation.** The parts become readable one after another, normally within
+  milliseconds.
+- **Limits:** 10,000 messages and 16 MiB for one transaction. All destinations must be replicated: a
+  transaction cannot mix them with queues or streams of one node.
+- **Cost:** every message is replicated twice, and all transactions go through one node.
+- An offset of 2^64−1 in the answer means: stored, but the position is not known, because
+  an earlier attempt stored it.
+
+> **Upgrade every node first.** Older versions do not understand the entries.
+
+Kafka clients have transactions of their own ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)).
 
 ## Add, remove and replace replicas
 

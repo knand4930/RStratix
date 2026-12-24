@@ -201,7 +201,8 @@ class Queue {
   // Leader-side checks before proposing: dedup, max_length/max_length_bytes, TTL and
   // timestamp stamping. Returns, per message, -1 = accepted (to propose), or the result
   // to reply with (a duplicate's original sequence, or an error).
-  std::vector<std::optional<Result<std::uint64_t>>> prepare_replicated(std::vector<Message>& ms);
+  // `committed`: messages of a transaction that has been decided; limits no longer count.
+  std::vector<std::optional<Result<std::uint64_t>>> prepare_replicated(std::vector<Message>& ms, bool committed = false);
   // Stores every message unconditionally; returns the first sequence assigned.
   std::uint64_t apply_publish(std::vector<Message> ms);
   // Settles (removes) sequences in any state; unknown ones are ignored.

@@ -330,6 +330,62 @@ TEST("raft/group storage: truncate-append, torn tail, compaction and snapshot in
   }
 }
 
+TEST("raft/group storage: a crash at any byte of the space written ahead loses nothing that was flushed") {
+  rtest::TempDir d;
+  auto log = d.path / "log";
+  auto s = DiskStorage::open(d.str(), true);
+  s->load();
+  auto image = [&] {
+    std::ifstream f(log, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  std::string before, after;  // the file around the last save
+  std::uint64_t end = 0;
+  for (std::uint64_t i = 1; i <= 40; ++i) {
+    before = image();
+    end = s->bytes();
+    Ready r;
+    r.entries = {ent(1, i, std::string(i * 97, static_cast<char>('a' + i % 26)))};
+    r.hard_state = HardState{1, 1, i - 1};
+    s->save(r);
+  }
+  after = image();
+  CHECK(after.size() > s->bytes());           // space was written ahead ...
+  CHECK_EQ(before.size(), after.size());      // ... and the last save did not make the file longer
+  const auto written = s->bytes() - end;
+  auto load = [&](const std::string& bytes) {
+    rtest::TempDir copy;
+    std::ofstream(copy.path / "log", std::ios::binary) << bytes;
+    auto st = DiskStorage::open(copy.str(), true)->load();
+    auto again = DiskStorage::open(copy.str(), true)->load();  // what the first one cut stays away
+    CHECK_EQ(again.entries.size(), st.entries.size());
+    for (std::uint64_t i = 0; i < st.entries.size(); ++i) CHECK(st.entries[i].data == std::string((i + 1) * 97, static_cast<char>('a' + (i + 1) % 26)));
+    return st.entries.size();
+  };
+  CHECK_EQ(load(after), 40u);
+  // The last save cut off after `k` bytes; or only its end reached the disk.
+  for (std::uint64_t k = 0; k <= written; k += k < 24 || k + 24 > written ? 1 : 61) {
+    auto torn = before;
+    torn.replace(end, k, after, end, k);
+    CHECK(load(torn) >= 39);
+    auto late = after;
+    std::fill_n(late.begin() + static_cast<std::ptrdiff_t>(end), k, '\0');
+    CHECK(load(late) >= 39);
+  }
+  // Closed normally the file ends with the last record, and it can go on from there.
+  auto size = s->bytes();
+  s.reset();
+  CHECK_EQ(std::filesystem::file_size(log), size);
+  s = DiskStorage::open(d.str(), true);
+  CHECK_EQ(s->load().entries.size(), 40u);
+  s->compact(30, 1, {1}, {}, "snap");
+  Ready r;
+  r.entries = {ent(2, 41, "z")};
+  s->save(r);
+  s.reset();
+  CHECK_EQ(DiskStorage::open(d.str(), true)->load().entries.size(), 11u);
+}
+
 // ------------------------------------------------------------------ replication
 TEST("raft/group: elects a leader, replicates 1000 concurrent proposals, follower proposals get not_leader") {
   Cluster c(3);
