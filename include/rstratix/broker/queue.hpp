@@ -182,6 +182,7 @@ class Queue {
   std::uint32_t shard_count() const { return shards_; }
   const std::string& name() const { return name_; }
   Result<void> update(const QueueConfig& next);
+  Result<void> check_update(const QueueConfig& next) const;  // whether update() would take it
   boost::json::object info() const;
   std::size_t depth() const;  // ready + delayed
 
@@ -205,6 +206,16 @@ class Queue {
   void set_replicated(RemovedFn on_removed, RetryFn on_retry = {}, std::function<bool()> leads = {});
   void set_schema_registry(std::shared_ptr<const SchemaRegistry> r) { schemas_ = std::move(r); }
   void apply_retry(const Retry& r);
+  // Emptying a replicated queue. The leader's plan names what stays: jobs being worked on
+  // and dead letters on their way. Until end_purge() nothing is handed out here, so that no
+  // worker gets a job which the entry then removes. Every copy applies the same plan.
+  struct Purge {
+    std::uint64_t upto = 0;           // everything below, except ...
+    std::vector<std::uint64_t> keep;  // ... these, ascending
+  };
+  Purge begin_purge();
+  void end_purge();
+  std::size_t apply_purge(const Purge& p);  // how many jobs this copy removed
   bool replicated() const;
   // Leader-side checks before proposing: dedup, max_length/max_length_bytes, TTL and
   // timestamp stamping. Returns, per message, -1 = accepted (to propose), or the result
@@ -300,6 +311,8 @@ class Queue {
   static thread_local Sending* sending_;
   bool send_dead(Effects& fx);
   void settle_dead(std::span<const std::uint64_t> stored, std::span<const std::uint64_t> failed, Effects& fx);
+  Result<void> check_update_locked(const QueueConfig& next) const;
+  std::uint64_t skip_backlog_locked(std::uint64_t from, std::uint64_t to);
   bool decides_locked() const { return !replicated_ || (leads_ && leads_()); }
   void dispatch_locked(Effects& fx, std::int64_t now);
   void make_ready_locked(Entry& e);
@@ -387,6 +400,7 @@ class Queue {
   std::set<std::uint64_t> cancelled_;       // in-flight jobs cancelled (worker feedback), bounded
   std::deque<std::uint64_t> cancelled_order_;
   std::uint64_t cancelled_n_ = 0;
+  int purging_ = 0;  // begin_purge() without its end_purge(): nothing is handed out
   Result<Entry*> lease_locked(std::uint64_t tag, std::uint64_t owner);
 
   mutable std::mutex mu_;

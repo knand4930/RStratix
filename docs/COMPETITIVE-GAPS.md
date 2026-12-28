@@ -154,7 +154,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 5. Exchanges that reach replicated queues
 
-- **Status now:** Routing uses the local publish path, which refuses replicated queues; replicated streams are refused too (`src/broker/broker.cpp:1126-1160`). `bind` accepts a replicated queue although each publish to it will fail (`src/broker/broker.cpp:1063-1073`). Exchanges, bindings and pipelines are in the local journal. HTTP publish (`src/http/http_server.cpp:1260`) and federation (`src/node/federation.cpp:282`) into a replicated queue are refused. So are `queue.update` and `queue.purge` (`src/node/replication.cpp:1423-1424`).
+- **Status now:** Routing uses the local publish path, which refuses replicated queues; replicated streams are refused too (`src/broker/broker.cpp:1126-1160`). `bind` accepts a replicated queue although each publish to it will fail (`src/broker/broker.cpp:1063-1073`). Exchanges, bindings and pipelines are in the local journal. HTTP publish (`src/http/http_server.cpp:1260`) and federation (`src/node/federation.cpp:282`) into a replicated queue are refused. `queue.update` and `queue.purge` work since 0.18 (not released yet).
 - **Who does better:** RabbitMQ replicates exchanges, bindings and policies to all nodes ([definitions](https://www.rabbitmq.com/docs/definitions)), and a client on any node reaches any queue ([clustering](https://www.rabbitmq.com/docs/clustering)).
 - **Gap:** Functional. An application must choose between routing and replication.
 - **Root cause:** Replication was added below the publish call for direct publishes only. `Broker` cannot reach the leader by itself.
@@ -165,7 +165,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
   2. Add the publish hook, shared with gap 1.
   3. Route replicated targets through it; use the transaction path when one message has several targets.
   4. Replicate the topology.
-  5. Add purge and update entries for queues, like those for streams.
+  5. ~~Add purge and update entries for queues, like those for streams.~~ Done for 0.18.
 - **Dependencies and risks:** Gap 4 for the new entries. A partial fan-out needs a clear rule: all targets or an error.
 - **Tests:** Direct, topic, fanout and headers exchanges with mixed targets. Leader change during fan-out. Declare on one node, publish on another.
 - **Acceptance criteria:** All exchange types deliver to replicated queues from any node. 0 acknowledged messages lost with 20 leader kills. A binding is usable on every node within 1 second.

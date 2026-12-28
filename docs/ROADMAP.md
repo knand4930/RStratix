@@ -146,6 +146,9 @@ Done (v0.5):
   - fix: a consumer could start from offsets that an open transaction was about to replace;
   - transactions no longer share one lock and leave no header on messages; stream counters
     survive restarts; `--version`; documentation in the release tarball.
+- **v0.18 (not released yet):**
+  - `queue.update` and `queue.purge` on replicated queues
+    ([REPLICATION.md](REPLICATION.md#change-or-empty-a-queue)); `rsxctl queue update`.
 
 Next:
 
@@ -155,7 +158,6 @@ Next:
 - A stream partition that is read from the Raft log, so that a message is written once per node
   instead of twice ([why](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)).
 - Subject capture on replicated streams.
-- Replicated queues: `queue.update` / `queue.purge`.
 - A choice of replicas per queue and stream (now: all of them);
   ack levels `leader` and `quorum`.
 - The full ordered roadmap is in [FEATURE-AUDIT.md](FEATURE-AUDIT.md).

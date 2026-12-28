@@ -75,11 +75,15 @@ bool is_host_port(std::string_view a) {
 constexpr std::uint64_t kMetaGroup = 1;
 constexpr std::uint64_t kQueueGroupBase = 1000;  // queue / stream group id = metadata index + base
 enum : std::uint8_t { kToPublish = 1, kToTruncate = 2, kToPurge = 3, kToTxn = 4 };  // requests to the leader of some partitions
-enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3, kTxn = 4 };
+enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3, kTxn = 4, kPurge = 5 };
 enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5, kSTxn = 6 };  // stream groups
 constexpr std::uint8_t kStreamManifest = 1;
 constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
-constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9;  // transport side channels
+constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10;  // transport side channels
+// What the entries of the logs may contain. A replica skips an entry it does not know, and
+// its copy would then differ: such entries are written once every replica in reach has at
+// least their level. 1: changing and emptying queues (0.18).
+constexpr std::uint64_t kEntryLevel = 1;
 constexpr std::uint64_t kCaughtUp = 2'000;  // entries a replica may be behind and still count as up to date
 constexpr std::size_t kMaxReplicas = 9;
 constexpr std::uint64_t kPartGroupStep = 1ull << 40;  // group ids of a stream's other leaders
@@ -146,6 +150,7 @@ struct QueueSM final : raft::StateMachine {
   std::atomic<bool> is_leader{false};
   std::atomic<std::uint64_t> leader{0};
   std::shared_ptr<std::atomic<bool>> serves = std::make_shared<std::atomic<bool>>(false);  // serving(), for the queue
+  std::map<std::uint64_t, std::size_t> purged;  // raft index -> jobs removed (mu)
   std::uint64_t self = 0;
   std::function<std::vector<std::uint64_t>()> peers;  // every replica id
   // Pulls one chunk [from, until) from `peer` (nullopt on failure / timeout).
@@ -234,6 +239,16 @@ struct QueueSM final : raft::StateMachine {
         rt.deliver_at = r.svarint();
         q->apply_retry(rt);
       }
+    } else if (op == kPurge) {
+      Queue::Purge p;
+      p.upto = r.varint();
+      p.keep.resize(r.varint());
+      std::uint64_t at = 0;
+      for (auto& k : p.keep) k = at += r.varint();
+      auto n = q->apply_purge(p);
+      std::lock_guard lk(mu);
+      purged[e.index] = n;
+      while (purged.size() > 1'000) purged.erase(purged.begin());
     }
   }
   // The snapshot is a manifest (source replica, next sequence): cheap to take, never
@@ -921,6 +936,13 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       return;
     }
     if (channel == kAddress) return learn_address(from, bytes);
+    if (channel == kLevelReq) {
+      if (bytes.size() < 8 || !transport) return;
+      std::string out(bytes.substr(0, 8));
+      Writer(out).varint(kEntryLevel);
+      transport->send_raw(from, kFetchResp, out);
+      return;
+    }
     if (channel == kPartReq) return on_part_request(from, bytes);
     if (channel == kAskReq || channel == kAskResp || channel == kTxnAskReq) {
       if (bytes.size() < 8) return;
@@ -1112,13 +1134,21 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     auto& name = res.name;
     auto& cfgj = res.config;
     auto gid = res.group;
-    if (find(name)) return;
     auto cfg = QueueConfig::from_json(cfgj);
+    if (find(name)) {  // open already: a change of its settings
+      if (auto q = broker.queue(name); cfg && q && q->config().to_json() != cfg->to_json())
+        if (auto u = broker.update_queue(*cfg); !u)
+          log::emit(log::Level::error, "replication", "cannot change replicated queue copy", {{"queue", name}, {"error", u.error().message}});
+      return;
+    }
     if (!cfg) {
       log::emit(log::Level::error, "replication", "invalid replicated queue configuration", {{"queue", name}, {"error", cfg.error().message}});
       return;
     }
-    if (auto c = broker.create_queue(*cfg); !c) {
+    auto c = broker.create_queue(*cfg);
+    // Settings changed while this node was down, or it stopped before it had stored them.
+    if (!c && c.error().code == Errc::already_exists) c = broker.update_queue(*cfg);
+    if (!c) {
       log::emit(log::Level::error, "replication", "cannot open replicated queue copy", {{"queue", name}, {"error", c.error().message}});
       return;
     }
@@ -1202,6 +1232,23 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     return s;
   }
 
+  // Whether every replica in reach understands entries of kEntryLevel. Older versions do not
+  // answer. One that is down is taken to be of the same version (management calls only).
+  Result<void> level_reached(const std::string& op) {
+    for (auto id : voters()) {
+      if (id == o.id || !transport || !transport->connected(id)) continue;
+      auto a = request(id, kLevelReq, [](Writer&) {}, 20);
+      std::uint64_t level = 0;
+      try {
+        if (a) level = Reader(*a).varint();
+      } catch (const std::exception&) {
+      }
+      if (level < kEntryLevel && transport->connected(id))
+        return err(Errc::unavailable, std::format("{} needs version 0.18 or later on every replica; replica {} did not confirm it", op, id));
+    }
+    return {};
+  }
+
   // Blocking helper for management calls (never on Raft threads).
   Result<void> wait(std::function<void(Replication::Done)> start, std::chrono::milliseconds timeout = std::chrono::seconds(15)) {
     auto p = std::make_shared<std::promise<Result<void>>>();
@@ -1253,6 +1300,18 @@ void MetaSM::apply(const raft::Entry& e) {
     }
     if (live) r->close(stream, name);
     else dropped.emplace(stream, name);
+  } else if (op == "queue.update") {
+    auto cfg = jsonu::obj(v, "config");
+    Replication::Impl::Resource res;
+    {
+      std::lock_guard lk(r->mu);
+      auto it = r->meta_state.find(Replication::Impl::key(false, jsonu::str(cfg, "name")));
+      // another group: deleted and created again since the change was asked for
+      if (it == r->meta_state.end() || it->second.group != jsonu::num<std::uint64_t>(v, "group", 0)) return;
+      it->second.config = cfg;
+      res = it->second;
+    }
+    if (live) r->open(res);
   } else if (op == "replicas") {
     r->set_members(jsonu::num<std::uint64_t>(v, "epoch", 0), jsonu::obj(v, "replicas"));
   }
@@ -1424,8 +1483,60 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       rep->group->transfer_leadership(to);
       return ok();
     }
-    if (op == "queue.update" || op == "queue.purge")
-      return Result<json::value>(err(Errc::invalid_argument, op + " is not supported on replicated queues yet; delete and re-create the queue"));
+    if (op == "queue.update") {
+      if (!who.can_manage(name)) return Result<json::value>(err(Errc::forbidden, "not permitted: queue.update " + name));
+      auto rep = find(name);
+      auto q = broker.queue(name);
+      if (!rep || !q) return std::nullopt;
+      cfg["name"] = name;
+      if (!cfg.contains("replicas")) cfg["replicas"] = q->config().replicas;
+      auto c = QueueConfig::from_json(cfg);
+      if (!c) return Result<json::value>(std::unexpected(c.error()));
+      if (auto r = q->check_update(*c); !r) return Result<json::value>(std::unexpected(r.error()));
+      if (!meta_sm.is_leader)
+        return Result<json::value>(std::unexpected(not_leader_error("the cluster metadata", meta_sm.leader, client_addr(meta_sm.leader))));
+      if (auto r = level_reached(op); !r) return Result<json::value>(std::unexpected(r.error()));
+      auto entry = json::serialize(json::object{{"op", "queue.update"}, {"group", rep->group_id}, {"config", c->to_json()}});
+      auto r = wait([&](Replication::Done d) {
+        meta->propose(std::move(entry), [d, addr = client_addr(meta_sm.leader)](const raft::Result& res) {
+          if (res.ok()) d({});
+          else d(std::unexpected(write_error("the cluster metadata", res, addr)));
+        });
+      });
+      if (!r) return Result<json::value>(std::unexpected(r.error()));
+      return ok();
+    }
+    if (op == "queue.purge") {
+      if (!who.can_manage(name)) return Result<json::value>(err(Errc::forbidden, "not permitted: queue.purge " + name));
+      auto rep = find(name);
+      if (!rep) return std::nullopt;
+      auto refused = [&] { return Result<json::value>(std::unexpected(not_leader_error("queue " + name, rep->sm->leader, client_addr(rep->sm->leader)))); };
+      if (!rep->sm->serving()) return refused();
+      if (auto r = level_reached(op); !r) return Result<json::value>(std::unexpected(r.error()));
+      if (!rep->sm->serving()) return refused();
+      auto n = std::make_shared<std::atomic<std::size_t>>(0);
+      auto r = wait([&](Replication::Done d) {
+        auto plan = rep->sm->q->begin_purge();
+        std::string s;
+        Writer w(s);
+        w.u8(kPurge);
+        w.varint(plan.upto);
+        w.varint(plan.keep.size());
+        std::uint64_t at = 0;
+        for (auto k : plan.keep) w.varint(k - std::exchange(at, k));
+        rep->group->propose(std::move(s), [d, n, rep, name, self = shared_from_this()](const raft::Result& res) {
+          rep->sm->q->end_purge();
+          if (!res.ok()) return d(std::unexpected(write_error("queue " + name, res, self->client_addr(res.leader))));
+          {
+            std::lock_guard lk(rep->sm->mu);
+            if (auto it = rep->sm->purged.find(res.index); it != rep->sm->purged.end()) *n = it->second, rep->sm->purged.erase(it);
+          }
+          d({});
+        });
+      });
+      if (!r) return Result<json::value>(std::unexpected(r.error()));
+      return Result<json::value>(json::value(json::object{{"ok", true}, {"purged", n->load()}}));
+    }
     if (op == "queue.info") {
       if (!who.can_consume(name) && !who.can_manage(name) && !who.has(auth::cap::messaging_read))
         return Result<json::value>(err(Errc::forbidden, "not permitted"));

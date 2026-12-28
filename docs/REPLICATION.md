@@ -153,12 +153,33 @@ Limits in this release:
 - **Overflow:** a full replicated queue refuses publishes (`reject_publish`), whatever
   `overflow` is set to.
 - **Subject capture:** replicated queues take direct publishes only.
-- **Not yet supported:** `queue.update` and `queue.purge`.
 - **Consumers after failover:** a consumer still attached to an old leader that lost
   leadership gets errors on ack, and on `Q_PREFETCH`. It should reconnect to the leader
   named in the error (`ClusterClient` does).
 - **Placement:** every replica of the cluster keeps a copy of every replicated queue and
   stream. There is no way to choose a subset.
+
+### Change or empty a queue
+
+From version 0.18 (not released yet).
+
+```bash
+rsxctl queue update jobs --max-length 50000      # what is not named keeps its value
+rsxctl queue purge jobs                          # answers with the number of jobs removed
+```
+
+- **Update** goes to the leader of the cluster metadata, **purge** to the queue's leader.
+  Another node answers `not_leader` with the address to use.
+- **An update** reaches every replica. One that is down gets it when it is back, and a new
+  replica starts with it. `name`, `durable`, `lazy`, `replicas`, `shards` and `max_priority`
+  cannot change. `queue.update` in the API replaces the whole configuration: send every
+  setting that is not at its default.
+- **A purge** removes what was in the queue when it began, on every replica alike. Jobs that
+  a worker holds stay and can be acknowledged; so do dead letters on their way. The queue
+  hands out no jobs until a majority has the purge, normally a few milliseconds.
+- **During a rolling upgrade** both are refused until every connected replica runs 0.18. An
+  older one would skip the change, and its copy would then differ. A replica that is down
+  cannot be asked: do not use them while one that still has an older version is down.
 
 ### Dead letters
 

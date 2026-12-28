@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <queue>
+#include <random>
 #include <set>
 #include <thread>
 
@@ -673,6 +674,96 @@ TEST("queue/ack_range: a multiple ack on a replicated queue covers this connecti
   q->apply_settle(r);
   CHECK_EQ(q->depth(), 2u);  // ready; connection 2 still holds its 3 in flight
   CHECK_EQ(q->ack_range(second.back().tag).size(), 3u);
+}
+
+TEST("queue/purge plan: copies with other memory windows agree, also after a restart") {
+  for (unsigned seed = 1; seed <= 12; ++seed) {
+    rtest::TempDir d;
+    std::mt19937 rnd(seed);
+    auto cfg = qc("pp", true);
+    cfg.replicas = 3;
+    cfg.lazy = true;
+    cfg.ack_wait_ms = 0;
+    const std::uint64_t windows[] = {1000, 7, 40};
+    std::array<std::unique_ptr<Queue>, 3> q;
+    auto open = [&](int i) {
+      cfg.memory_window = windows[i];
+      q[i] = REQUIRE_OK(Queue::open(cfg, d.path / std::to_string(i), lc()));
+      q[i]->set_replicated([](std::vector<std::uint64_t>) {});
+    };
+    for (int i = 0; i < 3; ++i) open(i);
+    std::set<std::uint64_t> want;      // what must be there
+    std::vector<std::uint64_t> taken;  // in flight at the first copy, which leads
+    std::uint64_t next = 0;
+    for (int step = 0; step < 60; ++step) {
+      switch (rnd() % 6) {
+        case 0:
+        case 1: {
+          auto n = 1 + rnd() % 60;
+          for (auto& x : q) {
+            std::vector<Message> v;
+            for (std::uint64_t k = 0; k < n; ++k) v.push_back(m("j" + std::to_string(next + k)));
+            CHECK_EQ(x->apply_publish(std::move(v)), next);
+          }
+          for (std::uint64_t k = 0; k < n; ++k) want.insert(next + k);
+          next += n;
+          break;
+        }
+        case 2:
+          for (auto& g : q[0]->pull(1, rnd() % 10)) taken.push_back(g.tag);
+          break;
+        case 3: {  // settles some, in any order: gaps in the backlog of the others
+          std::shuffle(taken.begin(), taken.end(), rnd);
+          std::vector<std::uint64_t> s(taken.begin(), taken.begin() + static_cast<std::ptrdiff_t>(taken.size() / 2));
+          for (auto it = want.begin(); it != want.end(); ++it)
+            if (rnd() % 8 == 0 && std::ranges::find(taken, *it) == taken.end()) s.push_back(*it);
+          for (auto& x : q) x->apply_settle(s);
+          for (auto x : s) want.erase(x), std::erase(taken, x);
+          break;
+        }
+        case 4: {
+          auto plan = q[0]->begin_purge();
+          CHECK(q[0]->pull(1, 5).empty());  // nothing is handed out meanwhile
+          std::sort(taken.begin(), taken.end());
+          CHECK(plan.keep == taken);
+          CHECK_EQ(plan.upto, next);
+          if (rnd() % 2) {  // publishes that were on their way come first, and stay
+            for (auto& x : q) x->apply_publish([&] { std::vector<Message> v; v.push_back(m("late")); return v; }());
+            want.insert(next++);
+          }
+          std::set<std::uint64_t> left(plan.keep.begin(), plan.keep.end());
+          for (auto x : want)
+            if (x >= plan.upto) left.insert(x);
+          for (auto& x : q) CHECK_EQ(x->apply_purge(plan), want.size() - left.size());
+          q[0]->end_purge();
+          want = left;
+          CHECK_EQ(q[1]->apply_purge(plan), 0u);  // replayed from the log after a restart
+          break;
+        }
+        default: {
+          int i = 1 + static_cast<int>(rnd() % 2);
+          q[i].reset();
+          open(i);
+        }
+      }
+      for (auto& x : q) {
+        std::set<std::uint64_t> have;
+        for (auto& e : x->export_state().second) have.insert(e.offset);
+        CHECK(have == want);
+      }
+    }
+    for (int i = 1; i < 3; ++i) CHECK_EQ(q[i]->depth(), want.size());
+    // a small window hands out exactly what is left
+    std::set<std::uint64_t> got;
+    for (;;) {
+      auto g = q[1]->pull(1, 5);
+      if (g.empty()) break;
+      std::vector<std::uint64_t> s;
+      for (auto& x : g) got.insert(x.tag), s.push_back(x.tag);
+      q[1]->apply_settle(s);
+    }
+    CHECK(got == want);
+  }
 }
 
 TEST("queue/chunked resync: empty and lagging replicas converge chunk by chunk, retry counts kept") {

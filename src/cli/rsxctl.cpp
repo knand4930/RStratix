@@ -199,6 +199,7 @@ Queues (RabbitMQ / task queue style)
                [--max-priority P] [--ttl-ms MS] [--max-length N] [--overflow drop_head|reject_publish|reject_publish_dlx]
                [--backoff fixed|linear|exponential|schedule] [--dispatch round_robin|least_loaded|key_shared|single_active]
                [--subjects a.>] [--expires-ms MS] [--auto-delete] [--json '{...}']
+  queue update <name> [the options of create]   (what is not named keeps its value)
   queue ls | info <name> | rm <name> | purge <name>
   queue pub <name> <data> [--priority P --delay-ms MS --ttl-ms MS --msg-id ID --count N]
   queue consume <name> [--prefetch N --count N --nack --no-ack]
@@ -368,7 +369,7 @@ int main(int argc, char** argv) {
     if (sub == "info") return print(must(c->admin({{"op", "queue.info"}, {"name", P(2, "name")}}))), 0;
     if (sub == "rm") return print(must(c->admin({{"op", "queue.delete"}, {"name", P(2, "name")}}))), 0;
     if (sub == "purge") return print(must(c->admin({{"op", "queue.purge"}, {"name", P(2, "name")}}))), 0;
-    if (sub == "create") {
+    if (sub == "create" || sub == "update") {
       auto cfg = parse_json_flag(a);
       cfg["name"] = P(2, "name");
       if (a.has("transient")) cfg["durable"] = false;
@@ -389,7 +390,13 @@ int main(int argc, char** argv) {
       if (a.has("dispatch")) cfg["dispatch"] = a.get("dispatch");
       if (a.has("subjects")) cfg["subjects"] = jsonu::to_array(split(a.get("subjects"), ','));
       if (a.has("dedup-window-ms")) cfg["dedup_window_ms"] = a.num("dedup-window-ms", 0);
-      return print(must(c->admin({{"op", "queue.create"}, {"config", cfg}}))), 0;
+      if (sub == "update") {  // what is not named keeps its value
+        auto cur = must(c->admin({{"op", "queue.info"}, {"name", a.pos[2]}}));
+        auto base = cur.as_object()["config"].as_object();
+        for (auto& [k, v] : cfg) base[k] = v;
+        cfg = base;
+      }
+      return print(must(c->admin({{"op", "queue." + sub}, {"config", cfg}}))), 0;
     }
     if (sub == "pub") {
       auto name = P(2, "name");

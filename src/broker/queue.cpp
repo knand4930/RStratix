@@ -922,7 +922,7 @@ void Queue::deliver(Effects& fx) {
 // ------------------------------------------------------------------ dispatch
 void Queue::dispatch_locked(Effects& fx, std::int64_t now) {
   if (backlog_n_) refill_locked(now);
-  if (consumers_.empty() || ready_n_ == 0) return;
+  if (consumers_.empty() || ready_n_ == 0 || purging_) return;
   fx.deliveries.reserve(fx.deliveries.size() + std::min<std::size_t>(ready_n_, 4096));
   std::vector<ConsumerView> views;
   views.reserve(consumers_.size());
@@ -1308,6 +1308,7 @@ std::vector<Delivery> Queue::pull(std::uint64_t owner, std::size_t max) {
     std::lock_guard lk(mu_);
     auto now = now_ms();
     last_activity_ = now;
+    if (purging_) return out;
     if (backlog_n_) refill_locked(now);
     if (meter_ && meter_->delivery.limited()) {
       auto left = meter_->delivery.available();
@@ -1759,18 +1760,26 @@ QueueConfig Queue::config() const {
   return cfg_;
 }
 
-Result<void> Queue::update(const QueueConfig& next) {
+Result<void> Queue::check_update(const QueueConfig& next) const {
   std::lock_guard lk(mu_);
+  return check_update_locked(next);
+}
+
+Result<void> Queue::check_update_locked(const QueueConfig& next) const {
   if (next.name != cfg_.name || next.durable != cfg_.durable || next.lazy != cfg_.lazy || next.replicas != cfg_.replicas)
     return err(Errc::invalid_argument, "name, durable, lazy and replicas cannot change");
   if (next.max_priority != cfg_.max_priority) return err(Errc::invalid_argument, "max_priority cannot change");
   if (next.shards != cfg_.shards || next.shard_of != cfg_.shard_of) return err(Errc::invalid_argument, "shards cannot change");
-  auto b = Backoffs::instance().create(next.backoff, next.backoff_params);
-  if (!b) return err(Errc::invalid_argument, "unknown backoff policy: " + next.backoff);
-  auto d = Dispatchers::instance().create(next.dispatch, next.dispatch_params);
-  if (!d) return err(Errc::invalid_argument, "unknown dispatch policy: " + next.dispatch);
-  backoff_ = std::move(b);
-  dispatcher_ = std::move(d);
+  if (!Backoffs::instance().create(next.backoff, next.backoff_params)) return err(Errc::invalid_argument, "unknown backoff policy: " + next.backoff);
+  if (!Dispatchers::instance().create(next.dispatch, next.dispatch_params)) return err(Errc::invalid_argument, "unknown dispatch policy: " + next.dispatch);
+  return {};
+}
+
+Result<void> Queue::update(const QueueConfig& next) {
+  std::lock_guard lk(mu_);
+  if (auto r = check_update_locked(next); !r) return r;
+  backoff_ = Backoffs::instance().create(next.backoff, next.backoff_params);
+  dispatcher_ = Dispatchers::instance().create(next.dispatch, next.dispatch_params);
   dedup_.configure(next.dedup_window_ms, 0);
   cfg_ = next;
   return {};
@@ -1979,6 +1988,91 @@ void Queue::apply_settle(std::span<const std::uint64_t> seqs) {
     dispatch_locked(fx, now_ms());
   }
   run_effects(fx);
+}
+
+Queue::Purge Queue::begin_purge() {
+  std::lock_guard lk(mu_);
+  ++purging_;
+  Purge p{next_seq_, {}};
+  for (auto& [seq, e] : entries_)
+    if (e.state == State::inflight || e.state == State::dead) p.keep.push_back(seq);
+  std::sort(p.keep.begin(), p.keep.end());
+  return p;
+}
+
+void Queue::end_purge() {
+  Effects fx;
+  {
+    std::lock_guard lk(mu_);
+    if (--purging_ == 0) dispatch_locked(fx, now_ms());
+  }
+  run_effects(fx);
+}
+
+// Settles the disk backlog in [from, to), which lies between read_pos_ and next_seq_, with
+// one journal record. Returns how many jobs that were.
+std::uint64_t Queue::skip_backlog_locked(std::uint64_t from, std::uint64_t to) {
+  if (from >= to) return 0;
+  auto n = to - from;
+  auto a = skip_.lower_bound(from), b = skip_.lower_bound(to);
+  n -= static_cast<std::uint64_t>(std::distance(a, b));
+  skip_.erase(a, b);
+  auto lo = from, hi = to;
+  auto r = skip_ranges_.upper_bound(from);
+  if (r != skip_ranges_.begin() && std::prev(r)->second >= from) --r;
+  while (r != skip_ranges_.end() && r->first <= to) {  // one range with those it meets
+    auto x = std::max(r->first, from), y = std::min(r->second, to);
+    if (y > x) n -= std::min(n, y - x);
+    lo = std::min(lo, r->first);
+    hi = std::max(hi, r->second);
+    r = skip_ranges_.erase(r);
+  }
+  skip_ranges_[lo] = hi;
+  std::erase_if(pending_retry_, [&](auto& kv) { return kv.first >= from && kv.first < to; });
+  journal_range_locked(from, to);
+  return n;
+}
+
+std::size_t Queue::apply_purge(const Purge& p) {
+  Effects fx;
+  std::size_t n = 0;
+  {
+    std::lock_guard lk(mu_);
+    journal_batch_ = true;
+    std::vector<std::uint64_t> gone;
+    for (auto& [seq, _] : entries_)
+      if (seq < p.upto && !std::binary_search(p.keep.begin(), p.keep.end(), seq)) gone.push_back(seq);
+    for (auto seq : gone) remove_locked(seq, nullptr, nullptr);
+    std::erase_if(ready_, [](auto& kv) { return kv.second.empty(); });
+    n = gone.size();
+    if (auto to = std::min(p.upto, next_seq_); backlog_n_ && read_pos_ < to) {
+      // What the leader keeps in memory may still be on disk only here.
+      std::uint64_t settled = 0, from = read_pos_;
+      for (auto k = std::lower_bound(p.keep.begin(), p.keep.end(), read_pos_); k != p.keep.end() && *k < to; ++k) {
+        settled += skip_backlog_locked(from, *k);
+        from = *k + 1;
+      }
+      settled = std::min(settled + skip_backlog_locked(from, to), backlog_n_);
+      if (adm_) Admission::release(adm_->tasks, settled);
+      auto left = backlog_n_ - settled;
+      // The sizes of single jobs are only known on disk: an estimate until it is read.
+      backlog_bytes_ = static_cast<std::uint64_t>(static_cast<double>(backlog_bytes_) * static_cast<double>(left) / static_cast<double>(backlog_n_));
+      backlog_n_ = left;
+      n += settled;
+      if (!backlog_n_) {
+        backlog_bytes_ = 0;
+        read_pos_ = next_seq_;
+        skip_.clear();
+        skip_ranges_.clear();
+        pending_retry_.clear();
+      }
+    }
+    flush_journal_locked();
+    last_activity_ = now_ms();
+    dispatch_locked(fx, last_activity_);
+  }
+  run_effects(fx);
+  return n;
 }
 
 std::pair<std::uint64_t, std::vector<Message>> Queue::export_state() const {
