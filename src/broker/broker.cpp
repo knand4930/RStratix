@@ -1197,6 +1197,10 @@ bool Broker::publish_exchange_replicated(const std::string& name, Message& m, Ex
   }
   auto ext = txn_extension_for(route.replicated);
   if (!ext) return false;
+  if (route.local.empty()) {  // else the answer stores in local queues, which is not for a replication thread
+    std::lock_guard lk(txn_mu_);
+    if (routed_ext_) ext = routed_ext_;
+  }
   if (!m.timestamp_ms) m.timestamp_ms = now_ms();
   m_published.inc();
   m_published_bytes.inc(m.payload.size());
@@ -1718,9 +1722,10 @@ void Broker::truncate_txn_log() {
   txn_cv_.notify_all();
 }
 
-void Broker::set_txn_extension(TxnExtension fn) {
+void Broker::set_txn_extension(TxnExtension fn, TxnExtension routed) {
   std::lock_guard lk(txn_mu_);
   txn_ext_ = std::move(fn);
+  routed_ext_ = std::move(routed);
 }
 
 Broker::TxnExtension Broker::txn_extension_for(const std::vector<TxnItem>& items) const {

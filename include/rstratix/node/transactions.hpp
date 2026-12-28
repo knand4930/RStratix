@@ -44,6 +44,10 @@ class ReplicatedTransactions {
 
   // On any replica. `done` runs once, on any thread. All destinations must be replicated.
   void publish(std::vector<Broker::TxnItem> items, Done done);
+  // For the messages of exchanges. One with a single destination that this node leads needs no
+  // transaction and goes straight to it, unless it could overtake an earlier one on its way
+  // through the log, or has an id (the log recognises repeats that are still in flight).
+  void publish_routed(std::vector<Broker::TxnItem> items, Done done);
   boost::json::object stats() const;
 
  private:
@@ -66,6 +70,8 @@ class ReplicatedTransactions {
     Clock::time_point retry_at{}, missing_since{};
   };
 
+  bool publish_direct(Broker::TxnItem& item, Done& done);  // false: both are untouched
+  void publish_counted(std::vector<Broker::TxnItem> items, Done done);
   void run();
   bool lead();                 // reads the log and hands out work; false: nothing to do now
   bool read_log(Stream& s);
@@ -96,6 +102,7 @@ class ReplicatedTransactions {
   std::map<std::uint64_t, std::string> finished_;            // answers nobody has asked for yet
   Clock::time_point cut_at_{};
   std::uint64_t committed_ = 0;
+  std::map<std::pair<bool, std::string>, std::size_t> routed_;  // messages of exchanges in the log, by destination
   std::thread thread_;
 };
 

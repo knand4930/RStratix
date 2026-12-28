@@ -230,9 +230,18 @@ From version 0.18 (not released yet).
 - **If the answer is lost** in a failover, publish again with the same `msg_id`. Queues and
   streams with a deduplication window store it once.
 - **Each target gets a message once**, also when several bindings or exchanges lead to it.
-- It costs more than a publish to the queue itself: one more write that a majority confirms.
-  Measured with three nodes on one machine, 256-byte messages, flushed: 352/s instead of 650/s
-  on one connection (median 2.6 ms instead of 1.4 ms), 10,000/s instead of 14,700/s on 64.
+- **One target costs no more than a publish to the queue itself**, when the node that receives
+  the message leads that queue or stream (one with a single leader) and the message has no id.
+  It then goes straight to the target. If the leadership moves at that moment, the publisher
+  can get `outcome unknown`, as with a direct publish.
+- Everything else (several targets, another node, a message id) needs one more write that a
+  majority confirms.
+- Measured with three nodes on one machine, 256-byte messages, flushed:
+
+  | Connections | To the queue | Exchange, one target, on the leader | Exchange, through the log |
+  |---|---|---|---|
+  | 1 | 637/s, median 1.5 ms | 650/s, 1.4 ms | 352/s, 2.6 ms |
+  | 64 | 14,900/s, median 4.3 ms | 14,900/s, 4.2 ms | 10,000/s, 5.9 ms |
 - Exchanges and bindings are still kept per node: declare them on every node.
 
 ## Replicated streams

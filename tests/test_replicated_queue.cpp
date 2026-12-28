@@ -1,5 +1,7 @@
 // Changing and emptying replicated queues: three complete nodes in one process.
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <set>
 #include <thread>
@@ -345,4 +347,76 @@ TEST("replicated exchange/alternate exchanges and two ways to one queue: each ta
   }, 10s));
   CHECK(all_hold(t, {"1", "2", "3"}));
   for (int i = 0; i < 3; ++i) CHECK_EQ(t.rt[i]->broker().queue("spare")->depth(), 0u);
+}
+
+TEST("replicated exchange/one target: straight to its leader, in order, stored once while the leader moves") {
+  Trio t;
+  auto c = t.client();
+  REQUIRE_OK(c->admin(request("queue.create")));
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "log"}, {"partitions", 1}, {"replicas", 3}}}}));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(rtest::eventually([&] { return queue(t, i) && t.stream(i, "log") && t.stream(i, "log")->replicator(); }));
+    auto d = t.direct(i);
+    REQUIRE_OK(d->admin({{"op", "exchange.declare"}, {"config", {{"name", "ex"}, {"type", "topic"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "ex"}, {"binding", {{"destination", "q"}, {"key", "#"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "ex"}, {"binding", {{"kind", "stream"}, {"destination", "log"}, {"key", "both"}}}}));
+  }
+  std::string transactions(Replication::kTransactionsStream);
+  auto l = leader(t);
+  auto d = t.direct(l);
+  std::multiset<std::string> want;
+  auto send = [&](client::Client& to, std::string id) {
+    auto m = msg(id);
+    m.subject = "one";
+    auto r = to.publish_exchange("ex", std::move(m));
+    if (r) want.insert(std::move(id));
+    return r;
+  };
+  for (int k = 0; k < 20; ++k) CHECK_EQ(REQUIRE_OK(send(*d, std::format("a{}", k))).queued.size(), 1u);
+  CHECK(!t.stream(l, transactions));  // no transaction was needed
+  REQUIRE_OK(send(*t.direct((l + 1) % 3), "from another node"));
+  CHECK(all_hold(t, want));
+
+  // without waiting for answers, every third to both targets: the queue keeps the order
+  constexpr int kMany = 600;
+  struct Answers {  // a late one still finds it
+    std::vector<std::uint64_t> at = std::vector<std::uint64_t>(kMany, 0);
+    std::atomic<int> n{0};
+  };
+  auto a = std::make_shared<Answers>();
+  for (int k = 0; k < kMany; ++k) {
+    auto m = msg(std::format("b{}", k));
+    m.subject = k % 3 ? "one" : "both";
+    want.insert(m.payload);
+    CHECK(t.rt[l]->broker().publish_exchange_replicated("ex", m, [a, k](Result<PublishResult> r) {
+      if (r && !r->queued.empty()) a->at[k] = r->queued.front().second;
+      ++a->n;
+    }));
+  }
+  CHECK(rtest::eventually([&] { return a->n == kMany; }, 30s));
+  CHECK(std::ranges::adjacent_find(a->at, std::greater_equal<>{}) == a->at.end());
+  CHECK(all_hold(t, want));
+
+  // the leadership moves again and again: confirmed messages are there, none is there twice
+  std::atomic<bool> stop{false};
+  std::jthread mover([&] {
+    for (int k = 1; !stop; ++k) {
+      (void)c->admin({{"op", "replication.transfer"}, {"name", "q"}, {"to", (l + k) % 3 + 1}});
+      std::this_thread::sleep_for(150ms);
+    }
+  });
+  int unknown = 0;
+  auto end = std::chrono::steady_clock::now() + 3s;
+  for (int k = 0; std::chrono::steady_clock::now() < end; ++k)
+    if (auto r = send(*d, std::format("c{}", k)); !r) ++unknown;
+  stop = true;
+  mover.join();
+  CHECK(rtest::eventually([&] {
+    auto x = jobs(t, 0);
+    return x.size() >= want.size() && x == jobs(t, 1) && x == jobs(t, 2);
+  }, 20s));
+  auto have = jobs(t, 0);
+  for (auto& id : have) CHECK_EQ(have.count(id), 1u);
+  CHECK(std::ranges::includes(have, want));
+  CHECK(have.size() <= want.size() + unknown);
 }

@@ -186,6 +186,68 @@ void ReplicatedTransactions::publish(std::vector<Broker::TxnItem> items, Done do
   });
 }
 
+void ReplicatedTransactions::publish_routed(std::vector<Broker::TxnItem> items, Done done) {
+  if (items.size() == 1 && publish_direct(items.front(), done)) return;
+  publish_counted(std::move(items), std::move(done));
+}
+
+void ReplicatedTransactions::publish_counted(std::vector<Broker::TxnItem> items, Done done) {
+  std::vector<std::pair<bool, std::string>> to;
+  for (auto& it : items) to.emplace_back(it.queue, it.name);
+  {
+    std::lock_guard lk(mu_);
+    for (auto& t : to) ++routed_[t];
+  }
+  publish(std::move(items), [this, to = std::move(to), done = std::move(done)](Acks a) {
+    {
+      std::lock_guard lk(mu_);
+      for (auto& t : to)
+        if (auto it = routed_.find(t); it != routed_.end() && --it->second == 0) routed_.erase(it);
+    }
+    done(std::move(a));
+  });
+}
+
+bool ReplicatedTransactions::publish_direct(Broker::TxnItem& item, Done& done) {
+  if (!item.msg.msg_id.empty() || item.partition) return false;
+  if (item.queue ? !r_.leader(item.name).local
+                 : Replication::internal(item.name) || r_.stream_leaders(item.name) != 1 || r_.stream_refusal(item.name).has_value())
+    return false;
+  {
+    std::lock_guard lk(mu_);
+    if (stopping_ || routed_.contains({item.queue, item.name})) return false;
+  }
+  if (item.msg.subject.empty()) item.msg.subject = item.name;
+  std::vector<Message> ms{item.msg};
+  auto name = item.name;
+  bool queue = item.queue;
+  // The leadership can move just now. What was certainly not stored takes the log after all.
+  auto settle = [this, item = std::move(item), done = std::move(done)](Result<Broker::TxnAck> a) mutable {
+    if (a) return done(std::vector<Broker::TxnAck>{*a});
+    if (a.error().code != Errc::unavailable || a.error().message.contains("outcome unknown")) return done(std::unexpected(a.error()));
+    std::vector<Broker::TxnItem> again;
+    again.push_back(std::move(item));
+    publish_counted(std::move(again), std::move(done));
+  };
+  if (queue)
+    r_.publish(name, std::move(ms), [settle = std::move(settle)](std::vector<Result<std::uint64_t>> r) mutable {
+      if (!r.front()) return settle(std::unexpected(r.front().error()));
+      Broker::TxnAck a;
+      a.offset = *r.front();
+      settle(a);
+    });
+  else
+    r_.publish_stream(name, std::move(ms), std::nullopt, [settle = std::move(settle)](Result<std::vector<PublishAck>> r) mutable {
+      if (!r) return settle(std::unexpected(r.error()));
+      Broker::TxnAck a;
+      a.partition = r->front().partition;
+      a.offset = r->front().offset;
+      a.duplicate = r->front().duplicate;
+      settle(a);
+    });
+  return true;
+}
+
 void ReplicatedTransactions::send(std::string record, Reply reply) {
   if (!r_.is_replicated_stream(kLog))
     return later([this, record = std::move(record), reply = std::move(reply)]() mutable {

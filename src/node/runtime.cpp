@@ -991,7 +991,8 @@ void Runtime::start() {
   if (repl_) {
     repl_->start();  // after the broker opened its queues
     txns_ = std::make_unique<ReplicatedTransactions>(*broker_, *repl_);
-    broker_->set_txn_extension([this](std::vector<Broker::TxnItem> items, Broker::TxnDone done) { txns_->publish(std::move(items), std::move(done)); });
+    broker_->set_txn_extension([this](std::vector<Broker::TxnItem> items, Broker::TxnDone done) { txns_->publish(std::move(items), std::move(done)); },
+                               [this](std::vector<Broker::TxnItem> items, Broker::TxnDone done) { txns_->publish_routed(std::move(items), std::move(done)); });
   }
   federation_->start();
   services_.start_supervisor(1000);

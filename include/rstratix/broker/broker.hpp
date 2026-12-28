@@ -85,8 +85,8 @@ class Broker {
   // exchange that routes to the queue named by the routing key.
   Result<PublishResult> publish_exchange(const std::string& exchange, Message m);
   // The same when a replicated queue or stream is among the targets: those get the message
-  // through the transaction log, all or none, whichever nodes lead them; then the targets of
-  // this node follow. False, with `m` untouched and without a call of `done`: there is none,
+  // through the transaction log, all or none, whichever nodes lead them (a single one led by
+  // this node: directly); then the targets of this node follow. False, with `m` untouched and without a call of `done`: there is none,
   // use publish_exchange(). `done` runs once, on any thread.
   using ExchangeDone = std::function<void(Result<PublishResult>)>;
   bool publish_exchange_replicated(const std::string& exchange, Message& m, ExchangeDone done);
@@ -148,7 +148,8 @@ class Broker {
   Result<std::vector<TxnAck>> publish_txn(std::vector<TxnItem> items, std::vector<TxnOffset> offsets = {});
   using TxnDone = std::function<void(Result<std::vector<TxnAck>>)>;
   using TxnExtension = std::function<void(std::vector<TxnItem>, TxnDone)>;
-  void set_txn_extension(TxnExtension fn);  // null removes
+  // `routed`: for a message that an exchange routes to replicated destinations.
+  void set_txn_extension(TxnExtension fn, TxnExtension routed = nullptr);  // null removes
   // The one to call, without blocking, when a destination is replicated (null: none is).
   TxnExtension txn_extension_for(const std::vector<TxnItem>& items) const;
   std::uint64_t txn_recovered() const { return txn_recovered_; }
@@ -276,7 +277,7 @@ class Broker {
   std::shared_ptr<storage::SyncHandle> txn_sync_;
   int txn_fd_ = -1;
   std::uint64_t txn_bytes_ = 0, txn_next_ = 0, txn_recovered_ = 0;
-  TxnExtension txn_ext_;  // txn_mu_
+  TxnExtension txn_ext_, routed_ext_;  // txn_mu_
   std::set<std::pair<bool, std::string>> txn_touched_;  // destinations since the last truncation
   void open_txn_log();
   void recover_txns(const std::string& data);
