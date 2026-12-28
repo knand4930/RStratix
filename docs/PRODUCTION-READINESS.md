@@ -8,7 +8,8 @@ has the feature-by-feature evidence.
 
 **Not ready to be the only copy of data you cannot lose.** One thing stands in the way: **no
 long run has passed.** Both 24-hour soaks failed on 0.6.0. The cause was changed in 0.7.0. Both
-were started again on separate machines on 2026-12-23 and have not finished
+were started again on separate machines on 2026-12-23 and looked healthy after 22 hours, but
+their final results were not saved, so they count as not done
 ([reliability.md](benchmarks/reliability.md)).
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
@@ -61,7 +62,7 @@ be produced again or is backed up.
 | Runtime CPU selection | Partial | CRC-32C only; AVX2 and AVX-512 versions of the other kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 | `io_uring`, `O_DIRECT` | Rejected | measured: no gain over the present log, which writes zeros ahead |
 | NUMA placement | Missing | no machine with several memory nodes to measure on |
-| Endurance | Missing | no passed 24-hour run; two are running |
+| Endurance | Missing | no passed 24-hour run; the results of two were lost after 22 hours |
 
 ## Gap report
 
@@ -72,7 +73,10 @@ Ordered by risk to a user's data and service, highest first.
 - **Impact:** slow leaks, fragmentation and disk growth would show first in production.
 - **Cause:** the failed runs shared a machine whose memory other programs used up, and the
   broker then refused publishes. That rule has changed; nobody has repeated the runs.
-- **State:** both runs started on 2026-12-23 on machines used for nothing else.
+- **State:** not met. Two runs started on 2026-12-23 on machines used for nothing else. The last
+  readings were good: one node after 21 hours, 153.1 million messages sent and delivered, no error;
+  three nodes after 22.6 hours, 180 failed publishes in total with a node killed every 10 minutes. The machines shut
+  themselves down before the final counts and the memory curves were collected. Both runs must be repeated.
 - **Plan and tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest soak`,
   with a kill every 10 minutes.
 - **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused
@@ -186,7 +190,7 @@ Ordered by risk to a user's data and service, highest first.
 
 | Order | Work | Gaps | Why here |
 |---|---|---|---|
-| 1 | 24-hour soaks: **running**; streams on three machines: **done** | G1, G3 | no new code, largest unknown |
+| 1 | 24-hour soaks: **to be repeated**, results lost; streams on three machines: **done** | G1, G3 | no new code, largest unknown |
 | 2 | Dynamic membership: **done** | G2 | the cluster work below needs it |
 | 3 | Tenant memory and delivery quotas, adaptive prefetch: **done** | G6 | independent |
 | 4 | Second volume: **done**; object storage: **done** | G7 | independent |

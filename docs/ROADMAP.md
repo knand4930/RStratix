@@ -143,7 +143,7 @@ Done (v0.5):
 
 Next:
 
-- Finish both 24-hour soaks (single node, three nodes; started 2026-12-23), and compare with
+- Repeat both 24-hour soaks (single node, three nodes; the results of 2026-12-23/24 were lost), and compare with
   other brokers with copies on several machines.
 - One flush for all shards and streams of a node ([why](COMPETITIVE-GAPS.md#measured-performance)).
 - A stream partition that is read from the Raft log, so that a message is written once per node

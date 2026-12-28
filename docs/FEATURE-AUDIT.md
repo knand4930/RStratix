@@ -91,7 +91,7 @@ Each area of the platform checked against the code. "Planned" names the mileston
 | Cluster networking | **Partial** | Raft links with keepalive, `TCP_USER_TIMEOUT`, coalesced writes, mutual TLS | no traffic classes or prioritisation between replication and client traffic |
 | Security and governance | **Partial** | TLS / mTLS with certificate reload, RBAC, tenants, audit log, token rotation (`rotated_from`), HttpOnly dashboard sessions | no encryption at rest, no external secret store (Vault, KMS) |
 | Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent`, OTLP span export for requests and publishes, p99.9 and p99.99 (0.17), alerts, dashboard | no spans for delivery and replication |
-| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0; both were started again on 2026-12-23 and have not finished ([reliability.md](benchmarks/reliability.md)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
+| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0; both must be repeated ([state](PRODUCTION-READINESS.md#g1-no-passed-endurance-run)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
 | Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran), `rstratix-connect` (0.17): file source, HTTP sink, windows, joins and look-ups with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | other connectors; state larger than memory; Kafka Streams is untested |
 | Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | AVX2 and AVX-512 variants of the compute kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 
@@ -103,7 +103,7 @@ performance matters, and documentation.
 
 | # | Milestone | Depends on | Contents |
 |---|---|---|---|
-| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **running since 2026-12-23** (they failed on 0.6.0 and the cause was changed in 0.7.0) |
+| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **to be repeated** (they failed on 0.6.0 and the cause was changed in 0.7.0; the runs of 2026-12-23 looked healthy after 22 hours, but the final results were lost) |
 | M1 | Client failover — **done in 0.16 (C++)** | — | `ClusterClient`: endpoint list, reconnect with bounded backoff and jitter, follows `not_leader`, restores subscriptions and consumers, no silent duplicates of non-idempotent requests |
 | M2 | Dynamic membership — **done in 0.17** | M1 | `replicas.add` / `replicas.remove` through the metadata group; every group moves by itself: copy without a vote, vote, then the old replica leaves |
 | M3 | Replicated streams | M2 | one Raft group per partition, replicated consumer-group offsets, chunked resync of log segments |

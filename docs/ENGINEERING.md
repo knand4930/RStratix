@@ -260,17 +260,7 @@ Results on 2026-12-02, 20 kills per scenario:
 | `always` | 1,063,565, lost 0 | 0 / 0 | refused at the limit, broker up |
 
 `SIGKILL` keeps the page cache, so these runs prove crash consistency of the process, not
-survival of a power loss. The next section covers that.
-
-### Power cuts
-
-[bench/reliability/run_power_cut.sh](../bench/reliability/run_power_cut.sh) takes a device-mapper
-snapshot of the disk while the server writes at full load, without flushing anything first. The
-snapshot holds what a power cut at that moment would have left. A second server starts on it, and
-`rstratix-powertest` ([tools/powertest.cpp](../tools/powertest.cpp)) compares it with what the
-clients had been told.
-
-@@POWER@@
+survival of a power loss. [Power cuts](#power-cuts) covers that.
 
 **Bug found and fixed.** The first run found acknowledged jobs coming back after a
 restart:
@@ -287,6 +277,31 @@ The journal now records the compaction floor, and recovery restores it (regressi
 The same work made retry state durable: a queue's delivery count and next attempt time
 are journaled on every requeue. A job that keeps failing across broker restarts is still
 dead-lettered at `max_deliveries`.
+
+### Power cuts
+
+[bench/reliability/run_power_cut.sh](../bench/reliability/run_power_cut.sh) takes a device-mapper
+snapshot of the disk while the server writes at full load, without flushing anything first. The
+snapshot holds what a power cut at that moment would have left. A second server starts on it, and
+`rstratix-powertest` ([tools/powertest.cpp](../tools/powertest.cpp)) compares it with what the
+clients had been told.
+
+Results on 2026-12-28, messages of 200 and 5,000 bytes, small segments (4 and 16 MiB) so that many cuts
+hit a change of segment:
+
+| `fsync` | Cuts | Confirmed messages (stream and queue) | Lost | Confirmed acks | Jobs back | Gaps, wrong order, doubles |
+|---|---|---|---|---|---|---|
+| `always` | 10 | 5.17M | **0** | 0.61M | **0** | 0 |
+| `interval` (50 ms) | 10 | 10.93M | 0, see below | 2.96M | 0, see below | 0 |
+| `never` (control) | 1 | 2.09M | 0 | 0.62M | **all 0.62M** | 0 |
+
+- The control shows that the test sees damage when there is some.
+- With `interval` a cut may lose the last moments. The test notes what was confirmed shortly
+  before the snapshot, so it does not measure that window. It shows that nothing older is lost
+  and that the log stays whole.
+- In 9 of the 21 cuts a segment written after one that was not complete yet had to be set aside (`.log.lost`).
+- The cut is simulated on one kind of network volume (AWS gp3, ext4). A disk that reports a flush
+  before it has done it is not covered.
 
 ## 9. Storage and processor features, measured
 

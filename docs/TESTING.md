@@ -2,7 +2,7 @@
 
 ## Test suites
 
-`./build/rstratix_tests [filter]` runs everything (330 tests). The optional argument is a
+`./build/rstratix_tests [filter]` runs everything (331 tests). The optional argument is a
 substring filter, for example `./build/rstratix_tests queue`. `--shard=i/n` runs every n-th
 test, so that parts can run side by side; `ctest --test-dir build -j4` does so with four. Set `RSTRATIX_TEST_LOG=1`
 for debug and audit output.

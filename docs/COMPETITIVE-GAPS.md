@@ -121,14 +121,14 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 3. A passed endurance run
 
-- **Status now:** Both 24-hour runs failed on 0.6.0, and the cause was changed in 0.7.0 ([reliability](benchmarks/reliability.md)). New runs are listed as running in [PRODUCTION-READINESS.md](PRODUCTION-READINESS.md).
+- **Status now:** Both 24-hour runs failed on 0.6.0, and the cause was changed in 0.7.0 ([reliability](benchmarks/reliability.md)). New runs were healthy after 22 hours, but their final results were lost ([state](PRODUCTION-READINESS.md#g1-no-passed-endurance-run)).
 - **Who does better:** Not checked. No comparable published run was looked up for the other products.
 - **Gap:** Evidence, not a feature. Slow leaks, file growth and timer drift would not show in the short tests.
 - **Root cause:** The first runs stopped on an admission rule, and much code was added after them.
 - **Improvement:** One passed 24-hour run per release line, on separate machines, with the present feature set.
 - **Architecture change:** None.
 - **Plan:**
-  1. Finish the runs in progress.
+  1. Repeat the runs, and copy the results off the machines every hour.
   2. Add Kafka transactions, streams with several leaders, tiering and the cache to the mix.
   3. Repeat before each minor release.
 - **Dependencies and risks:** Needs machines that nothing else uses. A failure late in the run costs a full day.
