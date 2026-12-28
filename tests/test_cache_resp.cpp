@@ -1099,6 +1099,43 @@ TEST("cache-resp/modes: auto moves connections between loops and keeps their sta
   CHECK(rtest::eventually([&] { return tcp->connections() == 0u; }, 5s));
 }
 
+TEST("cache-resp/fairness: a client that never pauses does not keep the thread from the others") {
+  TestNode n([](Config& c) { c.auth_required = false, c.cache_threading = "multi", c.cache_io_threads = 1; });
+  RespConn other(n.rt->tcp_port());
+  other.cmd({"SET", "k", std::string(16 << 10, 'x')});
+  std::atomic<bool> stop{false};
+  RespConn greedy(n.rt->tcp_port());
+  std::thread reads([&] {
+    char buf[8192];
+    boost::system::error_code ec;
+    while (!ec) greedy.s.read_some(asio::buffer(buf), ec);
+  });
+  std::thread writes([&] {
+    std::string batch, one = RespConn::encode({"BITCOUNT", "k"});
+    for (int i = 0; i < 100; ++i) batch += one;  // small writes: there is always a next one
+    while (!stop) greedy.send_raw(batch);
+  });
+  std::this_thread::sleep_for(300ms);
+  int answers = 0;
+  std::thread asks([&] {
+    for (; answers < 5; ++answers) other.cmd({"PING"});
+  });
+  auto start = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(100ms);
+  std::jthread limit([&](std::stop_token st) {  // without its turn the other one waits until this
+    for (int i = 0; i < 100 && !st.stop_requested(); ++i) std::this_thread::sleep_for(100ms);
+    stop = true;
+  });
+  asks.join();
+  auto took = std::chrono::steady_clock::now() - start;
+  limit.request_stop();
+  limit.join();
+  writes.join();
+  greedy.s.shutdown(asio::ip::tcp::socket::shutdown_both);
+  reads.join();
+  CHECK(took < 9s);
+}
+
 TEST("cache-resp/modes: auto adds loops under load and gives them up again") {
 #ifdef __SANITIZE_THREAD__
   return;  // the clients take most of the processors then, and the loop is never busy
@@ -1107,8 +1144,11 @@ TEST("cache-resp/modes: auto adds loops under load and gives them up again") {
   auto* tcp = n.rt->tcp();
   std::atomic<bool> stop{false};
   std::vector<std::thread> ts;
-  std::string batch, one = RespConn::encode({"GET", "k"});
-  for (int i = 0; i < 500; ++i) batch += one;
+  // Much work for the server and little for the clients: on a small machine they would
+  // otherwise take the processor time that has to show up as load of the loop.
+  RespConn(n.rt->tcp_port()).cmd({"SET", "k", std::string(16 << 10, 'x')});
+  std::string batch, one = RespConn::encode({"BITCOUNT", "k"});
+  for (int i = 0; i < 100; ++i) batch += one;
   for (int t = 0; t < 4; ++t)
     ts.emplace_back([&] {
       RespConn r(n.rt->tcp_port());

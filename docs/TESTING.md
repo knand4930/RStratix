@@ -35,7 +35,7 @@ for debug and audit output.
 | transports | `tests/test_transports.cpp` | QUIC: publishes, pushes, multi-megabyte messages, parallel producers, certificate checks, mutual TLS identity, allowlist, listener stop; UDP: answers, repeats, fragments, garbage, answer size, permissions |
 | exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
 | partition leaders | `tests/test_partition_leaders.cpp` | streams with several leaders: publishing through any node, failover, balance, consumer groups |
-| replicated queues | `tests/test_replicated_queue.cpp` | three complete nodes: purge on every copy, jobs in work stay, failover, purge under load; update with a node down, a snapshot and a restart; exchanges with replicated and local targets while nodes stop, alternate exchanges, two ways to one queue; leaderships shared |
+| replicated queues | `tests/test_replicated_queue.cpp` | three complete nodes: purge on every copy, jobs in work stay, failover, purge under load; update with a node down, a snapshot and a restart; exchanges with replicated and local targets while nodes stop, alternate exchanges, two ways to one queue, one target in order and once while its leader moves; leaderships shared |
 | cluster transactions | `tests/test_cluster_txn.cpp` | `publish_txn` over replicated streams and queues: all or nothing, leader changes, limits |
 | kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions on one node and on three (every coordinator and leader stopped between any two steps, checkpoints, timeouts), restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
 | trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |
@@ -83,7 +83,8 @@ Run it with GCC 13 before a release: up to GCC 14, `for (auto& x : make().items(
 `make()` returned before the loop starts. A backup of a node with tiered storage crashed that way.
 
 **Processor load.** `cache-resp/modes: auto adds loops under load` needs a cache thread that is more than
-70 % busy. It can fail while other programs, or other parts of the suite, use all processors.
+70 % busy. Its commands cost the server much and the clients little, so two processors are enough.
+`cache-resp/fairness` has one client that never pauses, and another one that must still get answers.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
 the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.

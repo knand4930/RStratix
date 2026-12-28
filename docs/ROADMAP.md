@@ -155,6 +155,8 @@ Done (v0.5):
     one with two ways to the same deduplicating queue was never delivered;
   - fix: closing a C++ client dropped acks it had been given just before, so finished jobs were
     done again;
+  - fix: a client that sent small requests without a pause could keep its thread: other clients of
+    that thread waited for seconds, and `cache_threading = auto` added no threads;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
 
 Next:

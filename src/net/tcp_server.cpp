@@ -181,6 +181,7 @@ template <class Stream>
 class Session final : public SessionBase {
   static constexpr bool kPlain = std::is_same_v<Stream, tcp::socket>;
   static constexpr bool kQuic = std::is_same_v<Stream, QuicStream>;
+  static constexpr auto kReadTurn = std::chrono::milliseconds(1);
   static constexpr const char* kChannel = kPlain ? "tcp" : kQuic ? "quic" : "tls";
 
  public:
@@ -590,6 +591,10 @@ class Session final : public SessionBase {
         // For a bulk stream its system call less does not count, and the plain wait is faster.
         if (bulk) co_await stream_.async_wait(tcp::socket::wait_read, use_awaitable);
         else co_await read_wait_.async_wait(stream_, use_awaitable);
+        auto turn = std::chrono::steady_clock::now();
+        // A client that sends without a pause always has more to read: after kReadTurn the other
+        // connections and the timers of this thread get their turn.
+        auto over = [&] { return std::chrono::steady_clock::now() - turn > kReadTurn; };
         for (;;) {
           boost::system::error_code ec;
           // A large frame is incomplete (its size was already checked against the limit by
@@ -616,6 +621,10 @@ class Session final : public SessionBase {
                 continue;
               }
               if (!co_await consume(in)) co_return;
+              if (over()) {
+                co_await asio::post(stream_.get_executor(), use_awaitable);
+                turn = std::chrono::steady_clock::now();
+              }
               continue;
             }
           }
@@ -636,6 +645,10 @@ class Session final : public SessionBase {
             co_return;
           }
           if (!more) break;
+          if (over()) {
+            co_await asio::post(stream_.get_executor(), use_awaitable);
+            turn = std::chrono::steady_clock::now();
+          }
         }
         if (in.empty() && in.capacity() > 256) std::string().swap(in);
       }
