@@ -84,6 +84,13 @@ class Broker {
   // -------- exchanges (AMQP-style routing). Exchange "" is the default direct
   // exchange that routes to the queue named by the routing key.
   Result<PublishResult> publish_exchange(const std::string& exchange, Message m);
+  // The same when a replicated queue or stream is among the targets: those get the message
+  // through the transaction log, all or none, whichever nodes lead them; then the targets of
+  // this node follow. False, with `m` untouched and without a call of `done`: there is none,
+  // use publish_exchange(). `done` runs once, on any thread.
+  using ExchangeDone = std::function<void(Result<PublishResult>)>;
+  bool publish_exchange_replicated(const std::string& exchange, Message& m, ExchangeDone done);
+  bool replicates() const;  // whether this node can reach replicated queues and streams
   Result<void> declare_exchange(const ExchangeConfig& cfg);
   Result<void> delete_exchange(const std::string& name);
   Result<void> bind(const std::string& exchange, const Binding& b);
@@ -222,8 +229,14 @@ class Broker {
   void remove_capture_locked(const std::string& target);
   Queue::DeadResult dead_letter(const std::weak_ptr<Queue>& source, const QueueConfig& from, Message m, const std::string& reason,
                                 std::uint64_t id);
+  // Where a message goes, each destination once, without storing anything.
+  struct Route {
+    std::vector<TxnItem> replicated;
+    std::vector<std::pair<DestKind, std::string>> local;
+  };
   Result<PublishResult> route_exchange(const std::string& exchange, Message& m, int depth,
-                                       std::vector<std::string>& visited, std::vector<TxnItem>* plan = nullptr);  // plan: store nothing, list the replicated destinations
+                                       std::vector<std::string>& visited, Route* plan = nullptr);
+  PublishResult store_local(const Route& route, const Message& m);
   void on_stream_append(const std::string& stream, std::uint32_t partition, std::uint64_t end);
   void tick_loop(std::stop_token st);
   void processing_loop(std::stop_token st);

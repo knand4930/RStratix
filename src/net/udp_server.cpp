@@ -180,8 +180,8 @@ bool UdpServer::within_rate(const std::string& ip) {
 
 void UdpServer::frame(const proto::FrameView& f, const std::string& token, const std::string& ip, const std::shared_ptr<Reply>& to) {
   if (f.op == Op::PING) return to->send(Op::PONG, f.corr, {});
-  if (f.op != Op::PUB && f.op != Op::PUB_STREAM && f.op != Op::PUB_QUEUE)
-    return to->error(f.corr, {Errc::invalid_argument, "only PING, PUB, PUB_STREAM and PUB_QUEUE are served over UDP"});
+  if (f.op != Op::PUB && f.op != Op::PUB_STREAM && f.op != Op::PUB_QUEUE && f.op != Op::PUB_EXCHANGE)
+    return to->error(f.corr, {Errc::invalid_argument, "only PING, PUB, PUB_STREAM, PUB_QUEUE and PUB_EXCHANGE are served over UDP"});
   // ---- who is asking (as on a connection: the policy of the operation's class)
   std::string cls = f.op == Op::PUB_QUEUE ? "task" : "producer";
   auto policies = srv_.policy_set();
@@ -207,7 +207,8 @@ void UdpServer::frame(const proto::FrameView& f, const std::string& token, const
   if (f.op == Op::PUB_STREAM)
     if (auto p = r.svarint(); p >= 0) part = static_cast<std::uint32_t>(p);
   auto m = decode_message(r);
-  if (f.op == Op::PUB) dest = m.subject;
+  auto exchange = dest;
+  if (f.op == Op::PUB || (f.op == Op::PUB_EXCHANGE && dest.empty())) dest = m.subject;
   if (!who.can_publish(dest)) {
     log::audit(who.name, "publish", dest, false);
     return to->error(f.corr, {Errc::forbidden, std::format("{} is not permitted to publish {}", who.name, dest)});
@@ -247,10 +248,17 @@ void UdpServer::frame(const proto::FrameView& f, const std::string& token, const
       });
     }
   }
+  if (f.op == Op::PUB_EXCHANGE && b_.publish_exchange_replicated(exchange, m, [to, corr](Result<PublishResult> a) {
+        if (a) to->acked(corr, *a);
+        else to->error(corr, a.error());
+      }))
+    return;
   storage::DeferScope ds;
   Result<PublishResult> res = PublishResult{};
   if (f.op == Op::PUB) {
     res = b_.publish(std::move(m));
+  } else if (f.op == Op::PUB_EXCHANGE) {
+    res = b_.publish_exchange(exchange, std::move(m));
   } else if (f.op == Op::PUB_STREAM) {
     auto a = b_.publish_stream(dest, std::move(m), part);
     if (a) res->stream_acks.push_back(std::move(*a));

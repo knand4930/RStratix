@@ -165,3 +165,184 @@ TEST("replicated queue/update: every copy, a node that was down, a restart, and 
   REQUIRE_OK(c->admin(request("queue.create", {{"max_length", 7}})));
   CHECK(all_have_limit(t, 7));
 }
+
+TEST("replicated exchange/every target from every node, or none; local targets follow") {
+  Trio t;
+  auto c = t.client();
+  REQUIRE_OK(c->admin(request("queue.create", {{"max_length", 1'000}})));
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "log"}, {"partitions", 2}, {"replicas", 3}}}}));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(rtest::eventually([&] { return queue(t, i) && t.stream(i, "log") && t.stream(i, "log")->replicator(); }));
+    auto d = t.direct(i);
+    REQUIRE_OK(d->admin({{"op", "queue.create"}, {"config", {{"name", "here"}}}}));
+    REQUIRE_OK(d->admin({{"op", "exchange.declare"}, {"config", {{"name", "ex"}, {"type", "topic"}}}}));
+    REQUIRE_OK(d->admin({{"op", "exchange.declare"}, {"config", {{"name", "inner"}, {"type", "fanout"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "ex"}, {"binding", {{"destination", "q"}, {"key", "order.#"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "ex"}, {"binding", {{"kind", "exchange"}, {"destination", "inner"}, {"key", "order.new"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "inner"}, {"binding", {{"kind", "stream"}, {"destination", "log"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "inner"}, {"binding", {{"destination", "here"}}}}));
+  }
+  auto routed = [](std::string key, std::string payload) {
+    auto m = msg(std::move(payload));
+    m.subject = std::move(key);
+    return m;
+  };
+  std::multiset<std::string> want, logged;
+  for (int i = 0; i < 3; ++i) {
+    auto d = t.direct(i);
+    for (int k = 0; k < 20; ++k) {
+      auto id = std::format("{}-{}", i, k);
+      auto r = REQUIRE_OK(d->publish_exchange("ex", routed(k % 2 ? "order.new" : "order.old", id)));
+      CHECK_EQ(r.queued.size(), k % 2 ? 2u : 1u);  // q, and the queue of this node
+      CHECK_EQ(r.streams.size(), k % 2 ? 1u : 0u);
+      want.insert(id);
+      if (k % 2) logged.insert(id);
+    }
+    CHECK_EQ(t.rt[i]->broker().queue("here")->depth(), 10u);
+    auto none = REQUIRE_OK(d->publish_exchange("ex", routed("other", "x")));  // nobody wants it
+    CHECK(none.queued.empty() && none.streams.empty());
+    REQUIRE_OK(d->publish_exchange("", routed("q", std::format("default-{}", i))));  // the default exchange
+    want.insert(std::format("default-{}", i));
+  }
+  CHECK(all_hold(t, want));
+  auto in_log = [&](int i) {
+    std::multiset<std::string> out;
+    for (std::uint32_t p = 0; p < 2; ++p)
+      for (auto& m : REQUIRE_OK(t.stream(i, "log")->fetch(p, 0, 10'000, 64 << 20))) out.insert(m.payload);
+    return out;
+  };
+  CHECK(rtest::eventually([&] { return in_log(0) == logged && in_log(1) == logged && in_log(2) == logged; }));
+
+  // the queue is full: neither the stream nor the queue of this node gets the message
+  REQUIRE_OK(c->admin(request("queue.update", {{"max_length", 1}})));
+  CHECK(all_have_limit(t, 1));
+  CHECK(!t.direct(0)->publish_exchange("ex", routed("order.new", "refused")));
+  CHECK(all_hold(t, want));
+  CHECK(in_log(0) == logged);
+  CHECK_EQ(t.rt[0]->broker().queue("here")->depth(), 10u);
+  REQUIRE_OK(c->admin(request("queue.update", {{"max_length", 100'000}})));
+  CHECK(all_have_limit(t, 100'000));
+
+  // each node stops once while messages go through another one: what was confirmed is there
+  for (int down = 0; down < 3; ++down) {
+    auto via = (down + 1) % 3;
+    std::atomic<bool> stop{false};
+    std::vector<std::string> confirmed;
+    std::jthread sender([&] {
+      auto d = t.direct(via);
+      for (int k = 0; !stop; ++k) {
+        auto id = std::format("s{}-{}", down, k);
+        auto m = routed("order.new", id);
+        m.msg_id = id;
+        if (d->publish_exchange("ex", std::move(m))) confirmed.push_back(id);
+      }
+    });
+    std::this_thread::sleep_for(200ms);
+    t.stop(down);
+    std::this_thread::sleep_for(1500ms);
+    stop = true;
+    sender.join();
+    t.start(down);
+    CHECK(!confirmed.empty());
+    CHECK(rtest::eventually([&] {
+      for (int i = 0; i < 3; ++i) {
+        auto have = jobs(t, i), lg = in_log(i);
+        for (auto& id : confirmed)
+          if (have.count(id) != 1 || lg.count(id) != 1) return false;
+      }
+      return jobs(t, 0) == jobs(t, 1) && jobs(t, 1) == jobs(t, 2);
+    }, 20s));
+  }
+}
+
+TEST("replicated queue/rebalance: every node leads about as many, then nothing moves") {
+  Trio t;
+  auto c = t.client();
+  constexpr int kQueues = 12;
+  for (int i = 0; i < kQueues; ++i) REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", std::format("b{}", i)}, {"replicas", 3}}}}));
+  auto led = [&](bool streams = true) {  // by each node, as the first node sees it; the server has streams of its own
+    std::map<std::uint64_t, int> n{{1, 0}, {2, 0}, {3, 0}};
+    auto st = t.direct(0)->admin({{"op", "replication.status"}});
+    if (!st) return n;
+    for (auto& [_, g] : st->at("queues").as_object()) ++n[g.at("leader").to_number<std::uint64_t>()];
+    if (streams)
+      for (auto& [_, g] : st->at("streams").as_object()) ++n[g.at("leader").to_number<std::uint64_t>()];
+    return n;
+  };
+  auto total = [&](int node) { return led(false)[static_cast<std::uint64_t>(node)]; };
+  // one node leads all of them
+  CHECK(rtest::eventually([&] {
+    for (int i = 0; i < kQueues; ++i)
+      for (int k = 0; k < 3; ++k) (void)t.direct(k)->admin({{"op", "replication.transfer"}, {"name", std::format("b{}", i)}, {"to", 1}});
+    std::this_thread::sleep_for(200ms);
+    return total(1) == kQueues;
+  }, 20s));
+  std::this_thread::sleep_for(4s);
+  CHECK_EQ(total(1), kQueues);  // nothing moves unless it is asked for
+  REQUIRE_OK(t.direct(1)->admin({{"op", "replicas.rebalance"}}));  // through any node
+  auto even = [&] {
+    auto n = led();
+    return n[0] == 0 && std::max({n[1], n[2], n[3]}) - std::min({n[1], n[2], n[3]}) <= 1;
+  };
+  CHECK(rtest::eventually(even, 40s));
+  auto settled = led();
+  std::this_thread::sleep_for(5s);
+  CHECK(led() == settled);
+  for (int i = 0; i < kQueues; ++i) REQUIRE_OK(c->publish_queue(std::format("b{}", i), msg("still works")));
+}
+
+TEST("replicated exchange/alternate exchanges and two ways to one queue: each target once") {
+  Trio t;
+  auto c = t.client();
+  REQUIRE_OK(c->admin(request("queue.create", {{"dedup_window_ms", 60'000}})));
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "work"}, {"replicas", 3}, {"max_deliveries", 1}, {"dead_letter_exchange", "twice"}}}}));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(rtest::eventually([&] { return queue(t, i) && t.rt[i]->broker().queue("work"); }));
+    auto d = t.direct(i);
+    auto declare = [&](const char* name, const char* alternate = "") {
+      REQUIRE_OK(d->admin({{"op", "exchange.declare"}, {"config", {{"name", name}, {"type", "fanout"}, {"alternate_exchange", alternate}}}}));
+    };
+    auto bind = [&](const char* from, const char* kind, const char* to) {
+      REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", from}, {"binding", {{"kind", kind}, {"destination", to}}}}));
+    };
+    for (auto n : {"here", "spare"}) REQUIRE_OK(d->admin({{"op", "queue.create"}, {"config", {{"name", n}}}}));
+    declare("fallback");  // a replicated queue and one of this node
+    bind("fallback", "queue", "q");
+    bind("fallback", "queue", "here");
+    declare("empty", "fallback");  // nothing bound: everything takes the alternate
+    declare("last");
+    bind("last", "queue", "spare");
+    declare("a", "last");  // leads somewhere, so its alternate gets nothing
+    declare("b", "last");
+    bind("a", "queue", "q");
+    bind("b", "queue", "q");
+    declare("twice");
+    bind("twice", "exchange", "a");
+    bind("twice", "exchange", "b");
+    bind("twice", "queue", "here");
+  }
+  auto d = t.direct(0);
+  auto here = [&] { return t.rt[0]->broker().queue("here")->depth(); };
+  auto send = [&](const char* exchange, const char* id) {
+    auto m = msg(id);
+    m.msg_id = id;
+    return REQUIRE_OK(d->publish_exchange(exchange, m));
+  };
+  CHECK_EQ(send("empty", "1").queued.size(), 2u);
+  CHECK_EQ(here(), 1u);
+  CHECK_EQ(send("twice", "2").queued.size(), 2u);
+  CHECK_EQ(here(), 2u);
+  CHECK(all_hold(t, {"1", "2"}));
+  // the same for a dead letter: it arrives, once
+  auto job = msg("3");
+  job.msg_id = "3";
+  REQUIRE_OK(c->publish_queue("work", job));
+  CHECK(rtest::eventually([&] {
+    for (int i = 0; i < 3; ++i)
+      if (auto got = t.direct(i)->get("work", 1))
+        for (auto& g : *got) (void)t.direct(i)->nack("work", g.tag, false);
+    return t.rt[0]->broker().queue("work")->export_state().second.empty();
+  }, 10s));
+  CHECK(all_hold(t, {"1", "2", "3"}));
+  for (int i = 0; i < 3; ++i) CHECK_EQ(t.rt[i]->broker().queue("spare")->depth(), 0u);
+}

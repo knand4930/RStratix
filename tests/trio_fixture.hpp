@@ -3,6 +3,7 @@
 // membership add up to two more (numbers 3 and 4).
 #include <array>
 #include <boost/asio.hpp>
+#include <functional>
 #include <random>
 
 #include "rstratix/client/cluster_client.hpp"
@@ -49,7 +50,9 @@ struct Trio {
   int port(int i, int kind) const { return ports[i < 3 ? kind * 3 + i : 9 + (i - 3) * 3 + kind]; }
   std::uint32_t snapshot_every;
 
-  explicit Trio(std::uint32_t every = 10'000) : snapshot_every(every) {
+  std::function<void(Config&, int)> tweak;
+
+  explicit Trio(std::uint32_t every = 10'000, std::function<void(Config&, int)> tw = {}) : snapshot_every(every), tweak(std::move(tw)) {
     for (int i = 0; i < 3; ++i) start(i);
   }
   ~Trio() {
@@ -85,6 +88,7 @@ struct Trio {
     c.replication_election_ticks = 10;
     c.replication_fsync = false;
     c.replication_snapshot_every = snapshot_every;
+    if (tweak) tweak(c, i);
     rt[i] = std::make_unique<node::Runtime>(c);
     rt[i]->start();
   }

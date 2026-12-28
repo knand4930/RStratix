@@ -1,6 +1,8 @@
 // The binary protocol over QUIC, and publishing with UDP datagrams.
+#include <array>
 #include <fstream>
 #include <netinet/in.h>
+#include <set>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -8,6 +10,7 @@
 #include "pki.hpp"
 #include "rstratix/client/udp_publisher.hpp"
 #include "rstratix/net/udp_server.hpp"
+#include "trio_fixture.hpp"
 
 using namespace rstratix;
 using namespace std::chrono_literals;
@@ -150,6 +153,12 @@ TEST("udp/publish, answers, repeats stored once") {
   CHECK_EQ(srv.broker->stream("s")->end_offset(0), 2u);
   REQUIRE_OK(u->publish_queue("q", text("job")));
   CHECK_EQ(srv.broker->queue("q")->depth(), 1u);
+  REQUIRE_OK(c->admin({{"op", "exchange.declare"}, {"config", {{"name", "ex"}, {"type", "direct"}}}}));
+  REQUIRE_OK(c->admin({{"op", "bind"}, {"exchange", "ex"}, {"binding", {{"destination", "q"}, {"key", "t.x"}}}}));
+  CHECK_EQ(REQUIRE_OK(u->publish_exchange("ex", text("routed"))).queued.size(), 1u);
+  CHECK_EQ(srv.broker->queue("q")->depth(), 2u);
+  auto unknown = u->publish_exchange("nope", text("x"));
+  CHECK(!unknown && unknown.error().code == Errc::not_found);
   auto none = u->publish_stream("nope", text("x"));
   CHECK(!none && none.error().code == Errc::not_found);
   CHECK(!u->publish_stream("s", text(std::string(70'000, 'z'))));
@@ -162,6 +171,54 @@ TEST("udp/publish, answers, repeats stored once") {
   auto r = g->publish_stream("s", text("x"));
   CHECK(!r && r.error().message.starts_with("outcome unknown"));
   CHECK_EQ(g->repeats(), 2u);
+}
+
+TEST("transports/an exchange with replicated targets is reached the same way over TCP, QUIC and UDP") {
+  rtest::TempDir pki;
+  bool quic = !skip(pki.path);
+  boost::asio::io_context io;
+  std::array<int, 6> ports{};  // UDP 0-2, QUIC 3-5
+  {
+    std::vector<boost::asio::ip::udp::socket> held;
+    for (auto& p : ports) p = held.emplace_back(io, boost::asio::ip::udp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0)).local_endpoint().port();
+  }
+  trio::Trio t(10'000, [&](Config& c, int i) {
+    if (i >= 3) return;
+    c.udp_port = static_cast<std::uint16_t>(ports[i]);
+    if (!quic) return;
+    c.quic_port = static_cast<std::uint16_t>(ports[3 + i]);
+    c.listeners["broker"].tls = false;
+    c.tls_cert = (pki.path / "server.pem").string();
+    c.tls_key = (pki.path / "server.key").string();
+  });
+  auto c = t.client();
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "q"}, {"replicas", 3}, {"dedup_window_ms", 60'000}}}}));
+  std::multiset<std::string> want;
+  for (int i = 0; i < 3; ++i) {
+    CHECK(rtest::eventually([&] { return t.rt[i]->broker().queue("q") != nullptr; }));
+    auto d = t.direct(i);
+    REQUIRE_OK(d->admin({{"op", "exchange.declare"}, {"config", {{"name", "ex"}, {"type", "direct"}}}}));
+    REQUIRE_OK(d->admin({{"op", "bind"}, {"exchange", "ex"}, {"binding", {{"destination", "q"}, {"key", "t.x"}}}}));
+    auto add = [&](const char* how, auto& via) {  // to a node that mostly does not lead the queue
+      auto id = std::format("{}-{}", how, i);
+      auto m = text(id);
+      m.msg_id = id;
+      CHECK_EQ(REQUIRE_OK(via.publish_exchange("ex", m)).queued.size(), 1u);
+      REQUIRE_OK(via.publish_exchange("ex", m));  // sent again: stored once
+      want.insert(id);
+    };
+    add("tcp", *d);
+    client::UdpOptions o;
+    o.port = static_cast<std::uint16_t>(ports[i]);
+    add("udp", *REQUIRE_OK(client::UdpPublisher::open(o)));
+    if (quic) add("quic", *REQUIRE_OK(client::Client::connect(quic_client(pki.path, static_cast<std::uint16_t>(ports[3 + i])))));
+  }
+  for (int i = 0; i < 3; ++i)
+    CHECK(rtest::eventually([&] {
+      std::multiset<std::string> have;
+      for (auto& m : t.rt[i]->broker().queue("q")->export_state().second) have.insert(m.payload);
+      return have == want;
+    }));
 }
 
 TEST("udp/garbage is ignored, answers are small, permissions and allowlist hold") {

@@ -81,6 +81,8 @@ class Client {
  public:
   static Result<std::unique_ptr<Client>> connect(Options opts);
   ~Client();
+  // Also from the destructor. Requests sent without waiting (acks) reach the server first,
+  // if it answers within a second.
   void close();
   bool connected() const { return !closed_; }
   const boost::json::object& server_info() const { return info_; }
@@ -234,6 +236,7 @@ class Client {
   Options opts_;
   std::unique_ptr<Impl> impl_;
   std::atomic<bool> closed_{false};
+  std::atomic<bool> loose_{false};  // something was sent without waiting for an answer
   boost::json::object info_;
   std::atomic<std::uint32_t> next_corr_{1};
   std::mutex pend_mu_;

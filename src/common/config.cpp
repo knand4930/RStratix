@@ -281,6 +281,7 @@ const std::vector<Field>& fields() {
       str("replication_clients", &Config::replication_clients, false, "every replica's client address for leader redirects: 1=host:7420,..."),
       boolean("replication_join", &Config::replication_join, false, "this node joins a running cluster: it waits for `rsxctl replicas add` (matters at its first start only)"),
       num("replication_tick_ms", &Config::replication_tick_ms, false, "Raft heartbeat period"),
+      boolean("replication_balance_leaders", &Config::replication_balance_leaders, false, "move the leaderships of queues and streams until every node leads about as many; a move interrupts the consumers attached to that leader (rsxctl replicas rebalance does it once)"),
       num("replication_election_ticks", &Config::replication_election_ticks, false, "election timeout in ticks"),
       boolean("replication_fsync", &Config::replication_fsync, false, "fdatasync the Raft log before acknowledging writes"),
       str("replication_tls_cert", &Config::replication_tls_cert, false, "this node's certificate for Raft TLS (PEM chain)"),

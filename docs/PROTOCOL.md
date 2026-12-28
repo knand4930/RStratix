@@ -189,8 +189,8 @@ datagram = "RSU" 0x01 | str token ("" = anonymous) | frame...
 answer   = "RSU" 0x01 | frame
 ```
 
-- Frames are those above. `PING`, `PUB`, `PUB_STREAM` and `PUB_QUEUE` are served; nothing
-  is delivered over UDP.
+- Frames are those above. `PING`, `PUB`, `PUB_STREAM`, `PUB_QUEUE` and, from 0.18 (not released
+  yet), `PUB_EXCHANGE` are served; nothing is delivered over UDP.
 - `corr = 0` asks for no answer. Otherwise the answer (`OK` or `ERR`) comes when the message
   is stored: on disk with `fsync = always`, on a majority for replicated streams and queues.
 - UDP loses, repeats and reorders datagrams. To have a message stored exactly once, send it

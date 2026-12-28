@@ -489,6 +489,7 @@ void Runtime::build_listeners() {
     ro.join = cfg_.replication_join;
     ro.tick_ms = static_cast<int>(cfg_.replication_tick_ms);
     ro.election_ticks = static_cast<int>(cfg_.replication_election_ticks);
+    ro.balance_leaders = cfg_.replication_balance_leaders;
     ro.fsync = cfg_.replication_fsync;
     ro.tls_cert = cfg_.replication_tls_cert;
     ro.tls_key = cfg_.replication_tls_key;

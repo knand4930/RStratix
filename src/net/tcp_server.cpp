@@ -1407,6 +1407,12 @@ class Session final : public SessionBase {
           deny(f.corr, "publish", ex);
           break;
         }
+        auto self = std::static_pointer_cast<Session>(shared_from_this());
+        if (b_.publish_exchange_replicated(ex, m, [self, corr = f.corr](Result<PublishResult> res) {
+              if (res) self->send_puback(corr, *res);
+              else self->reply_err(corr, res.error());
+            }))
+          break;
         storage::DeferScope ds;
         CongestionScope cg(congested_);
         auto res = b_.publish_exchange(ex, std::move(m));

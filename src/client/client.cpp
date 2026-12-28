@@ -56,6 +56,9 @@ Client::Client(Options o) : opts_(std::move(o)), impl_(std::make_unique<Impl>())
 Client::~Client() { close(); }
 
 void Client::close() {
+  // What was sent without waiting (acks, mostly) may still be here: dropping it would have
+  // finished jobs done again. The answer to a ping comes after all of it was handled.
+  if (loose_ && !closed_ && impl_->thread.get_id() != std::this_thread::get_id()) (void)call(Op::PING, {}, std::chrono::seconds(1));
   if (closed_.exchange(true)) {
     if (impl_->thread.joinable() && impl_->thread.get_id() != std::this_thread::get_id()) impl_->thread.join();
     return;
@@ -787,6 +790,7 @@ void Client::AckBatcher::flush() {
 }
 
 void Client::send_nowait(Op op, std::string_view body) {
+  loose_.store(true, std::memory_order_relaxed);
   auto& I = *impl_;
   bool schedule = false;
   {

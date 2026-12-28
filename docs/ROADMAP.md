@@ -148,7 +148,14 @@ Done (v0.5):
     survive restarts; `--version`; documentation in the release tarball.
 - **v0.18 (not released yet):**
   - `queue.update` and `queue.purge` on replicated queues
-    ([REPLICATION.md](REPLICATION.md#change-or-empty-a-queue)); `rsxctl queue update`.
+    ([REPLICATION.md](REPLICATION.md#change-or-empty-a-queue)); `rsxctl queue update`;
+  - exchanges that lead to replicated queues and streams, over TCP, QUIC, HTTP and UDP
+    ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams));
+  - fix: with alternate exchanges, a dead letter could also reach a queue it was not meant for;
+    one with two ways to the same deduplicating queue was never delivered;
+  - fix: closing a C++ client dropped acks it had been given just before, so finished jobs were
+    done again;
+  - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
 
 Next:
 

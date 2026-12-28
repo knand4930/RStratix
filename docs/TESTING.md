@@ -35,7 +35,7 @@ for debug and audit output.
 | transports | `tests/test_transports.cpp` | QUIC: publishes, pushes, multi-megabyte messages, parallel producers, certificate checks, mutual TLS identity, allowlist, listener stop; UDP: answers, repeats, fragments, garbage, answer size, permissions |
 | exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
 | partition leaders | `tests/test_partition_leaders.cpp` | streams with several leaders: publishing through any node, failover, balance, consumer groups |
-| replicated queues | `tests/test_replicated_queue.cpp` | three complete nodes: purge on every copy, jobs in work stay, failover, purge under load; update with a node down, a snapshot and a restart |
+| replicated queues | `tests/test_replicated_queue.cpp` | three complete nodes: purge on every copy, jobs in work stay, failover, purge under load; update with a node down, a snapshot and a restart; exchanges with replicated and local targets while nodes stop, alternate exchanges, two ways to one queue; leaderships shared |
 | cluster transactions | `tests/test_cluster_txn.cpp` | `publish_txn` over replicated streams and queues: all or nothing, leader changes, limits |
 | kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions on one node and on three (every coordinator and leader stopped between any two steps, checkpoints, timeouts), restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
 | trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |

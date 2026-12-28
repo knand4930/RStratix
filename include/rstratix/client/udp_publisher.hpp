@@ -22,6 +22,7 @@ class UdpPublisher {
   Result<void> publish(const Message& m);
   Result<proto::PubAckBody> publish_stream(const std::string& stream, Message m, std::optional<std::uint32_t> partition = std::nullopt);
   Result<std::uint64_t> publish_queue(const std::string& queue, Message m);
+  Result<proto::PubAckBody> publish_exchange(const std::string& exchange, Message m);  // m.subject: routing key
   Result<void> ping();
   std::uint64_t repeats() const { return repeats_; }
 

@@ -79,7 +79,7 @@ enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3, kTxn = 4, kPurge = 
 enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5, kSTxn = 6 };  // stream groups
 constexpr std::uint8_t kStreamManifest = 1;
 constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
-constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10;  // transport side channels
+constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11;  // transport side channels
 // What the entries of the logs may contain. A replica skips an entry it does not know, and
 // its copy would then differ: such entries are written once every replica in reach has at
 // least their level. 1: changing and emptying queues (0.18).
@@ -88,6 +88,7 @@ constexpr std::uint64_t kCaughtUp = 2'000;  // entries a replica may be behind a
 constexpr std::size_t kMaxReplicas = 9;
 constexpr std::uint64_t kPartGroupStep = 1ull << 40;  // group ids of a stream's other leaders
 constexpr int kForwarders = 16;
+constexpr std::int64_t kRebalanceMs = 600'000;  // how long one request to share the leaderships lasts
 constexpr std::uint32_t kQueueTarget = ~0u;  // in a request to a leader: the name is a queue's
 
 // How far a queue, or a group of a stream, has applied the cluster's transactions: they
@@ -936,6 +937,11 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       return;
     }
     if (channel == kAddress) return learn_address(from, bytes);
+    if (channel == kRebalance) {
+      rebalance_until = now_ms() + kRebalanceMs;
+      keeper_cv.notify_all();
+      return;
+    }
     if (channel == kLevelReq) {
       if (bytes.size() < 8 || !transport) return;
       std::string out(bytes.substr(0, 8));
@@ -1118,6 +1124,8 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   void truncate(const std::shared_ptr<StreamReplica>& home, const std::vector<std::pair<std::uint32_t, std::uint64_t>>& upto, Replication::Done done);
   void purge_part(const std::shared_ptr<StreamReplica>& rep, Replication::Done done);
   void balance();
+  void balance_all();
+  std::atomic<std::int64_t> rebalance_until{0};  // replicas.rebalance was asked for
   // Proposes a small entry on a stream's leader.
   void propose_stream(const std::shared_ptr<StreamReplica>& rep, std::string entry, Replication::Done done) {
     if (!rep->sm->serving()) return done(std::unexpected(stream_not_leader(rep->sm->name, *rep)));
@@ -1735,7 +1743,10 @@ void Replication::Impl::keep_members() {
           if (!list.contains(id) && !used.contains(id) && !newer.contains(id)) transport->remove_peer(id);
       }
     }
-    if (settled) balance();
+    if (settled) {
+      balance();
+      if (o.balance_leaders || now_ms() < rebalance_until) balance_all();
+    }
     std::unique_lock lk(keeper_mu);
     if (!running) break;
     keeper_cv.wait_for(lk, std::chrono::milliseconds(settled ? 1000 : 200));
@@ -1799,6 +1810,17 @@ std::optional<Result<json::value>> Replication::Impl::member_admin(const auth::P
     json::array rs;
     for (auto& r : info["replicas"].as_array()) rs.push_back(json::object{{"id", r.as_object()["id"]}, {"client", r.as_object()["client"]}});
     return Out(json::value(json::object{{"replicas", std::move(rs)}, {"changes", info["changes"]}}));
+  }
+  if (op == "replicas.rebalance") {
+    bool allowed = who.has(auth::cap::cluster_write);
+    log::audit(who.name, op, "", allowed);
+    if (!allowed) return Out(err(Errc::forbidden, "not permitted: " + op));
+    // Each node gives away what it leads too much of.
+    rebalance_until = now_ms() + kRebalanceMs;
+    for (auto v : voters())
+      if (v != o.id && transport) transport->send_raw(v, kRebalance, "1");
+    keeper_cv.notify_all();
+    return Out(json::value(json::object{{"ok", true}}));
   }
   if (op != "replicas.add" && op != "replicas.remove") return std::nullopt;
   auto id = jsonu::num<std::uint64_t>(req, "id", 0);
@@ -2582,6 +2604,45 @@ void Replication::Impl::balance() {
       rep->group->transfer_leadership(to);
       break;  // the next one at the next round, when this has settled
     }
+  }
+}
+
+// Queues and streams with one leader: the node that leads the most gives one away, one at a
+// time, as long as another one leads at least two fewer. A difference of one moves nothing.
+void Replication::Impl::balance_all() {
+  std::map<std::uint64_t, int> leads;
+  auto want = voters();
+  for (auto v : want) leads[v] = 0;
+  std::vector<std::pair<raft::Group*, std::string>> mine;
+  std::vector<std::shared_ptr<void>> hold;
+  bool all = true;
+  auto look = [&](auto& rep, const std::string& what, bool movable) {
+    if (auto l = rep->sm->leader.load()) ++leads[l];
+    else all = false;
+    if (movable && rep->sm->serving()) mine.emplace_back(rep->group.get(), what), hold.push_back(rep);
+  };
+  {
+    std::lock_guard lk(mu);
+    for (auto& [n, rep] : queues) look(rep, "queue " + n, true);
+    for (auto& [n, rep] : streams) {
+      look(rep, "stream " + n, rep->more.empty() && !Replication::internal(n));
+      for (auto& x : rep->more) look(x, "", false);  // balance() shares these
+    }
+  }
+  if (!all) return;  // an election is going on
+  for (auto& [g, what] : mine) {
+    auto st = g->status();
+    if (now_ms() - st.last_leader_change_ms < 3'000) continue;
+    std::uint64_t to = 0;
+    for (auto& p : st.peers) {
+      if (!leads.contains(p.id) || std::ranges::find(want, p.id) == want.end() || std::ranges::find(st.voters, p.id) == st.voters.end()) continue;
+      if (!p.active || !p.can_vote || p.lag > kCaughtUp || leads[p.id] + 2 > leads[o.id]) continue;
+      if (!to || leads[p.id] < leads[to]) to = p.id;
+    }
+    if (!to) continue;
+    log::emit(log::Level::info, "replication", "moving a leadership to share the load", {{"group", what}, {"to", std::to_string(to)}});
+    g->transfer_leadership(to);
+    return;  // the next one at the next round
   }
 }
 

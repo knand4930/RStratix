@@ -11,6 +11,7 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 #include <charconv>
+#include <future>
 #include <deque>
 #include <openssl/rand.h>
 #include <unordered_map>
@@ -1113,6 +1114,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
   bool waits_for_majority(const Request& req) const {
     if (req.method() != bhttp::verb::post) return false;
     auto P = parse_target(req.target()).parts;
+    if (P.size() == 5 && P[2] == "exchanges" && P[4] == "publish") return b_.replicates();
     if (P.size() != 5 || P[2] != "streams" || P[4] != "messages") return false;
     auto s = b_.stream(P[3]);
     return s && s->replicated();
@@ -1315,7 +1317,10 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
         auto m = message_from_req(req, body, t.q("routing_key"));
         if (!t.q("routing_key").empty()) m.subject = t.q("routing_key");
         if (auto q = tenant_quota(principal, m, true); !q) return reply_err(q.error());
-        auto r = b_.publish_exchange(R[1], std::move(m));
+        auto p = std::make_shared<std::promise<Result<PublishResult>>>();
+        auto f = p->get_future();
+        auto r = b_.publish_exchange_replicated(R[1], m, [p](Result<PublishResult> x) { p->set_value(std::move(x)); }) ? f.get()
+                                                                                                                     : b_.publish_exchange(R[1], std::move(m));
         if (!r) return reply_err(r.error());
         return reply_json(200, puback_json(*r));
       }

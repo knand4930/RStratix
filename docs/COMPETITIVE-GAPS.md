@@ -79,8 +79,8 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 2 | [Tenants and schemas shared by the cluster](#2-tenants-and-schemas-shared-by-the-cluster) | Redpanda, Pulsar (schemas); RabbitMQ (definitions) | medium (**partly closed**: logins fail closed) | M |
 | 3 | [A passed endurance run](#3-a-passed-endurance-run) | others: not checked | high | S code, days of running |
 | 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | high | M |
-| 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | high | M |
-| 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium | M (leaders S) |
+| 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | medium (**partly closed**: routing) | M |
+| 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders) | M |
 | 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | medium | M |
 | 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
 | 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | medium | L |
@@ -154,7 +154,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 5. Exchanges that reach replicated queues
 
-- **Status now:** Routing uses the local publish path, which refuses replicated queues; replicated streams are refused too (`src/broker/broker.cpp:1126-1160`). `bind` accepts a replicated queue although each publish to it will fail (`src/broker/broker.cpp:1063-1073`). Exchanges, bindings and pipelines are in the local journal. HTTP publish (`src/http/http_server.cpp:1260`) and federation (`src/node/federation.cpp:282`) into a replicated queue are refused. `queue.update` and `queue.purge` work since 0.18 (not released yet).
+- **Status now:** **Partly closed** for 0.18 (not released yet). Exchanges reach replicated queues and streams from any node, over TCP, QUIC, HTTP and UDP: all replicated targets or none, through the transaction log ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams); tests `replicated exchange/…`, `transports/…`). `queue.update` and `queue.purge` work. Still open: exchanges, bindings and pipelines are declared per node, HTTP publish to a replicated queue itself is refused, and so is federation into one.
 - **Who does better:** RabbitMQ replicates exchanges, bindings and policies to all nodes ([definitions](https://www.rabbitmq.com/docs/definitions)), and a client on any node reaches any queue ([clustering](https://www.rabbitmq.com/docs/clustering)).
 - **Gap:** Functional. An application must choose between routing and replication.
 - **Root cause:** Replication was added below the publish call for direct publishes only. `Broker` cannot reach the leader by itself.
@@ -172,7 +172,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 6. Automatic leader balancing and replica replacement
 
-- **Status now:** `balance()` handles only streams with several leaders and never their first group (`src/node/replication.cpp:2432-2470`). Queues and single-leader streams move only with a manual `replication.transfer` (`src/node/replication.cpp:1413-1421`). A dead replica stays until someone runs the add and remove commands (`src/node/replication.cpp:1700-1745`).
+- **Status now:** **Partly closed** for 0.18 (not released yet). `rsxctl replicas rebalance` shares the leaderships of all queues and streams, and `replication_balance_leaders` does it all the time, off by default because a move interrupts attached consumers (test `replicated queue/rebalance…`). Still open: a dead replica stays until someone runs the add and remove commands.
 - **Who does better:** Kafka moves leaders back by default ([broker configs](https://kafka.apache.org/44/configuration/broker-configs/)). Redpanda balances leaders by default; continuous balancing after a failure needs its enterprise licence ([cluster balancing](https://docs.redpanda.com/current/manage/cluster-maintenance/cluster-balancing/)). RabbitMQ has `rabbitmq-queues rebalance` and membership reconciliation ([quorum queues](https://www.rabbitmq.com/docs/quorum-queues)).
 - **Gap:** Functional. After a rolling restart, one node can lead most queues until a person acts. After a lost machine, the cluster runs with less safety.
 - **Root cause:** Balancing was built for one feature. There is no component that owns the desired state of the cluster.

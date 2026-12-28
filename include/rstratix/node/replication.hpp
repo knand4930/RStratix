@@ -69,6 +69,7 @@ struct ReplicationOptions {
   std::string dir;
   int tick_ms = 100;
   int election_ticks = 10;
+  bool balance_leaders = false;  // keep the leaderships of all queues and streams shared
   bool fsync = true;
   std::uint64_t compact_every = 20'000;  // Raft entries between snapshots
   std::uint64_t compact_tail = 2'000;

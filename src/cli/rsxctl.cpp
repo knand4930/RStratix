@@ -225,6 +225,7 @@ Administration
   replicas [list]                            replicas of the cluster and a change in progress
   replicas add ID --raft H:P --client H:P    add a node started with replication_join=true
   replicas remove ID                         take a replica (dead or alive) out of the cluster
+  replicas rebalance                         share the leaderships of queues and streams between the nodes
   admin '<json request>'                    raw management call
   hash-password <secret>                     produce a hash for the auth file (offline)
 )";
@@ -538,8 +539,8 @@ int main(int argc, char** argv) {
         req["raft"] = a.get("raft");
         req["client"] = a.get("client");
       }
-    } else if (sub != "list") {
-      die("usage: rsxctl replicas [list] | add ID --raft HOST:PORT --client HOST:PORT | remove ID");
+    } else if (sub != "list" && sub != "rebalance") {
+      die("usage: rsxctl replicas [list] | rebalance | add ID --raft HOST:PORT --client HOST:PORT | remove ID");
     }
     // changes go to the replica that leads the metadata, whichever was asked
     client::ClusterOptions co;

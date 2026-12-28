@@ -36,6 +36,7 @@ tcp_host             = 0.0.0.0
 | `replication_clients` | where clients reach each replica. Used in `not_leader` errors to point at the leader |
 | `cluster_secret` | authenticates the Raft connections (HMAC). Required |
 | `replication_tick_ms`, `replication_election_ticks` | heartbeat period (default 100 ms) and election timeout in ticks (default 10) |
+| `replication_balance_leaders` | keep the leaderships of queues and streams shared between the nodes (default false, [more](#share-the-leaderships-between-the-nodes)) |
 | `replication_fsync` | `true` (default): the Raft log is fdatasync'ed before a write is acknowledged |
 | `replication_join` | `true` on a node that is [added to a running cluster](#add-remove-and-replace-replicas). It waits to be added instead of starting a cluster. Only the first start looks at it |
 | `replication_snapshot_every` | Raft entries between snapshots (default 20,000). A replica further behind resynchronizes in chunks |
@@ -181,6 +182,21 @@ rsxctl queue purge jobs                          # answers with the number of jo
   older one would skip the change, and its copy would then differ. A replica that is down
   cannot be asked: do not use them while one that still has an older version is down.
 
+### Share the leaderships between the nodes
+
+From version 0.18 (not released yet). After a rolling restart one node may lead most queues
+and streams.
+
+```bash
+rsxctl replicas rebalance      # through any node; needs the capability cluster.write
+```
+
+- Each node that leads at least two more than another one gives leaderships away, one per
+  second, for up to 10 minutes. A difference of one moves nothing.
+- `replication_balance_leaders = true` does this all the time. It is off by default: a move
+  interrupts the consumers attached to the old leader (`ClusterClient` follows by itself), and
+  it undoes what you arranged with `replication.transfer`.
+
 ### Dead letters
 
 - A job that is rejected, expired or out of deliveries stays in its queue until its
@@ -199,6 +215,25 @@ rsxctl queue purge jobs                          # answers with the number of jo
 - A **local** dead-letter queue of a replicated queue is filled on the node that leads at that
   moment. Create the target with `replicas` too, so that it is the same everywhere.
 - Exchanges and bindings are kept per node: declare a dead-letter exchange on every node.
+
+### Exchanges that lead to replicated queues and streams
+
+From version 0.18 (not released yet).
+
+- **An exchange may lead to replicated queues and streams**, on whichever nodes their leaders
+  are. A publish works through any node that has the exchange, over TCP, QUIC, HTTP and UDP.
+- **All replicated targets get the message, or none does.** It goes through the
+  [transaction log](#transactions). If one of them refuses it, for example because it is full,
+  the publish fails and nothing is stored.
+- **Local targets follow** after the replicated ones have the message. They are the queues and
+  streams of the node that took the publish. A failure there is not undone elsewhere.
+- **If the answer is lost** in a failover, publish again with the same `msg_id`. Queues and
+  streams with a deduplication window store it once.
+- **Each target gets a message once**, also when several bindings or exchanges lead to it.
+- It costs more than a publish to the queue itself: one more write that a majority confirms.
+  Measured with three nodes on one machine, 256-byte messages, flushed: 352/s instead of 650/s
+  on one connection (median 2.6 ms instead of 1.4 ms), 10,000/s instead of 14,700/s on 64.
+- Exchanges and bindings are still kept per node: declare them on every node.
 
 ## Replicated streams
 

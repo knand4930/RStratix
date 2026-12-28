@@ -131,6 +131,18 @@ Result<std::uint64_t> UdpPublisher::publish_queue(const std::string& queue, Mess
   return a.queued.empty() ? 0 : a.queued.front().second;
 }
 
+Result<proto::PubAckBody> UdpPublisher::publish_exchange(const std::string& exchange, Message m) {
+  if (m.msg_id.empty()) m.msg_id = id_prefix_ + std::to_string(next_id_.fetch_add(1));
+  std::string b;
+  Writer w(b);
+  w.str(exchange);
+  encode_message(w, m);
+  auto r = ask(Op::PUB_EXCHANGE, b);
+  if (!r) return std::unexpected(r.error());
+  Reader rd(*r);
+  return proto::decode_puback(rd);
+}
+
 Result<void> UdpPublisher::ping() {
   auto r = ask(Op::PING, {});
   if (!r) return std::unexpected(r.error());

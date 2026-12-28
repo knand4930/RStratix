@@ -775,3 +775,24 @@ TEST("integration/client: connect to an unreachable host ends within connect_tim
   CHECK(!c);
   CHECK(took < std::chrono::milliseconds(2500));
 }
+
+TEST("integration/closing a client delivers the acks it has sent without waiting") {
+  TestServer srv;
+  auto c = srv.client();
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "q"}}}}));
+  Message m;
+  m.payload = "job";
+  for (int round = 0; round < 50; ++round) {
+    for (int i = 0; i < 40; ++i) REQUIRE_OK(c->publish_queue("q", m));
+    auto w = srv.client();
+    auto got = REQUIRE_OK(w->get("q", 40));
+    CHECK_EQ(got.size(), 40u);
+    for (auto& d : got) REQUIRE_OK(w->ack("q", d.tag));
+    w.reset();
+    CHECK(rtest::eventually([&] {
+      auto i = srv.broker->queue("q")->info();
+      return i["unacked"].to_number<int>() == 0;
+    }));
+    CHECK_EQ(srv.broker->queue("q")->depth(), 0u);
+  }
+}
