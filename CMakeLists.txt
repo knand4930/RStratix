@@ -80,6 +80,7 @@ add_library(rstratix_core
   ${RSTRATIX_ASM_SOURCES}
   ${RSTRATIX_COMPUTE_SOURCES}
   src/common/exec.cpp
+  src/common/io_governor.cpp
   src/common/decompress.cpp
   src/common/durable_file.cpp
   src/storage/sync.cpp

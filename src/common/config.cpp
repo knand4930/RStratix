@@ -137,6 +137,7 @@ const std::vector<Field>& fields() {
       num("socket_recv_buffer", &Config::socket_recv_buffer, true, "SO_RCVBUF bytes (0 = OS default)"),
       num("read_buffer_bytes", &Config::read_buffer_bytes, true, "initial per-connection read buffer"),
       num("io_threads", &Config::io_threads, false, "I/O threads (0 = automatic: min(cores, 4), cores / 4 above 16; 2..8)"),
+      num("io_threads_min", &Config::io_threads_min, false, "I/O threads kept awake at low load; the others are parked until needed (0 = never park)"),
       str("cpu_affinity", &Config::cpu_affinity, false, "pin I/O threads to CPUs, e.g. 0-7"),
       num("exec_blocking_threads", &Config::exec_blocking_threads, false, "threads for blocking work: disk scans, log search, webhooks, forwarding (0 = auto)"),
       num("exec_compute_threads", &Config::exec_compute_threads, false, "threads for CPU-heavy work: numeric kernels (0 = auto)"),

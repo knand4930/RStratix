@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <fstream>
+#include <iostream>
 #include <thread>
 
 #include "rstratix/common/clock.hpp"
@@ -158,6 +159,64 @@ TEST("storage/fsync=always writes zeros ahead: invisible to readers, recovered a
     CHECK_EQ(back[300].payload, "after-crash");
   }
   CHECK(rec->verify().ok());
+}
+
+TEST("storage/zeros ahead: large flushes use what costs less time, small ones always zeros") {
+  auto run = [](double with, double without, std::uint64_t bytes, int flushes) {
+    storage::ZerosRule z;
+    int on = 0;
+    for (int i = 0; i < flushes; ++i) {
+      bool o = z.on;
+      on += o;
+      z.flushed(bytes, static_cast<std::uint64_t>(static_cast<double>(bytes) * (o ? with : without)));
+    }
+    return static_cast<double>(on) / flushes;
+  };
+  CHECK(run(2, 1, 1 << 20, 20'000) < 0.12);   // a full disk: only the trials write zeros
+  CHECK(run(1, 2, 1 << 20, 20'000) > 0.88);   // bandwidth to spare
+  CHECK_EQ(run(2, 1, 400 << 10, 20'000), 1.0);  // small flushes are not experimented with
+  storage::ZerosRule z;
+  auto flush = [&](std::uint64_t bytes, int n, double with, double without) {
+    for (int i = 0; i < n; ++i) z.flushed(bytes, static_cast<std::uint64_t>(static_cast<double>(bytes) * (z.on ? with : without)));
+  };
+  flush(1 << 20, 600, 2, 1);
+  CHECK(!z.on);
+  flush(1 << 20, 4600, 1, 2);  // the disk has less to do now: noticed at the next trial
+  CHECK(z.on);
+}
+
+TEST("storage/zeros ahead are tried and left out for large flushes and return with small ones; a crash in either state keeps all") {
+  rtest::TempDir d, crash;
+  LogConfig cfg;
+  cfg.fsync = FsyncPolicy::always;
+  cfg.write_ahead_bytes = 256 * 1024;
+  auto log = Log::open(d.path, cfg);
+  std::uint64_t n = 0;
+  auto add = [&](int times, std::size_t bytes) {  // without a DeferScope: each append is one flush
+    for (int i = 0; i < times; ++i) {
+      auto m = msg(std::string(bytes, static_cast<char>('a' + n % 26)));
+      CHECK_EQ(log->append(m), n++);
+    }
+  };
+  auto ahead = [&] { return fs::file_size(last_segment(d.path)) - log->size_bytes(); };
+  auto crashed = [&] {
+    for (auto& e : fs::directory_iterator(crash.path)) fs::remove(e.path());
+    for (auto& e : fs::directory_iterator(d.path)) fs::copy(e.path(), crash.path / e.path().filename());
+    auto rec = Log::open(crash.path, cfg);
+    CHECK_EQ(rec->end_offset(), n);
+    CHECK_EQ(rec->read(0, 1000, 1 << 30).size(), n);
+    CHECK(rec->verify().ok());
+  };
+  add(3, 100);
+  CHECK(ahead() > 0);
+  add(20, 2 << 20);
+  crashed();
+  for (int i = 0; i < 200 && ahead(); ++i) add(1, 2 << 20);  // until it tries without
+  CHECK_EQ(ahead(), 0u);                                       // the file ends with the data
+  crashed();
+  add(80, 100);
+  CHECK(ahead() > 0);
+  crashed();
 }
 
 TEST("storage/a full segment is flushed in the background: reads, timestamps, retention and restart see one log") {
@@ -756,8 +815,9 @@ TEST("storage/tier: readers and writers go on while segments move and expire") {
         auto at = r == 0 ? log->start_offset() : log->end_offset() / (r + 1);
         try {
           for (auto& m : log->read(at, 200)) bad += m.payload.substr(0, m.payload.find('/')) != std::to_string(m.offset);
-        } catch (const std::exception&) {
+        } catch (const std::exception& e) {
           ++bad;
+          std::cerr << "reading from " << at << ": " << e.what() << "\n";
         }
       }
     });

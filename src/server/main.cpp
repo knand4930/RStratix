@@ -1,5 +1,6 @@
 // rstratixd - the RStratix node daemon.
 #include <signal.h>
+#include <sys/resource.h>
 
 #include <iostream>
 
@@ -47,6 +48,12 @@ int main(int argc, char** argv) {
     for (auto& e : r.errors) std::cout << "error: " << e << "\n";
     std::cout << (r.ok() ? "configuration OK\n" : "configuration INVALID\n");
     return r.ok() ? 0 : 2;
+  }
+  // As many open files as the system allows this process. A shell's usual soft limit of 1024 is
+  // there for programs that use select() and would turn away the 769th client.
+  if (rlimit f{}; ::getrlimit(RLIMIT_NOFILE, &f) == 0 && f.rlim_cur < f.rlim_max) {
+    f.rlim_cur = f.rlim_max;
+    (void)::setrlimit(RLIMIT_NOFILE, &f);
   }
   // Block termination signals in every thread; the main thread receives them via sigwait.
   sigset_t set;

@@ -141,7 +141,7 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
   }
   l->start_offset_ = l->segs_.begin()->first;
   l->last_flush_ms_ = now_ms();
-  l->sync_ = std::make_shared<SyncHandle>(dir.string());
+  l->sync_ = std::make_shared<SyncHandle>(dir.string(), cfg.start_ahead);
   l->sync_->set_fd(l->segs_.rbegin()->second->fd());
   return l;
 }
@@ -264,7 +264,7 @@ std::uint64_t Log::append(std::span<Message> msgs, bool keep_offsets) {
       throw std::system_error(e, std::generic_category(), "fdatasync " + dir_.string());
   auto& seg = roll_if_needed(total);
   seg.write_in_pieces(cfg_.fsync == FsyncPolicy::always);
-  if (cfg_.fsync == FsyncPolicy::always && cfg_.write_ahead_bytes)
+  if (cfg_.fsync == FsyncPolicy::always && cfg_.write_ahead_bytes && sync_->zeros_pay())
     seg.zero_ahead(seg.size_bytes() + total, std::min<std::uint64_t>(cfg_.write_ahead_bytes, cfg_.segment_bytes));
   auto base_pos = seg.size_bytes();
   for (auto& ri : infos) ri.position += base_pos;
@@ -338,8 +338,11 @@ std::vector<Message> Log::read(std::uint64_t from, std::size_t max_msgs, std::si
     try {
       if (!read_segment(*seg, from, max_msgs, max_bytes, bytes, out)) return out;
     } catch (const std::exception&) {
-      if (out.empty()) throw;
-      return out;  // what was read is good; the next read reports the error
+      if (!out.empty()) return out;  // what was read is good; the next read reports the error
+      std::shared_lock lk(mu_);
+      auto it = segs_.find(seg->base_offset());
+      if (it != segs_.end() && it->second == seg) throw;
+      continue;  // expired, or moved, after it was picked: go on with what is there now
     }
     from = seg->next_offset();
   }

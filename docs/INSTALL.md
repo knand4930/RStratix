@@ -318,6 +318,12 @@ Check the installed version with `rstratix version`.
 - `cache_threading = single` is new: the whole cache on one thread
   ([CACHE.md](CACHE.md#threading-modes)).
 
+- **I/O threads rest at low load.** New setting `io_threads_min` (default 1). `0` keeps every thread
+  awake, as before.
+- **`sync_threads` automatic** is now one per core, 4 to 16 (was cores / 4, at most 4). A value you set stays.
+- **Open files:** the server raises its own soft limit to the hard limit. Started from a shell with the
+  usual limit of 1,024, it used to refuse the 769th connection.
+
 ### Upgrading to 0.16
 
 - No data migration: data directories and configuration files from 0.15 work unchanged.

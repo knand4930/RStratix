@@ -1,12 +1,17 @@
 // Execution router (blocking/compute pools, routing, overload) and group commit
 // (durable writes without blocking event-loop threads).
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <boost/asio.hpp>
+#include <future>
 #include <thread>
 
 #include "fixture.hpp"
 #include "node_fixture.hpp"
 #include "rstratix/common/exec.hpp"
+#include "rstratix/common/io_governor.hpp"
 #include "rstratix/storage/log.hpp"
 #include "rstratix/storage/sync.hpp"
 #include "test.hpp"
@@ -128,6 +133,85 @@ TEST("sync/group commit: concurrent durable appends share fdatasync calls") {
   auto calls = json::value_to<std::uint64_t>(storage::SyncService::instance().stats()["fdatasync_calls"]) - calls0;
   CHECK(calls >= 1);
   CHECK(calls <= static_cast<std::uint64_t>(kThreads * kEach));
+}
+
+TEST("sync/files are flushed side by side, and every waiting write is answered once") {
+  rtest::TempDir d;
+  std::vector<std::shared_ptr<storage::SyncHandle>> hs;
+  std::vector<int> fds;
+  for (int i = 0; i < 16; ++i) {
+    fds.push_back(::open((d.path / std::to_string(i)).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+    hs.push_back(std::make_shared<storage::SyncHandle>(std::to_string(i)));
+    hs.back()->set_fd(fds.back());
+  }
+  auto& svc = storage::SyncService::instance();
+  std::atomic<int> answered{0}, wrong{0};
+  std::vector<std::thread> ts;
+  constexpr int kThreads = 8, kEach = 300;
+  for (int t = 0; t < kThreads; ++t)
+    ts.emplace_back([&, t] {
+      std::string data(20000, 'x');
+      for (int i = 0; i < kEach; ++i) {
+        std::vector<storage::SyncTicket> tickets;
+        for (int k = 0; k < 1 + i % 3; ++k) {
+          auto n = static_cast<std::size_t>(t * 7 + i + k * 5) % hs.size();
+          if (::pwrite(fds[n], data.data(), data.size(), (t * kEach + i) % 64 * 20000) < 0) ++wrong;
+          tickets.push_back({hs[n], hs[n]->note_write()});
+        }
+        auto copy = tickets;
+        svc.request(std::move(tickets), [&, copy = std::move(copy)](int e) {
+          for (auto& x : copy) wrong += e != 0 || !x.handle->durable(x.seq);
+          ++answered;
+        });
+      }
+    });
+  for (auto& t : ts) t.join();
+  CHECK(rtest::eventually([&] { return answered == kThreads * kEach; }));
+  CHECK_EQ(wrong.load(), 0);
+  // Every file used to land on the same thread.
+  CHECK(json::value_to<unsigned>(svc.stats()["most_files_at_once"]) > 1);
+  for (auto& h : hs) h->set_fd(-1);
+  for (int fd : fds) ::close(fd);
+}
+
+TEST("exec/network threads are parked at low load and all return when needed") {
+  using namespace std::chrono_literals;
+  IoGovernorRules r;
+  IoGovernorPolicy p(4, r);
+  for (int i = 0; i < 1000; ++i) p.tick(0.1, false);
+  CHECK_EQ(p.active(), 1u);
+  CHECK_EQ(p.tick(0.9, false), 4u);  // busy: all at once
+  // A load that one thread cannot carry, but two show as little: parked again less and less often.
+  int changes = 0;
+  for (int i = 0; i < 6000; ++i) {
+    auto was = p.active();
+    changes += p.tick(was == 1 ? 0.9 : 0.5, false) == 4 && was == 1;
+  }
+  CHECK(changes < 12);
+  IoGovernorPolicy q(4, r);
+  for (int i = 0; i < 1000; ++i) q.tick(0.0, false);
+  CHECK_EQ(q.tick(0.0, true), 4u);  // a thread is stuck
+
+  // The real thing: a handler that blocks the only thread awake does not hold up the others.
+  boost::asio::io_context io;
+  auto work = boost::asio::make_work_guard(io);
+  std::vector<std::thread> ts;
+  for (int i = 0; i < 4; ++i) ts.emplace_back([&] { io.run(); });
+  {
+    IoGovernor g(io, ts, IoGovernorRules{.tick = 2ms, .shrink_ticks = 2});
+    CHECK(rtest::eventually([&] { return g.active() == 1; }));
+    for (int round = 0; round < 20; ++round) {
+      std::promise<void> release, ran;
+      auto held = release.get_future().share();
+      boost::asio::post(io, [held] { held.wait(); });
+      boost::asio::post(io, [&] { ran.set_value(); });
+      CHECK(ran.get_future().wait_for(5s) == std::future_status::ready);
+      release.set_value();
+      std::this_thread::sleep_for(std::chrono::milliseconds(round));
+    }
+    io.stop();
+  }
+  for (auto& t : ts) t.join();
 }
 
 TEST("sync/a large flush on a fast disk is no sign of a slow disk") {

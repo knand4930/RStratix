@@ -52,6 +52,12 @@ Still synchronous, deliberately:
   writes register **tickets** instead of waiting.
 - The reply (publish ack, queue ack, HTTP response, WebSocket reply) is sent from the
   completion. The event loop never waits for the disk.
+- Files are flushed side by side, each by one thread at a time. Files with waiting writes stand in
+  one line, and any free sync thread takes the next. What arrives during a file's flush shares that
+  file's next one.
+- While a stream's log is flushed and no other file is, what is appended meanwhile is already handed
+  to the disk (`start_ahead`). This only shortens the next flush: a confirmation still waits for the
+  `fdatasync` that covers it.
 - Callers without a scope (internal pipelines, tests) still block. Even then, they block
   outside the log lock and share syncs with everyone else.
 
@@ -88,7 +94,7 @@ with power-loss protection flushes in microseconds instead of milliseconds.
 | event loops (`io_threads`) | min(cores, 4); a quarter of the cores above 16, at most 8 (minimal profile: 2) | network, protocol, routing, delivery |
 | `blocking` | cores/4, 2–4 (minimal: 1) | workloads `diagnostics`, `storage_verify`, `log_query`, `log_export`, `config_backup`, `webhook`, `forward` |
 | `compute` | cores/2, 1–8 (minimal: 1) | no default workload (see §5); available as a routing target |
-| `sync` | cores/4, 1–4 (minimal: 1) | group-commit `fdatasync` |
+| `sync` | one per core, 4–16; minimal: 1 (they wait for the disk, not for a processor) | group-commit `fdatasync` |
 
 - Pools start their threads on first use, so an idle node keeps its thread count.
 - Queues are bounded by `exec_queue_limit`. When a pool is saturated, new work gets
@@ -286,20 +292,22 @@ snapshot holds what a power cut at that moment would have left. A second server 
 `rstratix-powertest` ([tools/powertest.cpp](../tools/powertest.cpp)) compares it with what the
 clients had been told.
 
-Results on 2026-12-28, messages of 200 and 5,000 bytes, small segments (4 and 16 MiB) so that many cuts
-hit a change of segment:
+Results on 2026-12-28 with the flush queue and writing ahead of [section 9](#flushes-that-share-the-threads),
+messages of 200 and 5,000 bytes, small segments (4 and 16 MiB) so that many cuts hit a change of segment.
+Of the cuts with `always`, 19 had only the stream under load (`SHARDS=0`), so that it was written ahead, and
+10 a queue with 8 shards; of those with `interval`, 3 had 8 shards:
 
 | `fsync` | Cuts | Confirmed messages (stream and queue) | Lost | Confirmed acks | Jobs back | Gaps, wrong order, doubles |
 |---|---|---|---|---|---|---|
-| `always` | 10 | 5.17M | **0** | 0.61M | **0** | 0 |
-| `interval` (50 ms) | 10 | 10.93M | 0, see below | 2.96M | 0, see below | 0 |
-| `never` (control) | 1 | 2.09M | 0 | 0.62M | **all 0.62M** | 0 |
+| `always` | 39 | 16.96M | **0** | 2.06M | **0** | 0 |
+| `interval` (50 ms) | 13 | 19.07M | 0, see below | 5.21M | 0, see below | 0 |
+| `never` (control) | 1 | 2.81M | 0 | 0.82M | **all 0.82M** | 0 |
 
 - The control shows that the test sees damage when there is some.
 - With `interval` a cut may lose the last moments. The test notes what was confirmed shortly
   before the snapshot, so it does not measure that window. It shows that nothing older is lost
   and that the log stays whole.
-- In 9 of the 21 cuts a segment written after one that was not complete yet had to be set aside (`.log.lost`).
+- In 7 of 47 cuts a segment written after one that was not complete yet had to be set aside (`.log.lost`).
 - The cut is simulated on one kind of network volume (AWS gp3, ext4). A disk that reports a flush
   before it has done it is not covered.
 
@@ -341,6 +349,70 @@ Effect on a replicated queue, three nodes on one virtual machine with one gp3 vo
 | One publisher, one job at a time: median | 2.66 ms | 0.96 ms |
 | 16 publishers, one job at a time each | 1,650 jobs/s | 5,400 jobs/s |
 | Batches of 1,000 | 96,000 jobs/s | 93,700 jobs/s (the zeros are written too) |
+
+### Flushes that share the threads
+
+Measured on 2026-12-28, one AWS machine, broker on 4 processors, one gp3 volume. "Before" is commit `2bf719d`.
+
+**A mistake was found.** Each file was tied to one sync thread by its address in memory. Addresses are
+multiples of 16, so with 2, 4 or 8 threads every file got the same thread, and files were flushed one after
+the other. That is why several shards with `fsync=always` were slower than one. The line described in
+[section 2](#2-group-commit-storagesynchpp) replaced it.
+
+| `fsync=always`, messages per second | Before | After |
+|---|---|---|
+| jobs, 256 B, one shard | 430k | 496k–523k |
+| jobs, 256 B, 8 shards | 168k | **795k–810k** |
+| events, 4 KiB, without writing ahead | – | 65k–73k |
+| events, 4 KiB, writing ahead | 70k | **78k–81k** |
+
+- **Writing ahead is off for queues.** They flush a second file, the acknowledgements, so the disk is
+  already busy. Tried there, it cost 4 KiB jobs a tenth of their speed.
+
+**An older fault, found by the tests.** With tiered storage, a read could end with "cannot be read" when retention
+deleted its segment between the choice of the segment and the opening of the file (about 1 of 130 runs of
+`storage/tier: readers and writers…` under load). The read now goes on at the new start of the log; 480 runs passed.
+
+### Zeros only while they pay
+
+Zeros written ahead save a commit of the file system's journal per flush, but then every byte is written twice.
+For 4 KiB events that was 1.8 bytes per payload byte, and the volume's 600 MB/s was the limit.
+Measured with the zeros on and off (`fsync=always`, messages per second):
+
+| | Bytes per flush, about | With zeros | Without | The rule |
+|---|---|---|---|---|
+| events, 256 B | 90 KB | **231k** | 106k | zeros |
+| events, 1 KiB | 350 KB | **162k** | 98k | zeros |
+| jobs, 1 KiB | 0.7–1.2 MB | **250k** | 169k | **248k–256k** |
+| events, 4 KiB | 1.3 MB | 80k | **93k** | **91k** |
+| jobs, 4 KiB | over 1.3 MB | 124k | **149k** | **151k–168k** |
+
+- A limit on the flush size does not work: 1 KiB jobs and 4 KiB events are close in size and need
+  opposite answers. What counts is whether the disk is full, and that depends on the disk.
+- So each file measures (`ZerosRule` in `storage/sync.hpp`). With flushes from 512 KiB it writes 48 MiB each way,
+  keeps the way that took less flush time per byte, and tries the other again after 4 GiB. Smaller flushes
+  always get zeros.
+- What a confirmation means does not change. A log without zeros is what `fsync_write_ahead_bytes=0` always wrote.
+
+### Network threads that rest
+
+Threads that share one event loop wake each other for almost every message: strace counted about 16
+wake-ups per message at 20,000 messages/s with four threads. The node now parks threads that the load does not need
+(`common/io_governor.hpp`) and brings all back within two ticks of 10 ms when the others are busy, or when
+a posted task did not run in time. `io_threads_min` sets how many always stay awake (default 1, 0 = park none).
+
+A connection that sends small requests also waits without a system call (`net/read_wait.hpp`): the kernel
+says with each read whether more is there (`TCP_INQ`), so asking again is not needed.
+
+| Processor time per message, 256 B at 20,000/s | Before | After | Median delay |
+|---|---|---|---|
+| events | 37 µs | **15 µs** | 0.06 ms, as before |
+| jobs | 49 µs | **24 µs** | 0.05–0.06 ms, as before |
+
+- At full speed events are as fast as before, for about 15 % less processor time. **Jobs at full speed are 2 to 3 %
+  slower** (1.65M/s against 1.70M/s). Parking is not the cause: it is the same with `io_threads_min=0`.
+- Large reads keep the ordinary wait. Tried: treating a short read as the end of the data for bulk
+  streams too. Jobs became 9 % slower, so it was removed.
 
 ### Compute kernels with AVX2 and AVX-512
 

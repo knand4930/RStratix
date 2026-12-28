@@ -2,7 +2,7 @@
 
 ## Test suites
 
-`./build/rstratix_tests [filter]` runs everything (331 tests). The optional argument is a
+`./build/rstratix_tests [filter]` runs everything (337 tests). The optional argument is a
 substring filter, for example `./build/rstratix_tests queue`. `--shard=i/n` runs every n-th
 test, so that parts can run side by side; `ctest --test-dir build -j4` does so with four. Set `RSTRATIX_TEST_LOG=1`
 for debug and audit output.
@@ -77,7 +77,7 @@ OpenSSL, which is not built with ThreadSanitizer.
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). All 323 tests passed clean on 2026-12-24.
+detection). All 337 tests passed clean on 2026-12-28.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
 the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.

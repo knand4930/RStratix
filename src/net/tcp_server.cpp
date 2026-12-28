@@ -1,5 +1,6 @@
 #include "rstratix/common/exec.hpp"
 #include "rstratix/storage/sync.hpp"
+#include "rstratix/net/read_wait.hpp"
 #include "rstratix/net/tcp_server.hpp"
 #include "rstratix/net/session.hpp"
 #include "rstratix/net/udp_server.hpp"
@@ -581,9 +582,14 @@ class Session final : public SessionBase {
     std::string in = std::move(pending_in_);
     if constexpr (std::is_same_v<Stream, tcp::socket>) {
       stream_.non_blocking(true);
+      enable_inq(stream_.native_handle());
       if (!in.empty() && !co_await consume(in)) co_return;  // bytes read before an adoption
+      bool bulk = false;  // the last read was a large one
       for (;;) {
-        co_await stream_.async_wait(tcp::socket::wait_read, use_awaitable);
+        // Small requests: everything has been read at this point, which is what ReadWait asks for.
+        // For a bulk stream its system call less does not count, and the plain wait is faster.
+        if (bulk) co_await stream_.async_wait(tcp::socket::wait_read, use_awaitable);
+        else co_await read_wait_.async_wait(stream_, use_awaitable);
         for (;;) {
           boost::system::error_code ec;
           // A large frame is incomplete (its size was already checked against the limit by
@@ -596,8 +602,10 @@ class Session final : public SessionBase {
             if (direct && need > in.size() && need - in.size() >= direct) {
               auto have = in.size(), want = std::min(need, have + (std::size_t{16} << 20));
               std::size_t n = 0;
+              bool more = false;  // not needed: a bulk stream waits with the plain wait
+              bulk = true;
               in.resize_and_overwrite(want, [&](char* p, std::size_t) {
-                n = stream_.read_some(asio::buffer(p + have, want - have), ec);
+                n = read_some_inq(stream_.native_handle(), p + have, want - have, more, ec);
                 return have + (ec ? 0 : n);
               });
               if (ec == asio::error::would_block || ec == asio::error::try_again) break;
@@ -612,10 +620,12 @@ class Session final : public SessionBase {
             }
           }
           auto& buf = thread_read_buffer(srv_.limits().read_buffer.load());
-          auto n = stream_.read_some(asio::buffer(buf), ec);
+          bool more = false;
+          auto n = read_some_inq(stream_.native_handle(), buf.data(), buf.size(), more, ec);
           if (ec == asio::error::would_block || ec == asio::error::try_again) break;
           if (ec) throw boost::system::system_error(ec);
-          bool more = n == buf.size();  // filled the buffer: probably more queued
+          bulk = n >= kBulkRead;
+          if (bulk) more = n == buf.size();  // filled the buffer: probably more queued
           on_bytes_in(n);
           in.append(buf.data(), n);  // copy out before any suspension reuses the buffer
           if (mode_ == Mode::resp) {  // cache fast path: no coroutine unless the session must wait
@@ -2365,6 +2375,8 @@ class Session final : public SessionBase {
   std::uint64_t slot_ = 0, epoch_ = 0;       // on a cache loop: TcpServer::cache_home
   unsigned loop_ = 0;
   std::string pending_in_;                   // adopted: bytes read before the move
+  static constexpr std::size_t kBulkRead = 4096;
+  ReadWait read_wait_;                       // plain TCP: how the reader waits for small requests
 
   std::mutex out_mu_;
   std::string out_buf_;

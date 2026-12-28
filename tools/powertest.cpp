@@ -5,7 +5,7 @@
 // taken at full load without freezing the file system, is what a power cut would have left.
 // bench/reliability/run_power_cut.sh does the device part (as root) and calls this program:
 //
-//   rstratix-powertest load <port> <file> [payload bytes]
+//   rstratix-powertest load <port> <file> [payload bytes] [shards of the queue, 0: only the stream]
 //       publishes to a stream and a queue, and acknowledges four of five jobs. First SIGUSR1
 //       (before the snapshot): writes what the server had confirmed. Second SIGUSR1 (after
 //       it): writes which acknowledgements had been sent.
@@ -66,11 +66,11 @@ Id parse(const std::string& s) {
   return id;
 }
 
-[[noreturn]] void load(std::uint16_t port, const std::string& file, std::size_t bytes) {
+[[noreturn]] void load(std::uint16_t port, const std::string& file, std::size_t bytes, std::int64_t shards) {
   ::signal(SIGUSR1, [](int) { g_write = true; });
   auto admin = connect(port);
   for (json::object req : {json::object{{"op", "stream.create"}, {"config", {{"name", "s"}, {"storage", "file"}, {"partitions", 1}}}},
-                           json::object{{"op", "queue.create"}, {"config", {{"name", "q"}}}}})
+                           json::object{{"op", "queue.create"}, {"config", {{"name", "q"}, {"shards", std::max<std::int64_t>(shards, 1)}}}}})
     if (auto r = admin->admin(req); !r) {
       std::cerr << r.error().message << "\n";
       std::exit(4);
@@ -81,7 +81,7 @@ Id parse(const std::string& s) {
   std::vector<std::jthread> threads;
   for (std::size_t p = 0; p < kProducers; ++p)
     for (bool jobs : {false, true})
-      threads.emplace_back([&, p, jobs] {
+      if (shards || !jobs) threads.emplace_back([&, p, jobs] {
         auto c = connect(port);
         auto to_stream = c->stream_producer("s");
         auto to_queue = c->queue_producer("q");
@@ -103,7 +103,7 @@ Id parse(const std::string& s) {
           else to_stream->publish(std::move(m), [done](auto r) { done(r.has_value()); });
         }
       });
-  for (int w = 0; w < 2; ++w)
+  for (int w = 0; shards && w < 2; ++w)
     threads.emplace_back([&] {
       auto c = connect(port);
       for (;;) {
@@ -134,7 +134,7 @@ Id parse(const std::string& s) {
       auto put = [&](char kind, const std::set<Id>& ids) {
         for (auto& [p, n] : ids) f << kind << ' ' << p << ' ' << n << '\n';
       };
-      if (turn == 1) put('s', stream), put('q', queue), put('a', acked), f << "e 0 " << errors << '\n';
+      if (turn == 1) put('s', stream), put('q', queue), put('a', acked), f << "e 0 " << errors << "\nj 0 " << shards << '\n';
       else put('t', sent);
     }
     std::filesystem::rename(name + ".tmp", name);  // complete once it is there
@@ -143,13 +143,14 @@ Id parse(const std::string& s) {
 
 int verify(std::uint16_t port, const std::string& file, bool strict) {
   std::set<Id> stream, queue, acked, sent;
-  std::uint64_t errors = 0;
+  std::uint64_t errors = 0, shards = 1;
   for (auto& name : {file, file + ".sent"}) {
     std::ifstream f(name);
     char kind;
     Id id;
     while (f >> kind >> id.first >> id.second) {
       if (kind == 'e') errors = id.second;
+      else if (kind == 'j') shards = id.second;
       else (kind == 's' ? stream : kind == 'q' ? queue : kind == 'a' ? acked : sent).insert(id);
     }
   }
@@ -193,7 +194,7 @@ int verify(std::uint16_t port, const std::string& file, bool strict) {
   for (auto& id : stream) lost += !have.contains(id);
   for (auto& id : queue) lost_jobs += !jobs.contains(id) && !sent.contains(id);
   for (auto& id : acked) back += jobs.contains(id);
-  bool ok = !gaps && !disorder && !doubled && !stream.empty() && !queue.empty() && !acked.empty() && (!strict || (!lost && !lost_jobs && !back));
+  bool ok = !gaps && !disorder && !doubled && !stream.empty() && (!shards || (!queue.empty() && !acked.empty())) && (!strict || (!lost && !lost_jobs && !back));
   std::cout << std::format("{} stream: {} confirmed, {} lost, {} gaps, {} out of order; queue: {} confirmed, {} lost, {} doubled, {} acknowledged, {} of them back; {} refused\n",
                            ok ? "ok  " : "FAIL", stream.size(), lost, gaps, disorder, queue.size(), lost_jobs, doubled, acked.size(), back, errors)
             << std::flush;
@@ -204,10 +205,10 @@ int verify(std::uint16_t port, const std::string& file, bool strict) {
 int main(int argc, char** argv) {
   std::string mode = argc > 3 ? argv[1] : "";
   if (mode != "load" && mode != "verify") {
-    std::cerr << "usage: rstratix-powertest load <port> <file> [payload bytes] | verify <port> <file> <strict 0|1>\n";
+    std::cerr << "usage: rstratix-powertest load <port> <file> [payload bytes] [shards] | verify <port> <file> <strict 0|1>\n";
     return 2;
   }
   auto port = static_cast<std::uint16_t>(std::atoi(argv[2]));
-  if (mode == "load") load(port, argv[3], argc > 4 ? static_cast<std::size_t>(std::atol(argv[4])) : 200);
+  if (mode == "load") load(port, argv[3], argc > 4 ? static_cast<std::size_t>(std::atol(argv[4])) : 200, argc > 5 ? std::atol(argv[5]) : 1);
   return verify(port, argv[3], argc > 4 && std::atoi(argv[4]));
 }

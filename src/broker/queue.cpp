@@ -161,6 +161,7 @@ Result<std::unique_ptr<Queue>> Queue::open(QueueConfig cfg, const std::filesyste
     q->defaults_ = lc;
     lc.retention_bytes = 0;
     lc.retention_ms = 0;
+    lc.start_ahead = false;
     try {
       std::filesystem::create_directories(dir);
       q->store_ = storage::StorageBackends::instance().create("file", dir / "messages", lc);

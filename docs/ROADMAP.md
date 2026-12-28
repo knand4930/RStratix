@@ -145,7 +145,7 @@ Next:
 
 - Repeat both 24-hour soaks (single node, three nodes; the results of 2026-12-23/24 were lost), and compare with
   other brokers with copies on several machines.
-- One flush for all shards and streams of a node ([why](COMPETITIVE-GAPS.md#measured-performance)).
+- Fewer, larger flushes for queues with many shards, `fsync=always` and large messages ([why](benchmarks/comparison.md#more-shards)).
 - A stream partition that is read from the Raft log, so that a message is written once per node
   instead of twice ([why](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)).
 - Subject capture on replicated streams.

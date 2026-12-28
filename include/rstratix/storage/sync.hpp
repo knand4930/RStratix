@@ -30,6 +30,11 @@ namespace rstratix::storage {
 // (AWS gp3: 512 KiB in 1.6 instead of 3.1 ms) and no later on local disks. The kernel does
 // not split what was written in one call, so writes must be cut at the same boundaries.
 inline constexpr std::uint64_t kSyncPiece = 64 << 10;
+// While a file is being synced, what is appended meanwhile is handed to the device as soon as
+// there is this much of it. The next sync then finds it half done instead of not begun.
+// Only while no other file is being synced: with two or more the disk has enough to do, and
+// this would only delay their flushes (4 KiB jobs: a tenth slower).
+inline constexpr std::uint64_t kAheadMin = 256 << 10, kAheadMax = 16 << 20;
 inline constexpr std::uint64_t kSyncPiecesMax = 1 << 20;  // above this throughput counts: left to the kernel
 
 // How slow a flush shows the disk to be. A small one tells by its time. A large one takes long
@@ -39,10 +44,26 @@ constexpr std::uint64_t disk_latency_us(std::uint64_t us, std::uint64_t bytes) {
   return bytes <= kLatencyBytes ? us : static_cast<std::uint64_t>(static_cast<double>(us) * static_cast<double>(kLatencyBytes) / static_cast<double>(bytes));
 }
 
+// Zeros written ahead save each flush a commit of the file system's journal, but everything is
+// written twice. Small flushes gain several times. Large ones gain as long as the disk has
+// bandwidth to spare and lose when it is full, which depends on the disk: so a file with large
+// flushes tries both, goes on with the one that took less time per byte, and tries again later.
+struct ZerosRule {
+  static constexpr std::uint64_t kSmall = 512 << 10;  // flushes below this: always zeros
+  static constexpr std::uint64_t kSettle = 8 << 20;   // not measured after a change
+  static constexpr std::uint64_t kTrial = 48 << 20, kStay = std::uint64_t{4} << 30;
+  std::atomic<bool> on{true};
+  void flushed(std::uint64_t bytes, std::uint64_t us);
+
+ private:
+  std::uint64_t average_ = 0, phase_ = 0, length_ = kTrial, bytes_ = 0, us_ = 0;
+  double cost_[2] = {0, 0};  // time per byte without and with zeros; 0 = to be tried
+};
+
 // One durable file (a log's active segment, a queue's ack journal).
 class SyncHandle {
  public:
-  explicit SyncHandle(std::string name) : name_(std::move(name)) {}
+  explicit SyncHandle(std::string name, bool ahead = false) : name_(std::move(name)), ahead_(ahead) {}
   ~SyncHandle() = default;
   SyncHandle(const SyncHandle&) = delete;
   SyncHandle& operator=(const SyncHandle&) = delete;
@@ -62,16 +83,23 @@ class SyncHandle {
   bool durable(std::uint64_t seq) const { return durable_.load(std::memory_order_acquire) >= seq; }
   // fdatasync covering every write counted so far. Returns 0 or an errno value.
   int sync_now();
+  // Starts writing the newest data without waiting for it. Makes nothing durable: errors, and
+  // whatever is not written, are left to the next sync.
+  void start_ahead();
+  bool can_start_ahead();
   // For writers that do not wait for each write: counts its bytes, and says how many are
   // not known to be durable. keep_within waits, and syncs if it has to, until at most
   // `limit` are left. Returns 0 or an errno value.
   void note_bytes(std::uint64_t n) { bytes_.fetch_add(n, std::memory_order_acq_rel); }
   std::uint64_t unsynced_bytes() const { return bytes_.load(std::memory_order_acquire) - bytes_durable_.load(std::memory_order_acquire); }
   int keep_within(std::uint64_t limit);
+  // Should the owner write zeros ahead of its data (fsync=always)? See ZerosRule.
+  bool zeros_pay() const { return zeros_.on.load(std::memory_order_relaxed); }
   const std::string& name() const { return name_; }
 
  private:
   std::string name_;
+  const bool ahead_;  // start_ahead is worth it for this file
   int sync_locked();  // holds sync_mu_
   struct Fd;
   std::mutex sync_mu_;  // one fdatasync at a time
@@ -80,6 +108,7 @@ class SyncHandle {
   std::atomic<std::uint64_t> written_{0};
   std::atomic<std::uint64_t> durable_{0};
   std::atomic<std::uint64_t> bytes_{0}, bytes_durable_{0};
+  ZerosRule zeros_;  // changed under sync_mu_
 };
 
 struct SyncTicket {
@@ -120,17 +149,17 @@ class SyncService {
   ~SyncService();
 
  private:
-  SyncService() = default;
-  struct Shard;
+  SyncService();
+  struct Queue;
   struct Waiter;
-  Shard& shard_for(const SyncHandle* h);
-  void ensure_started();
-  void run(Shard& s);
+  Queue& started();
+  void run(Queue& q);
   void forget_after_fork();
 
   mutable std::mutex mu_;
-  std::vector<std::unique_ptr<Shard>> shards_;
+  std::unique_ptr<Queue> q_;
   unsigned configured_ = 0;
+  std::atomic<unsigned> syncing_{0}, most_syncing_{0};
   std::atomic<std::uint64_t> requests_{0}, syncs_{0}, errors_{0}, inline_{0}, sync_us_total_{0}, sync_us_max_{0};
 };
 

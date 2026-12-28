@@ -1,5 +1,7 @@
 // Cache engine: strings, expiry, eviction, memory accounting, concurrency.
+#include <bit>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <random>
 #include <thread>
@@ -759,4 +761,43 @@ TEST("cache/algorithms: HyperLogLog error, geohash round trip and distances, bit
   bf_set(buf, 70, u63, (std::int64_t(1) << 62) + 5);
   CHECK_EQ(bf_get(buf, 70, u63), (std::int64_t(1) << 62) + 5);
   CHECK_EQ(bf_get(buf, 3, i5), -7);
+}
+
+TEST("cache/sorted set scores keep every bit, in both encodings and through the change between them") {
+  using cache::ZSetObj;
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> scores{0.0, -0.0, 1, -1, 127, 128, -128, -129, 255, 32767, 32768, -32769, 8388607, 8388608, 1735689600, -1735689600,
+                             1735689600123, 9007199254740991.0, -9007199254740991.0, 9007199254740992.0, 1e300, -1e300, 0.1, -2.5, 1e-310, inf, -inf};
+  auto same = [](double a, double b) { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); };
+  ZSetObj z;
+  std::map<std::string, double> ref;
+  auto check = [&] {
+    CHECK_EQ(z.size(), ref.size());
+    for (auto& [m, s] : ref) CHECK(z.score(m) && same(*z.score(m), s));
+    std::size_t n = 0;
+    double last = -inf;
+    z.range_rank(0, z.size() - 1, false, [&](std::string_view m, double s) {
+      CHECK(last <= s && same(ref.at(std::string(m)), s));
+      last = s, ++n;
+    });
+    CHECK_EQ(n, ref.size());
+  };
+  auto put = [&](const std::string& m, double s) {
+    double x = s;
+    z.add(m, x, {});
+    if (!ref.contains(m) || ref[m] != s) ref[m] = s;  // 0 and -0 are equal: nothing to update
+  };
+  for (std::size_t i = 0; i < scores.size(); ++i) put("m" + std::to_string(i), scores[i]);
+  CHECK_EQ(z.encoding(), "listpack");
+  check();
+  for (std::size_t i = 0; i < scores.size(); ++i) put("m" + std::to_string(i), scores[(i + 1) % scores.size()]);  // other lengths
+  check();
+  for (int i = 0; i < 300; ++i) put("n" + std::to_string(i), i * 1.0);
+  CHECK_EQ(z.encoding(), "skiplist");
+  check();
+  for (std::size_t i = 0; i < scores.size(); ++i) put("m" + std::to_string(i), scores[i]);
+  check();
+  std::unique_ptr<cache::Obj> copy(z.clone());
+  CHECK_EQ(copy->size(), z.size());
+  CHECK(copy->mem() >= sizeof(ZSetObj));
 }

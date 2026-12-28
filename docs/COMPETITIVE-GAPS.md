@@ -24,43 +24,42 @@ or **partly closed**, with the tests that show it.
 ## Measured performance
 
 One machine per run, brokers on 4 processors with 8 GB, compared only at the same durability
-([full report](benchmarks/comparison.md#comparison-of-2026-12-24), no message lost or
-doubled by any broker). The storage was made faster on the same day; these are the numbers after
-that, with Kafka really flushing, which it did not in earlier runs
-([why](benchmarks/comparison.md#two-corrections)). Cache: [threading modes](benchmarks/cache.md#threading-modes-2026-12-24).
+([full report](benchmarks/comparison.md#comparison-of-2026-12-28), no message lost or
+doubled by any broker). These are the numbers of 2026-12-28, after flushes and network threads were
+reworked, with Kafka really flushing, which it did not in earlier runs
+([why](benchmarks/comparison.md#two-corrections)). Cache: [report](benchmarks/cache.md#after-the-network-rework-2026-12-28).
 
 | Measure | RStratix | Best other | Result |
 |---|---|---|---|
-| Events, 256 B | 1.13M/s | Kafka 344k/s | ahead, 3.3 times |
-| Events, 4 KiB | 181k/s | Kafka 248k/s | **behind**, Kafka +37 % |
-| Jobs, 256 B, one shard / 8 shards | 1.72M/s / 2.40M/s | Kafka, 8 partitions, 1.27M/s | ahead, +35 % / +89 % |
-| Jobs, 4 KiB, one shard / 8 shards | 179k/s / 227k/s | Kafka, 8 partitions, 177k/s | level / ahead, +28 % |
-| Events, 256 B, flushed first | 211k/s | Redpanda 128k/s | ahead, +65 % |
-| Jobs, 256 B, flushed first | 426k/s | Redpanda 402k/s | ahead, +6 % |
-| Jobs, 4 KiB, flushed first | 123k/s | Redpanda 153k/s | **behind**, Redpanda +25 % |
-| Median delay, events at 20,000/s | 0.06 ms | Kafka 1.29 ms | ahead |
-| Processor time per million events at 20,000/s | 37.2 s, with `linger` 3.9 s | Kafka 22.1 s | **behind** by default, ahead with `linger` (added for this report) |
-| Cache, 200 connections, 4 threads | 524k/s | Valkey 451k/s, Redis 441k/s | ahead, +16 % and +19 % |
-| Cache, one thread, 200 connections | 124k/s | Redis 131k/s | **behind**, Redis +6 % |
-| Cache, memory of sorted sets, one thread | 80 MiB | Valkey 42 MiB | **behind**, 1.9 times |
+| Events, 256 B | 1.13M/s | Kafka 347k/s | ahead, 3.3 times |
+| Events, 4 KiB | 181k/s | Kafka 237k/s | **behind**, Kafka +31 %; +7 % over 5M messages |
+| Jobs, 256 B, one shard / 8 shards | 1.65M/s / 2.36M/s | Kafka, 8 partitions, 1.23M/s | ahead, +34 % / +91 % |
+| Jobs, 4 KiB, one shard / 8 shards | 172k/s / 211k/s | Kafka, 8 partitions, 187k/s | **behind**, Kafka +9 % / ahead, +13 % |
+| Events, 256 B, flushed first | 217k/s | Redpanda 127k/s | ahead, +71 % |
+| Events, 4 KiB, flushed first | 91k/s | Pulsar 76k/s | ahead, +19 % (was behind) |
+| Jobs, 256 B, flushed first, one shard / 8 shards | 523k/s / 793k/s | Redpanda 405k/s | ahead, +29 % / +96 % (8 shards were behind) |
+| Jobs, 4 KiB, flushed first | 172k/s | Redpanda 154k/s | ahead, +12 % (was behind); +3 % over 4M messages |
+| Median delay, events at 20,000/s | 0.06 ms | Kafka 1.28 ms | ahead |
+| Processor time per million at 20,000/s, 256 B: events / jobs | 15.7 s / 24.6 s | Kafka 9 to 20 s / 23.0 s | level or **behind**; ahead when messages wait 0.5 ms: 4.5 s / 14.2 s |
+| The same, 4 KiB: events / jobs | 21.9 s / 42.8 s | Kafka 10.5 s / 23.8 s | **behind**; ahead when messages wait 0.5 ms: 9.2 s / 19.4 s |
+| Cache, 200 connections, 4 threads | 565k/s | Valkey 449k/s, Redis 440k/s | ahead, +26 % and +28 % |
+| Cache, one thread, 200 connections | 132k/s | Redis 130k/s | level (was behind) |
+| Cache, one thread, under eviction | 123k/s | Redis 127k/s | **behind**, Redis +3 % |
+| Cache, memory of sorted sets, one thread | 51 MiB | Valkey 38 MiB | **behind**, 1.3 times (was 1.9) |
 
 **What causes the losses, and what would close them:**
 
-- **Jobs that are flushed first: closed for one shard.** One queue went from 253k/s to 426k/s, above the
-  goal of 400k/s, and the crash and power-cut tests lose nothing ([how](ENGINEERING.md#power-cuts)). Still open: every
-  shard flushes a file of its own, so 8 shards reach only 169k/s. Plan: one shared flush for a
-  node. Effort M. Risk: the recovery code changes.
-- **Messages of 4 KiB.** Two causes. Changing segments held up producers while 256 MiB were
-  flushed; this is **fixed**, and without flushing the rate rose from about 185k/s to 240k/s in a direct
-  comparison. What is left is the disk: with `fsync=interval` producers wait once 256 MiB are not on
-  disk, so that a power failure takes no more. Kafka has no such limit. We keep it.
+- **Messages of 4 KiB that are confirmed first.** The disk is the limit. With `fsync=interval` producers wait
+  once 256 MiB are not on disk, so that a power failure takes no more. Kafka has no such limit. We keep it. Where a flush comes
+  first, the same disk now takes more from RStratix than from any other broker measured.
+- **Processor time when messages leave one by one.** Each needs its own system calls; Kafka's client waits
+  up to 2 ms and sends many in one. `linger` does the same and stays off by default, because the delay is what
+  most users notice first.
+- **Memory of small collections.** What is left is the broker in the same process, about 15 MiB.
 - **Several leaders per stream** do not raise the throughput where the disk is the limit
   ([measured](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)): each message is
   written twice per node. Plan: read partitions from the Raft log. Effort L. Accept when at least 1.6
   times fewer bytes reach the disk per message.
-- **Cache with one thread, and sorted sets.** Plan: profile the network loop; a compact form for small
-  sorted sets, as Redis has. Effort M. Accept when level with Redis within 2 %, and at most 1.2 times
-  Valkey's memory.
 
 **A crash found on the way.** The full test suite crashed once in a Kafka transaction test. The
 coordinator starts a commit for every partition from a loop, and the last commit could end, and

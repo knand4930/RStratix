@@ -29,6 +29,9 @@ struct LogConfig {
   // fsync=always only: zeros written this far ahead of the appends (Segment::zero_ahead),
   // so each group-commit fdatasync flushes data without a file-size journal commit. 0 = off.
   std::size_t write_ahead_bytes = 4 << 20;
+  // fsync=always only: new data is written while the flush before it still runs
+  // (SyncHandle::start_ahead). Off for queues: their ack journal is flushed at the same time.
+  bool start_ahead = true;
   // Tiered storage: sealed segments move to tier_dir (another volume) once their newest
   // record is tier_after_ms old, or while the segments kept here hold more than
   // tier_after_bytes. 0 = not by age / not by size; both 0 = nothing moves.

@@ -233,6 +233,42 @@ TEST("cache-resp/pipelining, large values, slow readers and QUIT") {
   CHECK(bad.closed_by_peer());
 }
 
+// The reader waits without asking the kernel again, so it must notice by itself when data and a
+// hang-up arrive together, and data that arrives between its last read and the wait.
+TEST("cache-resp/a client that sends and hangs up at once is answered and closed") {
+  TestNode n;
+  for (int i = 0; i < 300; ++i) {
+    RespConn c(n.rt->tcp_port());
+    if (i % 2) {  // the connection is on its cache loop already
+      c.send({"PING"});
+      CHECK_EQ(c.read().str, "PONG");
+    }
+    c.send({"PING"});
+    c.s.shutdown(asio::ip::tcp::socket::shutdown_send);
+    CHECK_EQ(c.read().str, "PONG");
+    char b;
+    boost::system::error_code ec;
+    timeval tv{5, 0};
+    ::setsockopt(c.s.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    auto got = ::recv(c.s.native_handle(), &b, 1, 0);
+    CHECK_EQ(got, 0);  // closed by the server, not timed out
+    if (got != 0) break;
+  }
+  // Pieces of requests at every moment: none may be left unread.
+  RespConn c(n.rt->tcp_port());
+  auto req = RespConn::encode({"PING"});
+  for (int i = 0; i < 3000; ++i) {
+    auto cut = static_cast<std::size_t>(i) % (req.size() - 1) + 1;
+    c.send_raw(std::string_view(req).substr(0, cut));
+    if (i % 3 == 0) std::this_thread::sleep_for(std::chrono::microseconds(i % 50));
+    c.send_raw(std::string_view(req).substr(cut));
+    if (c.read().str != "PONG") {
+      CHECK(false);
+      break;
+    }
+  }
+}
+
 TEST("cache-resp/transactions (MULTI, EXEC, DISCARD, WATCH) and blocking pops") {
   TestServer srv;
   RespConn a(srv.tcp_port()), b(srv.tcp_port());

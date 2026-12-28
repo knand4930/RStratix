@@ -8,6 +8,8 @@
 #     BIN=build        directory of rstratixd and rstratix-powertest
 #     FSYNC=always     always: nothing confirmed may be missing; interval: no gap, no disorder
 #     ROUNDS=10  BYTES=200  SEGMENT=4194304 (small, so that many cuts hit a change of segment)
+#     SHARDS=1         shards of the queue; 0: only the stream is written, so that one file is
+#                      flushed at a time and its next part is written ahead
 #     STRICT=          1: demand what fsync=always promises. With FSYNC=never this must fail:
 #                      the control that shows the test can see a loss
 #     WORK=/var/tmp/rstratix-powertest   needs 9 GB; PORT=18420 and the three ports after it
@@ -16,7 +18,7 @@
 # creates itself, on two files in WORK. Exit code 0: every round passed.
 set -u
 for kv in "$@"; do export "${kv?}"; done
-BIN=${BIN:-build} FSYNC=${FSYNC:-always} ROUNDS=${ROUNDS:-10} BYTES=${BYTES:-200} SEGMENT=${SEGMENT:-4194304}
+BIN=${BIN:-build} FSYNC=${FSYNC:-always} ROUNDS=${ROUNDS:-10} BYTES=${BYTES:-200} SEGMENT=${SEGMENT:-4194304} SHARDS=${SHARDS:-1}
 WORK=${WORK:-/var/tmp/rstratix-powertest} PORT=${PORT:-18420}
 STRICT=${STRICT:-$([ "$FSYNC" = always ] && echo 1 || echo 0)}
 DEV=rsxpower-$$ SNAP=rsxpower-$$-cut
@@ -53,7 +55,7 @@ for round in $(seq "$ROUNDS"); do
   sudo dmsetup create "$DEV" --table "0 $sectors linear $origin 0" && sudo mkfs.ext4 -q -F "/dev/mapper/$DEV" &&
     sudo mount "/dev/mapper/$DEV" "$A" && sudo chown "$(id -u)" "$A" || exit 1
   start_server "$A/data" "$PORT" "$WORK/live.log"
-  "$BIN/rstratix-powertest" load "$PORT" "$WORK/confirmed" "$BYTES" & load=$!
+  "$BIN/rstratix-powertest" load "$PORT" "$WORK/confirmed" "$BYTES" "$SHARDS" & load=$!
   sleep "$((RANDOM % 3 + 2)).$((RANDOM % 900 + 100))"
   kill -USR1 "$load"; await "$WORK/confirmed"
   sudo dd if=/dev/zero of="$cow" bs=1M count=4 conv=notrunc status=none

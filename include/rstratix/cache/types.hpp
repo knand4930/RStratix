@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -46,14 +47,14 @@ class Obj {
 // next mutation.
 class FieldMap {
  public:
-  explicit FieldMap(bool values) : values_(values) {}
+  explicit FieldMap(bool values) : buf_{nullptr, 0, 0}, values_(values) {}
   ~FieldMap();
   FieldMap(const FieldMap&) = delete;
   FieldMap& operator=(const FieldMap&) = delete;
 
   std::size_t size() const { return n_; }
   std::size_t mem() const;
-  bool compact() const { return !slots_; }
+  bool compact() const { return !bits_; }
   std::optional<std::string_view> find(std::string_view k) const;
   // Inserts or overwrites; true when the field is new. if_absent: never overwrites.
   bool put(std::string_view k, std::string_view v, bool if_absent = false);
@@ -72,12 +73,28 @@ class FieldMap {
   void to_table();  // switch to the table encoding
 
  private:
-  bool values_;
+  // 24 bytes, because a cache can hold millions of small collections: what only one of the two
+  // encodings needs shares its place.
+  struct Buf {  // compact: [len][field][len][value]..., `cap` bytes allocated
+    char* p;
+    std::uint32_t n, cap;
+    std::string_view view() const { return {p, n}; }
+  };
+  struct Table {
+    std::uint64_t* slots;  // 48-bit entry pointer | 16-bit hash tag
+    std::size_t entry_bytes;  // allocator bytes of the entries
+  };
+  union {
+    Buf buf_;
+    Table t_;
+  };
   std::uint32_t n_ = 0;
-  std::string buf_;                // compact: [len][field][len][value]...
-  std::uint64_t* slots_ = nullptr;  // table: 48-bit entry pointer | 16-bit hash tag
-  std::size_t mask_ = 0;
-  std::size_t entry_bytes_ = 0;    // allocator bytes of the table's entries
+  bool values_;
+  std::uint8_t bits_ = 0;  // table: log2 of its slots; 0 = compact
+  std::size_t mask() const { return (std::size_t{1} << bits_) - 1; }
+  void buf_resize(std::size_t cap);
+  // Replaces `len` bytes at `pos` of the compact buffer.
+  void buf_splice(std::size_t pos, std::size_t len, std::string_view with);
   std::size_t find_slot(std::string_view k, std::uint64_t h) const;
   void grow_if_needed();
   void rehash(std::size_t cap);
@@ -193,9 +210,12 @@ class ZSetObj final : public Obj {
     double score;
     const char* e;  // member entry in m_ (table encoding)
   };
-  FieldMap m_;  // member -> 8-byte score (compact: kept sorted by score, member)
-  std::vector<std::vector<Item>> idx_;  // ordered chunks (table encoding only)
-  std::size_t idx_cap_ = 0;             // bytes held by idx_
+  FieldMap m_;  // member -> score, 8 bytes (compact: whole numbers in fewer; sorted by score, member)
+  struct Index {
+    std::vector<std::vector<Item>> chunks;  // in order
+    std::size_t cap = 0;                    // bytes held by them
+  };
+  std::unique_ptr<Index> idx_;  // table encoding only
   static bool less(double sa, std::string_view ma, double sb, std::string_view mb) {
     return sa < sb || (sa == sb && ma < mb);
   }

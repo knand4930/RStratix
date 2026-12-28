@@ -66,7 +66,6 @@ inline void put_elem(std::string& b, std::string_view v) {
   b.append(v);
   put_back_len(b, v.size());
 }
-inline std::size_t str_cost(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 
 inline std::uint64_t next_rand(std::uint64_t& s) {
   s ^= s >> 12;
@@ -82,12 +81,35 @@ inline std::uint32_t rd32(const char* p) {
   return v;
 }
 
-double rd_score(std::string_view v) {
-  double d = 0;
-  if (v.size() == 8) std::memcpy(&d, v.data(), 8);
-  return d;
-}
 std::string_view score_bytes(const double& d) { return {reinterpret_cast<const char*>(&d), 8}; }
+// Compact sorted sets: a whole number takes only the bytes it needs (1 to 7, little endian,
+// sign extended). Everything else takes the 8 bytes of the double.
+struct ShortScore {
+  char b[8];
+  std::size_t n = 8;
+  explicit ShortScore(double d) {
+    std::memcpy(b, &d, 8);
+    if (!(std::abs(d) < 9007199254740992.0)) return;
+    auto i = static_cast<std::int64_t>(d);
+    if (std::bit_cast<std::uint64_t>(static_cast<double>(i)) != std::bit_cast<std::uint64_t>(d)) return;  // a fraction, or -0
+    n = 1;
+    while (n < 7 && i >> (8 * n - 1) != 0 && i >> (8 * n - 1) != -1) ++n;
+    for (std::size_t k = 0; k < n; ++k) b[k] = static_cast<char>(static_cast<std::uint64_t>(i) >> (8 * k));
+  }
+  std::string_view view() const { return {b, n}; }
+};
+double rd_score(std::string_view v) {
+  if (v.size() == 8) {
+    double d;
+    std::memcpy(&d, v.data(), 8);
+    return d;
+  }
+  if (v.empty() || v.size() > 8) return 0;
+  std::uint64_t u = 0;
+  for (std::size_t k = 0; k < v.size(); ++k) u |= static_cast<std::uint64_t>(static_cast<unsigned char>(v[k])) << (8 * k);
+  auto up = static_cast<int>(64 - 8 * v.size());
+  return static_cast<double>(static_cast<std::int64_t>(u << up) >> up);
+}
 
 }  // namespace
 
@@ -116,31 +138,51 @@ std::string format_score(double v) {
 
 // ---------------------------------------------------------------- FieldMap
 FieldMap::~FieldMap() {
-  if (!slots_) return;
-  for (std::size_t i = 0; i <= mask_; ++i)
-    if (slots_[i]) std::free(eptr(slots_[i]));
-  std::free(slots_);
+  if (compact()) {
+    std::free(buf_.p);
+    return;
+  }
+  for (std::size_t i = 0; i <= mask(); ++i)
+    if (t_.slots[i]) std::free(eptr(t_.slots[i]));
+  std::free(t_.slots);
+}
+
+void FieldMap::buf_resize(std::size_t cap) {
+  auto* p = static_cast<char*>(std::realloc(buf_.p, cap));
+  if (!p) throw std::bad_alloc();
+  buf_.p = p;
+  buf_.cap = static_cast<std::uint32_t>(std::min<std::size_t>(::malloc_usable_size(p), std::numeric_limits<std::uint32_t>::max()));
+}
+
+void FieldMap::buf_splice(std::size_t pos, std::size_t len, std::string_view with) {
+  std::size_t n = buf_.n - len + with.size();
+  if (n > std::numeric_limits<std::uint32_t>::max()) throw std::bad_alloc();
+  if (n > buf_.cap) buf_resize(buf_.n < 64 ? n : n + n / 8);
+  if (len != with.size() && pos + len < buf_.n) std::memmove(buf_.p + pos + with.size(), buf_.p + pos + len, buf_.n - pos - len);
+  if (!with.empty()) std::memcpy(buf_.p + pos, with.data(), with.size());
+  buf_.n = static_cast<std::uint32_t>(n);
+  if (n && buf_.cap > 64 && buf_.cap > n * 4) buf_resize(n);
 }
 
 std::size_t FieldMap::mem() const {
-  if (!slots_) return str_cost(buf_);
-  return (mask_ + 1) * sizeof(std::uint64_t) + entry_bytes_;
+  if (compact()) return buf_.cap;
+  return (mask() + 1) * sizeof(std::uint64_t) + t_.entry_bytes;
 }
 
 std::string_view FieldMap::entry_key(const char* e) { return {e + 8, rd32(e)}; }
 std::string_view FieldMap::entry_val(const char* e) { return {e + 8 + rd32(e), rd32(e + 4)}; }
 
 std::size_t FieldMap::find_slot(std::string_view k, std::uint64_t h) const {
-  std::size_t i = h & mask_;
+  std::size_t i = h & mask();
   std::uint64_t tag = h & ~kPtrMask;
   for (;;) {
-    auto v = slots_[i];
+    auto v = t_.slots[i];
     if (!v) return static_cast<std::size_t>(-1);
     if ((v & ~kPtrMask) == tag) {
       const char* e = eptr(v);
       if (rd32(e) == k.size() && std::memcmp(e + 8, k.data(), k.size()) == 0) return i;
     }
-    i = (i + 1) & mask_;
+    i = (i + 1) & mask();
   }
 }
 
@@ -148,34 +190,37 @@ void FieldMap::rehash(std::size_t cap) {
   auto* n = static_cast<std::uint64_t*>(std::calloc(cap, sizeof(std::uint64_t)));
   if (!n) throw std::bad_alloc();
   std::size_t mask = cap - 1;
-  if (slots_) {
-    for (std::size_t i = 0; i <= mask_; ++i) {
-      auto v = slots_[i];
+  if (!compact()) {
+    for (std::size_t i = 0; i <= FieldMap::mask(); ++i) {
+      auto v = t_.slots[i];
       if (!v) continue;
       std::size_t j = Cache::hash(entry_key(eptr(v))) & mask;
       while (n[j]) j = (j + 1) & mask;
       n[j] = v;
     }
-    std::free(slots_);
+    std::free(t_.slots);
   }
-  slots_ = n;
-  mask_ = mask;
+  t_.slots = n;
+  bits_ = static_cast<std::uint8_t>(std::countr_zero(cap));
 }
 
 void FieldMap::grow_if_needed() {
-  if ((n_ + 1) * 5 > (mask_ + 1) * 4) rehash((mask_ + 1) * 2);
+  if ((n_ + 1) * 5 > (mask() + 1) * 4) rehash((mask() + 1) * 2);
 }
 
 void FieldMap::to_table() {
-  if (slots_) return;
-  std::string old = std::move(buf_);
-  buf_ = std::string();
+  if (!compact()) return;
   std::size_t cap = std::max(kMinTable, std::bit_ceil(static_cast<std::size_t>(n_) * 5 / 4 + 1));
-  slots_ = nullptr;
-  rehash(cap);
+  auto* packed = buf_.p;
+  rehash(cap);  // throws before it changes anything
+  t_.entry_bytes = 0;
+  struct Old {
+    char* p;
+    ~Old() { std::free(p); }
+  } old{packed};
   std::uint32_t count = n_;
   n_ = 0;
-  const char* p = old.data();
+  const char* p = old.p;
   for (std::uint32_t i = 0; i < count; ++i) {
     std::size_t kl = get_len(p);
     std::string_view k(p, kl);
@@ -191,12 +236,12 @@ void FieldMap::to_table() {
 }
 
 std::optional<std::string_view> FieldMap::find(std::string_view k) const {
-  if (slots_) {
+  if (!compact()) {
     auto i = find_slot(k, Cache::hash(k));
     if (i == static_cast<std::size_t>(-1)) return std::nullopt;
-    return entry_val(eptr(slots_[i]));
+    return entry_val(eptr(t_.slots[i]));
   }
-  const char* p = buf_.data();
+  const char* p = buf_.p;
   for (std::uint32_t i = 0; i < n_; ++i) {
     std::size_t kl = get_len(p);
     bool hit = kl == k.size() && std::memcmp(p, k.data(), kl) == 0;
@@ -213,16 +258,16 @@ std::optional<std::string_view> FieldMap::find(std::string_view k) const {
 }
 
 const char* FieldMap::entry(std::string_view k) const {
-  if (!slots_) return nullptr;
+  if (compact()) return nullptr;
   auto i = find_slot(k, Cache::hash(k));
-  return i == static_cast<std::size_t>(-1) ? nullptr : eptr(slots_[i]);
+  return i == static_cast<std::size_t>(-1) ? nullptr : eptr(t_.slots[i]);
 }
 
 bool FieldMap::put(std::string_view k, std::string_view v, bool if_absent) {
   if (!values_) v = {};
-  if (!slots_) {
+  if (compact()) {
     // compact: look for the field
-    const char* p = buf_.data();
+    const char* p = buf_.p;
     for (std::uint32_t i = 0; i < n_; ++i) {
       const char* start = p;
       std::size_t kl = get_len(p);
@@ -238,7 +283,7 @@ bool FieldMap::put(std::string_view k, std::string_view v, bool if_absent) {
           std::string enc;
           put_len(enc, v.size());
           enc.append(v);
-          buf_.replace(static_cast<std::size_t>(vstart - buf_.data()), static_cast<std::size_t>(p - vstart), enc);
+          buf_splice(static_cast<std::size_t>(vstart - buf_.p), static_cast<std::size_t>(p - vstart), enc);
           return false;
         }
       } else if (hit) {
@@ -250,12 +295,15 @@ bool FieldMap::put(std::string_view k, std::string_view v, bool if_absent) {
                 k.size() <= CompactLimits::max_value.load(std::memory_order_relaxed) &&
                 v.size() <= CompactLimits::max_value.load(std::memory_order_relaxed);
     if (fits) {
-      put_len(buf_, k.size());
-      buf_.append(k);
+      std::string enc;
+      enc.reserve(k.size() + v.size() + 2 * len_size(CompactLimits::max_value.load(std::memory_order_relaxed)));
+      put_len(enc, k.size());
+      enc.append(k);
       if (values_) {
-        put_len(buf_, v.size());
-        buf_.append(v);
+        put_len(enc, v.size());
+        enc.append(v);
       }
+      buf_splice(buf_.n, 0, enc);
       ++n_;
       return true;
     }
@@ -266,7 +314,7 @@ bool FieldMap::put(std::string_view k, std::string_view v, bool if_absent) {
   std::size_t need = 8 + k.size() + v.size();
   if (i != static_cast<std::size_t>(-1)) {
     if (if_absent) return false;
-    char* e = eptr(slots_[i]);
+    char* e = eptr(t_.slots[i]);
     std::size_t have = ::malloc_usable_size(e);
     if (have >= need && have <= need * 2 + 32) {
       std::uint32_t vl = static_cast<std::uint32_t>(v.size());
@@ -281,10 +329,10 @@ bool FieldMap::put(std::string_view k, std::string_view v, bool if_absent) {
     std::memcpy(n + 4, &vl, 4);
     std::memcpy(n + 8, k.data(), k.size());
     if (!v.empty()) std::memcpy(n + 8 + k.size(), v.data(), v.size());
-    entry_bytes_ += ::malloc_usable_size(n);
-    entry_bytes_ -= have;
+    t_.entry_bytes += ::malloc_usable_size(n);
+    t_.entry_bytes -= have;
     std::free(e);
-    slots_[i] = (slots_[i] & ~kPtrMask) | (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(n)) & kPtrMask);
+    t_.slots[i] = (t_.slots[i] & ~kPtrMask) | (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(n)) & kPtrMask);
     return false;
   }
   grow_if_needed();
@@ -295,44 +343,44 @@ bool FieldMap::put(std::string_view k, std::string_view v, bool if_absent) {
   std::memcpy(n + 4, &vl, 4);
   std::memcpy(n + 8, k.data(), k.size());
   if (!v.empty()) std::memcpy(n + 8 + k.size(), v.data(), v.size());
-  entry_bytes_ += ::malloc_usable_size(n);
-  std::size_t j = h & mask_;
-  while (slots_[j]) j = (j + 1) & mask_;
-  slots_[j] = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(n)) & kPtrMask) | (h & ~kPtrMask);
+  t_.entry_bytes += ::malloc_usable_size(n);
+  std::size_t j = h & mask();
+  while (t_.slots[j]) j = (j + 1) & mask();
+  t_.slots[j] = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(n)) & kPtrMask) | (h & ~kPtrMask);
   ++n_;
   return true;
 }
 
 void FieldMap::erase_slot(std::size_t i) {
-  char* e = eptr(slots_[i]);
-  entry_bytes_ -= ::malloc_usable_size(e);
+  char* e = eptr(t_.slots[i]);
+  t_.entry_bytes -= ::malloc_usable_size(e);
   std::free(e);
-  slots_[i] = 0;
+  t_.slots[i] = 0;
   --n_;
   std::size_t j = i;
   for (;;) {
-    j = (j + 1) & mask_;
-    auto v = slots_[j];
+    j = (j + 1) & mask();
+    auto v = t_.slots[j];
     if (!v) break;
-    std::size_t k = Cache::hash(entry_key(eptr(v))) & mask_;
+    std::size_t k = Cache::hash(entry_key(eptr(v))) & mask();
     bool stays = i <= j ? (i < k && k <= j) : (i < k || k <= j);
     if (stays) continue;
-    slots_[i] = v;
-    slots_[j] = 0;
+    t_.slots[i] = v;
+    t_.slots[j] = 0;
     i = j;
   }
-  if (mask_ + 1 > kMinTable && static_cast<std::size_t>(n_) * 8 < mask_ + 1)
+  if (mask() + 1 > kMinTable && static_cast<std::size_t>(n_) * 8 < mask() + 1)
     rehash(std::max(kMinTable, std::bit_ceil(static_cast<std::size_t>(n_) * 2 + 1)));
 }
 
 bool FieldMap::erase(std::string_view k) {
-  if (slots_) {
+  if (!compact()) {
     auto i = find_slot(k, Cache::hash(k));
     if (i == static_cast<std::size_t>(-1)) return false;
     erase_slot(i);
     return true;
   }
-  const char* p = buf_.data();
+  const char* p = buf_.p;
   for (std::uint32_t i = 0; i < n_; ++i) {
     const char* start = p;
     std::size_t kl = get_len(p);
@@ -343,9 +391,8 @@ bool FieldMap::erase(std::string_view k) {
       p += vl;
     }
     if (hit) {
-      buf_.erase(static_cast<std::size_t>(start - buf_.data()), static_cast<std::size_t>(p - start));
+      buf_splice(static_cast<std::size_t>(start - buf_.p), static_cast<std::size_t>(p - start), {});
       --n_;
-      if (buf_.capacity() > 64 && buf_.capacity() > buf_.size() * 4) buf_.shrink_to_fit();
       return true;
     }
   }
@@ -353,12 +400,12 @@ bool FieldMap::erase(std::string_view k) {
 }
 
 void FieldMap::for_each(FnRef<void(std::string_view, std::string_view)> f) const {
-  if (slots_) {
-    for (std::size_t i = 0; i <= mask_; ++i)
-      if (slots_[i]) f(entry_key(eptr(slots_[i])), entry_val(eptr(slots_[i])));
+  if (!compact()) {
+    for (std::size_t i = 0; i <= mask(); ++i)
+      if (t_.slots[i]) f(entry_key(eptr(t_.slots[i])), entry_val(eptr(t_.slots[i])));
     return;
   }
-  const char* p = buf_.data();
+  const char* p = buf_.p;
   for (std::uint32_t i = 0; i < n_; ++i) {
     std::size_t kl = get_len(p);
     std::string_view k(p, kl);
@@ -374,13 +421,13 @@ void FieldMap::for_each(FnRef<void(std::string_view, std::string_view)> f) const
 }
 
 std::pair<std::string_view, std::string_view> FieldMap::random(std::uint64_t& rng) const {
-  if (slots_) {
-    std::size_t i = next_rand(rng) & mask_;
-    while (!slots_[i]) i = (i + 1) & mask_;
-    return {entry_key(eptr(slots_[i])), entry_val(eptr(slots_[i]))};
+  if (!compact()) {
+    std::size_t i = next_rand(rng) & mask();
+    while (!t_.slots[i]) i = (i + 1) & mask();
+    return {entry_key(eptr(t_.slots[i])), entry_val(eptr(t_.slots[i]))};
   }
   std::uint32_t target = static_cast<std::uint32_t>(next_rand(rng) % n_);
-  const char* p = buf_.data();
+  const char* p = buf_.p;
   for (std::uint32_t i = 0;; ++i) {
     std::size_t kl = get_len(p);
     std::string_view k(p, kl);
@@ -396,17 +443,17 @@ std::pair<std::string_view, std::string_view> FieldMap::random(std::uint64_t& rn
 }
 
 std::uint64_t FieldMap::scan(std::uint64_t cursor, std::size_t count, FnRef<void(std::string_view, std::string_view)> f) const {
-  if (!slots_) {
+  if (compact()) {
     for_each(f);
     return 0;
   }
   std::size_t i = static_cast<std::size_t>(cursor), seen = 0;
-  for (; i <= mask_ && seen < count; ++i)
-    if (slots_[i]) {
-      f(entry_key(eptr(slots_[i])), entry_val(eptr(slots_[i])));
+  for (; i <= mask() && seen < count; ++i)
+    if (t_.slots[i]) {
+      f(entry_key(eptr(t_.slots[i])), entry_val(eptr(t_.slots[i])));
       ++seen;
     }
-  return i > mask_ ? 0 : i;
+  return i > mask() ? 0 : i;
 }
 
 Obj* HashObj::clone() const {
@@ -814,18 +861,18 @@ void ListObj::positions(std::string_view v, std::int64_t rank, std::size_t count
 
 // ---------------------------------------------------------------- ZSetObj
 std::size_t ZSetObj::mem() const {
-  return sizeof(*this) + m_.mem() + idx_cap_ + idx_.capacity() * sizeof(std::vector<Item>);
+  return sizeof(*this) + m_.mem() + (idx_ ? sizeof(Index) + idx_->cap + idx_->chunks.capacity() * sizeof(std::vector<Item>) : 0);
 }
 
 void ZSetObj::recount_idx() {
-  idx_cap_ = 0;
-  for (auto& c : idx_) idx_cap_ += c.capacity() * sizeof(Item);
+  idx_->cap = 0;
+  for (auto& c : idx_->chunks) idx_->cap += c.capacity() * sizeof(Item);
 }
 
 std::vector<ZSetObj::CItem> ZSetObj::citems() const {
   std::vector<CItem> v;
   v.reserve(m_.n_);
-  const char* p = m_.buf_.data();
+  const char* p = m_.buf_.p;
   for (std::uint32_t i = 0; i < m_.n_; ++i) {
     std::size_t kl = get_len(p);
     std::string_view k(p, kl);
@@ -843,10 +890,12 @@ void ZSetObj::to_table() {
   copy.reserve(items.size());
   for (auto& it : items) copy.emplace_back(it.s, std::string(it.m));
   m_.to_table();
-  idx_.clear();
+  idx_ = std::make_unique<Index>();
+  auto& chunks = idx_->chunks;
   for (auto& [s, m] : copy) {
-    if (idx_.empty() || idx_.back().size() >= kZChunk / 2) idx_.emplace_back(), idx_.back().reserve(kZChunk / 2);
-    idx_.back().push_back({s, m_.entry(m)});
+    m_.put(m, score_bytes(s));  // 8 bytes from here on: a new score is written in place
+    if (chunks.empty() || chunks.back().size() >= kZChunk / 2) chunks.emplace_back(), chunks.back().reserve(kZChunk / 2);
+    chunks.back().push_back({s, m_.entry(m)});
   }
   recount_idx();
 }
@@ -857,43 +906,45 @@ inline std::string_view mem_of(const char* e) { return FieldMap::entry_key(e); }
 
 void ZSetObj::idx_insert(double s, const char* e) {
   auto m = mem_of(e);
-  if (idx_.empty()) {
-    idx_.emplace_back();
-    idx_.back().push_back({s, e});
+  auto& chunks = idx_->chunks;
+  if (chunks.empty()) {
+    chunks.emplace_back();
+    chunks.back().push_back({s, e});
     recount_idx();
     return;
   }
   // first chunk whose last item is >= the new one
-  auto cit = std::partition_point(idx_.begin(), idx_.end(), [&](const std::vector<Item>& c) {
+  auto cit = std::partition_point(chunks.begin(), chunks.end(), [&](const std::vector<Item>& c) {
     return less(c.back().score, mem_of(c.back().e), s, m);
   });
-  if (cit == idx_.end()) --cit;
+  if (cit == chunks.end()) --cit;
   auto& c = *cit;
   auto pos = std::partition_point(c.begin(), c.end(), [&](const Item& x) { return less(x.score, mem_of(x.e), s, m); });
-  idx_cap_ -= c.capacity() * sizeof(Item);
+  idx_->cap -= c.capacity() * sizeof(Item);
   c.insert(pos, {s, e});
-  idx_cap_ += c.capacity() * sizeof(Item);
+  idx_->cap += c.capacity() * sizeof(Item);
   if (c.size() > kZChunk) {
     std::vector<Item> second(c.begin() + static_cast<std::ptrdiff_t>(c.size() / 2), c.end());
     c.resize(c.size() / 2);
     c.shrink_to_fit();
-    idx_.insert(cit + 1, std::move(second));
+    chunks.insert(cit + 1, std::move(second));
     recount_idx();
   }
 }
 
 void ZSetObj::idx_erase(double s, std::string_view m) {
-  auto cit = std::partition_point(idx_.begin(), idx_.end(), [&](const std::vector<Item>& c) {
+  auto& chunks = idx_->chunks;
+  auto cit = std::partition_point(chunks.begin(), chunks.end(), [&](const std::vector<Item>& c) {
     return less(c.back().score, mem_of(c.back().e), s, m);
   });
-  if (cit == idx_.end()) return;
+  if (cit == chunks.end()) return;
   auto& c = *cit;
   auto pos = std::partition_point(c.begin(), c.end(), [&](const Item& x) { return less(x.score, mem_of(x.e), s, m); });
   if (pos == c.end() || pos->score != s || mem_of(pos->e) != m) return;
   c.erase(pos);
   if (c.empty()) {
-    idx_cap_ -= c.capacity() * sizeof(Item);
-    idx_.erase(cit);
+    idx_->cap -= c.capacity() * sizeof(Item);
+    chunks.erase(cit);
   } else if (c.capacity() > 2 * kZChunk) {
     recount_idx();
   }
@@ -927,13 +978,14 @@ ZSetObj::AddResult ZSetObj::add(std::string_view member, double& score, const Ad
     if (fits) {
       auto items = citems();
       std::string nb;
-      nb.reserve(m_.buf_.size() + member.size() + 12);
+      nb.reserve(m_.buf_.n + member.size() + 12);
       bool placed = false;
       auto emit = [&](double s, std::string_view m) {
         put_len(nb, m.size());
         nb.append(m);
-        put_len(nb, 8);
-        nb.append(score_bytes(s));
+        ShortScore b(s);
+        put_len(nb, b.n);
+        nb.append(b.view());
       };
       for (auto& it : items) {
         if (it.m == member) continue;
@@ -941,7 +993,7 @@ ZSetObj::AddResult ZSetObj::add(std::string_view member, double& score, const Ad
         emit(it.s, it.m);
       }
       if (!placed) emit(ns, member);
-      m_.buf_ = std::move(nb);
+      m_.buf_splice(0, m_.buf_.n, nb);
       m_.n_ = static_cast<std::uint32_t>(items.size() + (cur ? 0 : 1));
       return cur ? AddResult::updated : AddResult::added;
     }
@@ -963,9 +1015,7 @@ bool ZSetObj::remove(std::string_view member) {
   if (!m_.compact()) idx_erase(*cur, member);
   m_.erase(member);
   if (!m_.compact() && m_.size() == 0) {
-    idx_.clear();
-    idx_.shrink_to_fit();
-    idx_cap_ = 0;
+    *idx_ = {};
   }
   return true;
 }
@@ -980,7 +1030,7 @@ std::optional<std::size_t> ZSetObj::rank(std::string_view member, bool rev) cons
       ++r;
     }
   } else {
-    for (auto& c : idx_) {
+    for (auto& c : idx_->chunks) {
       if (!less(c.back().score, mem_of(c.back().e), *s, member)) {
         r += static_cast<std::size_t>(std::partition_point(c.begin(), c.end(), [&](const Item& x) { return less(x.score, mem_of(x.e), *s, member); }) -
                                       c.begin());
@@ -1008,7 +1058,7 @@ void ZSetObj::range_rank(std::size_t from, std::size_t to, bool rev, FnRef<void(
   }
   if (!rev) {
     std::size_t r = 0;
-    for (auto& c : idx_) {
+    for (auto& c : idx_->chunks) {
       if (r + c.size() <= a) {
         r += c.size();
         continue;
@@ -1020,7 +1070,7 @@ void ZSetObj::range_rank(std::size_t from, std::size_t to, bool rev, FnRef<void(
     return;
   }
   std::size_t r = n;  // ranks of chunks counted from the end
-  for (auto it = idx_.rbegin(); it != idx_.rend(); ++it) {
+  for (auto it = idx_->chunks.rbegin(); it != idx_->chunks.rend(); ++it) {
     std::size_t lo = r - it->size();  // forward rank of this chunk's first item
     if (lo > b) {
       r = lo;
@@ -1046,7 +1096,7 @@ std::size_t ZSetObj::lower_rank(double score, bool exclusive) const {
     return r;
   }
   std::size_t r = 0;
-  for (auto& c : idx_) {
+  for (auto& c : idx_->chunks) {
     if (before(c.back().score)) {
       r += c.size();
       continue;

@@ -789,10 +789,12 @@ void Runtime::build_services() {
         }
         io_.run();
       });
+    if (auto min = config().io_threads_min) io_governor_ = std::make_unique<IoGovernor>(io_, io_threads_, IoGovernorRules{.min = min});
   };
   ioh.stop = [this] {
     work_.reset();
     io_.stop();
+    io_governor_.reset();
     for (auto& t : io_threads_)
       if (t.joinable()) t.join();
     io_threads_.clear();

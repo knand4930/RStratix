@@ -23,6 +23,7 @@
 #include "rstratix/node/replication.hpp"
 #include "rstratix/node/transactions.hpp"
 #include "rstratix/common/config.hpp"
+#include "rstratix/common/io_governor.hpp"
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/http/http_server.hpp"
 #include "rstratix/net/tcp_server.hpp"
@@ -323,6 +324,7 @@ class Runtime {
   asio::io_context io_;
   std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_;
   std::vector<std::thread> io_threads_;
+  std::unique_ptr<IoGovernor> io_governor_;  // parks some of them at low load
   mutable std::mutex io_mu_;
   std::vector<std::uint32_t> io_tids_;
   std::unique_ptr<net::TcpServer> tcp_, task_tcp_;

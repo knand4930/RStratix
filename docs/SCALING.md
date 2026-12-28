@@ -188,5 +188,5 @@ acker->linger(std::chrono::milliseconds(2));  // ack_batcher
 - With `ack_batcher`, the prefetch must cover what arrives while acknowledgements wait.
 
 At 20,000 messages/s of 256 B, `linger` of 2 ms ([measured](benchmarks/comparison.md#letting-messages-wait)):
-events need 3.9 instead of 37.6 processor seconds per million on the broker, jobs 11.9 instead of 51.2. The
+events need 2.5 instead of 15.7 processor seconds per million on the broker, jobs 6.4 instead of 24.6. The
 median delay rises from 0.06 to 1.1 ms.

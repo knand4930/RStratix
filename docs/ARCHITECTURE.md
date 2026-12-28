@@ -62,7 +62,7 @@ once the cluster RPC exists (§6).
 
 | Thread(s) | Work |
 |---|---|
-| I/O pool (`io_threads`, optionally pinned with `cpu_affinity`) | Asio `io_context`; every connection runs C++20 coroutines on its own strand |
+| I/O pool (`io_threads`, optionally pinned with `cpu_affinity`) | Asio `io_context`; every connection runs C++20 coroutines on its own strand. Threads the load does not need are parked (`io_threads_min`, [why](ENGINEERING.md#network-threads-that-rest)) |
 | tick thread (`tick_interval_ms`) | queue timers (delays, ack-wait expiry, TTL), interval fsync, retention, compaction, group session expiry, queue auto-delete/expiry |
 | processing thread | pipelines; woken by stream append hooks |
 
