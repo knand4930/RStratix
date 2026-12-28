@@ -18,37 +18,51 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.15 is the latest release; 0.16 is in development.** Queues and (0.16)
-> streams can be replicated across three nodes with Raft over mutual TLS. Full control plane: tokens, users
+> **Status: v0.17 is the latest release.** Queues and streams can be replicated across three
+> nodes with Raft over mutual TLS. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration. Compression is on the
-> roadmap.
+> roadmap. No 24-hour run has passed yet: read
+> [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) before using it for data you cannot lose.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
-> **Coming in v0.16 (unreleased):** replicated streams, client failover, QUIC and UDP.
-> - **Replicas can be added, removed and replaced** while the cluster serves
->   ([docs/REPLICATION.md](docs/REPLICATION.md#add-remove-and-replace-replicas)).
+> **New in v0.17:** replicated streams, Kafka clients, transactions on a cluster, connectors,
+> and faster flushes. It includes everything planned for 0.16, which was not released. Read the
+> [upgrade notes](docs/INSTALL.md#upgrading-to-017) first.
 > - **Replicated streams.** A stream created with `"replicas": 3` survives the loss of a
 >   node, with its consumer-group offsets ([docs/REPLICATION.md](docs/REPLICATION.md#replicated-streams)).
-> - **Client failover.** The C++ `ClusterClient` takes a list of nodes, reconnects, finds
->   the leader and restores consumers.
-> - **Exactly-once beyond the window.** With `producer_sequences`, a producer can come back
->   after any time; it can also ask what the stream already holds
->   ([docs/API.md](docs/API.md#configuration-objects)).
-> - **No holes.** `ordered_publish` refuses everything behind a refused publish.
-> - **Tiered storage.** Old segments move to a second, cheaper volume and stay readable
->   ([docs/OPERATIONS.md](docs/OPERATIONS.md#tiered-storage)).
-> - **Tenant limits** for memory and delivery rate, on every protocol
->   ([docs/TENANTS.md](docs/TENANTS.md)).
+>   Several nodes can take the writes of one stream
+>   ([leaders](docs/REPLICATION.md#several-leaders-for-one-stream)).
+> - **Replicas can be added, removed and replaced** while the cluster serves
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#add-remove-and-replace-replicas)).
+> - **Kafka protocol.** Kafka's Java client, Kafka Streams, librdkafka and other clients connect to
+>   `kafka_port`, with SCRAM and PLAIN logins ([docs/KAFKA.md](docs/KAFKA.md)).
 > - **Transactions on a cluster:** `publish_txn` over replicated streams and queues
 >   ([docs/REPLICATION.md](docs/REPLICATION.md#transactions)), and Kafka transactions with
->   consumer offsets ([docs/KAFKA.md](docs/KAFKA.md#transactions-in-a-cluster)). Kafka Streams
->   works with exactly-once processing.
-> - **Several leaders for one stream**, so that more than one node takes its writes
->   ([docs/REPLICATION.md](docs/REPLICATION.md#several-leaders-for-one-stream)).
-> - **QUIC and UDP.** The binary protocol over QUIC (`quic_port`, OpenSSL 3.5 or newer), and
->   publish-only datagrams (`udp_port`) ([docs/PROTOCOL.md](docs/PROTOCOL.md#quic)).
+>   consumer offsets ([docs/KAFKA.md](docs/KAFKA.md#transactions-in-a-cluster)).
+> - **Faster flushes.** With `fsync=always`, 8 queue shards take 793,000 jobs/s instead of 169,000,
+>   and 4 KiB events 91,000/s instead of 70,000
+>   ([docs/ENGINEERING.md](docs/ENGINEERING.md#flushes-that-share-the-threads)).
+> - **Less processor time at low load.** Network threads that are not needed rest: at 20,000
+>   messages/s less than half of the processor time measured before.
+> - **Cache threading.** One thread, several, or chosen by load (`cache_threading`); small
+>   collections need less memory ([docs/CACHE.md](docs/CACHE.md#threading-modes)).
+> - **Connectors.** `rstratix-connect` reads files, calls HTTP endpoints, and computes windows,
+>   joins and look-ups ([docs/CONNECTORS.md](docs/CONNECTORS.md)).
+> - **Tiered storage.** Old segments move to a second volume or an S3-compatible store and stay
+>   readable ([docs/OPERATIONS.md](docs/OPERATIONS.md#tiered-storage)).
+> - **Tenant limits** for memory and delivery rate, on every protocol
+>   ([docs/TENANTS.md](docs/TENANTS.md)).
+> - **Safe dead letters.** A job stays in its queue until the dead-letter target has stored it.
+>   Before, a leader change could lose it.
+> - **C++ client.** `ClusterClient` reconnects and finds the leader; `ordered_publish` leaves no
+>   holes; `producer_sequences` prevent duplicates after any time; `linger` saves processor time.
+> - **Operations.** Backup, check and restore of a stopped node; new TLS certificates without a
+>   restart; trace export (OTLP).
+> - **QUIC and UDP.** The binary protocol over QUIC (`quic_port`), and publish-only datagrams
+>   (`udp_port`) ([docs/PROTOCOL.md](docs/PROTOCOL.md#quic)). QUIC needs OpenSSL 3.5: the PPA packages
+>   for Ubuntu 26.04 and 26.10 have it, the downloaded files do not.
 >
 > **New in v0.15:** faster deduplicated stream publishing, and a dedup fix.
 > - **Producers with message ids no longer wait for each other.** Before, every publish
@@ -299,22 +313,28 @@ persisted for replay and queued for workers.
 
 ## How RStratix compares
 
-Measured on one machine against Kafka 4.4, Redpanda 26.3 and NATS 2.15, each through its
-standard client, from one C++ harness
-([docs/benchmarks/brokers.md](docs/benchmarks/brokers.md), RStratix 0.5.0–0.6.0; the
-message paths have not changed since 0.9.0, and
-[which version each benchmark measured](docs/benchmarks/comparison.md#which-rstratix-version-each-page-measured)). Every broker delivered 100% of
-messages.
+Measured on 2026-12-28 with the code of 0.17: one AWS machine, each broker on 4 processors with
+8 GB, compared only at the same durability. No broker lost or doubled a message. The
+[full report](docs/benchmarks/comparison.md#comparison-of-2026-12-28) has the method, the
+limits and every row.
 
-| | Best here |
-|---|---|
-| Job queue latency with persistence (median 0.06 ms, p99 0.33 ms at 10k jobs/s) | **RStratix** |
-| Smallest memory (about 30 MB idle) | **RStratix** (and NATS) |
-| Built-in job queue: acks, retries, delays, priorities, dead letters | **RStratix** |
-| Jobs throughput | **RStratix with sharded queues**: 16 shards 1.27M jobs/s against Kafka's 1.13M (alternating runs); Kafka uses less CPU per message |
-| Events (fan-out) throughput with persistence | **RStratix** (768k/s, against 361k for Kafka and 308k for Redpanda); Kafka uses less CPU per message |
-| Replication across nodes | Kafka / Redpanda / NATS JetStream, whose stream replication is proven in production. RStratix replicates queues and streams with Raft; every node holds a copy of everything |
-| Maturity, ecosystem | Kafka / Redpanda / NATS; RStratix is new and not yet proven in production |
+| Messages per second | RStratix | Best other | |
+|---|---|---|---|
+| Events, 256 B | 1.13M | Kafka 347k | ahead |
+| Events, 4 KiB | 181k | Kafka 237k | **behind** |
+| Jobs, 256 B, one shard | 1.65M | Kafka, 8 partitions, 1.23M | ahead |
+| Jobs, 4 KiB, one shard | 172k | Kafka, 8 partitions, 187k | **behind** |
+| Events, 256 B, flushed before the confirmation | 217k | Redpanda 127k | ahead |
+| Events, 4 KiB, flushed before the confirmation | 91k | Pulsar 76k | ahead |
+| Jobs, 256 B, flushed before the confirmation | 523k | Redpanda 405k | ahead |
+| Jobs, 4 KiB, flushed before the confirmation | 172k | Redpanda 154k | ahead |
+
+- **Delay at 20,000 messages/s:** the lowest p50 and p99 among brokers with the same durability.
+- **Memory at that rate:** 8 to 43 MiB, against 0.6 to 1.0 GiB for Kafka.
+- **Processor time at that rate:** for 4 KiB messages about twice Kafka's, unless messages may
+  wait up to 0.5 ms (`linger`); then the least.
+- **Maturity:** Kafka, Redpanda and NATS are proven in production and have far more clients and
+  connectors. RStratix is new, and every node of a cluster holds a copy of everything.
 
 **In a real application.**
 A web-crawling service moved from Kafka + NATS + Redis to one RStratix 0.11 process
@@ -339,37 +359,37 @@ There are three ways to get RStratix:
   `apt upgrade` then brings new releases.
 - **Any release, by version:** the
   [Releases page](https://github.com/knand4930/RStratix/releases). Each release has a
-  tag (`v0.15.0`), its notes and its files. The newest is always at
+  tag (`v0.17.0`), its notes and its files. The newest is always at
   [releases/latest](https://github.com/knand4930/RStratix/releases/latest).
-- **The current release, from this repository:** [`dist/v0.15.0/`](dist/v0.15.0/), the
+- **The current release, from this repository:** [`dist/v0.17.0/`](dist/v0.17.0/), the
   same files.
 
 Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.15.0_amd64.deb`](dist/v0.15.0/rstratix_0.15.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.15.0-linux-x86_64.tar.gz`](dist/v0.15.0/rstratix-0.15.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.15.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.17.0_amd64.deb`](dist/v0.17.0/rstratix_0.17.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.17.0-linux-x86_64.tar.gz`](dist/v0.17.0/rstratix-0.17.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.17.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.15.0_all.deb`](dist/v0.15.0/rstratix-monitoring_0.15.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.15.0_all.deb`](dist/v0.15.0/rstratix-logging_0.15.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.15.0_amd64.deb`](dist/v0.15.0/rstratix-cluster-tools_0.15.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
-| [`rstratix-docker_0.15.0_all.deb`](dist/v0.15.0/rstratix-docker_0.15.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.15.0_all.deb`](dist/v0.15.0/rstratix-kubernetes_0.15.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.17.0_all.deb`](dist/v0.17.0/rstratix-monitoring_0.17.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.17.0_all.deb`](dist/v0.17.0/rstratix-logging_0.17.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.17.0_amd64.deb`](dist/v0.17.0/rstratix-cluster-tools_0.17.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
+| [`rstratix-docker_0.17.0_all.deb`](dist/v0.17.0/rstratix-docker_0.17.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.17.0_all.deb`](dist/v0.17.0/rstratix-kubernetes_0.17.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
 cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.15.0
-curl -LO $BASE/rstratix_0.15.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.17.0
+curl -LO $BASE/rstratix_0.17.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.15.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.17.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -392,7 +412,7 @@ files as the `.deb` below.
 ### Debian / Ubuntu (downloaded package)
 
 ```bash
-sudo apt install ./rstratix_0.15.0_amd64.deb
+sudo apt install ./rstratix_0.17.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -401,8 +421,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.15.0-linux-x86_64.tar.gz
-cd rstratix-0.15.0
+tar xzf rstratix-0.17.0-linux-x86_64.tar.gz
+cd rstratix-0.17.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start

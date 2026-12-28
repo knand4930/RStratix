@@ -21,7 +21,7 @@ covers more processor and memory limits and larger messages.
 
 ## Comparison of 2026-12-28
 
-RStratix (development version 0.17) and five other brokers on one kind of AWS machine, NATS with and
+RStratix (the code of 0.17.0) and five other brokers on one kind of AWS machine, NATS with and
 without JetStream. RStratix, Kafka, Redpanda and Pulsar were measured on 2026-12-28, after RStratix's flushes and
 network threads were reworked ([what changed](../ENGINEERING.md#flushes-that-share-the-threads)). The rows of
 NATS and RabbitMQ are from 2026-12-24.
@@ -232,7 +232,7 @@ million messages, then p50 / p99 in ms:
 
 ## Which RStratix version each page measured
 
-The table compares with **0.14.0**. 0.15.0 and 0.16.0 have not been benchmarked; the development version 0.17 is measured [above](#comparison-of-2026-12-28). Benchmarks are not rerun for every release. Each page
+The table compares with **0.14.0**. 0.15.0 has not been benchmarked and 0.16 was not released; 0.17.0 is measured [above](#comparison-of-2026-12-28). Benchmarks are not rerun for every release. Each page
 gives the version it measured; this table collects them.
 
 | Page | RStratix measured | Date | Still describes 0.14.0? |

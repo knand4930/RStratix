@@ -313,7 +313,7 @@ Of the cuts with `always`, 19 had only the stream under load (`SHARDS=0`), so th
 
 ## 9. Storage and processor features, measured
 
-Unreleased (0.17). Rule: a variant is added only where a benchmark gains at least 10 %.
+Since 0.17. Rule: a variant is added only where a benchmark gains at least 10 %.
 Measured on 2026-12-24.
 
 ### Appends that must reach the disk

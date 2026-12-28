@@ -13,7 +13,7 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.15.0**. Its files are in [`dist/v0.15.0/`](../dist/v0.15.0/) and on
+Current release: **0.17.0**. Its files are in [`dist/v0.17.0/`](../dist/v0.17.0/) and on
 the [Releases page](https://github.com/knand4930/RStratix/releases), which also keeps
 every earlier tagged release. Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
@@ -31,10 +31,10 @@ Otherwise:
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.15.0/rstratix_0.15.0_amd64.deb
-sudo apt install ./rstratix_0.15.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.17.0/rstratix_0.17.0_amd64.deb
+sudo apt install ./rstratix_0.17.0_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.15.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.17.0-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -156,6 +156,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/
 cmake --build build && sudo cmake --install build --component core
 # packages:  cmake -B build-pkg ... -DRSTRATIX_STATIC_LIBSTDCXX=ON -DRSTRATIX_BUILD_TESTS=OFF && (cd build-pkg && cpack)
 # archive:   cmake --build build-pkg --target binary-tarball
+# The release files are built on Ubuntu 24.04, the oldest supported system: a package built on a
+# newer one asks for newer libraries and does not install there.
 ```
 
 ### Publishing to the Launchpad PPA (maintainers)
@@ -194,12 +196,12 @@ One-time setup:
 Each release:
 
 ```bash
-# CMakeLists.txt: project(rstratix VERSION 0.15.0 ...)
-# debian/changelog: a new first entry "rstratix (0.15.0)" with the release notes
+# CMakeLists.txt: project(rstratix VERSION 0.17.0 ...)
+# debian/changelog: a new first entry "rstratix (0.17.0)" with the release notes
 # README.md, docs/INSTALL.md, deploy/, packaging/arch/PKGBUILD: the new version
-# dist/v0.15.0/: the release packages, the tarball and SHA256SUMS (see "Building")
-git commit -am "release: version 0.15.0" && git push       # 1. tests, then the PPA upload
-git tag -a v0.15.0 -m "RStratix 0.15.0" && git push origin v0.15.0   # 2. the GitHub Release
+# dist/v0.17.0/: the release packages, the tarball and SHA256SUMS (see "Building")
+git commit -am "release: version 0.17.0" && git push       # 1. tests, then the PPA upload
+git tag -a v0.17.0 -m "RStratix 0.17.0" && git push origin v0.17.0   # 2. the GitHub Release
 ```
 
 Push the commit first and the tag once its run has uploaded. Then the tag's run finds the
@@ -207,7 +209,7 @@ version in the PPA and skips the upload.
 
 On the tag, the workflow first builds the packages on every listed Ubuntu release,
 installs them and runs the test suite. Only then does it upload one signed source package
-per release, versioned `0.15.0~noble1`, `0.15.0~resolute1`, `0.15.0~stonking1`, with the
+per release, versioned `0.17.0~noble1`, `0.17.0~resolute1`, `0.17.0~stonking1`, with the
 notes of the matching `debian/changelog` entry (without one, a link to the tagged source).
 Launchpad mails the result and builds within minutes to hours. The upload is refused if
 the tag and the CMake version differ.
@@ -301,10 +303,22 @@ Check the installed version with `rstratix version`.
 
 ### Upgrading to 0.17
 
-- No data migration.
+0.16 was not released, so these notes cover everything since 0.15.
+
+- No data migration: data directories and configuration files from 0.15 work unchanged.
+- **Going back to 0.15:** messages stored by a transaction of 0.17 carry a mark that older
+  versions do not know, and `tier_dir` changes the storage format. If you used either, restore a
+  backup instead of only replacing the binaries.
+- **Transactions** no longer add an `x-txn` header to messages. A consumer that read it
+  needs another way to group them.
+- **QUIC** (`quic_port`) needs a build against OpenSSL 3.5 or newer. The PPA packages for Ubuntu
+  26.04 and 26.10 have it. The files in `dist/` and the packages for Ubuntu 24.04 do not; the
+  configuration check says so. `quic_port` and `udp_port` are off by default and use
+  UDP: open the port in the firewall.
 - **Cluster features need every node upgraded first:** streams with several `leaders`
   ([REPLICATION.md](REPLICATION.md#several-leaders-for-one-stream)) and `publish_txn` on
-  replicated streams and queues ([REPLICATION.md](REPLICATION.md#transactions)).
+  replicated streams and queues ([REPLICATION.md](REPLICATION.md#transactions)), and the first
+  replicated stream.
 - **The cache starts with one thread** and adds more while it is busy (`cache_threading = auto`).
   Before, it started one per core with the first connection. `cache_threading = multi` keeps
   that. `cache_io_threads` is now the most `auto` may use.
@@ -317,25 +331,11 @@ Check the installed version with `rstratix version`.
   now makes the source queue grow; `dead_letters_waiting` in the queue's information shows it.
 - `cache_threading = single` is new: the whole cache on one thread
   ([CACHE.md](CACHE.md#threading-modes)).
-
 - **I/O threads rest at low load.** New setting `io_threads_min` (default 1). `0` keeps every thread
   awake, as before.
 - **`sync_threads` automatic** is now one per core, 4 to 16 (was cores / 4, at most 4). A value you set stays.
 - **Open files:** the server raises its own soft limit to the hard limit. Started from a shell with the
   usual limit of 1,024, it used to refuse the 769th connection.
-
-### Upgrading to 0.16
-
-- No data migration: data directories and configuration files from 0.15 work unchanged.
-- **Clusters:** upgrade every node before creating the first replicated stream.
-- **Going back to 0.15:** messages stored by a 0.16 transaction carry a mark that older
-  versions do not know. If transactions were used since the upgrade, restore a backup
-  instead of only replacing the binaries.
-- **Transactions** no longer add an `x-txn` header to messages. A consumer that read it
-  needs another way to group them.
-- **QUIC** (`quic_port`) needs a build against OpenSSL 3.5 or newer. Ubuntu 24.04 ships
-  3.0, so its packages do not have it; the configuration check says so. Both `quic_port`
-  and `udp_port` are off by default and use UDP: open the port in the firewall.
 
 ### Upgrading to 0.15
 

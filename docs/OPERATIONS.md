@@ -179,7 +179,7 @@ example, `log_retention_ms = 604800000` keeps 7 days; `0` keeps logs forever.
 
 ## Tiered storage
 
-Unreleased (0.17). Old segments of a stream move to a second, larger and cheaper volume, or to an
+Since 0.17. Old segments of a stream move to a second, larger and cheaper volume, or to an
 S3-compatible object store, and stay readable at the same offsets.
 
 ```ini

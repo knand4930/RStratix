@@ -2,7 +2,7 @@
 
 Audience: RStratix engineers planning the next milestones. Every status below comes from
 reading the code on `main` (2026-12-02, updated after the lease and cancellation work, and
-checked again on 2026-12-23 for version 0.15.0), not from the documentation. File paths are
+checked again on 2026-12-28 for version 0.17.0), not from the documentation. File paths are
 relative to `src/` or `include/rstratix/`.
 
 [PRODUCTION-READINESS.md](PRODUCTION-READINESS.md) has the overall assessment, the gaps ordered by
@@ -31,9 +31,9 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Feature | Status | Evidence / gap |
 |---|---|---|
 | Replicated queues | **Exists** | `node/replication.cpp`: Raft group per queue, metadata group, failover tested with real processes and on three separate machines ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)) |
-| Replicated stream storage | **Exists** (0.16) | one Raft group per stream (`node/replication.cpp`), test `replicated stream/*`; since 0.17 up to 64 per stream (`leaders`), test `partition leaders/*` |
+| Replicated stream storage | **Exists** (0.17) | one Raft group per stream (`node/replication.cpp`), test `replicated stream/*`; since 0.17 up to 64 per stream (`leaders`), test `partition leaders/*` |
 | Dynamic cluster membership | **Exists** (0.17) | `rsxctl replicas add / remove` ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)): new replicas copy first and vote later, one group at a time, through leader failures; tests `membership/*`, `rstratix-repltest --scenario membership`. **Gap:** tested on one host; every replica holds every queue and stream |
-| Automatic client reconnection and leader discovery | **Exists** (0.16, C++) | `client/cluster_client.cpp`: endpoint list, follows `not_leader`, bounded backoff with jitter, restores subscriptions, consumers and groups. **Gap:** other languages |
+| Automatic client reconnection and leader discovery | **Exists** (0.17, C++) | `client/cluster_client.cpp`: endpoint list, follows `not_leader`, bounded backoff with jitter, restores subscriptions, consumers and groups. **Gap:** other languages |
 | Automatic failover | **Partial** | broker side: yes (about 0.8 s on one host; 1.1–1.7 s across machines after a leader kill, 2.5 s write pause after power loss of the leader's machine). The client detects a dead server within `dead_peer_timeout` (2 s); `ClusterClient` then reconnects |
 | Chunked snapshot transfer and resync | **Exists** | manifest snapshots plus chunked pull (`Queue::export_range` / `import_range`); safe rejoin after disk loss in the Raft core |
 | Geo-replication / broker federation | **Exists** | `node/federation.cpp`: links pull a remote stream or queue into a local one (TLS, tokens, reconnect with backoff and jitter, exact resume for stream mirrors, loop prevention, backpressure, metrics); see [FEDERATION.md](FEDERATION.md). **Gap:** push mode |
@@ -58,7 +58,7 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Atomic transaction visibility | **Missing** | consumers can see part of a transaction before the rest is written |
 | Kafka transactions on replicated streams | **Exists** (0.17) | `kafka/cluster_transactions.cpp`: replicated coordinator, epochs, offsets, applied by the next coordinator after a failure ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)) |
 | `publish_txn` on replicated streams and queues | **Exists** (0.17) | `node/transactions.cpp`: one record in a replicated log is the commit, applied by its leader or the next one; tests `cluster transactions/*`, `rstratix-repltest --scenario txn` |
-| Idempotent publishing / duplicate detection | **Exists** | `broker/dedup.cpp`: message-id window, survives restarts, replicated; producer sequences without a time limit (0.16) |
+| Idempotent publishing / duplicate detection | **Exists** | `broker/dedup.cpp`: message-id window, survives restarts, replicated; producer sequences without a time limit (0.17) |
 | Replication ack semantics | **Exists** | majority commit before the reply; quorum loss refuses writes (tested) |
 
 ## Developer ecosystem
@@ -72,13 +72,13 @@ implemented; the gap is named), **Missing** (nothing in the code).
 | Multi-tenant namespaces and quotas | **Exists** | registered tenants confine principals to `<tenant>.` in every authorization check; soft and hard quotas (connections, consumers, queues, streams, storage, message size, in-flight soft) and a per-tenant publish rate ([TENANTS.md](TENANTS.md)). Since 0.17 also memory and delivery rate, on every protocol. **Gap:** limits hold per node, not per cluster |
 | Adaptive overload control | **Partial** | CPU, memory, disk space, descriptors, and since 0.17 disk latency and replica lag; the delay grows under critical pressure and is released gradually ([SCALING.md](SCALING.md)). Adaptive prefetch (`prefetch_target_ms`) and dynamic batching in the C++ client (`target_ms`) since 0.17. **Gap:** other client languages |
 
-## Gap check by area (2026-12-23, version 0.15.0)
+## Gap check by area (2026-12-28, version 0.17.0)
 
 Each area of the platform checked against the code. "Planned" names the milestone below.
 
 | Area | Status | Exists | Gap (planned) |
 |---|---|---|---|
-| Stream replication | **Partial** | since 0.16.0: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk; since 0.17 several leaders per stream and `publish_txn` | no subject capture on replicated streams |
+| Stream replication | **Partial** | since 0.17: one Raft group per stream, replicated offsets, group offsets and producer state, failover, resync from an empty disk, several leaders per stream and `publish_txn` | no subject capture on replicated streams |
 | Failover and recovery | **Partial** | broker failover 0.8-1.7 s, tested on three AWS machines with partitions and power loss | replacing a dead machine is a command, not automatic |
 | Partition assignment and rebalancing | **Partial** | consumer-group assignment with cooperative rebalance | no placement controller that moves partitions or leaders between nodes (M3) |
 | Multi-region and disaster recovery | **Partial** | federation pull links with exact stream resume | no push mode; no automatic cross-region promotion |
@@ -91,8 +91,8 @@ Each area of the platform checked against the code. "Planned" names the mileston
 | Cluster networking | **Partial** | Raft links with keepalive, `TCP_USER_TIMEOUT`, coalesced writes, mutual TLS | no traffic classes or prioritisation between replication and client traffic |
 | Security and governance | **Partial** | TLS / mTLS with certificate reload, RBAC, tenants, audit log, token rotation (`rotated_from`), HttpOnly dashboard sessions | no encryption at rest, no external secret store (Vault, KMS) |
 | Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent`, OTLP span export for requests and publishes, p99.9 and p99.99 (0.17), alerts, dashboard | no spans for delivery and replication |
-| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0; both must be repeated ([state](PRODUCTION-READINESS.md#g1-no-passed-endurance-run)); 0.15.0 stream appends not yet benchmarked on an idle machine; no multi-node benchmarks with 16-32 producers on streams |
-| Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran), `rstratix-connect` (0.17): file source, HTTP sink, windows, joins and look-ups with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | other connectors; state larger than memory; Kafka Streams is untested |
+| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | **both 24 h soaks failed** on host-memory admission; the rule was changed in 0.7.0; both must be repeated ([state](PRODUCTION-READINESS.md#g1-no-passed-endurance-run)); no multi-node benchmarks with 16-32 producers on streams |
+| Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran), `rstratix-connect` (0.17): file source, HTTP sink, windows, joins and look-ups with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | other connectors; state larger than memory |
 | Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | AVX2 and AVX-512 variants of the compute kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 
 ## Roadmap
@@ -104,7 +104,7 @@ performance matters, and documentation.
 | # | Milestone | Depends on | Contents |
 |---|---|---|---|
 | M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **to be repeated** (they failed on 0.6.0 and the cause was changed in 0.7.0; the runs of 2026-12-23 looked healthy after 22 hours, but the final results were lost) |
-| M1 | Client failover — **done in 0.16 (C++)** | — | `ClusterClient`: endpoint list, reconnect with bounded backoff and jitter, follows `not_leader`, restores subscriptions and consumers, no silent duplicates of non-idempotent requests |
+| M1 | Client failover — **done in 0.17 (C++)** | — | `ClusterClient`: endpoint list, reconnect with bounded backoff and jitter, follows `not_leader`, restores subscriptions and consumers, no silent duplicates of non-idempotent requests |
 | M2 | Dynamic membership — **done in 0.17** | M1 | `replicas.add` / `replicas.remove` through the metadata group; every group moves by itself: copy without a vote, vote, then the old replica leaves |
 | M3 | Replicated streams | M2 | one Raft group per partition, replicated consumer-group offsets, chunked resync of log segments |
 | M4 | Scheduler | M3 (ownership through Raft) | cron with seconds, timezones (IANA), calendars, misfire policies (fire once, skip, catch up), durable schedules, ownership by the metadata leader, cancel and pause |

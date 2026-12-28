@@ -104,7 +104,7 @@ Done (v0.5):
     claimed in a 16-way sharded window while their message is written;
   - a message id repeated inside one batch is stored once;
   - next: benchmark it against 0.14.0 on an idle machine.
-- **v0.16 (replicated streams, client failover, QUIC and UDP):**
+- **v0.17 (replicated streams, Kafka, transactions on a cluster, faster flushes; 0.16 was not released):**
   - replicated streams: one Raft group per stream, with offsets, consumer-group offsets and
     producer state; failover and resynchronization ([REPLICATION.md](REPLICATION.md));
   - `ClusterClient` in the C++ client: reconnects, finds the leader, restores consumers;
@@ -137,6 +137,12 @@ Done (v0.5):
     ([REPLICATION.md](REPLICATION.md#dead-letters)); before, a leader change could lose them;
   - a login whose tenant the node does not know is refused ([TENANTS.md](TENANTS.md#model));
   - new TLS certificates without a restart ([OPERATIONS.md](OPERATIONS.md));
+  - the Kafka protocol with groups, transactions and SCRAM ([KAFKA.md](KAFKA.md)); connectors, windows and
+    joins ([CONNECTORS.md](CONNECTORS.md)); backup and restore; trace export;
+  - any free thread flushes the next file, streams write on while a flush runs, and zeros are written
+    ahead only while they pay ([ENGINEERING.md](ENGINEERING.md#flushes-that-share-the-threads));
+  - network threads rest at low load (`io_threads_min`); small cache collections need less memory;
+  - fix: a read could fail while retention deleted its segment (tiered storage);
   - fix: a consumer could start from offsets that an open transaction was about to replace;
   - transactions no longer share one lock and leave no header on messages; stream counters
     survive restarts; `--version`; documentation in the release tarball.

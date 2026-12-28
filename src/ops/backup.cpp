@@ -232,7 +232,8 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
       if (it->path().filename() == "tiered.json" && rel.starts_with("streams/")) {
         std::ifstream in(it->path());
         std::string body((std::istreambuf_iterator<char>(in)), {});
-        for (auto& x : json::parse(body).as_object().at("segments").as_array()) {
+        auto tiered = json::parse(body);  // named: before GCC 15 a temporary is gone when the loop starts
+        for (auto& x : tiered.as_object().at("segments").as_array()) {
           auto& o = x.as_object();
           auto file = storage::Segment::file_name(o.at("base").to_number<std::uint64_t>(), ".log");
           auto& from = elsewhere[fs::path(rel).parent_path() / file] = fs::path(std::string(o.at("dir").as_string())) / file;

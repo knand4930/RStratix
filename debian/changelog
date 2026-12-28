@@ -1,3 +1,39 @@
+rstratix (0.17.0) UNRELEASED; urgency=medium
+
+  * RStratix 0.17.0. It includes everything planned for 0.16, which was not
+    released. Upgrade every node of a cluster before you create the first
+    replicated stream.
+  * Replicated streams (one Raft group per stream, up to 64 leaders) with
+    consumer offsets, and replicas that can be added, removed and replaced while
+    the cluster serves.
+  * Kafka protocol: produce, fetch, groups, administration, idempotence and
+    transactions, on one node and on a cluster; SCRAM and PLAIN logins.
+  * publish_txn on replicated streams and queues.
+  * Faster flushes: with fsync=always, 8 queue shards take 793,000 jobs/s
+    instead of 169,000, and 4 KiB events 91,000/s instead of 70,000.
+  * Less processor time at low load: network threads that are not needed rest
+    (io_threads_min). Jobs at full speed are 2 to 3 % slower.
+  * Cache: one thread, several, or chosen by load (cache_threading); small
+    collections need less memory.
+  * rstratix-connect: file source, HTTP sink, windows, joins and look-ups.
+  * Tiered storage on a second volume or an S3-compatible store; backup, verify
+    and restore of a stopped node; new TLS certificates without a restart;
+    trace export (OTLP); tenant limits for memory and delivery rate.
+  * C++ client: ClusterClient, ordered publishing, producer sequences, linger.
+  * QUIC (needs OpenSSL 3.5: Ubuntu 26.04 and later) and UDP publishing.
+  * Changed: a login whose tenant the node does not know is refused
+    (unknown_tenant), and dead letters stay in their queue until the target has
+    stored them.
+  * Fixes: dead letters could be lost at a leader change; a commit of a Kafka
+    transaction could crash the server, rarely; a consumer could start from
+    offsets that an open transaction was about to replace; a read could fail
+    while retention deleted its segment; a leak of 191 bytes per WebSocket
+    connection; HTTP and WebSocket publishes passed every tenant quota;
+    rsxctl queue consume --count N took and confirmed more than N jobs.
+  * Not yet shown: no 24-hour run has passed (docs/PRODUCTION-READINESS.md).
+
+ -- Nand Kishore <knand4930@gmail.com>  Mon, 28 Dec 2026 16:02:25 +0530
+
 rstratix (0.15.0) UNRELEASED; urgency=medium
 
   * Streams: producers with different message ids append in parallel; while

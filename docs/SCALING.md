@@ -142,7 +142,7 @@ millions of tasks are held by queues and streams, not by sockets.
 
 ## 6. Producers that size their batches
 
-Unreleased (0.17), C++ client. A busy batching producer keeps `max_batch × max_in_flight`
+Since 0.17, C++ client. A busy batching producer keeps `max_batch × max_in_flight`
 messages (4,000 by default) at the broker, and each waits for all those before it. Most of that
 wait gains nothing. With a target the producer finds the right amount itself:
 
@@ -175,7 +175,7 @@ a broker with `max_payload` accepts, and lose the connection.
 ### Letting messages wait for others
 
 At rates that do not fill batches by themselves, each message travels alone: the lowest delay,
-and the most processor time per message. `linger` (unreleased, C++ client) trades one for the
+and the most processor time per message. `linger` (0.17, C++ client) trades one for the
 other, as Kafka's `linger.ms` does:
 
 ```cpp

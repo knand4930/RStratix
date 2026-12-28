@@ -77,7 +77,12 @@ OpenSSL, which is not built with ThreadSanitizer.
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). All 337 tests passed clean on 2026-12-28.
+detection). All 337 tests passed clean on 2026-12-28, with GCC 15 and with GCC 13 (Ubuntu 24.04).
+Run it with GCC 13 before a release: up to GCC 14, `for (auto& x : make().items())` frees what
+`make()` returned before the loop starts. A backup of a node with tiered storage crashed that way.
+
+**Processor load.** `cache-resp/modes: auto adds loops under load` needs a cache thread that is more than
+70 % busy. It can fail while other programs, or other parts of the suite, use all processors.
 
 **Stress and soak.** `rstratix-bench` with large `--msgs` drives sustained load through
 the full network path. `rstratix-scaletest --scenario soak` runs for hours with per-minute statistics.

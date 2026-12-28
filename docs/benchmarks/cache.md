@@ -4,7 +4,7 @@ Audience: engineers choosing a cache, or sizing the RStratix cache.
 
 - [After the network rework](#after-the-network-rework-2026-12-28): the newest numbers against Redis and Valkey.
 - [Threading modes](#threading-modes-2026-12-24): one thread, several, or automatic, against
-  Redis and Valkey (development version 0.17, 2026-12-24).
+  Redis and Valkey (0.17 before its release, 2026-12-24).
 - [RStratix 0.12.0](#rstratix-0120): against 0.11.0, and Redis with 8 processors.
 
 ## After the network rework (2026-12-28)

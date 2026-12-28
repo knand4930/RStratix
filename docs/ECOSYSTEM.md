@@ -37,7 +37,7 @@ C API surface (planned; it mirrors the C++ client):
 - schema register, get and validate;
 - error codes and messages.
 
-**Reconnection and leader discovery** is in the C++ client since 0.16 (`ClusterClient`,
+**Reconnection and leader discovery** is in the C++ client since 0.17 (`ClusterClient`,
 [REPLICATION.md](REPLICATION.md#create-and-use-a-replicated-queue)); the C library will
 inherit it. Clients in other languages follow the address in the `not_leader` error
 ([PROTOCOL.md](PROTOCOL.md#leaders-and-unknown-outcomes)).

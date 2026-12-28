@@ -215,12 +215,12 @@ Limits of replicated streams:
 - `storage` must be `file`.
 - They take direct publishes only: no subject capture and no exchange bindings. Pipelines,
   federation links and [transactions](#transactions) can write to them.
-- **Every node must run 0.16 or later before the first replicated stream is created.** Older
+- **Every node must run 0.17 or later before the first replicated stream is created.** Older
   versions do not know the entries.
 
 ## Several leaders for one stream
 
-Unreleased (0.17). With one leader, one machine takes all writes of a stream. `leaders` spreads
+Since 0.17. With one leader, one machine takes all writes of a stream. `leaders` spreads
 its partitions over several:
 
 ```bash
@@ -250,7 +250,7 @@ rsxctl admin '{"op":"stream.info","name":"events"}'      # "replication": "parti
 
 ## Transactions
 
-Unreleased (0.17). `publish_txn` stores messages in several replicated streams and queues: all of
+Since 0.17. `publish_txn` stores messages in several replicated streams and queues: all of
 them or none.
 
 - **How it works.** The whole transaction is one record in the replicated stream
@@ -274,7 +274,7 @@ Kafka clients have transactions of their own ([KAFKA.md](KAFKA.md#transactions-i
 
 ## Add, remove and replace replicas
 
-Unreleased (0.17). Replicas join and leave while the cluster serves.
+Since 0.17. Replicas join and leave while the cluster serves.
 
 > **Upgrade every node first.** Older versions do not understand the entries that a change
 > writes. A cluster whose replicas were never changed stays readable for them.
@@ -343,11 +343,11 @@ queue settles it on every replica once committed.
 
 ## Measured
 
-### Streams and replica changes on separate machines (AWS, unreleased 0.17, 2026-12-23)
+### Streams and replica changes on separate machines (AWS, 0.17 before its release, 2026-12-23)
 
 Machines in three availability zones, durable disks. Every few seconds the leader is killed
 (SIGKILL), cut off by a firewall, or its machine loses power (reboot without a sync).
-Full report: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md#replicated-streams-and-replica-changes-0170-unreleased).
+Full report: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md#replicated-streams-and-replica-changes-0170).
 
 | Test | Faults | Published | Lost | Doubled | Copies equal |
 |---|---|---|---|---|---|
@@ -357,7 +357,7 @@ Full report: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md#replica
 Pause in acknowledged writes, median / longest: leader killed 1.3 / 1.6 s, cut off
 1.1 / 2.1 s, power lost 2.5 / 3.1 s.
 
-### Replacing every machine under load: one busy machine (unreleased 0.17, 2026-12-23)
+### Replacing every machine under load: one busy machine (0.17 before its release, 2026-12-23)
 
 `rstratix-repltest --scenario membership --rounds 20`: in each round an empty node joins and
 the oldest leaves, while four producers write a stream and one writes a queue. Leaders are
@@ -369,7 +369,7 @@ killed with SIGKILL during half of the changes. Nine runs, three at a time:
 
 The amount of data is small, so a round says nothing about how long a large copy takes.
 
-### Replicated streams: three processes on one busy machine (unreleased 0.16, 2026-12-23)
+### Replicated streams: three processes on one busy machine (0.17 before its release, 2026-12-23)
 
 `rstratix-repltest --scenario stream`: producers publish numbered batches of 20 and wait
 for each answer while the stream's leader is killed with SIGKILL every few seconds.

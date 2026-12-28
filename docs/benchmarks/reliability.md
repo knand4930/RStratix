@@ -7,7 +7,7 @@ reproducing the tests.
 > 2026-12-02/03 and not rerun for any later release. The two bugs found here were fixed in 0.6.0. The
 > admission rule both soaks failed on was changed in 0.7.0. Later releases changed
 > large-payload handling (0.7.0), subscriber backpressure (0.9.0) and added the cache
-> (0.10.0, 0.11.0). 0.14.0 to 0.16.0 changed Raft
+> (0.10.0, 0.11.0). 0.14.0 to 0.17.0 changed Raft
 > link handling, stream appends, transactions and replication (streams), which these runs do
 > not cover. The soaks are the open item.
 

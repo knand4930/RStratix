@@ -414,6 +414,20 @@ int main(int argc, char** argv) {
       std::atomic<long long> got{0};
       auto* cp = c.get();
       bool nack = a.has("nack"), noack = a.has("no-ack");
+      if (count > 0) {  // fetched, not pushed: a consumer would take and settle more than it was asked for
+        auto batch = std::max<long long>(1, a.num("prefetch", 10));
+        while (!g_stop && c->connected() && got < count) {
+          auto ds = must(c->get(name, static_cast<std::uint32_t>(std::min(batch, count - got))));
+          for (auto& d : ds) {
+            print_msg(d.msg, "tag=" + std::to_string(d.tag) + (d.redelivered ? " (redelivered)" : "") + " ");
+            if (nack) must(c->nack(name, d.tag, true));
+            else if (!noack) must(c->ack(name, d.tag, false, true));
+            ++got;
+          }
+          if (ds.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return 0;
+      }
       must(c->consume(name, static_cast<std::uint32_t>(a.num("prefetch", 10)), [&, cp, name](client::Delivery d) {
         print_msg(d.msg, "tag=" + std::to_string(d.tag) + (d.redelivered ? " (redelivered)" : "") + " ");
         if (nack) (void)cp->nack(name, d.tag, true);
@@ -421,7 +435,7 @@ int main(int argc, char** argv) {
         ++got;
       }));
       std::cerr << "consuming " << name << " (Ctrl-C to stop)\n";
-      while (!g_stop && c->connected() && (!count || got < count)) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      while (!g_stop && c->connected()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
       return 0;
     }
   }

@@ -1,7 +1,7 @@
 # Production readiness
 
 Audience: people deciding whether to run RStratix, and engineers choosing what to build next.
-State of the code on 2026-12-24 (0.17, unreleased). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
+State of version 0.17.0 (2026-12-28). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
 has the feature-by-feature evidence.
 
 ## Verdict
@@ -106,7 +106,7 @@ Ordered by risk to a user's data and service, highest first.
 
 - **Accepted when:** no acknowledged record lost, equal copies, and writes resume within 5 s.
   **Met on 2026-12-23:** 27 leader faults, 3.5 M messages, none lost or doubled, longest pause
-  3.1 s ([report](benchmarks/multi-node-aws.md#replicated-streams-and-replica-changes-0170-unreleased)).
+  3.1 s ([report](benchmarks/multi-node-aws.md#replicated-streams-and-replica-changes-0170)).
 - **Found and fixed on the way:** a power loss could leave a node with an empty `FORMAT` file,
   and it then refused to start.
 
@@ -200,10 +200,11 @@ Ordered by risk to a user's data and service, highest first.
 
 ## Reproducing the evidence
 
-| Check | Command | Result on 2026-12-23 and 24 |
+| Check | Command | Result on 2026-12-23 to 28 |
 |---|---|---|
-| Unit and integration tests | `ctest --test-dir build -j4` | 323 of 323 |
-| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 323 of 323, nothing reported |
+| Unit and integration tests | `ctest --test-dir build -j4` | 337 of 337 |
+| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 337 of 337, nothing reported |
+| Power cuts at full load, one node | `bench/reliability/run_power_cut.sh` | `fsync=always`, 39 cuts: 17.0 M confirmed messages, none lost, and none of 2.1 M confirmed jobs came back. `fsync=interval`, 13 cuts: none lost that was older than the documented window |
 | Replacing all replicas under load | `rstratix-repltest --scenario membership --rounds 20` | 9 of 9 runs: 180 replacements, 135 leader kills, 4.1 M messages and 83 k jobs: none lost or doubled, copies equal. Longest pause for a publisher 2.0 to 3.5 s |
 | Replicated stream, three machines | `rstratix-repltest --scenario stream --remote ... --faults kill,power,partition` | 27 leader faults, 3,543,280 messages: none lost or doubled, copies equal |
 | Replacing replicas, four machines | `rstratix-repltest --scenario membership --remote ... --rounds 12 --preload 512` | 12 of 12 rounds, 9 leader faults: none lost or doubled, copies equal, longest pause 5.6 s |

@@ -281,7 +281,7 @@ The test tool had bugs too:
 
 ## Not covered
 
-- **Membership changes** in the 0.14 runs. Covered [below](#replicated-streams-and-replica-changes-0170-unreleased) since 0.17.
+- **Membership changes** in the 0.14 runs. Covered [below](#replicated-streams-and-replica-changes-0170) since 0.17.
 - **Five nodes across machines:** the account's vCPU quota allowed three nodes.
 - **Larger instances and sustained high load:** the nodes had one vCPU each.
 - **Ubuntu 26.04 nodes:**
@@ -289,7 +289,7 @@ The test tool had bugs too:
     architecture, and the PPA currently builds only `amd64`, so apt finds no package.
   - Enable `amd64v3` in the PPA's processor list to fix it.
 
-## Replicated streams and replica changes (0.17.0, unreleased)
+## Replicated streams and replica changes (0.17.0)
 
 2026-12-23, `rstratix-repltest --remote`, Ubuntu 24.04, one machine per replica, three
 availability zones in the same region. Three kinds of fault, each aimed at the current leader:
@@ -327,14 +327,14 @@ lost power, and gave up on `replicas.add`. The servers were healthy. `ClusterCli
 repeats `replicas.add` and `replicas.remove`, which is safe because repeating them changes
 nothing. It was then repeated on **one** machine, with
 kills only: 20 of 20 rounds, 15 leader kills, 4,547,660 messages and 142,976 jobs, none lost or
-doubled, copies equal, longest pause 3.2 s. Repeated on separate machines on 2026-12-24: [below](#several-leaders-transactions-kafka-and-connectors-under-faults-0170-unreleased).
+doubled, copies equal, longest pause 3.2 s. Repeated on separate machines on 2026-12-24: [below](#several-leaders-transactions-kafka-and-connectors-under-faults-0170).
 
 **Found and fixed:** after a power loss, a node could be left with an empty `FORMAT` file and
 refuse to start. Small state files are now written to a temporary file, synced, renamed, and
 their directory synced. A node that finds an empty `FORMAT` from an older version starts
 with a warning.
 
-## Several leaders, transactions, Kafka and connectors under faults (0.17.0, unreleased)
+## Several leaders, transactions, Kafka and connectors under faults (0.17.0)
 
 2026-12-24. Three m7a.medium (1 vCPU, 4 GB, gp3 disk with 125 MB/s), Ubuntu 24.04, one per
 availability zone, and a fourth machine for the clients. About every 6 s one node, chosen at
