@@ -66,8 +66,8 @@ At most `session_max` (default 10000) are kept; the least recently used ends fir
 | GET / POST | `/queues` | queue config | list / declare |
 | GET / PUT / DELETE | `/queues/{name}` | | info / update / delete |
 | POST | `/queues/{name}/purge` | | |
-| POST | `/queues/{name}/messages` | message | enqueue |
-| GET | `/queues/{name}/messages?max=N` | | pull (deliveries must be acked) |
+| POST | `/queues/{name}/messages` | message | enqueue; a replicated queue on any node |
+| GET | `/queues/{name}/messages?max=N` | | pull (deliveries must be acked); a [replicated queue](REPLICATION.md#replicated-queues-over-http-and-websocket) on its leader |
 | POST | `/queues/{name}/ack/{tag}` (`?multiple=true`), `/nack/{tag}` (`?requeue=&delay_ms=`), `/term/{tag}`, `/progress/{tag}` | | settle |
 | GET / POST | `/exchanges` | exchange config | list / declare |
 | DELETE | `/exchanges/{name}` | | |
@@ -226,6 +226,7 @@ Messages are JSON text frames. Optional `id` fields are echoed back in replies.
 → {"op":"ack"|"nack"|"term"|"progress","queue":"jobs","tag":7,"requeue":true,"delay_ms":-1}
 → {"op":"fetch","stream":"orders","partition":0,"offset":0,"max":100}
 → {"op":"admin","request":{"op":"stream.list"}}
+← {"type":"canceled","queue":"jobs","consumer":1,"message":"..."}   // replicated queue: its leader changed
 ← {"type":"ok"|"error",...}
 ```
 

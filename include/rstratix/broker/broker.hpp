@@ -90,6 +90,8 @@ class Broker {
   // use publish_exchange(). `done` runs once, on any thread.
   using ExchangeDone = std::function<void(Result<PublishResult>)>;
   bool publish_exchange_replicated(const std::string& exchange, Message& m, ExchangeDone done);
+  // The same for one replicated queue, on any node; false when the queue is not one.
+  bool publish_queue_replicated(const std::string& queue, Message& m, ExchangeDone done);
   bool replicates() const;  // whether this node can reach replicated queues and streams
   Result<void> declare_exchange(const ExchangeConfig& cfg);
   Result<void> delete_exchange(const std::string& name);
@@ -248,6 +250,7 @@ class Broker {
   };
   Result<PublishResult> route_exchange(const std::string& exchange, Message& m, int depth,
                                        std::vector<std::string>& visited, Route* plan = nullptr);
+  bool publish_planned(Route route, Message& m, ExchangeDone done);
   PublishResult store_local(const Route& route, const Message& m);
   void on_stream_append(const std::string& stream, std::uint32_t partition, std::uint64_t end);
   void tick_loop(std::stop_token st);

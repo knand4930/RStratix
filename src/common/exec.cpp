@@ -43,7 +43,7 @@ const std::vector<WorkloadInfo>& workloads() {
       {"webhook", Pool::blocking, "outbound alert notifications and channel tests (network I/O)"},
       {"kafka", Pool::blocking, "Kafka listener: logins, topic management, large batches"},
       {"transaction", Pool::blocking, "atomic publishes to several destinations (wait for the transaction log)"},
-      {"replicated_publish", Pool::blocking, "HTTP publishes to replicated streams (wait for a Raft majority)"},
+      {"replicated_publish", Pool::blocking, "HTTP publishes to replicated streams and queues, and acknowledgements (wait for a Raft majority)"},
       {"forward", Pool::blocking, "management calls forwarded to other cluster nodes (synchronous HTTP client)"},
   };
   return w;

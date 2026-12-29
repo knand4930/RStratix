@@ -153,6 +153,9 @@ Limits in this release:
 
 - **Overflow:** a full replicated queue refuses publishes (`reject_publish`), whatever
   `overflow` is set to.
+  Through an exchange, over HTTP, from a federation link or in a transaction, the node that takes
+  the message judges by its own copy of the queue. That copy can be a moment behind the leader, so
+  `max_length` can be passed by the few messages on their way.
 - **Subject capture:** replicated queues take direct publishes only.
 - **Consumers after failover:** a consumer still attached to an old leader that lost
   leadership gets errors on ack, and on `Q_PREFETCH`. It should reconnect to the leader
@@ -243,6 +246,27 @@ From version 0.18 (not released yet).
   |---|---|---|---|
   | 1 | 637/s, median 1.5 ms | 650/s, 1.4 ms | 352/s, 2.6 ms |
   | 64 | 14,900/s, median 4.3 ms | 14,900/s, 4.2 ms | 10,000/s, 5.9 ms |
+
+### Replicated queues over HTTP and WebSocket
+
+From version 0.18 (not released yet).
+
+- **Publishing works on every node** (`POST /api/v1/queues/{name}/messages`). The answer comes
+  when a majority has the message. On a node that does not lead the queue, or with a message id,
+  it takes the [transaction log](#transactions), which is one more write.
+- **Reading and settling work on the queue's leader only**, as over TCP. Another node answers 503
+  with `not_leader` and the leader's address for the binary protocol.
+- **An acknowledgement is answered when a majority has it.** A job that was acknowledged does not
+  come back after a failover.
+- **A WebSocket consumer hears of a new leader**: it gets
+  `{"type":"canceled","queue":...,"consumer":...,"message":...}` within about half a second.
+  Connect to the new leader and consume again.
+
+**Up to 0.17** publishing over HTTP was refused. Acknowledgements over HTTP and WebSocket, and
+`term` over every protocol, reached the leader's copy only: after a failover, those jobs were handed
+out again. Every node also handed out jobs over HTTP and WebSocket, so a job could be worked on
+several times. With 0.17 or older, use TCP for the workers of replicated queues, and `ack` in place
+of `term`.
 
 ### Shared exchanges
 

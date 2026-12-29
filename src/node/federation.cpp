@@ -276,9 +276,34 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
     return true;
   }
 
+  // Into a replicated queue, whichever node leads it: in steps that are stored whole or not
+  // at all. When its leader refuses one (the queue is nearly full, two messages have the same
+  // id), smaller ones store what can be.
+  std::pair<std::size_t, std::string> write_replicated(const std::string& queue, const std::vector<Message>& ms) {
+    std::size_t done = 0, step = 1000;
+    while (done < ms.size()) {
+      std::vector<Broker::TxnItem> items;
+      for (std::size_t i = done, bytes = 0; i < ms.size() && items.size() < step; ++i) {
+        bytes += ms[i].approx_bytes();
+        if (!items.empty() && bytes > (4u << 20)) break;
+        items.push_back({true, queue, std::nullopt, ms[i]});
+      }
+      auto n = items.size();
+      auto r = broker.publish_txn(std::move(items));
+      if (r) {
+        done += n;
+        continue;
+      }
+      if (n == 1 || r.error().code == Errc::unavailable) return {done, r.error().message};
+      step = n / 2;
+    }
+    return {done, {}};
+  }
+
   // Writes locally; returns how many were written before the first failure, and the error.
   std::pair<std::size_t, std::string> write_local(LinkState& st, std::vector<Message>& ms, std::optional<std::uint32_t> partition) {
     if (st.cfg.dest_queue) {
+      if (auto q = broker.queue(st.cfg.destination); q && q->replicated()) return write_replicated(st.cfg.destination, ms);
       auto res = broker.publish_queue_batch(st.cfg.destination, ms);
       for (std::size_t i = 0; i < res.size(); ++i)
         if (!res[i]) return {i, res[i].error().message};

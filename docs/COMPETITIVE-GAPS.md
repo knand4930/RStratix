@@ -155,7 +155,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 5. Exchanges that reach replicated queues
 
-- **Status now:** **Partly closed** for 0.18 (not released yet). Exchanges reach replicated queues and streams from any node, over TCP, QUIC, HTTP and UDP: all replicated targets or none, through the transaction log ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams); tests `replicated exchange/…`, `transports/…`). `queue.update` and `queue.purge` work. [Shared exchanges](REPLICATION.md#shared-exchanges) are declared once for all nodes, with their bindings. Still open: pipelines are declared per node, HTTP publish to a replicated queue itself is refused, and so is federation into one.
+- **Status now:** **Partly closed** for 0.18 (not released yet). Exchanges reach replicated queues and streams from any node, over TCP, QUIC, HTTP and UDP: all replicated targets or none, through the transaction log ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams); tests `replicated exchange/…`, `transports/…`). `queue.update` and `queue.purge` work. [Shared exchanges](REPLICATION.md#shared-exchanges) are declared once for all nodes, with their bindings. HTTP publishes reach a replicated queue from any node, and federation links write into one (tests `http/replicated queue…`, `federation/into a replicated queue…`). Still open: pipelines are declared per node.
 - **Who does better:** RabbitMQ replicates exchanges, bindings and policies to all nodes ([definitions](https://www.rabbitmq.com/docs/definitions)), and a client on any node reaches any queue ([clustering](https://www.rabbitmq.com/docs/clustering)).
 - **Gap:** Functional. An application must choose between routing and replication.
 - **Root cause:** Replication was added below the publish call for direct publishes only. `Broker` cannot reach the leader by itself.
@@ -317,7 +317,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 - **Status now:** The native protocol has a C++ client only ([ECOSYSTEM.md](ECOSYSTEM.md)). Other languages use Kafka clients, Redis clients, HTTP or WebSocket.
 - **Who does better:** Not checked in official lists for this report. The Kafka and Redis protocols are open to those projects' clients, which is why the gateways matter.
-- **Gap:** Functional. Queue features such as priorities, delays and per-message acknowledgement are out of reach of a Kafka client. HTTP pull does not check which node leads (`src/http/http_server.cpp:1267`).
+- **Gap:** Functional. Queue features such as priorities, delays and per-message acknowledgement are out of reach of a Kafka client. Over HTTP and WebSocket, a replicated queue is read on its leader only, and the client has to find it.
 - **Root cause:** One team and one language. The protocol has no specification that others can test against.
 - **Improvement:** A C interface, then thin Python and Go packages. A set of protocol test vectors.
 - **Architecture change:** None in the server. A stable C interface over `ClusterClient`.

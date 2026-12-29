@@ -153,6 +153,12 @@ Done (v0.5):
     ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams));
   - exchanges and bindings declared once for the whole cluster ([REPLICATION.md](REPLICATION.md#shared-exchanges)),
     and tenants and schemas too ([REPLICATION.md](REPLICATION.md#shared-tenants-and-schemas));
+  - replicated queues over HTTP: publishing on every node
+    ([REPLICATION.md](REPLICATION.md#replicated-queues-over-http-and-websocket)); federation into them;
+  - fix: jobs of a replicated queue that were acknowledged over HTTP or WebSocket, or dropped with
+    `term` over any protocol, came back after a failover;
+  - fix: over HTTP and WebSocket, nodes that do not lead a replicated queue handed out its jobs too;
+  - fix: over HTTP and WebSocket, only the first shard of a queue with several was read;
   - fix: with alternate exchanges, a dead letter could also reach a queue it was not meant for;
     one with two ways to the same deduplicating queue was never delivered;
   - fix: closing a C++ client dropped acks it had been given just before, so finished jobs were

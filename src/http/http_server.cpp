@@ -13,6 +13,7 @@
 #include <charconv>
 #include <future>
 #include <deque>
+#include <set>
 #include <openssl/rand.h>
 #include <unordered_map>
 
@@ -25,6 +26,7 @@
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/auth/token_store.hpp"
 #include "rstratix/net/tcp_server.hpp"
+#include "rstratix/node/replication.hpp"
 
 namespace rstratix::http {
 
@@ -290,12 +292,69 @@ Result<std::vector<Message>> metered_fetch(Broker& b, const std::string& stream,
   return r;
 }
 
+// ===================================================================== queues
+namespace {
+
+// A replicated queue is read and settled on its leader only, as over TCP: another node's copy
+// would hand out jobs that somebody is working on.
+std::optional<Error> queue_refusal(const HttpServer& srv, const std::string& name, const Queue& q) {
+  if (!q.replicated()) return std::nullopt;
+  auto* R = srv.replication();
+  if (!R) return Error{Errc::unavailable, "queue " + name + " is replicated, and replication is not running on this node"};
+  if (R->leader(name).local) return std::nullopt;
+  return R->not_leader(name);
+}
+
+struct Settlement {
+  std::string op;  // ack, nack, term, progress
+  std::uint64_t tag = 0;
+  bool multiple = false, requeue = true;
+  std::int64_t delay_ms = -1;
+};
+
+// `done` runs once: at once, or for an acknowledgement on a replicated queue when a majority
+// has it (then on a replication thread).
+void settle(const HttpServer& srv, Broker& b, const std::string& name, const Settlement& s, std::function<void(Result<void>)> done) {
+  if (!b.queue(name)) return done(err(Errc::not_found, "unknown queue"));
+  auto [q, tag] = b.shard_of_tag(name, s.tag);
+  if (!q) return done(err(Errc::not_found, std::format("unknown delivery tag {}", s.tag)));
+  if (auto e = queue_refusal(srv, name, *q)) return done(std::unexpected(std::move(*e)));
+  if (s.op == "ack" && q->replicated()) {
+    auto* R = srv.replication();
+    if (!R) return done(err(Errc::unavailable, "replication is stopping on this node"));
+    if (auto lease = q->check_lease(tag, 0); !lease) return done(std::move(lease));
+    return R->settle(name, s.multiple ? q->ack_range(tag) : std::vector<std::uint64_t>{tag}, std::move(done));
+  }
+  done(s.op == "ack"    ? q->ack(tag, s.multiple)
+       : s.op == "nack" ? q->nack(tag, s.requeue, s.delay_ms)
+       : s.op == "term" ? q->term(tag)
+                        : q->in_progress(tag));
+}
+
+// From every shard, each time starting with another one.
+std::vector<Delivery> pull(Broker& b, const std::string& name, std::size_t max) {
+  static std::atomic<std::size_t> next{0};
+  auto all = b.shards(name);
+  std::vector<Delivery> out;
+  auto first = all.size() > 1 ? next.fetch_add(1, std::memory_order_relaxed) : 0;
+  for (std::size_t i = 0; i < all.size() && out.size() < max; ++i) {
+    auto k = static_cast<std::uint32_t>((first + i) % all.size());
+    for (auto& d : all[k]->pull(0, max - out.size())) {
+      if (all.size() > 1) d.tag = shard_tag(k, d.tag);
+      out.push_back(std::move(d));
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 // ===================================================================== WebSocket session
 template <class WsStream>
 class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
  public:
   WsSession(HttpServer& srv, WsStream ws, auth::Principal p, bool authed, std::string peer)
-      : srv_(srv), b_(srv.broker()), ws_(std::move(ws)), signal_(ws_.get_executor()), owner_(b_.new_owner_id()),
+      : srv_(srv), b_(srv.broker()), ws_(std::move(ws)), signal_(ws_.get_executor()), watch_timer_(ws_.get_executor()), owner_(b_.new_owner_id()),
         principal_(std::move(p)), authed_(authed), peer_(std::move(peer)) {
     conn_ = b_.connections().open(owner_, "ws", peer_);
     b_.connections().identify(conn_, principal_.name, "websocket", principal_.token_id, principal_.tenant);
@@ -329,6 +388,7 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     closed_ = true;
     if (log_sub_) log::unsubscribe(log_sub_);
     signal_.cancel();
+    watch_timer_.cancel();
     b_.on_disconnect(owner_);
     b_.connections().close(owner_, "websocket closed");
   }
@@ -393,6 +453,32 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     extra["type"] = "ok";
     if (req.contains("id")) extra["id"] = req.at("id");
     send(std::move(extra));
+  }
+
+  // A node that no longer leads a replicated queue lets go of its consumers. Theirs would wait
+  // for ever: they are told to attach to the new leader.
+  awaitable<void> watch() {
+    auto self = this->shared_from_this();
+    while (!closed_ && !watched_.empty()) {
+      boost::system::error_code ec;
+      watch_timer_.expires_after(std::chrono::milliseconds(500));
+      co_await watch_timer_.async_wait(asio::redirect_error(use_awaitable, ec));
+      for (auto it = watched_.begin(); it != watched_.end() && !closed_;) {
+        auto& [qn, cid] = *it;
+        auto q = b_.queue(qn);
+        std::optional<Error> e;
+        if (!q) e = Error{Errc::not_found, "queue " + qn + " was deleted"};
+        else if (e = queue_refusal(srv_, qn, *q); !e && !q->owns_consumer(cid, owner_)) e = Error{Errc::unavailable, "the leader of queue " + qn + " changed; consume again"};
+        if (!e) {
+          ++it;
+          continue;
+        }
+        if (q) q->remove_consumer(cid);
+        send(json::object{{"type", "canceled"}, {"queue", qn}, {"consumer", cid}, {"code", errc_name(e->code)}, {"message", e->message}});
+        it = watched_.erase(it);
+      }
+    }
+    watching_ = false;
   }
 
   void handle(const std::string& text) {
@@ -472,34 +558,54 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
       if (!principal_.can_consume(qn)) return error(o, {Errc::forbidden, "consume not permitted"});
       auto q = b_.queue(qn);
       if (!q) return error(o, {Errc::not_found, "unknown queue"});
+      if (auto e = queue_refusal(srv_, qn, *q)) return error(o, *e);
       std::weak_ptr<WsSession> weak = this->shared_from_this();
-      auto cid = q->add_consumer(owner_, jsonu::num<std::uint32_t>(o, "prefetch", 1), [weak](Delivery d) {
-        if (auto s = weak.lock()) {
+      auto prefetch = jsonu::num<std::uint32_t>(o, "prefetch", 1);
+      // One consumer per shard; the client sees the id of the first.
+      auto all = b_.shards(qn);
+      auto primary = std::make_shared<std::atomic<std::uint64_t>>(0);
+      std::vector<std::uint64_t> ids;
+      for (std::uint32_t k = 0; k < all.size(); ++k) {
+        auto id = all[k]->add_consumer(owner_, prefetch, [weak, qn, k, primary, sharded = all.size() > 1](Delivery d) {
+          auto s = weak.lock();
+          if (!s) return;
           auto j = message_json(d.message());
           j["type"] = "deliver";
-          j["queue"] = d.queue;
-          j["tag"] = d.tag;
-          j["consumer"] = d.consumer;
+          j["queue"] = qn;
+          j["tag"] = sharded ? shard_tag(k, d.tag) : d.tag;
+          j["consumer"] = k == 0 ? d.consumer : primary->load();
           j["delivery_count"] = d.delivery_count;
           j["redelivered"] = d.redelivered;
           s->send(std::move(j));
+        });
+        if (!id) {
+          for (std::size_t i = 0; i < ids.size(); ++i) all[i]->remove_consumer(ids[i]);
+          return error(o, {Errc::limit_exceeded, "worker limit reached on this node (max_workers); retry later"});
         }
-      });
-      if (!cid) return error(o, {Errc::limit_exceeded, "worker limit reached on this node (max_workers); retry later"});
-      return ok(o, json::object{{"consumer", cid}});
+        if (k == 0) primary->store(id);
+        ids.push_back(id);
+      }
+      if (ids.empty()) return error(o, {Errc::not_found, "unknown queue"});
+      if (q->replicated()) {
+        watched_.emplace(qn, ids.front());
+        if (!watching_) {
+          watching_ = true;
+          asio::co_spawn(ws_.get_executor(), [self = this->shared_from_this()]() -> awaitable<void> { co_await self->watch(); }, asio::detached);
+        }
+      }
+      return ok(o, json::object{{"consumer", ids.front()}});
     }
     if (op == "ack" || op == "nack" || op == "term" || op == "progress") {
       auto qn = jsonu::str(o, "queue");
       if (!principal_.can_consume(qn)) return error(o, {Errc::forbidden, "consume not permitted"});
-      auto q = b_.queue(qn);
-      if (!q) return error(o, {Errc::not_found, "unknown queue"});
-      auto tag = jsonu::num<std::uint64_t>(o, "tag", 0);
-      Result<void> r = op == "ack"    ? q->ack(tag, jsonu::boolean(o, "multiple"))
-                       : op == "nack" ? q->nack(tag, jsonu::boolean(o, "requeue", true), jsonu::num<std::int64_t>(o, "delay_ms", -1))
-                       : op == "term" ? q->term(tag)
-                                      : q->in_progress(tag);
-      if (!r) return error(o, r.error());
-      return ok(o);
+      Settlement s{op, jsonu::num<std::uint64_t>(o, "tag", 0), jsonu::boolean(o, "multiple"), jsonu::boolean(o, "requeue", true),
+                   jsonu::num<std::int64_t>(o, "delay_ms", -1)};
+      json::object id;
+      if (o.contains("id")) id["id"] = o.at("id");
+      return settle(srv_, b_, qn, s, [self = this->shared_from_this(), id = std::move(id)](Result<void> r) {
+        if (r) self->ok(id);
+        else self->error(id, r.error());
+      });
     }
     if (op == "fetch") {
       auto st = jsonu::str(o, "stream");
@@ -553,7 +659,9 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
   HttpServer& srv_;
   Broker& b_;
   WsStream ws_;
-  asio::steady_timer signal_;
+  asio::steady_timer signal_, watch_timer_;
+  std::set<std::pair<std::string, std::uint64_t>> watched_;  // consumers of replicated queues
+  bool watching_ = false;
   std::uint64_t owner_;
   auth::Principal principal_;
   bool authed_;
@@ -1110,11 +1218,15 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     return reply_json(200, *r);
   }
 
-  // A publish to a replicated stream blocks until a majority has it: never on this loop.
+  // What goes to a replicated stream or queue blocks until a majority has it: never on this loop.
   bool waits_for_majority(const Request& req) const {
     if (req.method() != bhttp::verb::post) return false;
     auto P = parse_target(req.target()).parts;
     if (P.size() == 5 && P[2] == "exchanges" && P[4] == "publish") return b_.replicates();
+    if (P.size() >= 5 && P[2] == "queues" && (P[4] == "ack" || (P.size() == 5 && P[4] == "messages"))) {
+      auto q = b_.queue(P[3]);
+      return q && q->replicated();
+    }
     if (P.size() != 5 || P[2] != "streams" || P[4] != "messages") return false;
     auto s = b_.stream(P[3]);
     return s && s->replicated();
@@ -1270,6 +1382,13 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       if (auto g = publish_gate()) return std::move(*g);
         auto m = message_from_req(req, body, R[1]);
         if (auto q = tenant_quota(principal, m, true); !q) return reply_err(q.error());
+        auto p = std::make_shared<std::promise<Result<PublishResult>>>();
+        auto f = p->get_future();
+        if (b_.publish_queue_replicated(R[1], m, [p](Result<PublishResult> x) { p->set_value(std::move(x)); })) {
+          auto r = f.get();
+          if (!r) return reply_err(r.error());
+          return reply_json(200, json::object{{"ok", true}, {"seq", r->queued.empty() ? 0 : r->queued.front().second}});
+        }
         auto r = b_.publish_queue(R[1], std::move(m));
         if (!r) return reply_err(r.error());
         return reply_json(200, json::object{{"ok", true}, {"seq", *r}});
@@ -1278,8 +1397,9 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
         if (!principal.can_consume(R[1])) return reply_err({Errc::forbidden, "consume not permitted"});
         auto q = b_.queue(R[1]);
         if (!q) return reply_err({Errc::not_found, "unknown queue"});
+        if (auto e = queue_refusal(srv_, R[1], *q)) return reply_err(*e);
         json::array a;
-        for (auto& d : q->pull(0, t.qn("max", 1))) {
+        for (auto& d : pull(b_, R[1], t.qn("max", 1))) {
           auto j = message_json(d.message());
           j["tag"] = d.tag;
           j["delivery_count"] = d.delivery_count;
@@ -1292,14 +1412,13 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
     if (R.size() == 4 && R[0] == "queues" && method == bhttp::verb::post &&
         (R[2] == "ack" || R[2] == "nack" || R[2] == "term" || R[2] == "progress")) {
       if (!principal.can_consume(R[1])) return reply_err({Errc::forbidden, "consume not permitted"});
-      auto q = b_.queue(R[1]);
-      if (!q) return reply_err({Errc::not_found, "unknown queue"});
-      std::uint64_t tag = 0;
-      std::from_chars(R[3].data(), R[3].data() + R[3].size(), tag);
-      auto r = R[2] == "ack"    ? q->ack(tag, t.q("multiple") == "true")
-               : R[2] == "nack" ? q->nack(tag, t.q("requeue", "true") == "true", static_cast<std::int64_t>(t.qn("delay_ms", static_cast<std::uint64_t>(-1))))
-               : R[2] == "term" ? q->term(tag)
-                                : q->in_progress(tag);
+      Settlement s{R[2], 0, t.q("multiple") == "true", t.q("requeue", "true") == "true",
+                   static_cast<std::int64_t>(t.qn("delay_ms", static_cast<std::uint64_t>(-1)))};
+      std::from_chars(R[3].data(), R[3].data() + R[3].size(), s.tag);
+      auto p = std::make_shared<std::promise<Result<void>>>();
+      auto f = p->get_future();
+      settle(srv_, b_, R[1], s, [p](Result<void> x) { p->set_value(std::move(x)); });
+      auto r = f.get();
       if (!r) return reply_err(r.error());
       return reply_json(200, json::object{{"ok", true}});
     }

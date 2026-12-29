@@ -525,6 +525,7 @@ void Runtime::build_listeners() {
     srv->set_admin_handler(admin);
     srv->set_principal_validator(valid);
     srv->set_policy(pol);
+    srv->set_replication(repl_.get());
     srv->set_api_handler([this](const http::ApiRequest& r, const http::Authenticate& a) { return handle_api(r, a); });
     srv->set_ready_check([this] { return !draining_ && (!cfg_.tcp_enabled || tcp_->running()); });
     srv->set_surfaces({surfaces.begin(), surfaces.end()});
@@ -1007,6 +1008,7 @@ void Runtime::stop() {
     log::emit(log::Level::info, "node", "graceful shutdown started");
     set_draining(true);
     if (tcp_) tcp_->set_replication(nullptr);
+    for (auto& h : http_servers_) h->set_replication(nullptr);
     broker_->set_txn_extension(nullptr);
     if (txns_) txns_->stop();
     if (repl_) repl_->stop();

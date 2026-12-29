@@ -56,6 +56,10 @@ the credentials). They restart with the node.
   stops the link (`blocked`). For queue links, the unacked jobs hold the remote prefetch
   window, so the remote queue keeps the rest. Jobs already written are acked at once, so
   a restart never copies them again.
+- **Replicated queues as destination** (from 0.18, not released yet): the link writes on any node of
+  the cluster, whichever one leads the queue, and goes on when the leader changes. Create the link on
+  one node only: it is not shared, and it stops while that node is down. Give the queue a
+  `dedup_window_ms`: a step whose outcome was lost in a failover is written again.
 - **No loops.** Every forwarded message carries:
   - `x-fed-link`: the link name;
   - `x-fed-src`: remote node, source, partition and offset;
@@ -91,6 +95,9 @@ each labelled `link`.
 - a queue shovel into a bounded local queue (backpressure, each job moved exactly once,
   remote queue emptied);
 - an unreachable remote (retry, error reporting, prompt removal).
+
+`tests/test_http_replicated.cpp` links a queue and a stream into a replicated queue on three nodes:
+from a node that does not lead it, while it is full and while its leader is stopped.
 
 ## Limits
 

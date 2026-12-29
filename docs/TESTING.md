@@ -36,6 +36,7 @@ for debug and audit output.
 | exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
 | partition leaders | `tests/test_partition_leaders.cpp` | streams with several leaders: publishing through any node, failover, balance, consumer groups |
 | replicated queues | `tests/test_replicated_queue.cpp` | three complete nodes: purge on every copy, jobs in work stay, failover, purge under load; update with a node down, a snapshot and a restart; exchanges with replicated and local targets while nodes stop, alternate exchanges, two ways to one queue, one target in order and once while its leader moves, shared exchanges through a snapshot, a restart and a deleted queue; leaderships shared |
+| HTTP and federation on replicated queues | `tests/test_http_replicated.cpp` | three complete nodes: publishes over HTTP on every node, reads and acknowledgements on the leader only and on every copy, nothing settled comes back after a failover; repeated ids, a full queue; WebSocket consumers told of a new leader; sharded queues over HTTP and WebSocket; federation into a replicated queue while it is full and its leader stops |
 | shared definitions | `tests/test_shared_definitions.cpp` | tenants and schemas shared by three nodes: conflicts refused, 1,000 registrations through all nodes with unique ids, changes while sharing begins, a node that was down, restart, purge |
 | cluster transactions | `tests/test_cluster_txn.cpp` | `publish_txn` over replicated streams and queues: all or nothing, leader changes, limits |
 | kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions on one node and on three (every coordinator and leader stopped between any two steps, checkpoints, timeouts), restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
@@ -79,7 +80,7 @@ OpenSSL, which is not built with ThreadSanitizer.
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). All 337 tests passed clean on 2026-12-28, with GCC 15 and with GCC 13 (Ubuntu 24.04).
+detection). All 360 tests passed clean on 2026-12-29 with GCC 13 (Ubuntu 24.04), and 355 with GCC 15.
 Run it with GCC 13 before a release: up to GCC 14, `for (auto& x : make().items())` frees what
 `make()` returned before the loop starts. A backup of a node with tiered storage crashed that way.
 

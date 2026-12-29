@@ -1251,6 +1251,17 @@ bool Broker::publish_exchange_replicated(const std::string& name, Message& m, Ex
     std::vector<std::string> visited;
     if (auto r = route_exchange(name, m, 0, visited, &route); r && !r->errors.empty()) return done(std::unexpected(r->errors.front())), true;
   }
+  return publish_planned(std::move(route), m, std::move(done));
+}
+
+bool Broker::publish_queue_replicated(const std::string& name, Message& m, ExchangeDone done) {
+  if (!replicates()) return false;
+  Route route;
+  if (auto q = queue(name); q && q->replicated()) route.replicated.push_back({true, name, std::nullopt, m});
+  return publish_planned(std::move(route), m, std::move(done));
+}
+
+bool Broker::publish_planned(Route route, Message& m, ExchangeDone done) {
   if (route.replicated.empty()) return false;
   {
     std::lock_guard lk(cfg_mu_);

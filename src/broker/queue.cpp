@@ -1477,6 +1477,7 @@ Result<void> Queue::term(std::uint64_t tag, std::uint64_t owner) {
     if (auto lease = lease_locked(tag, owner); !lease) return std::unexpected(lease.error());
     ++dropped_;
     remove_locked(tag, nullptr, nullptr);
+    if (replicated_) removed_out_.push_back(tag);  // on every copy, or the next leader hands it out again
     dispatch_locked(fx, now_ms());
   }
   run_effects(fx);

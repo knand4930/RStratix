@@ -14,6 +14,10 @@
 #include "rstratix/broker/admin.hpp"
 #include "rstratix/broker/broker.hpp"
 
+namespace rstratix {
+class Replication;
+}
+
 namespace rstratix::http {
 
 namespace asio = boost::asio;
@@ -85,6 +89,10 @@ class HttpServer {
   }
   std::vector<std::string> allowlist() const;
 
+  // Replicated queues are read and settled through it, on their leader. nullptr: not running.
+  void set_replication(Replication* r) { repl_.store(r); }
+  Replication* replication() const { return repl_.load(std::memory_order_relaxed); }
+
   Broker& broker() { return broker_; }
   auth::AuthProvider& auth() { return auth_; }
   bool ready() const { return running_ && (!ready_ || ready_()); }
@@ -109,6 +117,7 @@ class HttpServer {
   std::vector<std::string> allow_;
   PolicyFn policy_;
   std::atomic<bool> stopping_{false}, running_{false};
+  std::atomic<Replication*> repl_{nullptr};
 };
 
 const std::string& dashboard_html();
