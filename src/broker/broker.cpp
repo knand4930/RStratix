@@ -983,6 +983,7 @@ std::uint32_t pick_shard(const Message& m, std::uint32_t n, std::uint64_t rr) {
 }  // namespace
 
 Result<std::uint64_t> Broker::queue_publish(const std::shared_ptr<Queue>& q, Message m) {
+  if (!cluster_ready() && q->replicated()) return std::unexpected(cluster_not_ready());
   auto n = q->shard_count();
   if (n <= 1) return q->publish(std::move(m));
   auto k = pick_shard(m, n, shard_rr_.fetch_add(1, std::memory_order_relaxed));
@@ -994,6 +995,7 @@ Result<std::uint64_t> Broker::queue_publish(const std::shared_ptr<Queue>& q, Mes
 }
 
 std::vector<Result<std::uint64_t>> Broker::queue_publish_batch(const std::shared_ptr<Queue>& q, std::vector<Message> ms) {
+  if (!cluster_ready() && q->replicated()) return std::vector<Result<std::uint64_t>>(ms.size(), std::unexpected(cluster_not_ready()));
   auto n = q->shard_count();
   if (n <= 1) return q->publish_batch(std::move(ms));
   auto all = shards(q->name());
@@ -1232,7 +1234,9 @@ Result<PublishResult> Broker::publish_exchange(const std::string& name, Message 
   if (!ex) return err(Errc::not_found, "unknown exchange " + name);
   if (ex->config().internal) return err(Errc::forbidden, "exchange " + name + " is internal");
   std::vector<std::string> visited;
-  return route_exchange(name, m, 0, visited);
+  auto r = route_exchange(name, m, 0, visited);
+  if (r && !r->errors.empty() && !r->routed()) return std::unexpected(r->errors.front());  // as publish()
+  return r;
 }
 
 bool Broker::replicates() const {
@@ -1241,6 +1245,7 @@ bool Broker::replicates() const {
 }
 
 bool Broker::publish_exchange_replicated(const std::string& name, Message& m, ExchangeDone done) {
+  if (!cluster_ready()) return done(std::unexpected(cluster_not_ready())), true;
   if (!replicates()) return false;
   Route route;
   if (name.empty()) {
@@ -1255,6 +1260,8 @@ bool Broker::publish_exchange_replicated(const std::string& name, Message& m, Ex
 }
 
 bool Broker::publish_queue_replicated(const std::string& name, Message& m, ExchangeDone done) {
+  if (!cluster_ready())
+    if (auto q = queue(name); !q || q->replicated()) return done(std::unexpected(cluster_not_ready())), true;
   if (!replicates()) return false;
   Route route;
   if (auto q = queue(name); q && q->replicated()) route.replicated.push_back({true, name, std::nullopt, m});

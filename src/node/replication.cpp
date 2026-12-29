@@ -718,14 +718,46 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   std::mutex defs_mu;            // held while a node of its own changes them
   std::int64_t defs_held = 0;    // until then (ms)
   static constexpr std::int64_t kHoldMs = 60'000;
+  // Also across a restart: the end of the log that this node has read may be older than the
+  // moment the sharing began. The file says until when they are held, or "shared".
+  bool was_sharing = false;
+  std::filesystem::path sharing_file() const { return std::filesystem::path(o.dir) / "definitions-state"; }
+  void note_sharing(const std::string& what) const {
+    try {
+      write_durable(sharing_file(), what);
+    } catch (const std::exception& e) {
+      log::emit(log::Level::error, "replication", "cannot note that the cluster shares its tenants and schemas", {{"error", e.what()}});
+    }
+  }
+  // Whether this node has what the cluster decided: not when it is new here or lost its disk.
+  // Without a leader, one that has a log goes by that.
+  bool knows_cluster() const {
+    auto st = meta->status();
+    if (!st.leader) return st.last_index > 0;
+    return st.commit > 0 && st.applied >= st.commit;
+  }
   json::object hold_definitions(bool hold) {
     std::lock_guard lk(defs_mu);
+    if (was_sharing) return own_definitions();
     defs_held = hold ? now_ms() + kHoldMs : 0;
+    std::error_code ec;
+    if (hold) note_sharing(std::to_string(defs_held));
+    else std::filesystem::remove(sharing_file(), ec);
     return own_definitions();
   }
   void set_sharing() {
     std::lock_guard lk(defs_mu);
     shares_definitions = true;
+    if (std::exchange(was_sharing, true)) return;
+    note_sharing("shared");
+  }
+  void load_sharing() {
+    std::ifstream in(sharing_file());
+    std::string s;
+    if (!(in >> s)) return;
+    std::lock_guard lk(defs_mu);
+    if (s == "shared") was_sharing = true;
+    else std::from_chars(s.data(), s.data() + s.size(), defs_held);
   }
   std::map<std::uint64_t, Result<json::value>> outcomes;  // on the leader, by log index, until the request takes it (mu)
   json::object own_definitions() const { return {{"tenants", broker.tenants().definitions()}, {"schemas", broker.schemas().definitions()}}; }
@@ -1291,6 +1323,8 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
 
   // Whether every replica in reach understands entries of kEntryLevel. Older versions do not
   // answer. One that is down is taken to be of the same version (management calls only).
+  // One that did confirm it and is silent now is in trouble, not old.
+  std::set<std::uint64_t> level_seen;  // defs_mu
   Result<void> level_reached(const std::string& op) {
     for (auto id : voters()) {
       if (id == o.id || !transport || !transport->connected(id)) continue;
@@ -1299,6 +1333,12 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       try {
         if (a) level = Reader(*a).varint();
       } catch (const std::exception&) {
+      }
+      {
+        std::lock_guard lk(defs_mu);
+        if (level >= kEntryLevel) level_seen.insert(id);
+        else if (a) level_seen.erase(id);
+        else if (level_seen.contains(id) && transport->connected(id)) return err(Errc::unavailable, std::format("replica {} did not answer, nothing was changed; retry", id));
       }
       if (level < kEntryLevel && transport->connected(id))
         return err(Errc::conflict, std::format("{} needs version 0.18 or later on every replica; replica {} did not confirm it", op, id));
@@ -1447,6 +1487,7 @@ void MetaSM::on_replay_done() {
   dropped.clear();
   r->show_exchanges();
   r->show_definitions();
+  r->broker.cluster_part(Broker::kMetadata, true);
 }
 
 std::string MetaSM::snapshot() {
@@ -1624,6 +1665,7 @@ std::optional<Result<json::value>> Replication::Impl::definitions_admin(const au
   if (!share) {
     std::lock_guard lk(defs_mu);
     if (!shares_definitions) {  // this node's own
+      if (was_sharing || !knows_cluster()) return Out(err(Errc::unavailable, "this node does not have the cluster's tenants and schemas yet, nothing was changed; retry"));
       if (now_ms() < defs_held) return Out(err(Errc::unavailable, "the cluster is just beginning to share its tenants and schemas, nothing was changed; retry"));
       std::size_t n = 0;
       if (op == "tenant.delete" && jsonu::boolean(req, "purge", false) && broker.tenants().exists(name)) n = broker.purge_tenant(name);
@@ -2286,6 +2328,7 @@ void Replication::start() {
   if (I.running.exchange(true)) return;
   std::filesystem::create_directories(I.o.dir);
   I.load_base_voters();
+  I.load_sharing();
   I.net = std::make_unique<Pool>(2);
   I.raftp = std::make_unique<Pool>(std::max(2, I.o.threads));
   I.metap = std::make_unique<Pool>(1);

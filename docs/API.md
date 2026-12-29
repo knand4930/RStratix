@@ -85,6 +85,11 @@ Metadata for raw-body publishes comes from these headers: `X-RStratix-Key`,
 `X-RStratix-Delay-Ms`, `X-RStratix-TTL-Ms`. Any `X-Header-<Name>: v` header becomes the
 message header `<Name>: v`.
 
+A publish is answered with `streams` and `queues`: where the message was stored. Empty lists mean that
+nothing matched it. When every destination refused it (for example a full queue), the answer is an error.
+When only some did, it is 200 with an `errors` list. **Up to 0.17**, publishing to an exchange whose
+destinations all refused the message was answered with 200 and empty lists.
+
 ### Configuration objects
 
 **Stream**: `name`, `description`, `subjects[]`, `partitions`, `storage`
@@ -138,6 +143,10 @@ stream answer fetches; its copy may lag behind the leader's.
 `dead_letter_exchange`, `dead_letter_routing_key`, `max_deliveries`, `ack_wait_ms`, `max_lease_ms` (cap on lease renewals), `consumer_timeout_ms` (a consumer holding jobs without acting is released, its jobs requeued, and it stays paused until it resumes), `prefetch_bytes` (byte budget per consumer, default 16 MiB, 0 = count only: no more jobs while its unacknowledged jobs hold this many payload bytes; one job always fits), `prefetch_target_ms` (0 = off: adapts each consumer's prefetch, up to its configured value, so that a job waits about this long at the consumer before it is worked on; `prefetch_effective` in the consumer list shows the current value), `memory_window` (lazy queues), `replicas`, `shards` (2–64: the queue is split into independent shards for parallel throughput; order holds per shard, and jobs with the same message id or key always go to the same shard),
 `backoff`, `backoff_params`, `max_priority`, `dispatch`, `dispatch_params`,
 `dedup_window_ms`, `dispatch_scan_limit`, `segment_bytes`, `fsync`.
+
+Queue deduplication: a job with a `msg_id` seen within `dedup_window_ms` (default 0: off) is not stored again.
+**After a restart, a queue only remembers the ids of jobs that are not finished.** A producer that repeats
+a job after it was done and the node (with replicas: the node that now leads) has restarted since gets it stored a second time.
 
 **Exchange**: `name`, `type` (`direct`|`topic`|`fanout`|`headers`|`consistent_hash`),
 `durable`, `auto_delete`, `internal`, `alternate_exchange`, `shared`

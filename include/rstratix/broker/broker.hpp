@@ -93,6 +93,14 @@ class Broker {
   // The same for one replicated queue, on any node; false when the queue is not one.
   bool publish_queue_replicated(const std::string& queue, Message& m, ExchangeDone done);
   bool replicates() const;  // whether this node can reach replicated queues and streams
+  // A node of a cluster does not know what the cluster shares until its replication runs and has
+  // read the metadata log, and no longer while it stops. Until then it must not answer for
+  // the cluster: what it stored alone would be lost. Nothing is missing on a node of its own.
+  enum Part : unsigned { kTransactions = 1, kMetadata = 2, kRunning = 4 };
+  void await_cluster() { cluster_missing_ = kTransactions | kMetadata; }  // before anything listens
+  void cluster_part(Part p, bool there) { there ? cluster_missing_ &= ~static_cast<unsigned>(p) : cluster_missing_ |= p; }
+  bool cluster_ready() const { return cluster_missing_ == 0; }
+  static Error cluster_not_ready() { return {Errc::unavailable, "replication is starting or stopping on this node, nothing was stored; retry"}; }
   Result<void> declare_exchange(const ExchangeConfig& cfg);
   Result<void> delete_exchange(const std::string& name);
   Result<void> bind(const std::string& exchange, const Binding& b);
@@ -292,6 +300,7 @@ class Broker {
   int txn_fd_ = -1;
   std::uint64_t txn_bytes_ = 0, txn_next_ = 0, txn_recovered_ = 0;
   TxnExtension txn_ext_, routed_ext_;  // txn_mu_
+  std::atomic<unsigned> cluster_missing_{0};
   std::set<std::pair<bool, std::string>> txn_touched_;  // destinations since the last truncation
   void open_txn_log();
   void recover_txns(const std::string& data);

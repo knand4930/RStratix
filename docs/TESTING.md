@@ -80,7 +80,7 @@ OpenSSL, which is not built with ThreadSanitizer.
 **Sanitizers.**
 `cmake -B build-asan -DRSTRATIX_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan && ./build-asan/rstratix_tests`
 runs the suite under AddressSanitizer + UndefinedBehaviorSanitizer (with leak
-detection). All 361 tests passed clean on 2026-12-29 with GCC 13 (Ubuntu 24.04), and 355 with GCC 15.
+detection). All 364 tests passed clean on 2026-12-29 with GCC 13 (Ubuntu 24.04), and 355 with GCC 15 earlier.
 Run it with GCC 13 before a release: up to GCC 14, `for (auto& x : make().items())` frees what
 `make()` returned before the loop starts. A backup of a node with tiered storage crashed that way.
 

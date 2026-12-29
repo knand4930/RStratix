@@ -301,6 +301,15 @@ Over TCP or HTTP, add `"shared": true` to the configuration of `exchange.declare
 - `durable: false` and `auto_delete` do not exist for shared exchanges. Pipelines are still kept per
   node.
 
+### While a node starts or stops
+
+From version 0.18 (not released yet). A node that is starting listens a moment before it has read what the
+cluster shares; one that is stopping loses touch with the others first. During that time it answers
+publishes to exchanges and replicated queues, acknowledgements on them, and every change of
+definitions with `unavailable` (HTTP 503) and "nothing was stored; retry". Reading works. It takes
+about a tenth of a second. A new node, or one whose disk was replaced, also refuses changes of tenants
+and schemas until it has heard from the cluster.
+
 ### Shared tenants and schemas
 
 From version 0.18 (not released yet). [Tenants](TENANTS.md) and [schemas](SCHEMAS.md) are kept per node

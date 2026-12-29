@@ -105,6 +105,12 @@ void ReplicatedTransactions::stop() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  std::vector<std::function<void()>> rest;
+  {
+    std::lock_guard lk(mu_);
+    rest.swap(tasks_);
+  }
+  for (auto& f : rest) f();  // somebody waits for their answers: refused
   forget("the node is stopping");
 }
 
@@ -112,10 +118,11 @@ void ReplicatedTransactions::later(std::function<void()> f) {
   {
     std::lock_guard lk(mu_);
     if (!stopping_) {
-      tasks_.push_back(std::move(f));
+      tasks_.push_back(std::exchange(f, nullptr));
       wake_ = true;
     }
   }
+  if (f) return f();  // refuses
   cv_.notify_all();
 }
 
@@ -263,11 +270,11 @@ void ReplicatedTransactions::send(std::string record, Reply reply) {
 // On the thread of this object. True once this node knows the log.
 bool ReplicatedTransactions::create_log() {
   for (int i = 0; i < 50; ++i) {
-    if (r_.is_replicated_stream(kLog) && (r_.stream_leader(kLog).id)) return true;
     {
       std::lock_guard lk(mu_);
       if (stopping_) return false;
     }
+    if (r_.is_replicated_stream(kLog) && (r_.stream_leader(kLog).id)) return true;
     if (auto m = r_.metadata_leader(); m.local && !b_.stream(kLog)) {
       json::object cfg{{"name", kLog}, {"partitions", 1}, {"replicas", r_.clients().size()}, {"segment_bytes", 16 << 20},
                        {"dedup_window_ms", 0}, {"description", "transactions across replicated streams and queues"}};

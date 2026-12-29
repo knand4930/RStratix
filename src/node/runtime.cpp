@@ -500,6 +500,7 @@ void Runtime::build_listeners() {
     if (!ro.tls_cert.empty() && (ro.tls_key.empty() || ro.tls_ca.empty()))
       throw std::runtime_error("replication TLS needs replication_tls_cert, replication_tls_key and replication_tls_ca");
     repl_ = std::make_unique<Replication>(*broker_, std::move(ro));
+    broker_->await_cluster();
     tcp_->set_replication(repl_.get());
   }
   if (blc.enabled) listeners_.push_back({"tcp-listener", "tcp", {"broker"}, blc, blc.tls && tls_, nullptr, tcp_.get()});
@@ -994,6 +995,10 @@ void Runtime::start() {
     txns_ = std::make_unique<ReplicatedTransactions>(*broker_, *repl_);
     broker_->set_txn_extension([this](std::vector<Broker::TxnItem> items, Broker::TxnDone done) { txns_->publish(std::move(items), std::move(done)); },
                                [this](std::vector<Broker::TxnItem> items, Broker::TxnDone done) { txns_->publish_routed(std::move(items), std::move(done)); });
+    broker_->cluster_part(Broker::kTransactions, true);
+    // Its own copy of the metadata log is read in a moment; no other node is needed for that.
+    for (int i = 0; i < 3000 && !broker_->cluster_ready(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!broker_->cluster_ready()) log::emit(log::Level::error, "node", "the cluster's metadata cannot be read: this node refuses changes and replicated work", {});
   }
   federation_->start();
   services_.start_supervisor(1000);
@@ -1007,6 +1012,7 @@ void Runtime::stop() {
   if (started_) {
     log::emit(log::Level::info, "node", "graceful shutdown started");
     set_draining(true);
+    if (repl_) broker_->cluster_part(Broker::kRunning, false);
     if (tcp_) tcp_->set_replication(nullptr);
     for (auto& h : http_servers_) h->set_replication(nullptr);
     broker_->set_txn_extension(nullptr);

@@ -167,6 +167,10 @@ Done (v0.5):
     that thread waited for seconds, and `cache_threading = auto` added no threads;
   - fix: a background service that crashed in the moment of its start was shown as running and never
     restarted;
+  - a node that starts or stops refuses what it cannot answer for the cluster
+    ([REPLICATION.md](REPLICATION.md#while-a-node-starts-or-stops));
+  - fix: publishing to an exchange whose destinations all refuse the message is an error (it was
+    answered as if nothing had matched);
   - fix: after a leader change, a node that came back could count as missing the whole log, and all
     producers were slowed for 10 to 20 s;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
@@ -179,6 +183,7 @@ Next:
 - Fewer, larger flushes for queues with many shards, `fsync=always` and large messages ([why](benchmarks/comparison.md#more-shards)).
 - A stream partition that is read from the Raft log, so that a message is written once per node
   instead of twice ([why](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)).
+- Queues that remember the ids of finished jobs across a restart ([API.md](API.md#configuration-objects)).
 - Subject capture on replicated streams.
 - A choice of replicas per queue and stream (now: all of them);
   ack levels `leader` and `quorum`.

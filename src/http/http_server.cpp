@@ -271,7 +271,13 @@ json::object puback_json(const PublishResult& r) {
   for (auto& a : r.stream_acks)
     s.push_back(json::object{{"stream", a.stream}, {"partition", a.partition}, {"offset", a.offset}, {"duplicate", a.duplicate}});
   for (auto& [name, seq] : r.queued) q.push_back(json::object{{"queue", name}, {"seq", seq}});
-  return json::object{{"ok", true}, {"subscribers", r.subscribers}, {"streams", std::move(s)}, {"queues", std::move(q)}};
+  json::object o{{"ok", true}, {"subscribers", r.subscribers}, {"streams", std::move(s)}, {"queues", std::move(q)}};
+  if (!r.errors.empty()) {  // some destinations have it and some refused it
+    json::array e;
+    for (auto& x : r.errors) e.push_back(json::object{{"error", errc_name(x.code)}, {"message", x.message}});
+    o["errors"] = std::move(e);
+  }
+  return o;
 }
 
 }  // namespace

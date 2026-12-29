@@ -1554,6 +1554,10 @@ class Session final : public SessionBase {
         std::vector<std::uint64_t> tags;
         tags.reserve(std::min<std::uint64_t>(n, r.remaining()));
         for (std::uint64_t i = 0; i < n; ++i) tags.push_back(r.varint());
+        if (!srv_.replication() && q->replicated()) {  // stopping: this node's copy alone does not count
+          reply_err(f.corr, Broker::cluster_not_ready());
+          break;
+        }
         if (q->shard_count() > 1) {  // group by shard, one batch each
           auto all = b_.shards(qn);
           std::vector<std::vector<std::uint64_t>> by(all.size());
@@ -1837,6 +1841,10 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
+        if (!srv_.replication() && q->replicated()) {  // stopping: this node's copy alone does not count
+          reply_err(f.corr, Broker::cluster_not_ready());
+          break;
+        }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn) && !R->leader(qn).local) {
           reply_err(f.corr, R->not_leader(qn));  // consumers attach to the leader
           break;
@@ -1927,6 +1935,10 @@ class Session final : public SessionBase {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
           break;
         }
+        if (!srv_.replication() && q->replicated()) {  // stopping: this node's copy alone does not count
+          reply_err(f.corr, Broker::cluster_not_ready());
+          break;
+        }
         if (q->shard_count() > 1) {  // the tag names its shard
           auto [sq, st] = b_.shard_of_tag(qn, tag);
           if (!sq) {
@@ -1986,6 +1998,10 @@ class Session final : public SessionBase {
         auto q = b_.queue(qn);
         if (!q) {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        if (!srv_.replication() && q->replicated()) {  // stopping: this node's copy alone does not count
+          reply_err(f.corr, Broker::cluster_not_ready());
           break;
         }
         if (auto* R = srv_.replication(); R && R->is_replicated(qn) && !R->leader(qn).local) {
@@ -2083,6 +2099,10 @@ class Session final : public SessionBase {
         auto q = b_.queue(qn);
         if (!q) {
           reply_err(f.corr, {Errc::not_found, "unknown queue " + qn});
+          break;
+        }
+        if (!srv_.replication() && q->replicated()) {  // stopping: this node's copy alone does not count
+          reply_err(f.corr, Broker::cluster_not_ready());
           break;
         }
         if (q->shard_count() > 1) {

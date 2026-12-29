@@ -43,11 +43,20 @@ json::object request_queue() { return {{"op", "queue.create"}, {"config", {{"nam
 bool share(client::ClusterClient& c) {
   return rtest::eventually([&] { return c.admin({{"op", "definitions.share"}}).has_value(); }, 20s);
 }
+// A new node changes nothing before it has heard from the cluster.
+void in_touch(Trio& t) {
+  for (int i = 0; i < 3; ++i)
+    CHECK(rtest::eventually([&] {
+      auto r = t.direct(i)->admin({{"op", "schema.delete"}, {"subject", "none"}});
+      return r || r.error().code != Errc::unavailable;
+    }, 20s));
+}
 }  // namespace
 
 TEST("shared definitions/different ones are refused, equal and separate ones are put together") {
   Trio t;
   auto c = t.client();
+  in_touch(t);
   std::vector<std::unique_ptr<client::Client>> d;
   for (int i = 0; i < 3; ++i) d.push_back(t.direct(i));
   // the same tenant on all nodes with one of them different; schemas that got the same id
@@ -79,6 +88,7 @@ TEST("shared definitions/different ones are refused, equal and separate ones are
 TEST("shared definitions/force takes those of one node, and the others keep a copy of theirs") {
   Trio t;
   auto c = t.client();
+  in_touch(t);
   for (int i = 0; i < 3; ++i) {
     REQUIRE_OK(t.direct(i)->admin(tenant("tenant.create", "acme", 1 + i)));
     REQUIRE_OK(t.direct(i)->admin(schema(std::format("s{}", i), "x")));

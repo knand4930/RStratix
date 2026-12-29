@@ -2,6 +2,10 @@
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/websocket.hpp>
+#include <algorithm>
+#include <filesystem>
+#include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -331,4 +335,146 @@ TEST("federation/into a replicated queue: from any node, while it is full and wh
   worker.join();
   CHECK_EQ(seen.size(), 1000u);  // each once: the ids are recognised
   CHECK(rtest::eventually([&] { return far.broker->queue("jobs")->depth() == 0; }, 10s));
+}
+
+namespace {
+// Works against node `i` over HTTP, whatever happens to it: what was answered with 200.
+struct Hammer {
+  std::mutex mu;
+  std::multiset<std::string> stored;
+  std::map<std::string, std::uint64_t> schemas;
+  std::set<std::string> tenants;
+  std::atomic<bool> stop{false};
+  std::vector<std::jthread> ts;
+  void run(int port) {
+    auto post = [port](const std::string& path, const std::string& body, const char* type, const std::string& id) -> std::optional<Reply> {
+      net::HttpClientRequest r;
+      r.url = std::format("http://127.0.0.1:{}/api/v1{}", port, path);
+      r.method = "POST";
+      r.body = body;
+      r.headers = {{"Content-Type", type}, {"X-RStratix-Msg-Id", id}};
+      r.timeout = 10s;
+      auto x = net::http_fetch(r);
+      if (!x) return std::nullopt;
+      boost::system::error_code ec;
+      auto v = json::parse(x->body, ec);
+      return Reply{x->status, !ec && v.is_object() ? v.as_object() : json::object{}};
+    };
+    for (int k = 0; k < 3; ++k)
+      ts.emplace_back([this, post, k] {
+        for (int n = 0; !stop; ++n) {
+          auto id = std::format("{}-{}", k, n);
+          for (auto* path : {"/exchanges/e/publish?routing_key=o.1", "/queues/q/messages"}) {
+            auto job = id + path[1];
+            if (auto r = post(path, job, "text/plain", job); r && r->status == 200) {
+              std::lock_guard lk(mu);
+              stored.insert(job);
+            }
+          }
+        }
+      });
+    ts.emplace_back([this, post] {
+      for (int n = 0; !stop; ++n) {
+        auto name = std::format("s{}", n);
+        json::object s{{"op", "schema.register"}, {"subject", name}, {"schema", {{"type", "object"}, {"title", name}}}};
+        if (auto r = post("/admin", json::serialize(s), "application/json", ""); r && r->status == 200) {
+          std::lock_guard lk(mu);
+          schemas[name] = r->body.at("id").to_number<std::uint64_t>();
+        }
+        if (auto r = post("/admin", json::serialize(json::object{{"op", "tenant.create"}, {"name", "t" + name}}), "application/json", ""); r && r->status == 200) {
+          std::lock_guard lk(mu);
+          tenants.insert("t" + name);
+        }
+      }
+    });
+  }
+  void check(Trio& t) {
+    stop = true;
+    ts.clear();
+    CHECK(!stored.empty());
+    CHECK(rtest::eventually([&] {
+      for (int i = 0; i < 3; ++i) {
+        auto have = jobs(t, i);
+        if (!std::ranges::includes(have, stored)) return false;
+        for (auto& [name, id] : schemas)
+          if (auto s = t.rt[i]->broker().schemas().by_id(id); !s || s->subject != name) return false;
+        for (auto& name : tenants)
+          if (!t.rt[i]->broker().tenants().exists(name)) return false;
+      }
+      return true;
+    }, 20s));
+  }
+};
+void share_all(Trio& t) {
+  create(t, {{"dedup_window_ms", 600'000}});
+  auto c = t.client();
+  CHECK(rtest::eventually([&] { return c->admin({{"op", "definitions.share"}}).has_value(); }, 20s));
+  REQUIRE_OK(c->admin({{"op", "exchange.declare"}, {"config", {{"name", "e"}, {"type", "topic"}, {"shared", true}}}}));
+  REQUIRE_OK(c->admin({{"op", "bind"}, {"exchange", "e"}, {"binding", {{"kind", "queue"}, {"destination", "q"}, {"key", "o.#"}}}}));
+  CHECK(rtest::eventually([&] {
+    for (int i = 0; i < 3; ++i)
+      if (auto x = t.rt[i]->broker().exchange("e"); !x || x->bindings().empty()) return false;
+    return true;
+  }, 20s));
+}
+}  // namespace
+
+TEST("cluster/start and stop: a node confirms nothing that only it has") {
+  auto http = trio::free_ports(3);
+  Trio t(10'000, [&](Config& c, int i) { c.http_port = static_cast<std::uint16_t>(http[i]); });
+  share_all(t);
+  Hammer h;
+  h.run(http[2]);
+  for (int round = 0; round < 8; ++round) {
+    std::this_thread::sleep_for(150ms);
+    t.stop(2);
+    t.start(2);
+  }
+  std::this_thread::sleep_for(1s);
+  h.check(t);
+}
+
+TEST("cluster/start: a node that lost its disk confirms nothing that only it has") {
+  auto http = trio::free_ports(3);
+  Trio t(10'000, [&](Config& c, int i) { c.http_port = static_cast<std::uint16_t>(http[i]); });
+  share_all(t);
+  Hammer h;
+  h.run(http[2]);
+  for (int round = 0; round < 4; ++round) {
+    std::this_thread::sleep_for(150ms);
+    t.stop(2);
+    for (auto& f : std::filesystem::directory_iterator(t.dirs[2].str())) std::filesystem::remove_all(f.path());
+    t.start(2);
+    CHECK(rtest::eventually([&] { return t.rt[2]->broker().queue("q") != nullptr; }, 20s));
+  }
+  std::this_thread::sleep_for(1s);
+  h.check(t);
+}
+
+TEST("http/exchange: a message that every destination refuses is an error, a part is reported") {
+  TestServer s;
+  for (auto* name : {"full", "free"}) {
+    QueueConfig q;
+    q.name = name;
+    if (q.name == "full") q.max_length = 1, q.overflow = Overflow::reject_publish;
+    REQUIRE_OK(s.broker->create_queue(q));
+  }
+  ExchangeConfig x;
+  x.name = "e";
+  REQUIRE_OK(s.broker->declare_exchange(x));
+  Binding b;
+  b.destination = "full";
+  b.key = "a";
+  REQUIRE_OK(s.broker->bind("e", b));
+  auto send = [&] { return call(s.http_port(), "POST", "/exchanges/e/publish?routing_key=a", "m"); };
+  CHECK_EQ(send().status, 200u);
+  auto no = send();  // it is full now
+  CHECK_EQ(no.status, 429u);
+  CHECK(!s.broker->publish_exchange("e", Message{.subject = "a"}));
+  b.destination = "free";
+  REQUIRE_OK(s.broker->bind("e", b));
+  auto part = send();
+  CHECK_EQ(part.status, 200u);
+  CHECK_EQ(part.body.at("queues").as_array().size(), 1u);
+  CHECK_EQ(part.body.at("errors").as_array().size(), 1u);
 }

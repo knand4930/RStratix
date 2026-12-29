@@ -44,7 +44,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 15 | Dead-letter queues | ○ | ○ | ○ | ● | ● | ✅ DLQ or DLX + routing key, `x-death-*` headers | `queue`, `broker` |
 | 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
 | 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
-| 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window, survives restart; producer sequences without a time limit | `dedup`, `stream`, `queue` |
+| 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window; survives a restart for streams, and in queues for jobs that are not finished yet; producer sequences without a time limit | `dedup`, `stream`, `queue` |
 | 19 | Exactly-once processing | ● | ● | ● | ● | – | 🟡 idempotent publish + deterministic pipeline ids (effectively-once); atomic multi-destination publish; consume-transform-produce transactions for Kafka clients, also on a cluster (0.17); windows and joins with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | `dedup`, `pipeline`, `broker` |
 | 20 | At-least-once | ● | ● | ● | ● | ● | ✅ | queues, groups |
 | 21 | At-most-once | ● | ● | ● | ● | ● | ✅ core subjects, fire-and-forget publish | |

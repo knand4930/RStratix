@@ -1,5 +1,8 @@
 #include "rstratix/broker/admin.hpp"
 
+#include <set>
+#include <string_view>
+
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/storage/partition_store.hpp"
@@ -96,6 +99,10 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
   auto cfg = jsonu::obj(req, "config");
   if (cfg.empty() == false && name.empty()) name = jsonu::str(cfg, "name");
 
+  if (!b.cluster_ready()) {  // reading is allowed
+    static const std::set<std::string_view> changes{"create", "update", "delete", "purge", "declare", "register", "share", "bind", "unbind", "transfer", "add", "remove"};
+    if (changes.contains(std::string_view(op).substr(op.rfind('.') + 1)) || Broker::changes_definitions(op, req)) return std::unexpected(Broker::cluster_not_ready());
+  }
   for (auto& ext : b.admin_extensions())
     if (auto r = ext(&who, req)) return std::move(*r);
   if (op == "queue.create" && jsonu::num<std::uint32_t>(cfg, "replicas", 1) > 1)
