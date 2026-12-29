@@ -173,6 +173,8 @@ Done (v0.5):
     answered as if nothing had matched);
   - fix: after a leader change, a node that came back could count as missing the whole log, and all
     producers were slowed for 10 to 20 s;
+  - fix: the downloaded `.deb` did not ask for `adduser`, so it did not install on minimal systems and
+    in containers that lack it;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
 
 Next:

@@ -345,6 +345,7 @@ set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_SECTION net)
 set(CPACK_DEBIAN_CORE_PACKAGE_NAME rstratix)
 set(CPACK_DEBIAN_CORE_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_CORE_PACKAGE_DEPENDS "adduser")  # used by postinst; minimal systems lack it
 set(CPACK_DEBIAN_CORE_DESCRIPTION "RStratix node, CLI, web dashboard and systemd units (lightweight minimal profile)")
 # rstratix-dashboard (0.2.0 pre-release split) is merged into the core package
 set(CPACK_DEBIAN_CORE_PACKAGE_REPLACES "rstratix-dashboard")

@@ -164,6 +164,7 @@ TEST("shared definitions/schemas registered on another node while sharing begins
     Trio t;
     auto c = t.client();
     REQUIRE_OK(c->admin(request_queue()));  // the metadata has a leader
+    in_touch(t);
     std::map<std::string, std::uint64_t> got;
     std::atomic<bool> stop{false};
     std::jthread w([&] {

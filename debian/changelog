@@ -21,7 +21,8 @@ rstratix (0.18.0) UNRELEASED; urgency=medium
     was not meant for, or never be delivered; closing a C++ client dropped its
     last acks; one client could keep a network thread for itself; a service
     that crashed while starting was shown as running; a node that came back
-    could slow all producers for 10 to 20 seconds.
+    could slow all producers for 10 to 20 seconds; the downloaded package did
+    not install on minimal systems without adduser.
   * Known: after a restart, queues have forgotten the message ids of finished
     jobs, so a late retry is stored again. This version has had no 24-hour run
     yet (docs/PRODUCTION-READINESS.md).
