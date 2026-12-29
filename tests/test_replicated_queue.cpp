@@ -56,7 +56,9 @@ int leader(Trio& t) {
     for (int i = 0; i < 3; ++i) {
       if (!t.rt[i] || !queue(t, i)) continue;
       auto info = t.direct(i)->admin({{"op", "queue.info"}, {"name", "q"}});
-      if (info && info->at("replication").at("role").as_string() == "leader") return l = i, true;
+      if (!info) continue;
+      auto* r = info->as_object().if_contains("replication");  // not there while the queue is being opened
+      if (r && r->at("role").as_string() == "leader") return l = i, true;
     }
     return false;
   }, 20s));
@@ -419,4 +421,94 @@ TEST("replicated exchange/one target: straight to its leader, in order, stored o
   for (auto& id : have) CHECK_EQ(have.count(id), 1u);
   CHECK(std::ranges::includes(have, want));
   CHECK(have.size() <= want.size() + unknown);
+}
+
+TEST("replicated exchange/shared: declared once, the same on every node, after a snapshot, a restart and a failover") {
+  Trio t(5);  // the metadata log is compacted at once: a node that was down gets a snapshot
+  auto c = t.client();
+  auto declare = [&](const char* name, json::object more = {}) {
+    json::object x{{"name", name}, {"type", "topic"}, {"shared", true}};
+    for (auto& [k, v] : more) x[k] = v;
+    return c->admin({{"op", "exchange.declare"}, {"config", x}});
+  };
+  auto bind = [&](const char* op, const char* from, const char* kind, const char* to, const char* key = "#") {
+    return c->admin({{"op", op}, {"exchange", from}, {"binding", {{"kind", kind}, {"destination", to}, {"key", key}}}});
+  };
+  auto bindings = [&](int i, const char* name) {
+    auto x = t.rt[i] ? t.rt[i]->broker().exchange(name) : nullptr;
+    return x && x->config().shared ? static_cast<int>(x->bindings().size()) : -1;
+  };
+  auto everywhere = [&](const char* name, int n) {
+    return rtest::eventually([&] {
+      for (int i = 0; i < 3; ++i)
+        if (t.rt[i] && bindings(i, name) != n) return false;
+      return true;
+    }, 20s);
+  };
+  auto send = [&](int via, const char* key, std::string id) {
+    auto m = msg(std::move(id));
+    m.subject = key;
+    return t.direct(via)->publish_exchange("orders", std::move(m));
+  };
+  REQUIRE_OK(c->admin(request("queue.create")));
+  REQUIRE_OK(c->admin({{"op", "stream.create"}, {"config", {{"name", "log"}, {"partitions", 1}, {"replicas", 3}}}}));
+  // node 2 has an exchange of that name already: it is set aside, not lost
+  auto own = t.direct(1);
+  REQUIRE_OK(own->admin({{"op", "queue.create"}, {"config", {{"name", "mine"}}}}));
+  REQUIRE_OK(own->admin({{"op", "exchange.declare"}, {"config", {{"name", "spare"}, {"type", "fanout"}}}}));
+  REQUIRE_OK(own->admin({{"op", "bind"}, {"exchange", "spare"}, {"binding", {{"destination", "mine"}}}}));
+
+  REQUIRE_OK(declare("inner"));
+  REQUIRE_OK(declare("orders", {{"alternate_exchange", "inner"}}));
+  REQUIRE_OK(declare("orders", {{"alternate_exchange", "inner"}, {"shared", false}}));  // once more, as programs do
+  CHECK(!declare("orders", {{"type", "fanout"}}));
+  CHECK(!declare("x", {{"alternate_exchange", "nowhere"}}));
+  CHECK(!declare("x", {{"auto_delete", true}}));
+  REQUIRE_OK(bind("bind", "orders", "queue", "q", "order.#"));
+  REQUIRE_OK(bind("bind", "orders", "queue", "q", "order.#"));
+  REQUIRE_OK(bind("bind", "orders", "exchange", "inner", "order.new"));
+  REQUIRE_OK(bind("bind", "inner", "stream", "log"));
+  CHECK(!bind("bind", "orders", "queue", "mine"));  // only one node has it
+  CHECK(!bind("bind", "orders", "queue", "nobody"));
+  CHECK(!bind("unbind", "orders", "queue", "q", "other"));
+  CHECK(everywhere("orders", 2));
+  CHECK(everywhere("inner", 1));
+  std::multiset<std::string> want;
+  for (int i = 0; i < 3; ++i) {
+    auto r = REQUIRE_OK(send(i, "order.new", std::format("n{}", i)));
+    CHECK_EQ(r.queued.size(), 1u);
+    CHECK_EQ(r.streams.size(), 1u);
+    auto other = REQUIRE_OK(send(i, "bill", "z"));  // the alternate exchange
+    CHECK_EQ(other.streams.size(), 1u);
+    want.insert(std::format("n{}", i));
+  }
+  CHECK(all_hold(t, want));
+
+  // changes while a node is down reach it with the snapshot
+  t.stop(1);
+  own.reset();
+  CHECK(rtest::eventually([&] { return declare("spare").has_value(); }, 20s));
+  REQUIRE_OK(bind("bind", "spare", "queue", "q"));
+  REQUIRE_OK(bind("unbind", "orders", "exchange", "inner", "order.new"));
+  for (int k = 0; k < 10; ++k) REQUIRE_OK(bind("bind", "orders", "queue", "q", std::format("k{}", k).c_str()));
+  t.start(1);
+  CHECK(everywhere("orders", 11));
+  CHECK(everywhere("spare", 1));
+  REQUIRE_OK(c->admin({{"op", "exchange.delete"}, {"name", "spare"}}));
+  CHECK(rtest::eventually([&] {
+    auto x = t.rt[1]->broker().exchange("spare");
+    return x && !x->config().shared && x->bindings().size() == 1 && !t.rt[0]->broker().exchange("spare");
+  }, 20s));
+
+  // all nodes stop: the definitions are there again
+  for (int i = 0; i < 3; ++i) t.stop(i);
+  for (int i = 0; i < 3; ++i) t.start(i);
+  CHECK(everywhere("orders", 11));
+  CHECK(everywhere("inner", 1));
+  CHECK(rtest::eventually([&] { return send(1, "order.old", "again").has_value(); }, 20s));
+
+  // a deleted queue takes its bindings along, on every node
+  c = t.client();
+  CHECK(rtest::eventually([&] { return c->admin({{"op", "queue.delete"}, {"name", "q"}}).has_value(); }, 20s));
+  CHECK(everywhere("orders", 0));
 }

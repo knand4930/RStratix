@@ -145,7 +145,8 @@ void Broker::persist(const std::string& kind, json::object v) {
 void Broker::replay_metadata() {
   auto entries = meta_->load();
   std::map<std::string, json::object> streams, queues, exchanges, pipelines;
-  std::map<std::string, std::vector<json::object>> bindings;
+  std::map<std::string, std::vector<json::object>> bindings, shared_bindings;
+  std::map<std::string, json::object> shared;
   std::map<std::string, std::map<std::uint32_t, std::uint64_t>> pipe_pos;
   for (auto& [kind, v] : entries) {
     auto name = jsonu::str(v, "name");
@@ -160,7 +161,11 @@ void Broker::replay_metadata() {
       auto& vec = bindings[jsonu::str(v, "exchange")];
       auto b = jsonu::obj(v, "binding");
       std::erase(vec, b);
-    } else if (kind == "pipeline.put") pipelines[name] = v;
+    } else if (kind == "shared_exchange.put") shared[name] = v;
+    else if (kind == "shared_exchange.delete") shared.erase(name), shared_bindings.erase(name);
+    else if (kind == "shared_binding.add") shared_bindings[jsonu::str(v, "exchange")].push_back(jsonu::obj(v, "binding"));
+    else if (kind == "shared_binding.remove") std::erase(shared_bindings[jsonu::str(v, "exchange")], jsonu::obj(v, "binding"));
+    else if (kind == "pipeline.put") pipelines[name] = v;
     else if (kind == "pipeline.delete") pipelines.erase(name), pipe_pos.erase(name);
     else if (kind == "pipeline.offset")
       pipe_pos[name][jsonu::num<std::uint32_t>(v, "p")] = jsonu::num<std::uint64_t>(v, "o");
@@ -180,14 +185,17 @@ void Broker::replay_metadata() {
     if (!c) continue;
     if (auto r = open_queue_locked(*c); !r) log::error("queue {} failed to open: {}", name, r.error().message);
   }
-  for (auto& [name, v] : exchanges) {
+  auto restore = [&](const std::string& name, const json::object& v, const std::vector<json::object>& bs) {
     auto c = ExchangeConfig::from_json(v);
-    if (!c) continue;
+    if (!c) return;
     auto ex = std::make_shared<Exchange>(*c);
-    for (auto& bo : bindings[name])
+    for (auto& bo : bs)
       if (auto b = Binding::from_json(bo)) (void)ex->bind(*b);
+    if (auto it = exchanges_.find(name); it != exchanges_.end()) set_aside_[name] = it->second;
     exchanges_[name] = ex;
-  }
+  };
+  for (auto& [name, v] : exchanges) restore(name, v, bindings[name]);
+  for (auto& [name, v] : shared) restore(name, v, shared_bindings[name]);  // the metadata group corrects them
   lk.unlock();
   for (auto& [name, v] : pipelines) {
     auto c = PipelineConfig::from_json(v);
@@ -223,11 +231,13 @@ void Broker::compact_metadata() {
       auto c = q->config();
       if (c.durable) snap.emplace_back("queue.put", c.to_json());
     }
-    for (auto& [name, ex] : exchanges_) {
-      if (!ex->config().durable) continue;
-      snap.emplace_back("exchange.put", ex->config().to_json());
-      for (auto& b : ex->bindings()) snap.emplace_back("binding.add", json::object{{"exchange", name}, {"binding", b.to_json()}});
-    }
+    for (auto* all : {&exchanges_, &set_aside_})
+      for (auto& [name, ex] : *all) {
+        if (!ex->config().durable) continue;
+        std::string of = ex->config().shared ? "shared_" : "";
+        snap.emplace_back(of + "exchange.put", ex->config().to_json());
+        for (auto& b : ex->bindings()) snap.emplace_back(of + "binding.add", json::object{{"exchange", name}, {"binding", b.to_json()}});
+      }
   }
   {
     std::lock_guard pl(pipe_mu_);
@@ -324,7 +334,7 @@ std::size_t Broker::purge_tenant(const std::string& tenant) {
   auto prefix = tenant + ".";
   std::size_t n = 0;
   for (auto& q : queues())
-    if (auto name = q->name(); name.starts_with(prefix) && delete_queue(name)) ++n;
+    if (auto name = q->name(); name.starts_with(prefix) && !q->replicated() && delete_queue(name)) ++n;
   for (auto& s : streams())
     if (auto name = s->config().name; name.starts_with(prefix) && delete_stream(name)) ++n;
   return n;
@@ -809,7 +819,10 @@ Queue::DeadResult Broker::dead_letter(const std::weak_ptr<Queue>& source, const 
   } else if (!from.dead_letter_exchange.empty()) {
     if (!from.dead_letter_routing_key.empty()) m.subject = from.dead_letter_routing_key;
     std::vector<std::string> visited;
-    (void)route_exchange(from.dead_letter_exchange, m, 0, visited, &route);
+    if (auto r = route_exchange(from.dead_letter_exchange, m, 0, visited, &route); r && !r->errors.empty()) {
+      wait(r->errors.front().message);
+      return R::retry;
+    }
     if (items.empty()) {
       count();
       if (auto r = publish_exchange(from.dead_letter_exchange, std::move(m)); !r)
@@ -1078,8 +1091,15 @@ std::vector<Result<std::uint64_t>> Broker::publish_queue_batch(const std::string
 }
 
 // ------------------------------------------------------------------ exchanges
+namespace {
+Error shared_only(const std::string& name) {
+  return {Errc::unavailable, "exchange " + name + " is shared by the cluster, and replication is not running on this node"};
+}
+}  // namespace
+
 Result<void> Broker::declare_exchange(const ExchangeConfig& cfg) {
   if (cfg.name.empty()) return err(Errc::invalid_argument, "the default exchange cannot be redeclared");
+  if (cfg.shared) return err(Errc::invalid_argument, "a shared exchange needs a cluster with replication running");
   {
     std::unique_lock lk(mu_);
     if (auto it = exchanges_.find(cfg.name); it != exchanges_.end()) {
@@ -1104,6 +1124,7 @@ Result<void> Broker::delete_exchange(const std::string& name) {
     std::unique_lock lk(mu_);
     auto it = exchanges_.find(name);
     if (it == exchanges_.end()) return err(Errc::not_found, "unknown exchange " + name);
+    if (it->second->config().shared) return std::unexpected(shared_only(name));
     durable = it->second->config().durable;
     exchanges_.erase(it);
     for (auto& [_, ex] : exchanges_) ex->remove_destination(DestKind::exchange, name);
@@ -1119,6 +1140,7 @@ Result<void> Broker::bind(const std::string& exchange_name, const Binding& b) {
                 : b.kind == DestKind::stream   ? stream(b.destination) != nullptr
                                                : exchange(b.destination) != nullptr;
   if (!exists) return err(Errc::not_found, std::format("unknown {} {}", to_string(b.kind), b.destination));
+  if (ex->config().shared) return std::unexpected(shared_only(exchange_name));
   if (auto r = ex->bind(b); !r) return r;
   if (ex->config().durable) persist("binding.add", json::object{{"exchange", exchange_name}, {"binding", b.to_json()}});
   return {};
@@ -1127,10 +1149,49 @@ Result<void> Broker::bind(const std::string& exchange_name, const Binding& b) {
 Result<void> Broker::unbind(const std::string& exchange_name, const Binding& b) {
   auto ex = exchange(exchange_name);
   if (!ex) return err(Errc::not_found, "unknown exchange " + exchange_name);
+  if (ex->config().shared) return std::unexpected(shared_only(exchange_name));
   if (!ex->unbind(b)) return err(Errc::not_found, "binding not found");
   if (ex->config().durable) persist("binding.remove", json::object{{"exchange", exchange_name}, {"binding", b.to_json()}});
   if (ex->config().auto_delete && ex->empty()) (void)delete_exchange(exchange_name);
   return {};
+}
+
+void Broker::put_shared_exchange(const ExchangeConfig& cfg, const std::vector<Binding>& bindings) {
+  auto ex = std::make_shared<Exchange>(cfg);
+  for (auto& b : bindings) (void)ex->bind(b);
+  bool hides = false;
+  {
+    std::unique_lock lk(mu_);
+    auto& now = exchanges_[cfg.name];
+    if (now && now->config().shared && now->config().to_json() == cfg.to_json() && now->bindings() == ex->bindings()) return;
+    if (now && !now->config().shared) set_aside_[cfg.name] = now, hides = true;
+    now = std::move(ex);
+  }
+  if (hides) log::warn("exchange {}: the cluster now shares an exchange of this name; the one that only this node had is set aside", cfg.name);
+  persist("shared_exchange.delete", json::object{{"name", cfg.name}});
+  persist("shared_exchange.put", cfg.to_json());
+  for (auto& b : bindings) persist("shared_binding.add", json::object{{"exchange", cfg.name}, {"binding", b.to_json()}});
+}
+
+void Broker::bind_shared(const std::string& name, const Binding& b, bool add) {
+  auto ex = exchange(name);
+  if (!ex || !ex->config().shared) return;
+  if (add) (void)ex->bind(b);
+  else ex->unbind(b);
+  persist(add ? "shared_binding.add" : "shared_binding.remove", json::object{{"exchange", name}, {"binding", b.to_json()}});
+}
+
+void Broker::drop_shared_exchange(const std::string& name) {
+  {
+    std::unique_lock lk(mu_);
+    auto it = exchanges_.find(name);
+    if (it == exchanges_.end() || !it->second->config().shared) return;
+    exchanges_.erase(it);
+    if (auto own = set_aside_.extract(name)) exchanges_.insert(std::move(own));
+    else
+      for (auto& [_, ex] : exchanges_) ex->remove_destination(DestKind::exchange, name);
+  }
+  persist("shared_exchange.delete", json::object{{"name", name}});
 }
 
 std::shared_ptr<Exchange> Broker::exchange(const std::string& name) const {
@@ -1188,7 +1249,7 @@ bool Broker::publish_exchange_replicated(const std::string& name, Message& m, Ex
     auto ex = exchange(name);
     if (!ex || ex->config().internal) return false;  // the usual path has the error
     std::vector<std::string> visited;
-    (void)route_exchange(name, m, 0, visited, &route);
+    if (auto r = route_exchange(name, m, 0, visited, &route); r && !r->errors.empty()) return done(std::unexpected(r->errors.front())), true;
   }
   if (route.replicated.empty()) return false;
   {
@@ -1259,6 +1320,9 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
   std::set<std::pair<int, std::string>> done;
   for (auto& b : targets) {
     if (!done.insert({static_cast<int>(b.kind), b.destination}).second) continue;
+    auto missing = [&](const Binding& to) {  // the cluster has it, and this node is just opening it
+      r.errors.push_back({Errc::unavailable, std::format("{} {} is not open on this node yet, nothing was stored; retry", to_string(to.kind), to.destination)});
+    };
     auto planned = [&](bool replicated) {
       if (!replicated) {
         std::pair to{b.kind, b.destination};
@@ -1278,6 +1342,8 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
           auto s = queue_publish(q, m);
           if (s) r.queued.emplace_back(b.destination, *s);
           else r.errors.push_back(s.error());
+        } else if (ex->config().shared) {
+          missing(b);
         }
         break;
       case DestKind::stream:
@@ -1294,6 +1360,8 @@ Result<PublishResult> Broker::route_exchange(const std::string& name, Message& m
                                    : s->publish(m);
           if (a) r.stream_acks.push_back(*a);
           else r.errors.push_back(a.error());
+        } else if (ex->config().shared) {
+          missing(b);
         }
         break;
       case DestKind::exchange: {

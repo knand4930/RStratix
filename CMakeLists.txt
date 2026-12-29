@@ -227,6 +227,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_subject.cpp
     tests/test_queue.cpp
     tests/test_replicated_queue.cpp
+    tests/test_shared_definitions.cpp
     tests/test_stream.cpp
     tests/test_exchange.cpp
     tests/test_consumer_group.cpp

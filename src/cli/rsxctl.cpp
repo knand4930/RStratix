@@ -207,6 +207,7 @@ Queues (RabbitMQ / task queue style)
 
 Exchanges
   exchange declare <name> <direct|topic|fanout|headers|consistent_hash> [--alternate X] [--internal]
+                           [--shared]       the same on every node of the cluster
   exchange ls | rm <name>
   exchange bind|unbind <exchange> <queue|stream|exchange>:<dest> [--key K] [--arg k=v] [--match all|any]
   exchange pub <exchange> <routing-key> <data> [--header k=v]
@@ -222,6 +223,9 @@ Pipelines (stream processing / mirroring)
 
 Administration
   overview | verify | whoami | strategies | config get | config set <key> <value>
+  definitions [info]                         whether the cluster shares its tenants and schemas
+  definitions share [--force]                share them from now on; refused while nodes have different ones
+                                             (--force: the ones of the node that leads the metadata)
   replicas [list]                            replicas of the cluster and a change in progress
   replicas add ID --raft H:P --client H:P    add a node started with replication_join=true
   replicas remove ID                         take a replica (dead or alive) out of the cluster
@@ -448,14 +452,29 @@ int main(int argc, char** argv) {
     }
   }
 
+  // a change of what the cluster shares goes to the replica that leads the metadata
+  auto change = [&](const json::object& req) {
+    client::ClusterOptions co;
+    co.client = client_options(a);
+    co.endpoints = {a.get("server", std::getenv("RSTRATIX_SERVER") ? std::getenv("RSTRATIX_SERVER") : "127.0.0.1:7420")};
+    print(must(must(client::ClusterClient::connect(co))->admin(req)));
+    return 0;
+  };
+  if (cmd == "definitions") {
+    auto sub = a.pos.size() > 1 ? a.pos[1] : std::string("info");
+    if (sub == "info") return print(must(c->admin({{"op", "definitions.info"}}))), 0;
+    if (sub == "share") return change({{"op", "definitions.share"}, {"force", a.has("force")}});
+    die("usage: rsxctl definitions [info] | share [--force]");
+  }
   if (cmd == "exchange") {
     auto sub = P(1, "exchange command");
     if (sub == "ls") return print(must(c->admin({{"op", "exchange.list"}}))), 0;
-    if (sub == "rm") return print(must(c->admin({{"op", "exchange.delete"}, {"name", P(2, "name")}}))), 0;
+    if (sub == "rm") return change({{"op", "exchange.delete"}, {"name", P(2, "name")}});
     if (sub == "declare") {
       json::object cfg{{"name", P(2, "name")}, {"type", P(3, "type")}, {"alternate_exchange", a.get("alternate")},
                        {"internal", a.has("internal")}, {"durable", !a.has("transient")}};
-      return print(must(c->admin({{"op", "exchange.declare"}, {"config", cfg}}))), 0;
+      if (a.has("shared")) cfg["shared"] = true;
+      return change({{"op", "exchange.declare"}, {"config", cfg}});
     }
     if (sub == "bind" || sub == "unbind") {
       auto dest = P(3, "kind:destination");
@@ -468,7 +487,7 @@ int main(int argc, char** argv) {
       }
       json::object b{{"kind", dest.substr(0, colon)}, {"destination", dest.substr(colon + 1)}, {"key", a.get("key")},
                      {"args", args}, {"match", a.get("match", "all")}};
-      return print(must(c->admin({{"op", sub}, {"exchange", P(2, "exchange")}, {"binding", b}}))), 0;
+      return change({{"op", sub}, {"exchange", P(2, "exchange")}, {"binding", b}});
     }
     if (sub == "pub") {
       auto r = must(c->publish_exchange(P(2, "exchange"), message_from(a, P(3, "routing key"), P(4, "data"))));
@@ -554,6 +573,8 @@ int main(int argc, char** argv) {
     boost::system::error_code ec;
     auto v = json::parse(P(1, "json"), ec);
     if (ec || !v.is_object()) die("admin expects a JSON object");
+    auto op = jsonu::str(v.as_object(), "op");
+    if (op.starts_with("tenant.") || op.starts_with("schema.") || op.starts_with("definitions.")) return change(v.as_object());
     return print(must(c->admin(v.as_object()))), 0;
   }
   usage();

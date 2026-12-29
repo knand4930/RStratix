@@ -214,7 +214,8 @@ rsxctl replicas rebalance      # through any node; needs the capability cluster.
   warning.
 - A **local** dead-letter queue of a replicated queue is filled on the node that leads at that
   moment. Create the target with `replicas` too, so that it is the same everywhere.
-- Exchanges and bindings are kept per node: declare a dead-letter exchange on every node.
+- An exchange is kept per node unless it is [shared](#shared-exchanges): share a dead-letter
+  exchange, or declare it on every node.
 
 ### Exchanges that lead to replicated queues and streams
 
@@ -242,7 +243,64 @@ From version 0.18 (not released yet).
   |---|---|---|---|
   | 1 | 637/s, median 1.5 ms | 650/s, 1.4 ms | 352/s, 2.6 ms |
   | 64 | 14,900/s, median 4.3 ms | 14,900/s, 4.2 ms | 10,000/s, 5.9 ms |
-- Exchanges and bindings are still kept per node: declare them on every node.
+
+### Shared exchanges
+
+From version 0.18 (not released yet). A shared exchange is declared once, and every node has it with
+the same bindings:
+
+```bash
+rsxctl exchange declare orders topic --shared
+rsxctl exchange bind orders queue:billing --key 'order.#'
+rsxctl exchange ls                     # on any node; shared exchanges show "shared": true
+```
+
+Over TCP or HTTP, add `"shared": true` to the configuration of `exchange.declare`.
+
+- **Changes need a majority** of the nodes and go to the node that leads the cluster's metadata.
+  `rsxctl` and the cluster client find it; another node answers `not_leader` with its address.
+- **A node that was down** gets the current definitions when it is back. Each node also keeps a
+  copy, so routing works at once after a restart.
+- **Targets** are replicated queues and streams and other shared exchanges. A queue that only one
+  node has is refused. The alternate exchange must be shared as well.
+- **Declaring it again** with the same settings is accepted on any node, with or without
+  `shared`, so programs that declare their exchanges at the start keep working.
+- **Nothing is dropped without notice**: a node that is still opening a target refuses the
+  message, and the publisher can try again.
+- **Deleting a queue, stream or exchange** removes the bindings to it on every node.
+- **A node's own exchange of the same name** is set aside with a warning in the log. It is used
+  again when the shared one is deleted. On the node that leads the metadata, the declaration is
+  refused instead.
+- **Move from exchanges declared per node:** upgrade every node first; older versions are detected
+  and the change is refused. Then declare a shared exchange under a new name, bind it, let the
+  publishers use it, and delete the old ones.
+- `durable: false` and `auto_delete` do not exist for shared exchanges. Pipelines are still kept per
+  node.
+
+### Shared tenants and schemas
+
+From version 0.18 (not released yet). [Tenants](TENANTS.md) and [schemas](SCHEMAS.md) are kept per node
+until an administrator makes the cluster share them, once:
+
+```bash
+rsxctl definitions share        # all nodes must be running and upgraded
+rsxctl definitions              # "shared": true
+```
+
+- **What the nodes have is put together.** Tenants and schemas that only one node has reach all.
+- **Conflicts are listed and nothing is changed**: a tenant with other limits on another node, or a
+  schema id that means something else there. Make them equal and run the command again.
+- `--force` takes the definitions of the node that leads the metadata. Ids are stored in messages
+  (`x-schema-id`), so messages that carry an id of another node may then name another schema.
+- A node whose own definitions are replaced keeps them in `definitions-before-sharing.json` in its
+  replication directory.
+- **From then on** a change needs a majority of the nodes, goes to the node that leads the metadata,
+  and reaches every node, also one that was down. Schema ids are given out once for the cluster.
+- Registering a schema that exists already is answered by any node.
+- `tenant.delete` with `purge` also deletes the tenant's replicated queues and streams, and on each
+  node its local ones.
+- While sharing is being switched on, changes are refused with `retry` for a moment.
+- Tenant limits still count per node ([TENANTS.md](TENANTS.md)). Sharing cannot be switched off.
 
 ## Replicated streams
 

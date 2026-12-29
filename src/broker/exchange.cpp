@@ -72,6 +72,7 @@ json::object ExchangeConfig::to_json() const {
   o["auto_delete"] = auto_delete;
   o["internal"] = internal;
   o["alternate_exchange"] = alternate_exchange;
+  if (shared) o["shared"] = true;
   return o;
 }
 
@@ -90,6 +91,8 @@ Result<ExchangeConfig> ExchangeConfig::from_json(const json::object& o) {
   c.auto_delete = jsonu::boolean(o, "auto_delete", false);
   c.internal = jsonu::boolean(o, "internal", false);
   c.alternate_exchange = jsonu::str(o, "alternate_exchange");
+  c.shared = jsonu::boolean(o, "shared", false);
+  if (c.shared && (c.auto_delete || !c.durable)) return err(Errc::invalid_argument, "a shared exchange is durable and is not deleted automatically");
   return c;
 }
 

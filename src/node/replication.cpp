@@ -79,11 +79,11 @@ enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3, kTxn = 4, kPurge = 
 enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5, kSTxn = 6 };  // stream groups
 constexpr std::uint8_t kStreamManifest = 1;
 constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
-constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11;  // transport side channels
+constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11, kDefsReq = 12;  // transport side channels
 // What the entries of the logs may contain. A replica skips an entry it does not know, and
 // its copy would then differ: such entries are written once every replica in reach has at
 // least their level. 1: changing and emptying queues (0.18).
-constexpr std::uint64_t kEntryLevel = 1;
+constexpr std::uint64_t kEntryLevel = 2;
 constexpr std::uint64_t kCaughtUp = 2'000;  // entries a replica may be behind and still count as up to date
 constexpr std::size_t kMaxReplicas = 9;
 constexpr std::uint64_t kPartGroupStep = 1ull << 40;  // group ids of a stream's other leaders
@@ -690,6 +690,50 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   };
   // "q:<queue>" / "s:<stream>" -> what the metadata group says exists
   std::map<std::string, Resource> meta_state;
+  // Exchanges that every node has, with their bindings (mu).
+  struct SharedExchange {
+    json::object config;
+    std::vector<json::object> bindings;
+  };
+  std::map<std::string, SharedExchange> shared_exchanges;
+  bool shares(const std::string& exchange) const {
+    std::lock_guard lk(mu);
+    return shared_exchanges.contains(exchange);
+  }
+  bool can_bind_locked(const json::object& binding) const {  // to what every node has
+    auto kind = jsonu::str(binding, "kind"), to = jsonu::str(binding, "destination");
+    return kind == "exchange" ? shared_exchanges.contains(to) : meta_state.contains(key(kind == "stream", to));
+  }
+  void forget_destination_locked(const std::string& kind, const std::string& name) {
+    for (auto& [_, x] : shared_exchanges)
+      std::erase_if(x.bindings, [&](auto& b) { return jsonu::str(b, "kind") == kind && jsonu::str(b, "destination") == name; });
+  }
+  // Tenants and schemas, once an administrator made the cluster share them (definitions.share).
+  // The metadata group's copies are used on its strand only; the broker's follow them.
+  TenantStore shared_tenants{""};
+  SchemaRegistry shared_schemas{""};
+  std::atomic<bool> shares_definitions{false};
+  // While sharing is being switched on, no node may change its own definitions: the change
+  // would be missing in what is shared, and its schema id could be given out twice.
+  std::mutex defs_mu;            // held while a node of its own changes them
+  std::int64_t defs_held = 0;    // until then (ms)
+  static constexpr std::int64_t kHoldMs = 60'000;
+  json::object hold_definitions(bool hold) {
+    std::lock_guard lk(defs_mu);
+    defs_held = hold ? now_ms() + kHoldMs : 0;
+    return own_definitions();
+  }
+  void set_sharing() {
+    std::lock_guard lk(defs_mu);
+    shares_definitions = true;
+  }
+  std::map<std::uint64_t, Result<json::value>> outcomes;  // on the leader, by log index, until the request takes it (mu)
+  json::object own_definitions() const { return {{"tenants", broker.tenants().definitions()}, {"schemas", broker.schemas().definitions()}}; }
+  void show_definitions();
+  std::optional<Result<json::value>> definitions_admin(const auth::Principal& who, const std::string& op, const json::object& req);
+  void show_exchanges();  // makes the broker's shared exchanges the ones above
+  std::optional<Result<json::value>> exchange_admin(const auth::Principal& who, const std::string& op, const std::string& name,
+                                                    const json::object& cfg, const json::object& req);
   static std::string key(bool stream, const std::string& name) { return (stream ? "s:" : "q:") + name; }
   std::atomic<bool> running{false};
   // ---- membership (mem_mu is taken last, never while waiting)
@@ -947,6 +991,11 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       std::string out(bytes.substr(0, 8));
       Writer(out).varint(kEntryLevel);
       transport->send_raw(from, kFetchResp, out);
+      return;
+    }
+    if (channel == kDefsReq) {
+      if (bytes.size() < 9 || !transport) return;
+      transport->send_raw(from, kFetchResp, std::string(bytes.substr(0, 8)) + json::serialize(hold_definitions(bytes[8] != 0)));
       return;
     }
     if (channel == kPartReq) return on_part_request(from, bytes);
@@ -1252,7 +1301,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       } catch (const std::exception&) {
       }
       if (level < kEntryLevel && transport->connected(id))
-        return err(Errc::unavailable, std::format("{} needs version 0.18 or later on every replica; replica {} did not confirm it", op, id));
+        return err(Errc::conflict, std::format("{} needs version 0.18 or later on every replica; replica {} did not confirm it", op, id));
     }
     return {};
   }
@@ -1305,6 +1354,7 @@ void MetaSM::apply(const raft::Entry& e) {
     {
       std::lock_guard lk(r->mu);
       if (!r->meta_state.erase(Replication::Impl::key(stream, name))) return;
+      r->forget_destination_locked(stream ? "stream" : "queue", name);
     }
     if (live) r->close(stream, name);
     else dropped.emplace(stream, name);
@@ -1320,6 +1370,61 @@ void MetaSM::apply(const raft::Entry& e) {
       res = it->second;
     }
     if (live) r->open(res);
+  } else if (op == "exchange.put") {
+    auto cfg = jsonu::obj(v, "config");
+    {
+      std::lock_guard lk(r->mu);
+      if (!r->shared_exchanges.try_emplace(jsonu::str(cfg, "name"), Replication::Impl::SharedExchange{cfg, {}}).second) return;
+    }
+    if (auto c = ExchangeConfig::from_json(cfg); c && live) r->broker.put_shared_exchange(*c, {});
+  } else if (op == "exchange.delete") {
+    auto name = jsonu::str(v, "name");
+    {
+      std::lock_guard lk(r->mu);
+      if (!r->shared_exchanges.erase(name)) return;
+      r->forget_destination_locked("exchange", name);
+    }
+    if (live) r->show_exchanges();
+  } else if (op == "exchange.bind" || op == "exchange.unbind") {
+    auto name = jsonu::str(v, "exchange");
+    auto b = jsonu::obj(v, "binding");
+    bool add = op == "exchange.bind";
+    {
+      std::lock_guard lk(r->mu);
+      auto it = r->shared_exchanges.find(name);
+      if (it == r->shared_exchanges.end()) return;
+      auto& all = it->second.bindings;
+      if (!add) {
+        if (!std::erase(all, b)) return;
+      } else {
+        if (!r->can_bind_locked(b) || std::ranges::find(all, b) != all.end()) return;
+        all.push_back(b);
+      }
+    }
+    if (auto x = Binding::from_json(b); x && live) r->broker.bind_shared(name, *x, add);
+  } else if (op == "definitions.share") {
+    if (r->shares_definitions) return;
+    r->shared_tenants.replace(jsonu::obj(v, "tenants"));
+    r->shared_schemas.replace(jsonu::obj(v, "schemas"));
+    r->set_sharing();
+    if (live) r->show_definitions();
+  } else if (op == "define") {
+    if (!r->shares_definitions) return;
+    auto req = jsonu::obj(v, "request");
+    auto at = jsonu::num<std::int64_t>(v, "at", 0);
+    auto out = Broker::change_definitions(r->shared_tenants, r->shared_schemas, req, at);
+    if (live && out) {
+      std::size_t purged = 0;
+      if (jsonu::str(req, "op") == "tenant.delete" && jsonu::boolean(req, "purge", false)) purged = r->broker.purge_tenant(jsonu::str(req, "name"));
+      if (auto here = Broker::change_definitions(r->broker.tenants(), r->broker.schemas(), req, at); !here)
+        log::emit(log::Level::error, "replication", "cannot change a definition on this node", {{"error", here.error().message}});
+      if (purged) out->as_object()["purged_resources"] = purged;
+    }
+    if (is_leader) {
+      std::lock_guard lk(r->mu);
+      r->outcomes.insert_or_assign(e.index, std::move(out));
+      if (r->outcomes.size() > 256) r->outcomes.erase(r->outcomes.begin());  // nobody asked: the leadership moved
+    }
   } else if (op == "replicas") {
     r->set_members(jsonu::num<std::uint64_t>(v, "epoch", 0), jsonu::obj(v, "replicas"));
   }
@@ -1340,6 +1445,8 @@ void MetaSM::on_replay_done() {
   // A crash between applying a deletion and removing the files leaves them behind.
   for (auto& [stream, name] : dropped) r->discard(stream, name);
   dropped.clear();
+  r->show_exchanges();
+  r->show_definitions();
 }
 
 std::string MetaSM::snapshot() {
@@ -1351,19 +1458,33 @@ std::string MetaSM::snapshot() {
     if (!res.voters.empty()) o["voters"] = json::array(res.voters.begin(), res.voters.end());
     a.push_back(std::move(o));
   }
-  // The plain list, which older versions read, for as long as the replicas never changed.
-  if (r->epoch) return json::serialize(json::object{{"resources", std::move(a)}, {"epoch", r->epoch}, {"replicas", r->members_json()}});
-  return json::serialize(a);
+  // The plain list, which older versions read, for as long as nothing else was ever used.
+  if (!r->epoch && r->shared_exchanges.empty() && !r->shares_definitions) return json::serialize(a);
+  json::object all{{"resources", std::move(a)}};
+  if (r->epoch) all["epoch"] = r->epoch, all["replicas"] = r->members_json();
+  if (!r->shared_exchanges.empty()) {
+    json::array xs;
+    for (auto& [_, x] : r->shared_exchanges) xs.push_back(json::object{{"config", x.config}, {"bindings", json::array(x.bindings.begin(), x.bindings.end())}});
+    all["exchanges"] = std::move(xs);
+  }
+  if (r->shares_definitions) all["definitions"] = json::object{{"tenants", r->shared_tenants.definitions()}, {"schemas", r->shared_schemas.definitions()}};
+  return json::serialize(all);
 }
 
 void MetaSM::restore(const std::string& data) {
-  json::array a;
+  json::array a, xs;
   try {
     auto v = json::parse(data);
     if (v.is_object()) {
       auto& o = v.as_object();
       r->set_members(jsonu::num<std::uint64_t>(o, "epoch", 0), jsonu::obj(o, "replicas"));
       a = o.at("resources").as_array();
+      if (auto* x = o.if_contains("exchanges")) xs = x->as_array();
+      if (auto* x = o.if_contains("definitions")) {
+        r->shared_tenants.replace(jsonu::obj(x->as_object(), "tenants"));
+        r->shared_schemas.replace(jsonu::obj(x->as_object(), "schemas"));
+        r->set_sharing();
+      }
     } else {
       a = v.as_array();
     }
@@ -1377,16 +1498,287 @@ void MetaSM::restore(const std::string& data) {
     Replication::Impl::Resource res{cfg, jsonu::num<std::uint64_t>(o, "group", 0), jsonu::str(o, "kind") == "stream", jsonu::str(cfg, "name"), ids_of(o, "voters")};
     next[Replication::Impl::key(res.stream, res.name)] = std::move(res);
   }
+  std::map<std::string, Replication::Impl::SharedExchange> exchanges;
+  for (auto& x : xs) {
+    auto& o = x.as_object();
+    auto& e = exchanges[jsonu::str(jsonu::obj(o, "config"), "name")];
+    e.config = jsonu::obj(o, "config");
+    for (auto& b : o.at("bindings").as_array()) e.bindings.push_back(b.as_object());
+  }
   std::vector<Replication::Impl::Resource> gone;
   {
     std::lock_guard lk(r->mu);
     for (auto& [k, res] : r->meta_state)  // another group = deleted and created again meanwhile
       if (auto it = next.find(k); it == next.end() || it->second.group != res.group) gone.push_back(res);
     r->meta_state = next;
+    r->shared_exchanges = std::move(exchanges);
   }
   if (!live) return;
   for (auto& g : gone) r->close(g.stream, g.name);
   for (auto& [_, res] : next) r->open(res);
+  r->show_exchanges();
+  r->show_definitions();
+}
+
+void Replication::Impl::show_definitions() {
+  if (!shares_definitions) return;
+  json::object now{{"tenants", shared_tenants.definitions()}, {"schemas", shared_schemas.definitions()}};
+  auto before = own_definitions();
+  if (before == now) return;
+  // What this node had before the cluster shared them is kept in a file, once.
+  auto file = std::filesystem::path(o.dir) / "definitions-before-sharing.json";
+  bool any = !jsonu::obj(before, "tenants").empty() || !jsonu::obj(jsonu::obj(before, "schemas"), "subjects").empty();
+  if (any && !std::filesystem::exists(file)) {
+    try {
+      write_durable(file.string(), json::serialize(before));
+    } catch (const std::exception& e) {
+      log::emit(log::Level::error, "replication", "cannot keep a copy of this node's own tenants and schemas", {{"error", e.what()}});
+    }
+  }
+  broker.tenants().replace(now.at("tenants").as_object());
+  broker.schemas().replace(now.at("schemas").as_object());
+}
+
+namespace {
+// Adds b's definitions to a's. What both have must be the same.
+void merge_definitions(json::object& a, const json::object& b, std::uint64_t node, std::vector<std::string>& conflicts) {
+  auto add = [&](json::object& to, const json::object& from, const std::string& what) {
+    for (auto& kv : from) {
+      if (auto* x = to.if_contains(kv.key()); !x) to[kv.key()] = kv.value();
+      else if (*x != kv.value()) conflicts.push_back(std::format("{} {} differs on replica {}", what, std::string(kv.key()), node));
+    }
+  };
+  auto plain = [](json::object ts) {  // when it was created does not matter
+    for (auto& kv : ts) kv.value().as_object()["created_ms"] = 0;
+    return ts;
+  };
+  auto mine = plain(a.at("tenants").as_object());
+  add(mine, plain(b.at("tenants").as_object()), "tenant");
+  for (auto& kv : b.at("tenants").as_object())
+    if (!a.at("tenants").as_object().contains(kv.key())) a.at("tenants").as_object()[kv.key()] = kv.value();
+  auto& s = a.at("schemas").as_object();
+  auto& t = b.at("schemas").as_object();
+  add(s.at("compatibility").as_object(), jsonu::obj(t, "compatibility"), "compatibility of schema subject");
+  add(s.at("max_versions").as_object(), jsonu::obj(t, "max_versions"), "max_versions of schema subject");
+  // Ids are stored in messages: one id must mean one schema.
+  std::map<std::uint64_t, std::string> ids;
+  auto id = [](const json::value& v) { return jsonu::num<std::uint64_t>(v.as_object(), "id", 0); };
+  auto text = [](const json::value& v, const std::string& subject) {
+    auto& o = v.as_object();
+    return std::format("{}\n{}\n{}\n{}", subject, jsonu::num<std::uint32_t>(o, "version", 0), jsonu::boolean(o, "deleted", false), jsonu::str(o, "schema"));
+  };
+  auto& subjects = s.at("subjects").as_object();
+  for (auto& kv : subjects)
+    for (auto& v : kv.value().as_array()) ids[id(v)] = text(v, std::string(kv.key()));
+  for (auto& kv : jsonu::obj(t, "subjects")) {
+    std::string subject(kv.key());
+    std::set<std::uint64_t> known;
+    if (auto* x = subjects.if_contains(subject))
+      for (auto& v : x->as_array()) known.insert(id(v));
+    std::set<std::uint64_t> theirs;
+    for (auto& v : kv.value().as_array()) {
+      theirs.insert(id(v));
+      if (auto it = ids.find(id(v)); it != ids.end() && it->second != text(v, subject))
+        conflicts.push_back(std::format("schema id {} means something else on replica {} (subject {})", id(v), node, subject));
+    }
+    if (known.empty()) subjects[subject] = kv.value();
+    else if (known != theirs) conflicts.push_back(std::format("schema subject {} has other versions on replica {}", subject, node));
+    for (auto& v : kv.value().as_array()) ids.emplace(id(v), text(v, subject));
+  }
+  s["next_id"] = std::max(jsonu::num<std::uint64_t>(s, "next_id", 1), jsonu::num<std::uint64_t>(t, "next_id", 1));
+}
+}  // namespace
+
+// definitions.info, definitions.share, and changes of tenants and schemas once they are shared.
+std::optional<Result<json::value>> Replication::Impl::definitions_admin(const auth::Principal& who, const std::string& op, const json::object& req) {
+  using Out = Result<json::value>;
+  bool share = op == "definitions.share";
+  if (op == "definitions.info") {
+    if (!who.is_admin() && !who.has(auth::cap::messaging_read)) return Out(err(Errc::forbidden, "not permitted"));
+    return Out(json::value(json::object{{"shared", shares_definitions.load()}, {"tenants", broker.tenants().names().size()}, {"schema_subjects", broker.schemas().subjects().size()}}));
+  }
+  if (!share && !Broker::changes_definitions(op, req)) return std::nullopt;
+  auto subject = jsonu::str(req, "subject"), name = jsonu::str(req, "name");
+  bool schema = op.starts_with("schema.");
+  bool allowed = schema ? who.can_manage(subject.empty() ? "*" : subject) : who.is_admin();
+  log::audit(who.name, op, schema ? subject : name, allowed);
+  if (!allowed) return Out(err(Errc::forbidden, std::format("{} is not permitted to {} {}", who.name, op, schema ? subject : name)));
+  if (op == "schema.register") {  // programs do this at every start: known schemas need no leader
+    if (auto* t = req.if_contains("schema")) {
+      boost::system::error_code ec;
+      auto v = t->is_string() ? json::parse(std::string_view(t->as_string()), ec) : *t;
+      if (!ec)
+        for (auto& have : broker.schemas().versions(subject))
+          if (have.text == json::serialize(v)) return Out(json::value(have.to_json(false)));
+    }
+  }
+  // As every answer about a change looks, shared or not.
+  auto answer = [&](Out out, std::size_t purged) -> Out {
+    if (out && (op == "tenant.create" || op == "tenant.update")) return json::value(broker.tenants().info(name));
+    if (out && op == "tenant.delete") {
+      auto& x = out->as_object();
+      x["purged_resources"] = purged + jsonu::num<std::size_t>(x, "purged_resources", 0);
+    }
+    return out;
+  };
+  if (!share) {
+    std::lock_guard lk(defs_mu);
+    if (!shares_definitions) {  // this node's own
+      if (now_ms() < defs_held) return Out(err(Errc::unavailable, "the cluster is just beginning to share its tenants and schemas, nothing was changed; retry"));
+      std::size_t n = 0;
+      if (op == "tenant.delete" && jsonu::boolean(req, "purge", false) && broker.tenants().exists(name)) n = broker.purge_tenant(name);
+      return answer(Broker::change_definitions(broker.tenants(), broker.schemas(), req, now_ms()), n);
+    }
+  }
+  if (!meta_sm.is_leader) return Out(std::unexpected(not_leader_error("the cluster metadata", meta_sm.leader, client_addr(meta_sm.leader))));
+  if (share && shares_definitions) return Out(json::value(json::object{{"ok", true}, {"shared", true}}));
+  if (auto r = level_reached(op); !r) return Out(std::unexpected(r.error()));
+  json::object entry;
+  std::size_t purged = 0;
+  if (share) {
+    auto all = hold_definitions(true);
+    auto release = [&] {
+      (void)hold_definitions(false);
+      for (auto id : voters())
+        if (id != o.id && transport) transport->send_raw(id, kDefsReq, std::string(9, '\0'));
+    };
+    std::vector<std::string> conflicts;
+    std::uint64_t ids = 1;  // none that a replica ever gave out is used again
+    for (auto id : voters()) {
+      if (id == o.id) continue;
+      auto a = request(id, kDefsReq, [](Writer& w) { w.u8(1); }, 100);
+      boost::system::error_code ec;
+      auto v = a ? json::parse(*a, ec) : json::value();
+      if (!a || ec || !v.is_object()) return release(), Out(err(Errc::unavailable, std::format("replica {} did not send its tenants and schemas, nothing was changed: all replicas must be running", id)));
+      auto merged = all;
+      auto before = conflicts.size();
+      ids = std::max(ids, jsonu::num<std::uint64_t>(jsonu::obj(v.as_object(), "schemas"), "next_id", 1));
+      merge_definitions(merged, v.as_object(), id, conflicts);
+      if (conflicts.size() == before) all = std::move(merged);
+    }
+    if (!conflicts.empty() && !jsonu::boolean(req, "force", false)) {
+      std::string m = "the replicas have different definitions, nothing was changed. Make them equal, or use force to take those of this replica (" + std::to_string(o.id) + "):";
+      for (std::size_t i = 0; i < conflicts.size() && i < 20; ++i) m += "\n  " + conflicts[i];
+      return release(), Out(err(Errc::conflict, m));
+    }
+    auto& s = all.at("schemas").as_object();
+    s["next_id"] = std::max(ids, jsonu::num<std::uint64_t>(s, "next_id", 1));
+    entry = {{"op", op}, {"tenants", all.at("tenants")}, {"schemas", all.at("schemas")}};
+  } else {
+    if (op == "tenant.delete" && jsonu::boolean(req, "purge", false) && broker.tenants().exists(name)) {
+      std::vector<std::pair<const char*, std::string>> gone;
+      {
+        std::lock_guard lk(mu);
+        for (auto& [_, res] : meta_state)
+          if (res.name.starts_with(name + ".")) gone.emplace_back(res.stream ? "stream.delete" : "queue.delete", res.name);
+      }
+      for (auto& [what, n] : gone) {
+        auto r = admin(&who, json::object{{"op", what}, {"name", n}});
+        if (r && !*r) return Out(std::unexpected(r->error()));
+        ++purged;
+      }
+    }
+    entry = {{"op", "define"}, {"request", req}, {"at", now_ms()}};
+  }
+  auto at = std::make_shared<std::atomic<std::uint64_t>>(0);
+  auto r = wait([&](Replication::Done d) {
+    meta->propose(json::serialize(entry), [d, at, self = shared_from_this()](const raft::Result& res) {
+      *at = res.index;
+      if (res.ok()) d({});
+      else d(std::unexpected(write_error("the cluster metadata", res, self->client_addr(res.leader))));
+    });
+  });
+  if (!r) return Out(std::unexpected(r.error()));
+  if (share) return Out(json::value(json::object{{"ok", true}, {"shared", true}}));
+  std::optional<Out> out;
+  {
+    std::lock_guard lk(mu);
+    if (auto it = outcomes.find(*at); it != outcomes.end()) out = std::move(it->second), outcomes.erase(it);
+  }
+  if (!out) return Out(err(Errc::unavailable, "outcome unknown: the leadership of the metadata moved; look before trying again"));
+  return answer(std::move(*out), purged);
+}
+
+void Replication::Impl::show_exchanges() {
+  std::map<std::string, SharedExchange> want;
+  {
+    std::lock_guard lk(mu);
+    want = shared_exchanges;
+  }
+  for (auto& ex : broker.exchanges())
+    if (ex->config().shared && !want.contains(ex->config().name)) broker.drop_shared_exchange(ex->config().name);
+  for (auto& [name, x] : want) {
+    auto c = ExchangeConfig::from_json(x.config);
+    if (!c) continue;
+    std::vector<Binding> bs;
+    for (auto& b : x.bindings)
+      if (auto y = Binding::from_json(b)) bs.push_back(std::move(*y));
+    broker.put_shared_exchange(*c, bs);
+  }
+}
+
+// exchange.declare with "shared", and everything about an exchange that is shared.
+std::optional<Result<json::value>> Replication::Impl::exchange_admin(const auth::Principal& who, const std::string& op, const std::string& name,
+                                                                     const json::object& cfg, const json::object& req) {
+  using Out = Result<json::value>;
+  bool binds = op == "bind" || op == "unbind";
+  if (!binds && op != "exchange.declare" && op != "exchange.delete") return std::nullopt;
+  auto ex = binds ? jsonu::str(req, "exchange") : name;
+  bool known = shares(ex);
+  if (!known && !(op == "exchange.declare" && jsonu::boolean(cfg, "shared", false))) return std::nullopt;
+  std::optional<Binding> b;
+  if (binds) {
+    auto x = Binding::from_json(jsonu::obj(req, "binding"));
+    if (!x) return Out(std::unexpected(x.error()));
+    b = std::move(*x);
+  }
+  bool allowed = who.can_manage(ex) && (!b || who.can_manage(b->destination));
+  log::audit(who.name, op, ex, allowed);
+  if (!allowed) return Out(err(Errc::forbidden, std::format("{} is not permitted to {} {}", who.name, op, ex)));
+  auto ok = [] { return Out(json::value(json::object{{"ok", true}})); };
+  json::object entry;
+  if (op == "exchange.declare") {
+    auto c = ExchangeConfig::from_json(cfg);
+    if (!c) return Out(std::unexpected(c.error()));
+    if (known) {
+      c->shared = true;  // programs may go on declaring it as before
+      std::lock_guard lk(mu);
+      auto it = shared_exchanges.find(ex);
+      if (it != shared_exchanges.end() && it->second.config == c->to_json()) return ok();
+      return Out(err(Errc::already_exists, "exchange " + ex + " already exists with a different configuration"));
+    }
+    if (broker.exchange(ex)) return Out(err(Errc::already_exists, "exchange " + ex + " already exists on this node only; delete it first to share one of this name"));
+    if (!c->alternate_exchange.empty() && !shares(c->alternate_exchange))
+      return Out(err(Errc::invalid_argument, "the alternate exchange of a shared exchange must be shared too, and declared first"));
+    if (auto limit = broker.config().max_exchanges; limit && broker.exchanges().size() >= limit) return Out(err(Errc::limit_exceeded, "max_exchanges reached"));
+    entry = {{"op", "exchange.put"}, {"config", c->to_json()}};
+  } else if (op == "exchange.delete") {
+    entry = {{"op", op}, {"name", ex}};
+  } else {
+    auto now = broker.exchange(ex);
+    if (!now) return Out(err(Errc::unavailable, "exchange " + ex + " is not open on this node yet; retry"));
+    auto bs = now->bindings();
+    bool there = std::ranges::find(bs, *b) != bs.end();
+    if (op == "unbind") {
+      if (!there && meta_sm.is_leader) return Out(err(Errc::not_found, "binding not found"));
+    } else {
+      if (there) return ok();
+      if (auto r = Exchange(now->config()).bind(*b); !r) return Out(std::unexpected(r.error()));
+      std::lock_guard lk(mu);
+      if (!can_bind_locked(b->to_json()))
+        return Out(err(Errc::invalid_argument, std::format("a shared exchange leads to replicated queues and streams and to other shared exchanges; {} {} is none", to_string(b->kind), b->destination)));
+    }
+    entry = {{"op", "exchange." + op}, {"exchange", ex}, {"binding", b->to_json()}};
+  }
+  if (!meta_sm.is_leader) return Out(std::unexpected(not_leader_error("the cluster metadata", meta_sm.leader, client_addr(meta_sm.leader))));
+  if (auto r = level_reached(op); !r) return Out(std::unexpected(r.error()));
+  auto r = wait([&](Replication::Done d) {
+    meta->propose(json::serialize(entry), [d, self = shared_from_this()](const raft::Result& res) {
+      if (res.ok()) d({});
+      else d(std::unexpected(write_error("the cluster metadata", res, self->client_addr(res.leader))));
+    });
+  });
+  return r ? ok() : Out(std::unexpected(r.error()));
 }
 
 std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, const json::object& req) {
@@ -1443,6 +1835,8 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
     return Result<json::value>(json::value(std::move(st)));
   }
   if (op.starts_with("replicas.")) return member_admin(who, op, req);
+  if (auto r = definitions_admin(who, op, req)) return r;
+  if (auto r = exchange_admin(who, op, name, cfg, req)) return r;
   if (auto r = stream_admin(who, op, name, cfg, req)) return r;
   if (op == "queue.create" && jsonu::num<std::uint32_t>(cfg, "replicas", 1) > 1) {
     if (!who.can_manage(name)) return Result<json::value>(err(Errc::forbidden, "not permitted: queue.create " + name));

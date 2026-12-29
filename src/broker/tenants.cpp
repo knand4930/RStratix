@@ -59,7 +59,10 @@ Result<TenantQuotas> TenantQuotas::from_json(const json::object& o) {
   return q;
 }
 
-TenantStore::TenantStore(std::string file, Unknown unknown) : file_(std::move(file)), unknown_(unknown) { load(); }
+TenantStore::TenantStore(std::string file, Unknown unknown) : file_(std::move(file)), unknown_(unknown) {
+  load();
+  loading_ = false;
+}
 
 bool TenantStore::valid_name(std::string_view n) {
   if (n.empty() || n.size() > 64) return false;
@@ -76,23 +79,46 @@ void TenantStore::load() {
   boost::system::error_code ec;
   auto v = json::parse(body, ec);
   if (ec || !v.is_object()) return;
-  for (auto& kv : v.as_object()) {
+  replace(v.as_object());
+}
+
+void TenantStore::replace(const json::object& all) {
+  std::lock_guard lk(mu_);
+  std::map<std::string, Tenant> next;
+  for (auto& kv : all) {
     if (!kv.value().is_object()) continue;
     auto& o = kv.value().as_object();
+    std::string name(kv.key());
     Tenant t;
+    if (auto it = t_.find(name); it != t_.end()) t = std::move(it->second), t_.erase(it);
     t.description = jsonu::str(o, "description");
     t.created_ms = jsonu::num<std::int64_t>(o, "created_ms", 0);
     if (auto q = TenantQuotas::from_json(jsonu::obj(o, "quotas"))) t.q = *q;
     apply_quotas(t);
-    t_[std::string(kv.key())] = std::move(t);
+    next[name] = std::move(t);
   }
+  for (auto& [_, t] : t_) t.q = {}, apply_quotas(t);  // their queues may keep the meter until the next refresh
+  bool changed = !loading_;
+  t_ = std::move(next);
   count_ = t_.size();
+  if (!t_.empty()) used_ = true;
+  if (changed) (void)save();
+}
+
+json::object TenantStore::definitions() const {
+  std::lock_guard lk(mu_);
+  return definitions_locked();
+}
+
+json::object TenantStore::definitions_locked() const {
+  json::object root;
+  for (auto& [n, t] : t_) root[n] = json::object{{"description", t.description}, {"created_ms", t.created_ms}, {"quotas", t.q.to_json()}};
+  return root;
 }
 
 Result<void> TenantStore::save() const {
-  json::object root;
-  for (auto& [n, t] : t_) root[n] = json::object{{"description", t.description}, {"created_ms", t.created_ms}, {"quotas", t.q.to_json()}};
-  auto body = json::serialize(root);
+  if (file_.empty()) return {};
+  auto body = json::serialize(definitions_locked());
   std::filesystem::create_directories(std::filesystem::path(file_).parent_path());
   try {
     write_durable(file_, body);
@@ -114,13 +140,13 @@ TenantStore::Tenant* TenantStore::find_locked(const std::string& n) {
   return it == t_.end() ? nullptr : &it->second;
 }
 
-Result<void> TenantStore::create(const std::string& name, TenantQuotas q, std::string description) {
+Result<void> TenantStore::create(const std::string& name, TenantQuotas q, std::string description, std::int64_t at_ms) {
   if (!valid_name(name)) return err(Errc::invalid_argument, "tenant names use a-z, 0-9, '-' and '_' (1-64 characters)");
   std::lock_guard lk(mu_);
   if (t_.contains(name)) return err(Errc::already_exists, "tenant " + name + " exists");
   Tenant t;
   t.description = std::move(description);
-  t.created_ms = now_ms();
+  t.created_ms = at_ms ? at_ms : now_ms();
   t.q = q;
   apply_quotas(t);
   t_[name] = std::move(t);

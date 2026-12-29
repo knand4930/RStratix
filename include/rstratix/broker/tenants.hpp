@@ -44,12 +44,15 @@ class TenantStore {
  public:
   // What becomes of a login whose tenant is not registered here.
   enum class Unknown : std::uint8_t { refuse, label, automatic };  // automatic: refuse once a tenant was registered
-  explicit TenantStore(std::string file, Unknown unknown = Unknown::automatic);
+  explicit TenantStore(std::string file, Unknown unknown = Unknown::automatic);  // no file: in memory only
 
-  Result<void> create(const std::string& name, TenantQuotas q, std::string description = {});
+  Result<void> create(const std::string& name, TenantQuotas q, std::string description = {}, std::int64_t at_ms = 0);
   Result<void> update(const std::string& name, TenantQuotas q);
   Result<void> remove(const std::string& name);
   bool exists(const std::string& name) const;
+  // All definitions, as in the file. replace() keeps the usage and meters of known tenants.
+  boost::json::object definitions() const;
+  void replace(const boost::json::object& all);
   // Every login asks this: true = the principal is confined to its tenant's namespace, false
   // = it has none. A tenant this node does not know is an error, not freedom: it may be
   // registered on another node only, or be deleted.
@@ -93,11 +96,13 @@ class TenantStore {
   };
   Result<void> save() const;
   void load();
+  boost::json::object definitions_locked() const;
   Tenant* find_locked(const std::string& n);
   Result<void> check_locked(const std::string& name, Tenant& t, const char* what, std::uint64_t current, std::uint64_t add);
   static void apply_quotas(Tenant& t);
   std::string file_;
   const Unknown unknown_;
+  bool loading_ = true;  // in the constructor
   bool used_ = false;  // a tenant was registered here once
   mutable std::mutex mu_;
   std::map<std::string, Tenant> t_;

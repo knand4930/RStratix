@@ -542,8 +542,18 @@ void SchemaRegistry::load() {
   } catch (...) {
     return;
   }
-  if (!v.is_object()) return;
-  auto& o = v.as_object();
+  if (v.is_object()) read_locked(v.as_object());
+}
+
+void SchemaRegistry::replace(const json::object& all) {
+  std::lock_guard lk(mu_);
+  if (definitions_locked() == all) return;
+  read_locked(all);
+  (void)save();
+}
+
+void SchemaRegistry::read_locked(const json::object& o) {
+  subjects_.clear(), ids_.clear(), compat_.clear(), max_versions_.clear();
   next_id_ = jsonu::num<std::uint64_t>(o, "next_id", 1);
   for (auto& kv : jsonu::obj(o, "compatibility"))
     if (kv.value().is_string())
@@ -573,7 +583,12 @@ void SchemaRegistry::load() {
   }
 }
 
-Result<void> SchemaRegistry::save() const {
+json::object SchemaRegistry::definitions() const {
+  std::lock_guard lk(mu_);
+  return definitions_locked();
+}
+
+json::object SchemaRegistry::definitions_locked() const {
   json::object subjects;
   for (auto& [s, vs] : subjects_) {
     json::array a;
@@ -583,7 +598,12 @@ Result<void> SchemaRegistry::save() const {
   json::object compat, maxv;
   for (auto& [s, c] : compat_) compat[s] = to_string(c);
   for (auto& [s, n] : max_versions_) maxv[s] = n;
-  auto body = json::serialize(json::object{{"next_id", next_id_}, {"compatibility", compat}, {"max_versions", maxv}, {"subjects", subjects}});
+  return {{"next_id", next_id_}, {"compatibility", compat}, {"max_versions", maxv}, {"subjects", subjects}};
+}
+
+Result<void> SchemaRegistry::save() const {
+  if (file_.empty()) return {};
+  auto body = json::serialize(definitions_locked());
   std::filesystem::create_directories(std::filesystem::path(file_).parent_path());
   try {
     write_durable(file_, body);
@@ -633,7 +653,8 @@ std::vector<std::string> SchemaRegistry::check_locked(const std::string& subject
   return out;
 }
 
-Result<SchemaVersion> SchemaRegistry::register_schema(const std::string& subject, const std::string& text, const std::string& type) {
+Result<SchemaVersion> SchemaRegistry::register_schema(const std::string& subject, const std::string& text, const std::string& type,
+                                                     std::int64_t at_ms) {
   if (subject.empty() || subject.size() > 255) return err(Errc::invalid_argument, "subject must be 1-255 characters");
   if (type != "JSON") return err(Errc::invalid_argument, "schema type " + type + " is not supported (JSON)");
   json::value parsed;
@@ -661,7 +682,7 @@ Result<SchemaVersion> SchemaRegistry::register_schema(const std::string& subject
   sv.version = maxv + 1;
   sv.type = type;
   sv.text = canonical;
-  sv.created_ms = now_ms();
+  sv.created_ms = at_ms ? at_ms : now_ms();
   sv.compiled = *compiled;
   ids_[sv.id] = {subject, sv.version};
   subjects_[subject].push_back(sv);

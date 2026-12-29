@@ -151,12 +151,16 @@ Done (v0.5):
     ([REPLICATION.md](REPLICATION.md#change-or-empty-a-queue)); `rsxctl queue update`;
   - exchanges that lead to replicated queues and streams, over TCP, QUIC, HTTP and UDP
     ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams));
+  - exchanges and bindings declared once for the whole cluster ([REPLICATION.md](REPLICATION.md#shared-exchanges)),
+    and tenants and schemas too ([REPLICATION.md](REPLICATION.md#shared-tenants-and-schemas));
   - fix: with alternate exchanges, a dead letter could also reach a queue it was not meant for;
     one with two ways to the same deduplicating queue was never delivered;
   - fix: closing a C++ client dropped acks it had been given just before, so finished jobs were
     done again;
   - fix: a client that sent small requests without a pause could keep its thread: other clients of
     that thread waited for seconds, and `cache_threading = auto` added no threads;
+  - fix: a background service that crashed in the moment of its start was shown as running and never
+    restarted;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
 
 Next:

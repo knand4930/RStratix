@@ -24,7 +24,7 @@ for debug and audit output.
 | tls | `tests/test_tls.cpp` | TLS with CA verification, mandatory client certificates, cert subject → RBAC principal, wrong-CA rejection |
 | tokens | `tests/test_tokens.cpp` | create/verify/expire/revoke, secrets never on disk, rotation with grace, IP and cluster scope, custom roles, LWW replication |
 | logging | `tests/test_logging.cpp` | structured records, filters, trace scope, async rotating files, history beyond the ring, live subscription |
-| services | `tests/test_services.cpp` | lifecycle, dependencies, cascade, disable, crash detection and backoff restart with limit, /proc introspection |
+| services | `tests/test_services.cpp` | lifecycle, dependencies, cascade, disable, crash detection and backoff restart with limit, a crash during the start, /proc introspection |
 | control-plane | `tests/test_control_plane.cpp` | bootstrap token, RBAC, privilege escalation, revocation closes sessions, logs by request id, metrics, diagnostics, alerts + webhook, CLI binary |
 | cluster | `tests/test_cluster.cpp` | three nodes: membership, coordinator, token replication + revocation, forwarding, node scope, drain, log fan-out, failure detection, removal, forged RPC |
 | auth-policies | `tests/test_auth_policies.cpp` | Argon2id, users + lockout, config validation, per-surface policies, separate listeners, persisted config + restore, `generate --token` menu |
@@ -35,7 +35,8 @@ for debug and audit output.
 | transports | `tests/test_transports.cpp` | QUIC: publishes, pushes, multi-megabyte messages, parallel producers, certificate checks, mutual TLS identity, allowlist, listener stop; UDP: answers, repeats, fragments, garbage, answer size, permissions |
 | exactly-once | `tests/test_exactly_once.cpp` | producer sequences (window expired, restart, lost state file, per partition), `stream.producers` / `stream.lookup`, ordered publishing, concurrent transactions |
 | partition leaders | `tests/test_partition_leaders.cpp` | streams with several leaders: publishing through any node, failover, balance, consumer groups |
-| replicated queues | `tests/test_replicated_queue.cpp` | three complete nodes: purge on every copy, jobs in work stay, failover, purge under load; update with a node down, a snapshot and a restart; exchanges with replicated and local targets while nodes stop, alternate exchanges, two ways to one queue, one target in order and once while its leader moves; leaderships shared |
+| replicated queues | `tests/test_replicated_queue.cpp` | three complete nodes: purge on every copy, jobs in work stay, failover, purge under load; update with a node down, a snapshot and a restart; exchanges with replicated and local targets while nodes stop, alternate exchanges, two ways to one queue, one target in order and once while its leader moves, shared exchanges through a snapshot, a restart and a deleted queue; leaderships shared |
+| shared definitions | `tests/test_shared_definitions.cpp` | tenants and schemas shared by three nodes: conflicts refused, 1,000 registrations through all nodes with unique ids, changes while sharing begins, a node that was down, restart, purge |
 | cluster transactions | `tests/test_cluster_txn.cpp` | `publish_txn` over replicated streams and queues: all or nothing, leader changes, limits |
 | kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions on one node and on three (every coordinator and leader stopped between any two steps, checkpoints, timeouts), restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
 | trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |

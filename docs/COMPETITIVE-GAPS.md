@@ -15,7 +15,8 @@ or **partly closed**, with the tests that show it.
 - **Ahead in scope:** one server has streams, queues, exchanges, a Kafka gateway and a Redis-protocol cache. We know of no other product in this list that offers all of them in one server, but this was not checked feature by feature.
 - **Level:** Raft replication, dynamic membership, several leaders per stream, Kafka transactions on a cluster, S3 tiering, tenant quotas, priorities, delays, retry backoff and deduplication all exist in the code.
 - **Closed while this report was written:** batches that wait (`linger`), a crash of the Kafka transaction coordinator (below), dead letters for a replicated queue were lost (gap 1), a tenant's token was not confined on a node that did not know the tenant (first part of gap 2), and new certificates needed a restart (first part of gap 8).
-- **Behind on cluster-wide state:** tenants, schemas, exchanges and bindings live on one node.
+- **Behind on cluster-wide state:** in 0.17, tenants, schemas, exchanges and bindings live on one node. 0.18 (not
+  released yet) can share them; pipelines stay per node.
 - **Behind on operations:** no upgrade gate, no backup of a running node, no automatic replacement of a dead replica.
 - **Behind on scale-out:** every replicated queue or stream has a copy on every voter, so more nodes do not add storage.
 - **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
@@ -76,10 +77,10 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | Order | Gap | Who has it | Risk | Effort |
 |---|---|---|---|---|
 | 1 | [Safe dead-lettering with replicated queues](#1-safe-dead-lettering-with-replicated-queues) | RabbitMQ | **closed** | – |
-| 2 | [Tenants and schemas shared by the cluster](#2-tenants-and-schemas-shared-by-the-cluster) | Redpanda, Pulsar (schemas); RabbitMQ (definitions) | medium (**partly closed**: logins fail closed) | M |
+| 2 | [Tenants and schemas shared by the cluster](#2-tenants-and-schemas-shared-by-the-cluster) | Redpanda, Pulsar (schemas); RabbitMQ (definitions) | **closed** for 0.18 | M |
 | 3 | [A passed endurance run](#3-a-passed-endurance-run) | others: not checked | high | S code, days of running |
 | 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | high | M |
-| 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | medium (**partly closed**: routing) | M |
+| 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | medium (**partly closed**: routing, shared exchanges) | M |
 | 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders) | M |
 | 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | medium | M |
 | 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
@@ -103,7 +104,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 2. Tenants and schemas shared by the cluster
 
-- **Status now:** **Partly closed.** A login whose tenant the node does not know is refused on every protocol, on cluster members and wherever a tenant was ever registered (`unknown_tenant`, [TENANTS.md](TENANTS.md#model); test `tenants/a tenant this node does not know…`). Before, such a token was limited by its roles only. Still open: schemas and tenants are files on each node, `meta/schemas.json` and `meta/tenants.json`, and schema ids come from a local counter (`src/broker/schema.cpp:636`). Gossip carries tokens, users and roles only (`src/node/cluster.cpp:344-384`).
+- **Status now:** **Closed** for 0.18 (not released yet): `definitions.share` puts the tenants and schemas of all nodes together, refuses conflicts, and keeps them in the metadata group from then on ([REPLICATION.md](REPLICATION.md#shared-tenants-and-schemas); tests `shared definitions/…`). A login whose tenant the node does not know is refused on every protocol, on cluster members and wherever a tenant was ever registered (`unknown_tenant`, [TENANTS.md](TENANTS.md#model); test `tenants/a tenant this node does not know…`). Before, such a token was limited by its roles only. Still open: limits count per node, and sharing is not the default.
 - **Who does better:** Redpanda stores schemas in a replicated topic and any broker accepts writes ([schema registry](https://docs.redpanda.com/current/manage/schema-reg/schema-reg-overview/)). RabbitMQ keeps users, virtual hosts and policies as cluster-wide [definitions](https://www.rabbitmq.com/docs/definitions). Pulsar has a built-in [registry](https://pulsar.apache.org/docs/next/admin-api-schemas/).
 - **Gap:** Functional and security. Each tenant has to be created on every node. One schema id can mean different schemas on different nodes.
 - **Root cause:** Both stores are older than the metadata Raft group.
@@ -111,9 +112,9 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 - **Architecture change:** New record types in `MetaSM` (`src/node/replication.cpp:1225-1320`), including its snapshot. Ids are assigned when the entry is applied.
 - **Plan:**
   1. Fail closed for unknown tenants on all surfaces (done).
-  2. Add tenant records to the metadata group.
-  3. Add schema records and move id assignment.
-  4. Import existing files once, and report conflicts instead of guessing.
+  2. ~~Add tenant records to the metadata group.~~ Done for 0.18.
+  3. ~~Add schema records and move id assignment.~~ Done for 0.18.
+  4. ~~Import existing files once, and report conflicts instead of guessing.~~ Done for 0.18.
 - **Dependencies and risks:** Unknown metadata records are ignored by older versions, so gap 4 should come first or together. Failing closed can lock out a token that works today by accident; name this in the release notes.
 - **Tests:** Three nodes: create a tenant on one, log in on each other node over TCP, HTTP, UDP and Kafka. Register schemas on two nodes at once. Fail over and validate again.
 - **Acceptance criteria:** A tenant token reads or writes nothing outside its tenant on any node. After 1,000 schema registrations spread over three nodes, every id gives the same schema everywhere, also after a restart.
@@ -154,7 +155,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 5. Exchanges that reach replicated queues
 
-- **Status now:** **Partly closed** for 0.18 (not released yet). Exchanges reach replicated queues and streams from any node, over TCP, QUIC, HTTP and UDP: all replicated targets or none, through the transaction log ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams); tests `replicated exchange/…`, `transports/…`). `queue.update` and `queue.purge` work. Still open: exchanges, bindings and pipelines are declared per node, HTTP publish to a replicated queue itself is refused, and so is federation into one.
+- **Status now:** **Partly closed** for 0.18 (not released yet). Exchanges reach replicated queues and streams from any node, over TCP, QUIC, HTTP and UDP: all replicated targets or none, through the transaction log ([REPLICATION.md](REPLICATION.md#exchanges-that-lead-to-replicated-queues-and-streams); tests `replicated exchange/…`, `transports/…`). `queue.update` and `queue.purge` work. [Shared exchanges](REPLICATION.md#shared-exchanges) are declared once for all nodes, with their bindings. Still open: pipelines are declared per node, HTTP publish to a replicated queue itself is refused, and so is federation into one.
 - **Who does better:** RabbitMQ replicates exchanges, bindings and policies to all nodes ([definitions](https://www.rabbitmq.com/docs/definitions)), and a client on any node reaches any queue ([clustering](https://www.rabbitmq.com/docs/clustering)).
 - **Gap:** Functional. An application must choose between routing and replication.
 - **Root cause:** Replication was added below the publish call for direct publishes only. `Broker` cannot reach the leader by itself.
@@ -164,7 +165,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
   1. Refuse the binding that cannot work, as a stopgap.
   2. Add the publish hook, shared with gap 1.
   3. Route replicated targets through it; use the transaction path when one message has several targets.
-  4. Replicate the topology.
+  4. ~~Replicate the topology.~~ Done for 0.18, except pipelines.
   5. ~~Add purge and update entries for queues, like those for streams.~~ Done for 0.18.
 - **Dependencies and risks:** Gap 4 for the new entries. A partial fan-out needs a clear rule: all targets or an error.
 - **Tests:** Direct, topic, fanout and headers exchanges with mixed targets. Leader change during fan-out. Declare on one node, publish on another.

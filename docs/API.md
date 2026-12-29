@@ -140,7 +140,8 @@ stream answer fetches; its copy may lag behind the leader's.
 `dedup_window_ms`, `dispatch_scan_limit`, `segment_bytes`, `fsync`.
 
 **Exchange**: `name`, `type` (`direct`|`topic`|`fanout`|`headers`|`consistent_hash`),
-`durable`, `auto_delete`, `internal`, `alternate_exchange`.
+`durable`, `auto_delete`, `internal`, `alternate_exchange`, `shared`
+([the same on every node](REPLICATION.md#shared-exchanges)).
 **Binding**: `kind` (`queue`|`stream`|`exchange`), `destination`, `key` (routing key,
 pattern, or weight for `consistent_hash`), `args` (headers match; an empty value means
 "header present"), `match` (`all`|`any`).

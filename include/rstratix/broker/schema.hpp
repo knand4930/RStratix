@@ -60,15 +60,18 @@ struct SchemaVersion {
 class SchemaRegistry {
  public:
   // `file` holds the registry (rewritten atomically on every change; changes are rare).
-  explicit SchemaRegistry(std::string file);
+  explicit SchemaRegistry(std::string file);  // no file: in memory only
 
   // Registers a schema under a subject. The same schema again returns the existing
   // version. Rejected when invalid or incompatible under the subject's policy.
-  Result<SchemaVersion> register_schema(const std::string& subject, const std::string& text, const std::string& type = "JSON");
+  Result<SchemaVersion> register_schema(const std::string& subject, const std::string& text, const std::string& type = "JSON",
+                                        std::int64_t at_ms = 0);
   Result<SchemaVersion> by_id(std::uint64_t id) const;  // deleted versions stay resolvable by id
   Result<SchemaVersion> get(const std::string& subject, std::optional<std::uint32_t> version) const;  // nullopt = latest live
   std::vector<SchemaVersion> versions(const std::string& subject, bool include_deleted = false) const;
   std::vector<std::string> subjects() const;
+  boost::json::object definitions() const;  // everything, as in the file
+  void replace(const boost::json::object& all);
   // Soft delete (still resolvable by id for consumers); permanent = forget entirely.
   Result<std::size_t> remove(const std::string& subject, std::optional<std::uint32_t> version, bool permanent);
   // Incompatibilities of `text` against the subject under its policy (empty = OK).
@@ -85,6 +88,8 @@ class SchemaRegistry {
  private:
   void load();
   Result<void> save() const;
+  void read_locked(const boost::json::object& all);
+  boost::json::object definitions_locked() const;
   std::vector<SchemaVersion*> live_locked(const std::string& subject);
   std::vector<std::string> check_locked(const std::string& subject, const JsonSchema& candidate) const;
 

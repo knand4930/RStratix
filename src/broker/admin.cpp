@@ -42,6 +42,54 @@ json::object queue_info_all(const std::vector<std::shared_ptr<Queue>>& all) {
 
 }  // namespace
 
+bool Broker::changes_definitions(const std::string& op, const json::object& req) {
+  return op == "tenant.create" || op == "tenant.update" || op == "tenant.delete" || op == "schema.register" || op == "schema.delete" ||
+         (op == "schema.config" && (req.contains("compatibility") || req.contains("max_versions")));
+}
+
+static Result<json::value> change(TenantStore& ts, SchemaRegistry& reg, const json::object& req, std::int64_t at);
+Result<json::value> Broker::change_definitions(TenantStore& ts, SchemaRegistry& reg, const json::object& req, std::int64_t at) {
+  try {
+    return change(ts, reg, req, at);
+  } catch (const std::exception& e) {  // a value of the wrong kind
+    return err(Errc::invalid_argument, std::string("invalid request: ") + e.what());
+  }
+}
+
+static Result<json::value> change(TenantStore& ts, SchemaRegistry& reg, const json::object& req, std::int64_t at) {
+  auto op = jsonu::str(req, "op");
+  if (op.starts_with("tenant.")) {
+    auto name = jsonu::str(req, "name");
+    if (op == "tenant.delete") return wrap(ts.remove(name));
+    auto q = TenantQuotas::from_json(jsonu::obj(req, "quotas"));
+    if (!q) return std::unexpected(q.error());
+    return wrap(op == "tenant.create" ? ts.create(name, *q, jsonu::str(req, "description"), at) : ts.update(name, *q));
+  }
+  auto subject = jsonu::str(req, "subject");
+  if (op == "schema.register") {
+    auto it = req.find("schema");
+    auto text = it == req.end() ? std::string() : it->value().is_string() ? std::string(it->value().as_string()) : json::serialize(it->value());
+    auto sv = reg.register_schema(subject, text, jsonu::str(req, "type", "JSON"), at);
+    if (!sv) return std::unexpected(sv.error());
+    return json::value(sv->to_json(false));
+  }
+  if (op == "schema.delete") {
+    std::optional<std::uint32_t> version;
+    if (auto it = req.find("version"); it != req.end() && !(it->value().is_string() && it->value().as_string() == "latest"))
+      version = it->value().to_number<std::uint32_t>();
+    auto n = reg.remove(subject, version, jsonu::boolean(req, "permanent", false));
+    if (!n) return std::unexpected(n.error());
+    return json::value(json::object{{"ok", true}, {"deleted", *n}});
+  }
+  if (req.contains("compatibility")) {
+    auto c = compatibility_from(jsonu::str(req, "compatibility"));
+    if (!c) return err(Errc::invalid_argument, "compatibility must be NONE, BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL or FULL_TRANSITIVE");
+    (void)reg.set_compatibility(subject, *c);
+  }
+  if (req.contains("max_versions")) (void)reg.set_max_versions(subject, jsonu::num<std::uint32_t>(req, "max_versions", 0));
+  return json::value(json::object{{"subject", subject}, {"compatibility", to_string(reg.compatibility(subject))}});
+}
+
 Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json::object& req) {
   auto op = jsonu::str(req, "op");
   auto name = jsonu::str(req, "name");
@@ -90,10 +138,7 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
     }
     if (auto r = require(who.is_admin(), who, op, tname); !r) return std::unexpected(r.error());
     if (op == "tenant.create" || op == "tenant.update") {
-      auto q = TenantQuotas::from_json(jsonu::obj(req, "quotas"));
-      if (!q) return std::unexpected(q.error());
-      auto r = op == "tenant.create" ? ts.create(tname, *q, jsonu::str(req, "description")) : ts.update(tname, *q);
-      if (!r) return std::unexpected(r.error());
+      if (auto r = Broker::change_definitions(ts, b.schemas(), req, now_ms()); !r) return r;
       log::audit(who.name, op, tname, true, {{"tenant", tname}});
       return json::value(ts.info(tname));
     }
@@ -101,7 +146,7 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
       if (!ts.exists(tname)) return err(Errc::not_found, "unknown tenant " + tname);
       std::size_t purged = 0;
       if (jsonu::boolean(req, "purge", false)) purged = b.purge_tenant(tname);
-      if (auto r = ts.remove(tname); !r) return std::unexpected(r.error());
+      if (auto r = Broker::change_definitions(ts, b.schemas(), req, now_ms()); !r) return r;
       log::audit(who.name, op, tname, true, {{"tenant", tname}, {"purged", std::to_string(purged)}});
       return json::value(json::object{{"ok", true}, {"purged_resources", purged}});
     }
@@ -124,9 +169,7 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
     };
     if (op == "schema.register") {
       if (auto r = require(who.can_manage(subject), who, op, subject); !r) return std::unexpected(r.error());
-      auto sv = reg.register_schema(subject, text_of(), jsonu::str(req, "type", "JSON"));
-      if (!sv) return std::unexpected(sv.error());
-      return json::value(sv->to_json(false));
+      return Broker::change_definitions(b.tenants(), reg, req, now_ms());
     }
     if (op == "schema.check") {
       auto bad = reg.check(subject, text_of());
@@ -147,19 +190,12 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
     if (op == "schema.subjects") return json::value(jsonu::to_array(reg.subjects()));
     if (op == "schema.delete") {
       if (auto r = require(who.can_manage(subject), who, op, subject); !r) return std::unexpected(r.error());
-      auto n = reg.remove(subject, version_of(), jsonu::boolean(req, "permanent", false));
-      if (!n) return std::unexpected(n.error());
-      return json::value(json::object{{"ok", true}, {"deleted", *n}});
+      return Broker::change_definitions(b.tenants(), reg, req, now_ms());
     }
     if (op == "schema.config") {  // get, or set compatibility / max_versions
       if (req.contains("compatibility") || req.contains("max_versions")) {
         if (auto r = require(who.can_manage(subject.empty() ? "*" : subject), who, op, subject); !r) return std::unexpected(r.error());
-        if (req.contains("compatibility")) {
-          auto c = compatibility_from(jsonu::str(req, "compatibility"));
-          if (!c) return err(Errc::invalid_argument, "compatibility must be NONE, BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL or FULL_TRANSITIVE");
-          (void)reg.set_compatibility(subject, *c);
-        }
-        if (req.contains("max_versions")) (void)reg.set_max_versions(subject, jsonu::num<std::uint32_t>(req, "max_versions", 0));
+        return Broker::change_definitions(b.tenants(), reg, req, now_ms());
       }
       return json::value(json::object{{"subject", subject}, {"compatibility", to_string(reg.compatibility(subject))}});
     }

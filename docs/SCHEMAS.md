@@ -143,8 +143,9 @@ as the broker, so producers catch errors before sending.
 - JSON Schema only. **Protocol Buffers** support (a `.proto` parser, field-number
   compatibility rules, wire-format validation) is the next step. **Avro** would need a
   dependency the project does not have yet.
-- The registry is per node. It is not yet replicated across a cluster; register the same
-  schemas on every node.
+- The registry is per node, unless the cluster
+  [shares its schemas](REPLICATION.md#shared-tenants-and-schemas) (from 0.18, not released yet).
+  Otherwise register the same schemas on every node.
 - Consumers do not validate automatically: `SchemaCache::by_id` gives them the exact
   schema of each message.
 

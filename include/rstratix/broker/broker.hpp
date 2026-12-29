@@ -94,6 +94,16 @@ class Broker {
   Result<void> declare_exchange(const ExchangeConfig& cfg);
   Result<void> delete_exchange(const std::string& name);
   Result<void> bind(const std::string& exchange, const Binding& b);
+  // A change of tenants or schemas (tenant.create, .update, .delete, schema.register, .delete,
+  // .config), the same for a node of its own and for a cluster that shares them. No permission
+  // checks. The same request on the same definitions gives the same result (`at_ms`).
+  static Result<boost::json::value> change_definitions(TenantStore& tenants, SchemaRegistry& schemas, const boost::json::object& req, std::int64_t at_ms);
+  static bool changes_definitions(const std::string& op, const boost::json::object& req);
+  // Shared exchanges: called with what the metadata group decided, on every node. An exchange
+  // of this node with the same name is set aside, and comes back when the shared one goes.
+  void put_shared_exchange(const ExchangeConfig& cfg, const std::vector<Binding>& bindings);  // all of its bindings
+  void bind_shared(const std::string& exchange, const Binding& b, bool add);
+  void drop_shared_exchange(const std::string& name);
   Result<void> unbind(const std::string& exchange, const Binding& b);
   std::shared_ptr<Exchange> exchange(const std::string& name) const;
   std::vector<std::shared_ptr<Exchange>> exchanges() const;
@@ -161,6 +171,7 @@ class Broker {
   TenantStore& tenants() { return *tenants_; }
   void refresh_tenant_usage();  // every second from run_timers
   // Deletes every queue, stream and exchange in the tenant's namespace.
+  // Those of this node: replicated ones belong to the cluster.
   std::size_t purge_tenant(const std::string& tenant);
 
   // -------- queues
@@ -285,6 +296,7 @@ class Broker {
   mutable std::mutex ext_mu_;
   std::map<std::string, AdminExtension> admin_ext_;
   std::map<std::string, std::shared_ptr<Exchange>> exchanges_;
+  std::map<std::string, std::shared_ptr<Exchange>> set_aside_;  // mu_: this node's own, hidden by a shared one
   std::map<std::string, std::uint64_t> capture_ids_;  // target -> capture subscription ids (one per filter)
   std::multimap<std::string, std::uint64_t> capture_subs_;
 

@@ -35,6 +35,7 @@ struct ExchangeConfig {
   bool auto_delete = false;           // delete when the last binding is removed
   bool internal = false;              // only reachable through exchange-to-exchange bindings
   std::string alternate_exchange;     // receives unroutable messages
+  bool shared = false;                // the same on every node, kept by the cluster's metadata group
   boost::json::object to_json() const;
   static Result<ExchangeConfig> from_json(const boost::json::object& o);
 };
