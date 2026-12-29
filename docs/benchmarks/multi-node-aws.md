@@ -396,3 +396,45 @@ on each, every write flushed to disk on two nodes before the answer. Messages pe
   leaders: 3,950/s, p50 6.0 ms).
 - **When several leaders do help:** when the leader's processor or network is the limit rather
   than the disk. This was not measured here.
+
+## The code for 0.18 on four machines (2026-12-29)
+
+Not released yet. The same kind of machines: three nodes (m7a.medium, one per zone), a fourth as a separate
+broker or fourth replica, and one for the clients. Faults hit random nodes or, in the tests of
+streams and transactions, the leader: kill, network cut, power loss.
+
+### What is new in 0.18, under faults
+
+At the same time: publishing over HTTP on every node, publishing through a shared exchange, federation
+from the fourth machine into a replicated queue, workers over HTTP and WebSocket, and new tenants
+and schemas all the time.
+
+| Run | Faults | Messages confirmed | Lost | Came back after a confirmed ack | Tenants and schemas |
+|---|---|---|---|---|---|
+| 1, before the fixes below | 20 | 82,626 | **about 1,560** | 0 | **3 schemas lost, 1 id given twice** |
+| 2 | 13 | 61,061 | 0 | 0 | 940, all on every node |
+| 3 | 11 | 66,521 | 0 | 0 | 916, all on every node |
+
+**Found and fixed:** for about a tenth of a second after its start, and while stopping, a node confirmed
+messages to a shared exchange that it stored nowhere, and changes of tenants and schemas that only it had
+([what it does now](../REPLICATION.md#while-a-node-starts-or-stops)). 0.17.0 has neither feature. A
+node could also hang while stopping. The tests in one process had not shown any of this.
+
+### Everything else again
+
+| Test | Faults | Work | Lost or doubled | Longest pause in writes |
+|---|---|---|---|---|
+| Queue: leader cut off, minority split, all links cut | 3 | 8,749 messages | 0 | 1.9 s until a new leader |
+| Queue: leader killed while acks are confirmed, 3 runs | 3 | 3 × 200,000 messages | 0 | 1.2–1.6 s until a new leader |
+| Queue: power loss of the leader, then of another node | 2 | 27,276 messages | 0 | 2.5 s |
+| Queue: a node with an empty disk copies 1 million jobs in 50.7 s | | 1,002,127 messages | 0 | none; p99 4.6 ms meanwhile |
+| Stream, 1 leader | 7 | 1,683,120 messages | 0 | 3.0 s |
+| Stream, 6 leaders | 8 | 1,153,380 messages | 0 | 3.8 s |
+| `publish_txn` over two streams and a queue | 8 | 15,289 transactions | 0 | 2.6 s |
+| Every replica replaced in turn, 8 rounds, 256 MiB each | 6 | 916,840 messages, 18,673 jobs | 0 | 2.5 s |
+| **Upgrade from 0.17.0 while in use**, one node after the other | 3 restarts | 54,470 messages | 0 | not measured; 4 publishes failed and were reported |
+
+Speed of a queue: 465,000 messages/s published in batches; one at a time p50 2.8 ms, p99 3.4 ms;
+336,000/s consumed and acknowledged. The control-plane checks passed 19 of 19.
+
+**Not covered:** these runs take minutes. The new code has had no 24-hour run.

@@ -14,6 +14,8 @@ has the feature-by-feature evidence.
   of replicated queues can come back after they were acknowledged, or go to several workers
   ([details](REPLICATION.md#replicated-queues-over-http-and-websocket)). Other fixes are in the
   [roadmap](ROADMAP.md).
+- **The code for 0.18** passed the fault tests on four machines on 2026-12-29
+  ([report](benchmarks/multi-node-aws.md#the-code-for-018-on-four-machines-2026-12-29)), but has had no 24-hour run.
 - **No long run** of replicated streams, Kafka transactions, tiered storage or connectors.
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
