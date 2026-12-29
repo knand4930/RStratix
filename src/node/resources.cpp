@@ -410,7 +410,10 @@ void ResourceManager::measure_locked(std::int64_t now) {
     }
     sync_ewma_ms_ = sync_ewma_ms_ * 0.6 + sync_ms * 0.4;
   }
-  std::uint64_t lag = rt_.replication() ? rt_.replication()->max_follower_lag() : 0;
+  // Seen twice in a row: a node that is back from a restart catches up in much less than an
+  // interval, and slowing producers for the whole cooldown would only cost throughput.
+  std::uint64_t lag_now = rt_.replication() ? rt_.replication()->max_follower_lag() : 0;
+  auto lag = std::min(lag_now, std::exchange(prev_lag_, lag_now));
   auto& adm = b.admission();
   auto lim = [&](const char* n) -> double {
     auto& l = limits_[n];

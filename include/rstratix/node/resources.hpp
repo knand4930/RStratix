@@ -121,6 +121,7 @@ class ResourceManager {
   std::uint64_t prev_cpu_ticks_ = 0, prev_io_r_ = 0, prev_io_w_ = 0, prev_net_in_ = 0, prev_net_out_ = 0;
   std::int64_t prev_mono_us_ = 0;
   double cpu_ewma_ = 0, sync_ewma_ms_ = 0;
+  std::uint64_t prev_lag_ = 0;
   metrics::Histogram::Snapshot prev_sync_[2];
   std::uint64_t fd_base_ = 0, rss_base_ = 0;
   double per_conn_bytes_ = 6144;  // refined from measurements once enough connections exist

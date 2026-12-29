@@ -3502,9 +3502,10 @@ std::uint64_t Replication::max_follower_lag() const {
   std::uint64_t worst = 0;
   auto add = [&](const raft::GroupStatus& st) {
     // A follower that is down is not waited for: slowing producers would not help it. Nor is
-    // a new replica that is still copying.
+    // a new replica that is still copying. One that a new leader has heard from, but whose
+    // position it does not know yet, would count as missing the whole log.
     for (auto& p : st.peers)
-      if (p.active && p.id != st.id && std::ranges::find(st.learners, p.id) == st.learners.end()) worst = std::max(worst, p.lag);
+      if (p.active && (p.match || p.state != "probe") && p.id != st.id && std::ranges::find(st.learners, p.id) == st.learners.end()) worst = std::max(worst, p.lag);
   };
   std::lock_guard lk(impl_->mu);
   for (auto& [_, rep] : impl_->queues) add(rep->group->status());

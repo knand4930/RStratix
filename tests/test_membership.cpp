@@ -65,13 +65,14 @@ struct Load {
   std::uint64_t queued = 0;
   std::int64_t longest_ms = 0;  // the longest time a publish took, retries included
   std::atomic<bool> stop{false};
+  std::atomic<int> done{0};  // the size of `acked`, while it grows
   std::thread t;
   explicit Load(Cluster& cl, std::string prefix) : c(cl.client()) {
     t = std::thread([this, prefix] {
       for (int i = 0; !stop; ++i) {
         auto id = std::format("{}-{}", prefix, i);
         auto t0 = std::chrono::steady_clock::now();
-        if (c->publish_stream("s", msg(id, std::string(100, 'x')))) acked.insert(id);
+        if (c->publish_stream("s", msg(id, std::string(100, 'x')))) acked.insert(id), ++done;
         if (i % 5 == 0) queued += c->publish_queue("q", msg("q" + id, "job")).has_value();
         longest_ms = std::max<std::int64_t>(longest_ms, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
         std::this_thread::sleep_for(1ms);
@@ -125,9 +126,9 @@ TEST("membership/grow to four and shrink to three under load; the new replica ca
   CHECK(t.finished(3, rest));
   t.stop(out);
   std::this_thread::sleep_for(300ms);
+  CHECK(rtest::eventually([&, from = l.done.load()] { return l.done > 50 && l.done > from + 10; }, 20s));  // writes go on
   l.finish();
   std::cout << std::format("    {} publishes acknowledged during the changes, the slowest after {} ms\n", l.acked.size(), l.longest_ms);
-  CHECK(l.acked.size() > 50);
   CHECK(l.longest_ms < 5000);
   CHECK(t.converged("s"));
   for (int i : rest) check_all(t, i, l);

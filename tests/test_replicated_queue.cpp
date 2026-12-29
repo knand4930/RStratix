@@ -512,3 +512,39 @@ TEST("replicated exchange/shared: declared once, the same on every node, after a
   CHECK(rtest::eventually([&] { return c->admin({{"op", "queue.delete"}, {"name", "q"}}).has_value(); }, 20s));
   CHECK(everywhere("orders", 0));
 }
+
+TEST("replicated queue/lag: a node that is back does not count as missing the whole log") {
+  Trio t;
+  auto c = t.client();
+  REQUIRE_OK(c->admin(request("queue.create")));
+  constexpr int kJobs = 4'000;
+  {
+    auto p = t.direct(leader(t));
+    std::atomic<int> open{0}, bad{0};
+    auto prod = p->queue_producer("q", 1, 64);  // an entry each
+    for (int i = 0; i < kJobs; ++i) {
+      ++open;
+      prod->publish(msg(std::to_string(i)), [&](Result<std::uint64_t> r) {
+        if (!r) ++bad;
+        --open;
+      });
+    }
+    CHECK(rtest::eventually([&] { return open == 0; }, 30s));
+    CHECK_EQ(bad.load(), 0);
+  }
+  for (int round = 0; round < 4; ++round) {
+    auto l = leader(t);
+    t.stop(l);
+    auto next = leader(t);
+    std::atomic<bool> stop{false};
+    std::uint64_t worst = 0;
+    std::jthread watch([&] {
+      while (!stop) worst = std::max(worst, t.rt[next]->http()->replication()->max_follower_lag());
+    });
+    t.start(l);
+    std::this_thread::sleep_for(1500ms);
+    stop = true;
+    watch.join();
+    CHECK(worst < 1'000);  // it missed a few entries
+  }
+}
