@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <boost/json.hpp>
@@ -600,29 +601,33 @@ bool create_queue(Cluster& c, const std::string& q) {
 
 // ------------------------------------------------------------------ workload + ledger
 // Job ids are consecutive numbers: one bit each, so a day of jobs fits in a few megabytes.
-class IdSet {
+class IdSet {  // bits in blocks, which exist only where there are ids: some scenarios begin at billions
  public:
   bool insert(std::uint64_t id) {
-    if (id / 64 >= bits_.size()) bits_.resize(std::max<std::size_t>(id / 64 + 1, bits_.size() * 2));
-    auto& w = bits_[id / 64];
+    auto& w = blocks_[id / kBits][id % kBits / 64];
     bool fresh = !(w >> (id % 64) & 1);
     w |= 1ull << (id % 64);
     n_ += fresh;
     return fresh;
   }
   void erase(std::uint64_t id) {
-    if (contains(id)) bits_[id / 64] &= ~(1ull << (id % 64)), --n_;
+    if (contains(id)) blocks_[id / kBits][id % kBits / 64] &= ~(1ull << (id % 64)), --n_;
   }
-  bool contains(std::uint64_t id) const { return id / 64 < bits_.size() && (bits_[id / 64] >> (id % 64) & 1); }
+  bool contains(std::uint64_t id) const {
+    auto b = blocks_.find(id / kBits);
+    return b != blocks_.end() && (b->second[id % kBits / 64] >> (id % 64) & 1);
+  }
   std::size_t size() const { return n_; }
   template <class F>
   void each(F&& f) const {
-    for (std::size_t w = 0; w < bits_.size(); ++w)
-      for (auto b = bits_[w]; b; b &= b - 1) f(w * 64 + static_cast<std::uint64_t>(std::countr_zero(b)));
+    for (auto& [k, block] : blocks_)
+      for (std::size_t w = 0; w < block.size(); ++w)
+        for (auto b = block[w]; b; b &= b - 1) f(k * kBits + w * 64 + static_cast<std::uint64_t>(std::countr_zero(b)));
   }
 
  private:
-  std::vector<std::uint64_t> bits_;
+  static constexpr std::uint64_t kBits = 1 << 16;
+  std::map<std::uint64_t, std::array<std::uint64_t, kBits / 64>> blocks_;  // new ones are zero
   std::size_t n_ = 0;
 };
 
