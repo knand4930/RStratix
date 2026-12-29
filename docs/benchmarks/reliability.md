@@ -4,12 +4,13 @@ Audience: engineers deciding whether RStratix is reliable enough to run, and any
 reproducing the tests.
 
 > **Version.** Measured with RStratix **0.6.0** (commit `c036c8d` or later) on
-> 2026-12-02/03 and not rerun for any later release. The two bugs found here were fixed in 0.6.0. The
+> 2026-12-02/03. Of these tests, only the soaks were rerun for a later release: **both passed on
+> 0.17.0** ([below](#passed-0170)). The two bugs found here were fixed in 0.6.0. The
 > admission rule both soaks failed on was changed in 0.7.0. Later releases changed
 > large-payload handling (0.7.0), subscriber backpressure (0.9.0) and added the cache
 > (0.10.0, 0.11.0). 0.14.0 to 0.17.0 changed Raft
 > link handling, stream appends, transactions and replication (streams), which these runs do
-> not cover. The soaks are the open item.
+> not cover.
 
 Every test ran against the **release build** of `rstratixd` (0.6.0 code, commit `c036c8d`
 or later), as **real processes over real TCP**. Nothing is mocked. "Pass" means the test's
@@ -284,7 +285,39 @@ memory. Data: [reliability/soak/](reliability/soak/) (one JSON line per minute).
 
 **Both soaks failed for the same reason: admission control reacted to host memory used by
 other processes.** That rule has been changed (see [After the soaks](#after-the-soaks)).
-The soaks have not been rerun with the change yet.
+Rerun on 0.17.0, both passed.
+
+### Passed (0.17.0)
+
+2026-12-28/29, with the released 0.17.0 packages (commit `631a58b`) on machines used for nothing
+else: m7a.medium in AWS (1 vCPU, 4 GB, gp3 disk), Ubuntu 24.04; the three nodes in three availability
+zones, the load from a fourth machine. Final lines: [results-0.17.0.txt](reliability/soak/results-0.17.0.txt).
+The readings of every minute are not in the repository.
+
+| Measure | Single node, 2,000 msg/s | Three nodes, 2 producers and 3 consumers, 10 % of deliveries retried |
+|---|---|---|
+| Length | 1,440 minutes | 1,440 minutes |
+| SIGKILLs | none | 96 leaders, 192 followers |
+| Messages | 172,800,008 sent, 172,800,006 delivered | 42,487,927 confirmed |
+| Lost / confirmed acks that came back | 0 / 0 | **0 / 0**, the copies identical |
+| Failed publishes | 0 in all 1,440 minutes; 2 when the test stopped (see below) | 192, 2 at every leader kill: the requests in flight |
+| Latency, median minute | delivery p50 0.23 ms, p99 1.04 ms, p99.9 1.36 ms | publish p50 4.3 ms, p99 5.9 ms, p99.9 7.8 ms |
+| Worst | 14.5 ms, a single message | p99 of one minute 44 ms |
+| Memory, last 6 hours against hours 2 to 8 | heap 10 MiB, no change | resident 35 MiB per node; −2.0 %, −1.2 %, +1.7 % |
+| Open files | 30 throughout | 35 to 43, no growth |
+
+- **The single node's final line says `"ok": false`.** The test closed its four producers without
+  waiting for the answers to their last messages, and counted two of those as errors. Six runs of one
+  minute showed the same, always at the stop. The test is corrected (after 0.17.0).
+- **Three slow minutes.** In minutes 166, 316 and 1,071, 356, 367 and 426 messages/s were published instead of
+  about 490. Each came after a node was started again. The new leader does not know at first how far such a node is, took
+  the whole log for its lag, and slowed all producers for 10 to 20 s. Nothing was refused or lost.
+  Corrected for 0.18 ([SCALING.md](../SCALING.md#3-control-loop-and-protection)). The
+  `max_replication_lag` of 89,695,493 in the final line is the same wrong measurement.
+- **Not covered:** replicated streams, Kafka clients and transactions, tiered storage and the cache
+  under load for 24 hours; higher rates.
+
+The two runs of 0.6.0, both failed:
 
 ### Single node, 24 hours
 
@@ -344,7 +377,7 @@ level to **elevated** (producers slowed, no refusals), and to critical only whil
 itself holds at least 40 % of its budget. Both thresholds are settings
 (`host_memory_low_pct`, `host_memory_critical_own_pct`). Covered by the test "resources/host short of
 memory". The change shipped in **v0.7.0** and is in every release since, including
-0.11.0. The soaks have not been rerun with it yet; until then they count as failed.
+0.11.0. With it, both soaks [passed on 0.17.0](#passed-0170).
 
 ## Not yet measured
 

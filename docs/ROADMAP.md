@@ -167,11 +167,14 @@ Done (v0.5):
     that thread waited for seconds, and `cache_threading = auto` added no threads;
   - fix: a background service that crashed in the moment of its start was shown as running and never
     restarted;
+  - fix: after a leader change, a node that came back could count as missing the whole log, and all
+    producers were slowed for 10 to 20 s;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
 
 Next:
 
-- Repeat both 24-hour soaks (single node, three nodes; the results of 2026-12-23/24 were lost), and compare with
+- 24-hour runs with replicated streams, Kafka transactions and tiering (those with queues
+  [passed](benchmarks/reliability.md#passed-0170)), and compare with
   other brokers with copies on several machines.
 - Fewer, larger flushes for queues with many shards, `fsync=always` and large messages ([why](benchmarks/comparison.md#more-shards)).
 - A stream partition that is read from the Raft log, so that a message is written once per node

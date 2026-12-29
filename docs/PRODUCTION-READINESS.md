@@ -1,27 +1,31 @@
 # Production readiness
 
 Audience: people deciding whether to run RStratix, and engineers choosing what to build next.
-State of version 0.17.0 (2026-12-28). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
+State of version 0.17.0 (2026-12-29). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
 has the feature-by-feature evidence.
 
 ## Verdict
 
-**Not ready to be the only copy of data you cannot lose.** One thing stands in the way: **no
-long run has passed.** Both 24-hour soaks failed on 0.6.0. The cause was changed in 0.7.0. Both
-were started again on separate machines on 2026-12-23 and looked healthy after 22 hours, but
-their final results were not saved, so they count as not done
-([reliability.md](benchmarks/reliability.md)).
+**Not ready to be the only copy of data you cannot lose.** The 24-hour runs with queues passed on
+0.17.0 on 2026-12-29: one node, and three nodes with 288 kills, nothing lost
+([reliability.md](benchmarks/reliability.md#passed-0170)). What stands in the way:
+
+- **Known faults in 0.17.0**, corrected for 0.18, which is not released yet: over HTTP and WebSocket, jobs
+  of replicated queues can come back after they were acknowledged, or go to several workers
+  ([details](REPLICATION.md#replicated-queues-over-http-and-websocket)). Other fixes are in the
+  [roadmap](ROADMAP.md).
+- **No long run** of replicated streams, Kafka transactions, tiered storage or connectors.
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
 be produced again or is backed up.
 
 | Use | Assessment |
 |---|---|
-| Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. Needs a passed soak |
-| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). Needs a passed soak |
-| Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). Needs a passed soak |
+| Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. 24 hours passed with a queue; streams have no long run |
+| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). 24 hours with 288 kills passed (0.17). Use TCP for the workers until 0.18 |
+| Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). No long run |
 | Kafka clients | Tested with Kafka 4.4's tools, Java client and Kafka Streams, and with librdkafka, kafka-python, franz-go, sarama, kafka-go and KafkaJS ([KAFKA.md](KAFKA.md#tested-with)). Kafka Connect is untested |
-| Kafka transactions | Tested on three separate machines with kills, cut-off nodes and power loss. Needs a passed soak |
+| Kafka transactions | Tested on three separate machines with kills, cut-off nodes and power loss. No long run |
 | Exactly-once processing | Shown for consume-transform-produce with Kafka's Java client, and for Kafka Streams (`exactly_once_v2`), on three machines while nodes are killed, cut off and lose power; and for the windows and joins of `rstratix-connect` ([CONNECTORS.md](CONNECTORS.md)) under the same faults |
 
 ## Classification
@@ -62,23 +66,23 @@ be produced again or is backed up.
 | Runtime CPU selection | Partial | CRC-32C only; AVX2 and AVX-512 versions of the other kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 | `io_uring`, `O_DIRECT` | Rejected | measured: no gain over the present log, which writes zeros ahead |
 | NUMA placement | Missing | no machine with several memory nodes to measure on |
-| Endurance | Missing | no passed 24-hour run; the results of two were lost after 22 hours |
+| Endurance | Lightly tested | 24 hours passed for queues, on one node and on three with 288 kills ([report](benchmarks/reliability.md#passed-0170)); no long run of streams, Kafka, tiering or connectors |
 
 ## Gap report
 
 Ordered by risk to a user's data and service, highest first.
 
-### G1. No passed endurance run
+### G1. No passed endurance run: closed for queues
 
 - **Impact:** slow leaks, fragmentation and disk growth would show first in production.
 - **Cause:** the failed runs shared a machine whose memory other programs used up, and the
   broker then refused publishes. That rule has changed; nobody has repeated the runs.
-- **State:** not met. Two runs started on 2026-12-23 on machines used for nothing else. The last
-  readings were good: one node after 21 hours, 153.1 million messages sent and delivered, no error;
-  three nodes after 22.6 hours, 180 failed publishes in total with a node killed every 10 minutes. The machines shut
-  themselves down before the final counts and the memory curves were collected. Both runs must be repeated.
-- **Plan and tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest soak`,
-  with a kill every 10 minutes.
+- **State: met on 2026-12-29** for queues on 0.17.0: 172.8 million messages on one node; 42.5
+  million on three nodes with a kill every 5 minutes; nothing lost, memory within 2 %
+  ([report](benchmarks/reliability.md#passed-0170)).
+- **Found on the way:** a node that came back could slow all producers for 10 to 20 s; corrected for 0.18.
+- **Open:** the same with replicated streams, Kafka transactions, tiering and the cache.
+- **Tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest --scenario soak`.
 - **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused
   (requests in flight when a leader is killed may fail); memory
   in the last 6 hours within 5 % of hours 2 to 8.
@@ -190,7 +194,7 @@ Ordered by risk to a user's data and service, highest first.
 
 | Order | Work | Gaps | Why here |
 |---|---|---|---|
-| 1 | 24-hour soaks: **to be repeated**, results lost; streams on three machines: **done** | G1, G3 | no new code, largest unknown |
+| 1 | 24-hour soaks with queues: **done**; with streams, Kafka and tiering: open; streams on three machines: **done** | G1, G3 | largest unknown |
 | 2 | Dynamic membership: **done** | G2 | the cluster work below needs it |
 | 3 | Tenant memory and delivery quotas, adaptive prefetch: **done** | G6 | independent |
 | 4 | Second volume: **done**; object storage: **done** | G7 | independent |

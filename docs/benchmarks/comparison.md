@@ -242,7 +242,7 @@ gives the version it measured; this table collects them.
 | [cache.md](cache.md) | **0.12.0**, against 0.11.0 | 2026-12-04 | for the commands it measured; 0.13.0 moved entries up to 224 bytes to 4 KiB shard pages, not re-measured |
 | [improvements.md](improvements.md) | 0.6.0 → 0.7.0 and 0.8.0 → 0.9.0 A/B | 2026-12-03 | yes, as release-to-release changes |
 | This page and [scaling/](scaling/) | 0.6.0 (fca4c2c or later) | 2026-12-02/03 | broker rows are lower bounds; see below |
-| [reliability.md](reliability.md) | 0.6.0 (c036c8d or later) | 2026-12-02/03 | yes; the soaks failed on a rule changed in 0.7.0 and have not been rerun |
+| [reliability.md](reliability.md) | 0.6.0 (c036c8d or later) | 2026-12-02/03 | yes; the soaks failed on a rule changed in 0.7.0 and passed on 0.17.0 |
 | [brokers.md](brokers.md) | 0.5.0 (bd9f606) | 2026-12-02 | superseded by this page for throughput; still the only latency comparison |
 | [scale.md](scale.md) | 0.5.0 | 2026-12-02 | yes |
 | [replication.md](replication.md) | 0.5.0 (2d450d9) | 2026-12-02 | for one host; 0.14.0 changes dead-link detection and check-quorum, measured on three machines in [multi-node-aws.md](multi-node-aws.md) |

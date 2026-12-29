@@ -1,0 +1,6 @@
+single node:
+RESULT {"scenario":"soak","minutes":1440,"rate":2000,"sent":172800008,"delivered":172800006,"publish_errors":2,"ok":false}
+three nodes:
+verify: 42487927 published, 42487944 acks confirmed, 3 still queued; lost 0, resurrected 0, redeliveries 4720199
+replicas: identical, held=0 next_seq=42488060
+RESULT {"scenario":"soak","nodes":3,"remote":true,"queue":"chaos-soak-1798455736","first_leader_ms":3.01401256E3,"minutes":1440,"follower_kills":192,"leader_kills":96,"worst_minute_publish_p99_ms":43,"max_replication_lag":89695493,"max_rss_kib":61720,"published_acknowledged":42487927,"acks_confirmed":42487944,"remaining":3,"lost":0,"resurrected_acks":0,"redeliveries":4720199,"nacks":4720126,"publish_errors":192,"replicas_identical":true,"replica_state":"held=0 next_seq=42488060","ok":true}

@@ -20,7 +20,7 @@ or **partly closed**, with the tests that show it.
 - **Behind on operations:** no upgrade gate, no backup of a running node, no automatic replacement of a dead replica.
 - **Behind on scale-out:** every replicated queue or stream has a copy on every voter, so more nodes do not add storage.
 - **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
-- **Not proven:** no 24-hour run has passed yet.
+- **Shown for queues only:** 24 hours without a loss ([report](benchmarks/reliability.md#passed-0170)). Streams, Kafka transactions and tiering have no long run.
 
 ## Measured performance
 
@@ -121,14 +121,14 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 3. A passed endurance run
 
-- **Status now:** Both 24-hour runs failed on 0.6.0, and the cause was changed in 0.7.0 ([reliability](benchmarks/reliability.md)). New runs were healthy after 22 hours, but their final results were lost ([state](PRODUCTION-READINESS.md#g1-no-passed-endurance-run)).
+- **Status now:** **Closed for queues** on 0.17.0 (2026-12-29): one node, and three nodes with a SIGKILL every 5 minutes, 0 lost, memory within 2 % ([report](benchmarks/reliability.md#passed-0170)). Step 2 of the plan is open.
 - **Who does better:** Not checked. No comparable published run was looked up for the other products.
 - **Gap:** Evidence, not a feature. Slow leaks, file growth and timer drift would not show in the short tests.
 - **Root cause:** The first runs stopped on an admission rule, and much code was added after them.
 - **Improvement:** One passed 24-hour run per release line, on separate machines, with the present feature set.
 - **Architecture change:** None.
 - **Plan:**
-  1. Repeat the runs, and copy the results off the machines every hour.
+  1. ~~Repeat the runs.~~ Done on 2026-12-29.
   2. Add Kafka transactions, streams with several leaders, tiering and the cache to the mix.
   3. Repeat before each minor release.
 - **Dependencies and risks:** Needs machines that nothing else uses. A failure late in the run costs a full day.
