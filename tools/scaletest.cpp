@@ -551,16 +551,22 @@ int soak_scenario(const Args& a) {
       auto interval = std::chrono::nanoseconds(1'000'000'000LL / per);
       auto next = Clock::now();
       std::uint64_t id = static_cast<std::uint64_t>(t) << 56;
+      std::atomic<std::uint64_t> open{0};
       while (!stop) {
         next += interval;
         std::this_thread::sleep_until(next);
         Message m;
         m.payload = payload(id++, a.size);
         ++sent;
+        ++open;
         prod->publish(std::move(m), [&](Result<std::uint64_t> r) {
           if (!r) ++perr;
+          --open;
         });
       }
+      for (int i = 0; i < 1000 && open; ++i) std::this_thread::sleep_for(10ms);  // the last answers, before the connection closes
+      prod.reset();
+      c.reset();  // what is still unanswered fails now, while `open` exists
     });
   auto start = Clock::now();
   auto cpu0 = smp.cpu_seconds();
