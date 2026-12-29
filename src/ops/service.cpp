@@ -56,8 +56,9 @@ Result<void> Service::start() {
   }
   started_at_ = now_ms();
   last_beat_ = now_ms();
-  state_ = ServiceState::running;
-  log::emit(log::Level::info, "supervisor", "service started", {{"service", name_}});
+  // The worker may have failed already: it stays failed, and the supervisor restarts it.
+  if (auto was = ServiceState::starting; state_.compare_exchange_strong(was, ServiceState::running))
+    log::emit(log::Level::info, "supervisor", "service started", {{"service", name_}});
   return {};
 }
 
@@ -89,11 +90,13 @@ void Service::set_disabled(bool d) {
 void Service::beat() { last_beat_ = now_ms(); }
 
 void Service::fail(const std::string& error) {
-  state_ = ServiceState::failed;
   failed_at_ = now_ms();
-  std::lock_guard l(mu_);
-  last_error_ = error;
-  last_error_at_ = now_ms();
+  {
+    std::lock_guard l(mu_);
+    last_error_ = error;
+    last_error_at_ = now_ms();
+  }
+  state_ = ServiceState::failed;  // last: who sees it finds the time and the reason
 }
 
 std::string Service::last_error() const {

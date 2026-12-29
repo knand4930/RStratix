@@ -67,6 +67,24 @@ TEST("services/crash is detected and auto-restarted with backoff, then gives up"
   m.stop_all();
 }
 
+TEST("services/a worker that crashes while its service is starting is failed, not running") {
+  struct AtOnce : Service {
+    AtOnce() : Service("at-once", "worker", "", {}) {}
+    void on_start() override { fail("boom"); }  // as a worker thread does that is faster than start()
+    void on_stop() override {}
+  };
+  ServiceManager m;
+  auto s = std::make_shared<AtOnce>();
+  m.add(s);
+  (void)m.start("at-once");
+  CHECK(s->state() == ServiceState::failed);
+  CHECK(!s->health().healthy);
+  CHECK_EQ(s->last_error(), "boom");
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  m.supervise_once();
+  CHECK_EQ(s->restarts(), 1u);  // the supervisor sees it
+}
+
 TEST("services/process introspection reads real OS data") {
   auto p = ops::process_stats();
   CHECK(p.pid > 0);
