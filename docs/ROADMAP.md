@@ -146,7 +146,7 @@ Done (v0.5):
   - fix: a consumer could start from offsets that an open transaction was about to replace;
   - transactions no longer share one lock and leave no header on messages; stream counters
     survive restarts; `--version`; documentation in the release tarball.
-- **v0.18 (not released yet):**
+- **v0.18 (exchanges, tenants and schemas shared by the cluster; replicated queues over HTTP):**
   - `queue.update` and `queue.purge` on replicated queues
     ([REPLICATION.md](REPLICATION.md#change-or-empty-a-queue)); `rsxctl queue update`;
   - exchanges that lead to replicated queues and streams, over TCP, QUIC, HTTP and UDP

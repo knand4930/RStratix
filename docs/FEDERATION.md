@@ -56,7 +56,7 @@ the credentials). They restart with the node.
   stops the link (`blocked`). For queue links, the unacked jobs hold the remote prefetch
   window, so the remote queue keeps the rest. Jobs already written are acked at once, so
   a restart never copies them again.
-- **Replicated queues as destination** (from 0.18, not released yet): the link writes on any node of
+- **Replicated queues as destination** (since 0.18): the link writes on any node of
   the cluster, whichever one leads the queue, and goes on when the leader changes. Create the link on
   one node only: it is not shared, and it stops while that node is down. Give the queue a
   `dedup_window_ms`: a step whose outcome was lost in a failover is written again.

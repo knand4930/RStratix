@@ -312,7 +312,7 @@ The readings of every minute are not in the repository.
 - **Three slow minutes.** In minutes 166, 316 and 1,071, 356, 367 and 426 messages/s were published instead of
   about 490. Each came after a node was started again. The new leader does not know at first how far such a node is, took
   the whole log for its lag, and slowed all producers for 10 to 20 s. Nothing was refused or lost.
-  Corrected for 0.18 ([SCALING.md](../SCALING.md#3-control-loop-and-protection)). The
+  Corrected in 0.18 ([SCALING.md](../SCALING.md#3-control-loop-and-protection)). The
   `max_replication_lag` of 89,695,493 in the final line is the same wrong measurement.
 - **Not covered:** replicated streams, Kafka clients and transactions, tiered storage and the cache
   under load for 24 hours; higher rates.

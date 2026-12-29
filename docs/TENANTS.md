@@ -26,7 +26,7 @@ every surface applies it: binary protocol, HTTP, WebSocket and admin operations.
 
 **Tenants a node does not know.** Tenants are registered per node: on a cluster, create each
 tenant on every node, or let the cluster
-[share them](REPLICATION.md#shared-tenants-and-schemas) (from 0.18, not released yet). A login whose tenant is not registered on the node it reaches is
+[share them](REPLICATION.md#shared-tenants-and-schemas) (since 0.18). A login whose tenant is not registered on the node it reaches is
 **refused** when
 
 - the node belongs to a cluster (`cluster_secret` or `replication_peers` is set), or

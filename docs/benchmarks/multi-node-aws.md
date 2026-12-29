@@ -399,7 +399,7 @@ on each, every write flushed to disk on two nodes before the answer. Messages pe
 
 ## The code for 0.18 on four machines (2026-12-29)
 
-Not released yet. The same kind of machines: three nodes (m7a.medium, one per zone), a fourth as a separate
+With the code of 0.18.0 before its release. The same kind of machines: three nodes (m7a.medium, one per zone), a fourth as a separate
 broker or fourth replica, and one for the clients. Faults hit random nodes or, in the tests of
 streams and transactions, the leader: kill, network cut, power loss.
 

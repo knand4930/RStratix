@@ -1,7 +1,7 @@
 # Production readiness
 
 Audience: people deciding whether to run RStratix, and engineers choosing what to build next.
-State of version 0.17.0 (2026-12-29). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
+State of version 0.18.0 (2026-12-29). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
 has the feature-by-feature evidence.
 
 ## Verdict
@@ -10,11 +10,11 @@ has the feature-by-feature evidence.
 0.17.0 on 2026-12-29: one node, and three nodes with 288 kills, nothing lost
 ([reliability.md](benchmarks/reliability.md#passed-0170)). What stands in the way:
 
-- **Known faults in 0.17.0**, corrected for 0.18, which is not released yet: over HTTP and WebSocket, jobs
+- **Known faults in 0.17.0**, corrected in 0.18: over HTTP and WebSocket, jobs
   of replicated queues can come back after they were acknowledged, or go to several workers
   ([details](REPLICATION.md#replicated-queues-over-http-and-websocket)). Other fixes are in the
   [roadmap](ROADMAP.md).
-- **The code for 0.18** passed the fault tests on four machines on 2026-12-29
+- **0.18** passed the fault tests on four machines on 2026-12-29
   ([report](benchmarks/multi-node-aws.md#the-code-for-018-on-four-machines-2026-12-29)), but has had no 24-hour run.
 - **No long run** of replicated streams, Kafka transactions, tiered storage or connectors.
 
@@ -24,7 +24,7 @@ be produced again or is backed up.
 | Use | Assessment |
 |---|---|
 | Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. 24 hours passed with a queue; streams have no long run |
-| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). 24 hours with 288 kills passed (0.17). Use TCP for the workers until 0.18 |
+| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). 24 hours with 288 kills passed (0.17). Up to 0.17, use TCP for the workers. 0.18 has had no 24-hour run |
 | Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). No long run |
 | Kafka clients | Tested with Kafka 4.4's tools, Java client and Kafka Streams, and with librdkafka, kafka-python, franz-go, sarama, kafka-go and KafkaJS ([KAFKA.md](KAFKA.md#tested-with)). Kafka Connect is untested |
 | Kafka transactions | Tested on three separate machines with kills, cut-off nodes and power loss. No long run |
@@ -82,7 +82,7 @@ Ordered by risk to a user's data and service, highest first.
 - **State: met on 2026-12-29** for queues on 0.17.0: 172.8 million messages on one node; 42.5
   million on three nodes with a kill every 5 minutes; nothing lost, memory within 2 %
   ([report](benchmarks/reliability.md#passed-0170)).
-- **Found on the way:** a node that came back could slow all producers for 10 to 20 s; corrected for 0.18.
+- **Found on the way:** a node that came back could slow all producers for 10 to 20 s; corrected in 0.18.
 - **Open:** the same with replicated streams, Kafka transactions, tiering and the cache.
 - **Tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest --scenario soak`.
 - **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused

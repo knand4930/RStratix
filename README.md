@@ -18,14 +18,33 @@ One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.17 is the latest release.** Queues and streams can be replicated across three
+> **Status: v0.18 is the latest release.** Queues and streams can be replicated across three
 > nodes with Raft over mutual TLS. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration. Compression is on the
-> roadmap. 24-hour runs with queues have passed, others are open: read
+> roadmap. 24-hour runs with queues passed on 0.17; 0.18 has not had one yet: read
 > [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) before using it for data you cannot lose.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **New in v0.18:** exchanges, tenants and schemas shared by the whole cluster, and corrected
+> faults of replicated queues over HTTP and WebSocket. Read the
+> [upgrade notes](docs/INSTALL.md#upgrading-to-018) first.
+> - **Shared exchanges.** Declare an exchange once and every node has it with the same bindings
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#shared-exchanges)). Exchanges lead to replicated
+>   queues and streams: all of them get a message, or none does.
+> - **Shared tenants and schemas**, with schema ids given out once for the cluster
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#shared-tenants-and-schemas)).
+> - **Replicated queues over HTTP:** publish through any node
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#replicated-queues-over-http-and-websocket)). Federation
+>   writes into them too ([docs/FEDERATION.md](docs/FEDERATION.md)).
+> - **Change and empty replicated queues** while they are in use
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#change-or-empty-a-queue)).
+> - **Leaderships shared between the nodes:** `rsxctl replicas rebalance`
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#share-the-leaderships-between-the-nodes)).
+> - **Fixed:** jobs of replicated queues acknowledged over HTTP or WebSocket could come back after a
+>   failover or go to several workers; one busy client could hold up others; closing a C++ client
+>   dropped its last acknowledgements ([all fixes](docs/ROADMAP.md)).
 >
 > **New in v0.17:** replicated streams, Kafka clients, transactions on a cluster, connectors,
 > and faster flushes. It includes everything planned for 0.16, which was not released. Read the
@@ -359,37 +378,37 @@ There are three ways to get RStratix:
   `apt upgrade` then brings new releases.
 - **Any release, by version:** the
   [Releases page](https://github.com/knand4930/RStratix/releases). Each release has a
-  tag (`v0.17.0`), its notes and its files. The newest is always at
+  tag (`v0.18.0`), its notes and its files. The newest is always at
   [releases/latest](https://github.com/knand4930/RStratix/releases/latest).
-- **The current release, from this repository:** [`dist/v0.17.0/`](dist/v0.17.0/), the
+- **The current release, from this repository:** [`dist/v0.18.0/`](dist/v0.18.0/), the
   same files.
 
 Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.17.0_amd64.deb`](dist/v0.17.0/rstratix_0.17.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.17.0-linux-x86_64.tar.gz`](dist/v0.17.0/rstratix-0.17.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.17.0/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.18.0_amd64.deb`](dist/v0.18.0/rstratix_0.18.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.18.0-linux-x86_64.tar.gz`](dist/v0.18.0/rstratix-0.18.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.18.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.17.0_all.deb`](dist/v0.17.0/rstratix-monitoring_0.17.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.17.0_all.deb`](dist/v0.17.0/rstratix-logging_0.17.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.17.0_amd64.deb`](dist/v0.17.0/rstratix-cluster-tools_0.17.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
-| [`rstratix-docker_0.17.0_all.deb`](dist/v0.17.0/rstratix-docker_0.17.0_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.17.0_all.deb`](dist/v0.17.0/rstratix-kubernetes_0.17.0_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.18.0_all.deb`](dist/v0.18.0/rstratix-monitoring_0.18.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.18.0_all.deb`](dist/v0.18.0/rstratix-logging_0.18.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.18.0_amd64.deb`](dist/v0.18.0/rstratix-cluster-tools_0.18.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
+| [`rstratix-docker_0.18.0_all.deb`](dist/v0.18.0/rstratix-docker_0.18.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.18.0_all.deb`](dist/v0.18.0/rstratix-kubernetes_0.18.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
 cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.17.0
-curl -LO $BASE/rstratix_0.17.0_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.18.0
+curl -LO $BASE/rstratix_0.18.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.17.0_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.18.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -412,7 +431,7 @@ files as the `.deb` below.
 ### Debian / Ubuntu (downloaded package)
 
 ```bash
-sudo apt install ./rstratix_0.17.0_amd64.deb
+sudo apt install ./rstratix_0.18.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -421,8 +440,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.17.0-linux-x86_64.tar.gz
-cd rstratix-0.17.0
+tar xzf rstratix-0.18.0-linux-x86_64.tar.gz
+cd rstratix-0.18.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start

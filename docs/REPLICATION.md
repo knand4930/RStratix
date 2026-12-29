@@ -165,7 +165,7 @@ Limits in this release:
 
 ### Change or empty a queue
 
-From version 0.18 (not released yet).
+Since 0.18.
 
 ```bash
 rsxctl queue update jobs --max-length 50000      # what is not named keeps its value
@@ -187,7 +187,7 @@ rsxctl queue purge jobs                          # answers with the number of jo
 
 ### Share the leaderships between the nodes
 
-From version 0.18 (not released yet). After a rolling restart one node may lead most queues
+Since 0.18. After a rolling restart one node may lead most queues
 and streams.
 
 ```bash
@@ -222,7 +222,7 @@ rsxctl replicas rebalance      # through any node; needs the capability cluster.
 
 ### Exchanges that lead to replicated queues and streams
 
-From version 0.18 (not released yet).
+Since 0.18.
 
 - **An exchange may lead to replicated queues and streams**, on whichever nodes their leaders
   are. A publish works through any node that has the exchange, over TCP, QUIC, HTTP and UDP.
@@ -249,7 +249,7 @@ From version 0.18 (not released yet).
 
 ### Replicated queues over HTTP and WebSocket
 
-From version 0.18 (not released yet).
+Since 0.18.
 
 - **Publishing works on every node** (`POST /api/v1/queues/{name}/messages`). The answer comes
   when a majority has the message. On a node that does not lead the queue, or with a message id,
@@ -270,7 +270,7 @@ of `term`.
 
 ### Shared exchanges
 
-From version 0.18 (not released yet). A shared exchange is declared once, and every node has it with
+Since 0.18. A shared exchange is declared once, and every node has it with
 the same bindings:
 
 ```bash
@@ -303,7 +303,7 @@ Over TCP or HTTP, add `"shared": true` to the configuration of `exchange.declare
 
 ### While a node starts or stops
 
-From version 0.18 (not released yet). A node that is starting listens a moment before it has read what the
+Since 0.18. A node that is starting listens a moment before it has read what the
 cluster shares; one that is stopping loses touch with the others first. During that time it answers
 publishes to exchanges and replicated queues, acknowledgements on them, and every change of
 definitions with `unavailable` (HTTP 503) and "nothing was stored; retry". Reading works. It takes
@@ -312,7 +312,7 @@ and schemas until it has heard from the cluster.
 
 ### Shared tenants and schemas
 
-From version 0.18 (not released yet). [Tenants](TENANTS.md) and [schemas](SCHEMAS.md) are kept per node
+Since 0.18. [Tenants](TENANTS.md) and [schemas](SCHEMAS.md) are kept per node
 until an administrator makes the cluster share them, once:
 
 ```bash
@@ -369,8 +369,9 @@ Limits of replicated streams:
   the stream follows the cluster: it gets a copy on every replica that is added, and
   creating it again with the old number is still accepted. An unreplicated stream cannot be converted: create a new one and copy.
 - `storage` must be `file`.
-- They take direct publishes only: no subject capture and no exchange bindings. Pipelines,
-  federation links and [transactions](#transactions) can write to them.
+- They take direct publishes only: no subject capture. Pipelines, federation links,
+  [transactions](#transactions) and, since 0.18, [exchanges](#exchanges-that-lead-to-replicated-queues-and-streams)
+  can write to them.
 - **Every node must run 0.17 or later before the first replicated stream is created.** Older
   versions do not know the entries.
 

@@ -1,3 +1,33 @@
+rstratix (0.18.0) UNRELEASED; urgency=medium
+
+  * RStratix 0.18.0. Upgrade every node of a cluster before you use the new
+    cluster features (docs/INSTALL.md, "Upgrading to 0.18").
+  * Exchanges, tenants and schemas shared by the whole cluster (rsxctl exchange
+    declare --shared, rsxctl definitions share).
+  * Exchanges lead to replicated queues and streams over TCP, HTTP, UDP and
+    QUIC: all replicated targets get a message, or none does.
+  * Replicated queues over HTTP: publishing works on every node. Federation
+    writes into replicated queues.
+  * queue.update and queue.purge on replicated queues.
+  * Leaderships shared between the nodes: rsxctl replicas rebalance and
+    replication_balance_leaders.
+  * Changed: publishing to an exchange fails when every destination refuses the
+    message; over HTTP and WebSocket only the leader hands out the jobs of a
+    replicated queue; a node that starts or stops refuses for a moment what it
+    cannot answer for the cluster.
+  * Fixes: jobs of a replicated queue acknowledged over HTTP or WebSocket, or
+    dropped with term, came back after a failover; over HTTP and WebSocket only
+    the first shard of a queue was read; a dead letter could reach a queue it
+    was not meant for, or never be delivered; closing a C++ client dropped its
+    last acks; one client could keep a network thread for itself; a service
+    that crashed while starting was shown as running; a node that came back
+    could slow all producers for 10 to 20 seconds.
+  * Known: after a restart, queues have forgotten the message ids of finished
+    jobs, so a late retry is stored again. This version has had no 24-hour run
+    yet (docs/PRODUCTION-READINESS.md).
+
+ -- Nand Kishore <knand4930@gmail.com>  Tue, 29 Dec 2026 21:30:00 +0530
+
 rstratix (0.17.0) UNRELEASED; urgency=medium
 
   * RStratix 0.17.0. It includes everything planned for 0.16, which was not
