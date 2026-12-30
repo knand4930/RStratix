@@ -163,7 +163,9 @@ class Stream {
   // The stored message that makes `m` a duplicate, if any.
   std::optional<DedupWindow::Hit> stored_duplicate(const Message& m, std::uint32_t partition, std::int64_t now);
   // Appends messages of one committed entry to one partition; returns the first offset.
-  std::uint64_t apply_publish(std::uint32_t partition, std::span<Message> ms, std::int64_t ts);
+  // at: where the payloads are already (storage::Log::write_block); empty = nowhere.
+  std::uint64_t apply_publish(std::uint32_t partition, std::span<Message> ms, std::int64_t ts, std::span<const storage::PayloadAt> at = {});
+  storage::PartitionStore* store(std::uint32_t partition) const;  // lives as long as the stream
   void note_duplicates(std::uint64_t n);
   void raise_duplicates(std::uint64_t total);  // the leader's count, carried by its entries
   void apply_truncate(std::uint32_t partition, std::uint64_t upto);

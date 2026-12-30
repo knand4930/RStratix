@@ -27,6 +27,13 @@
 // --leaders N (stream, membership, txn): the partitions of the stream are led by N groups,
 // spread over the nodes.
 //
+// --scenario throughput: how fast a queue and a stream take messages of --size bytes from
+// --producers threads that send --batch messages at a time (for --seconds each), how fast one
+// consumer then gets them, how long a single publish takes, and how many bytes the nodes
+// write to disk for each byte sent (not with --remote). No faults.
+//
+// --server KEY=VALUE,... adds settings to every node (any scenario).
+//
 // --scenario membership: in every round an empty node with a new id joins and the oldest one is
 // removed, so that all the machines the cluster began with are replaced while producers go on
 // publishing to a stream and a queue. Every second round a leader is SIGKILLed in the middle
@@ -54,6 +61,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -82,6 +90,9 @@ struct Args {
   std::uint64_t snapshot_every = 200;
   std::string pki;  // optional: ca.pem + node<N>.pem/.key (CN rstratix-node-N) -> Raft over mutual TLS
   int port = 18620, seconds = 10;
+  std::size_t size = 4096, batch = 64;  // throughput
+  int producers = 8;                    // throughput
+  std::vector<std::string> server;      // further settings of the nodes
   int rounds = 20;            // membership
   int leaders = 1;            // of the stream (stream, membership, txn)
   int parts() const { return std::max(3, leaders); }
@@ -213,6 +224,7 @@ class Cluster {
       args.push_back("--replication_tls_ca=" + f("ca.pem"));
       args.push_back("--replication_tls_cn_prefix=rstratix-node-");
     }
+    for (auto& x : a_.server) args.push_back("--" + x);
     if (is_remote()) args.push_back("--allow_unauthenticated_exposure=true");  // machines made for the test, on a private network
     return args;
   }
@@ -253,6 +265,16 @@ class Cluster {
     int st = 0;
     ::waitpid(n.pid, &st, 0);
     n.pid = -1;
+  }
+  // What the node has sent to its disk so far.
+  std::uint64_t written(int i) const {
+    std::ifstream in(std::format("/proc/{}/io", nodes_.at(i).pid));
+    for (std::string k; in >> k;) {
+      std::uint64_t v = 0;
+      in >> v;
+      if (k == "write_bytes:") return v;
+    }
+    return 0;
   }
   bool up(int i) const { return nodes_.at(i).pid > 0; }
   std::unique_ptr<client::Client> connect(int i, std::chrono::milliseconds wait = 10s) const {
@@ -1040,6 +1062,125 @@ int membership_scenario(const Args& a) {
   return g_fail ? 1 : 0;
 }
 
+int throughput_scenario(const Args& a) {
+  const std::string queue = "jobs", stream = "events";
+  json::object result{{"scenario", "throughput"}, {"replicas", 3}, {"leaders", a.leaders}, {"size", a.size}, {"batch", a.batch},
+                      {"producers", a.producers}, {"tls", !a.pki.empty()}};
+  Cluster c(a);
+  for (int i = 1; i <= 3; ++i) c.start(i);
+  client::ClusterOptions o;
+  for (int i = 1; i <= 3; ++i) o.endpoints.push_back(c.client_addr(i));
+  std::unique_ptr<client::ClusterClient> cc;
+  for (auto t = Clock::now(); !cc && ms_since(t) < 20000; std::this_thread::sleep_for(100ms))
+    if (auto r = client::ClusterClient::connect(o)) cc = std::move(*r);
+  if (!cc) return std::cerr << "no node answers\n", 1;
+  if (auto r = cc->admin({{"op", "queue.create"}, {"config", {{"name", queue}, {"replicas", 3}, {"ack_wait_ms", 600'000}}}}); !r)
+    return std::cerr << "create: " << r.error().message << "\n", 1;
+  if (auto r = cc->admin({{"op", "stream.create"}, {"config", {{"name", stream}, {"partitions", a.leaders}, {"leaders", a.leaders}, {"replicas", 3}, {"follower_reads", true}}}}); !r)
+    return std::cerr << "create: " << r.error().message << "\n", 1;
+  int leader = c.wait_leader(queue);
+  if (!leader) return std::cerr << "no leader\n", 1;
+  auto text = [&](std::uint64_t id) {  // does not compress
+    std::string p(std::max<std::size_t>(a.size, 8), '\0');
+    std::memcpy(p.data(), &id, 8);
+    std::uint64_t x = id * 0x9E3779B97F4A7C15ull | 1;
+    for (std::size_t i = 8; i < p.size(); ++i) x ^= x << 13, x ^= x >> 7, x ^= x << 17, p[i] = static_cast<char>(x);
+    return p;
+  };
+  std::vector<std::string> bodies;
+  for (std::uint64_t i = 0; i < 1024; ++i) bodies.push_back(text(i));
+  auto disk = [&] {
+    std::uint64_t n = 0;
+    if (!c.is_remote())
+      for (int i = 1; i <= 3; ++i) n += c.written(i);
+    return n;
+  };
+  for (bool jobs : {true, false}) {
+    std::string k = jobs ? "queue_" : "stream_";
+    std::vector<std::unique_ptr<client::Client>> conns;
+    for (int i = 0; i < a.producers; ++i)
+      if (auto x = c.connect(leader)) conns.push_back(std::move(x));
+      else return std::cerr << "no connection\n", 1;
+    std::vector<double> lat;
+    for (int i = 0; i < 500; ++i) {
+      Message m;
+      m.payload = bodies[static_cast<std::size_t>(i)];
+      auto t = Clock::now();
+      bool ok = jobs ? conns[0]->publish_queue(queue, std::move(m)).has_value() : cc->publish_batch(stream, {std::move(m)}).has_value();
+      if (ok) lat.push_back(ms_since(t));
+    }
+    std::sort(lat.begin(), lat.end());
+    if (lat.size() < 500) fail(k + "single publishes failed");
+    else result[k + "single_p50_ms"] = lat[250], result[k + "single_p99_ms"] = lat[495];
+    std::atomic<std::uint64_t> sent{0}, bad{0};
+    std::mutex mu;
+    lat.clear();
+    auto disk0 = disk();
+    auto t0 = Clock::now();
+    std::vector<std::thread> ts;
+    for (int w = 0; w < a.producers; ++w)
+      ts.emplace_back([&, w] {
+        for (std::uint64_t n = static_cast<std::uint64_t>(w) * 131; ms_since(t0) < a.seconds * 1000;) {
+          std::vector<Message> ms(a.batch);
+          for (auto& m : ms) {
+            m.payload = bodies[n++ % bodies.size()];
+            if (!jobs) m.key = std::format("k{}", n % 97);
+          }
+          auto t = Clock::now();
+          std::uint64_t ok = 0;
+          if (jobs) {
+            if (auto r = conns[static_cast<std::size_t>(w)]->publish_queue_batch(queue, std::move(ms)))
+              ok = static_cast<std::uint64_t>(std::ranges::count_if(*r, [](auto& x) { return x.has_value(); }));
+          } else if (cc->publish_batch(stream, std::move(ms))) {
+            ok = a.batch;
+          }
+          sent += ok, bad += a.batch - ok;
+          std::lock_guard lk(mu);
+          lat.push_back(ms_since(t));
+        }
+      });
+    for (auto& t : ts) t.join();
+    auto s = ms_since(t0) / 1000;
+    std::sort(lat.begin(), lat.end());
+    result[k + "publish_per_s"] = static_cast<double>(sent) / s;
+    result[k + "publish_mb_per_s"] = static_cast<double>(sent * a.size) / s / 1e6;
+    result[k + "batch_p50_ms"] = lat[lat.size() / 2];
+    result[k + "batch_p99_ms"] = lat[lat.size() * 99 / 100];
+    if (bad) fail(std::format("{}{} publishes failed", k, bad.load()));
+    std::this_thread::sleep_for(3s);  // what is still in the page cache goes to disk
+    if (!c.is_remote()) result[k + "disk_bytes_per_byte_and_node"] = static_cast<double>(disk() - disk0) / static_cast<double>(sent * a.size) / 3;
+    // read again
+    auto want = sent + 500;
+    std::atomic<std::uint64_t> got{0};
+    auto t1 = Clock::now();
+    if (jobs) {
+      auto w = c.connect(leader);
+      auto acker = w->ack_batcher(queue, 512);
+      (void)w->consume(queue, 2000, [&](client::Delivery d) {
+        acker->ack(d.tag);
+        ++got;
+      });
+      while (got < want && ms_since(t1) < 120000) std::this_thread::sleep_for(1ms);
+    } else {
+      for (std::uint32_t p = 0; p < static_cast<std::uint32_t>(a.leaders); ++p)
+        for (std::uint64_t at = 0;;) {
+          auto ms = conns[0]->fetch(stream, p, at, 5000, 8 << 20);
+          if (!ms || ms->empty()) break;
+          got += ms->size(), at = ms->back().offset + 1;
+        }
+    }
+    result[k + "read_per_s"] = static_cast<double>(got) / (ms_since(t1) / 1000);
+    if (got < want) fail(std::format("{}: {} of {} came back", k, got.load(), want));
+  }
+  result["ok"] = g_fail == 0;
+  std::cout << "RESULT " << json::serialize(result) << std::endl;
+  cc.reset();
+  for (int i = 1; i <= 3; ++i) c.kill(i, SIGTERM);
+  std::error_code ec;
+  if (!g_fail && a.remote.empty()) fs::remove_all(a.data, ec);
+  return g_fail ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1047,8 +1188,9 @@ int main(int argc, char** argv) {
   Args a;
   auto usage = [](std::ostream& o) {
     o << "usage: rstratix-repltest --daemon PATH --data DIR [--seconds N] [--port N] [--pki DIR]\n"
-         "                         [--scenario replication|resync|stream|txn|membership|deadletter] [--leaders N] [--backlog N] [--wipe 0|1]\n"
+         "                         [--scenario replication|resync|stream|txn|membership|deadletter|throughput] [--leaders N] [--backlog N] [--wipe 0|1]\n"
          "                         [--snapshot-every N] [--rounds N] [--preload MIB] [--pace-ms N]\n"
+         "                         [--size BYTES] [--batch N] [--producers N] [--server KEY=VALUE,...]\n"
          "                         [--remote HOST,HOST,... [--ssh 'ssh ... {host}'] [--faults kill,power,partition]]\n"
          "Starts three rstratixd processes under DIR (wiped first and removed on success).\n";
   };
@@ -1072,6 +1214,10 @@ int main(int argc, char** argv) {
     else if (k == "--preload") a.preload = std::stoull(v);
     else if (k == "--leaders") a.leaders = std::clamp(std::stoi(v), 1, 64);
     else if (k == "--rounds") a.rounds = std::clamp(std::stoi(v), 1, 45);
+    else if (k == "--size") a.size = std::stoull(v);
+    else if (k == "--batch") a.batch = std::clamp<std::size_t>(std::stoull(v), 1, 10'000);
+    else if (k == "--producers") a.producers = std::clamp(std::stoi(v), 1, 256);
+    else if (k == "--server") a.server = split_list(v);
     else if (k == "--snapshot-every") a.snapshot_every = std::stoull(v);
     else return std::cerr << "unknown option " << k << "\n", usage(std::cerr), 2;
   }
@@ -1079,7 +1225,8 @@ int main(int argc, char** argv) {
   if (!a.remote.empty()) {
     a.data = fs::absolute(a.data).string();
     if (a.remote.size() < (a.scenario == "membership" ? 4u : 3u)) return std::cerr << "--remote: not enough machines\n", 2;
-    if (a.scenario != "stream" && a.scenario != "txn" && a.scenario != "membership") return std::cerr << "--remote: only for the scenarios stream, txn and membership\n", 2;
+    if (a.scenario != "stream" && a.scenario != "txn" && a.scenario != "membership" && a.scenario != "throughput")
+      return std::cerr << "--remote: only for the scenarios stream, txn, membership and throughput\n", 2;
     if (a.data.size() < 6 || !std::ranges::all_of(a.data, [](unsigned char ch) { return std::isalnum(ch) || std::strchr("/._-", ch); }))
       return std::cerr << "--data: a plain absolute path on the machines\n", 2;
   }
@@ -1091,6 +1238,7 @@ int main(int argc, char** argv) {
   if (a.scenario == "resync") return resync_scenario(a);
   if (a.scenario == "stream" || a.scenario == "txn") return stream_scenario(a);
   if (a.scenario == "membership") return membership_scenario(a);
+  if (a.scenario == "throughput") return throughput_scenario(a);
   if (a.scenario == "deadletter") return deadletter_scenario(a);
   const std::string q = "jobs";
   json::object result{{"scenario", "replication"}, {"replicas", 3}, {"tls", !a.pki.empty()}};

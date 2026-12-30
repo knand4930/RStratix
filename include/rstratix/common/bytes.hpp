@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace rstratix {
 
@@ -88,6 +89,7 @@ class Reader {
     return s;
   }
   std::string str() { return std::string(str_view()); }
+  std::string_view rest() { return d_.substr(std::exchange(p_, d_.size())); }
   bool empty() const { return p_ >= d_.size(); }
   std::size_t remaining() const { return d_.size() - p_; }
 

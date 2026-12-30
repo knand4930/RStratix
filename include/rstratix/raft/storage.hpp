@@ -29,10 +29,12 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "rstratix/raft/raft.hpp"
+#include "rstratix/storage/log.hpp"
 
 namespace rstratix::storage {
 class Capture;
@@ -40,10 +42,34 @@ class Capture;
 
 namespace rstratix::raft {
 
+// Where large payloads of the entries go instead of the log: the state machine keeps them
+// anyway, in files of its own, and so they are written once (storage/log.hpp, write_block).
+// Used on the group's strand.
+class BlockSink {
+ public:
+  virtual ~BlockSink() = default;
+  struct Piece {
+    std::uint32_t part = 0;  // which of the state machine's files
+    std::size_t at = 0, len = 0;  // bytes of the entry
+  };
+  struct Placed {
+    std::size_t at = 0;  // of the entry
+    storage::PayloadAt where;
+  };
+  virtual std::vector<Piece> pieces(const std::string& entry) = 0;  // in order; empty: the entry stays whole
+  virtual storage::Block write(std::uint32_t part, std::span<const std::string_view> payloads, std::uint64_t index) = 0;
+  virtual void read(std::uint32_t part, const storage::Block& b, std::uint64_t index, std::string& out) = 0;  // throws when it is not complete
+  virtual void start_flush() = 0;
+  virtual void flush() = 0;
+  virtual void placed(std::uint64_t index, std::vector<Placed> ps) = 0;  // for when it is applied
+  virtual void dropped_from(std::uint64_t index) = 0;                    // entries replaced by a new leader's
+  virtual void release(std::uint64_t upto) = 0;                          // entries that left the log
+};
+
 class DiskStorage {
  public:
   // Creates the directory if needed. Throws std::system_error on I/O failure.
-  static std::unique_ptr<DiskStorage> open(const std::string& dir, bool fsync);
+  static std::unique_ptr<DiskStorage> open(const std::string& dir, bool fsync, BlockSink* sink = nullptr);
   ~DiskStorage();
   DiskStorage(const DiskStorage&) = delete;
   DiskStorage& operator=(const DiskStorage&) = delete;
@@ -73,7 +99,8 @@ class DiskStorage {
   const std::string& dir() const { return dir_; }
 
  private:
-  DiskStorage(std::string dir, bool fsync);
+  DiskStorage(std::string dir, bool fsync, BlockSink* sink);
+  bool put_placed(std::string& buf, const Entry& e, const std::vector<BlockSink::Piece>& ps);
   void append_reset(std::string& buf, std::uint64_t index);
   void write_snapshot(const Snapshot& s);
   void zero_ahead(std::uint64_t n);  // before an append of n bytes that will be flushed
@@ -91,6 +118,10 @@ class DiskStorage {
   std::uint64_t snap_file_bytes_ = 0;
   std::uint64_t syncs_ = 0;
   std::string scratch_;
+  BlockSink* sink_ = nullptr;
+  // Without a sink: the records of entries that have payloads elsewhere, as they are.
+  std::map<std::uint64_t, std::string> placed_records_;
+  friend void make_single_voter(const std::string&, NodeId, const std::function<void(Entry&)>&, const std::function<std::string(const std::string&)>&, const std::string&);
 };
 
 // Work on the files of a group that is not running (a backup, or a restored directory).

@@ -48,6 +48,9 @@ void encode_message(Writer& w, const Message& m);
 // payload from where it already is instead of copying it into the encoded record.
 // `stored` = a record in a log: includes the transaction tag.
 void encode_message_head(Writer& w, const Message& m, bool stored = false);
-Message decode_message(Reader& r, bool stored = false);
+// elsewhere: the payload does not follow; only its length is read, into this.
+Message decode_message(Reader& r, bool stored = false, std::size_t* elsewhere = nullptr);
+// Passes over a message and returns its payload.
+std::string_view skip_message(Reader& r);
 
 }  // namespace rstratix

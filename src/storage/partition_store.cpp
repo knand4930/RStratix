@@ -14,6 +14,13 @@ class FileStore final : public PartitionStore {
   explicit FileStore(std::unique_ptr<Log> l) : log_(std::move(l)) {}
   std::uint64_t append(std::span<Message> m) override { return log_->append(m); }
   bool replicable() const override { return true; }
+  bool keeps_blocks() const override { return true; }
+  Block write_block(std::span<const std::string_view> ps, std::uint64_t i) override { return log_->write_block(ps, i); }
+  void read_block(const Block& b, std::uint64_t i, std::string& out) override { log_->read_block(b, i, out); }
+  void start_block_flush() override { log_->start_block_flush(); }
+  void flush_blocks() override { log_->flush_blocks(); }
+  void release_blocks(std::uint64_t upto) override { log_->release_blocks(upto); }
+  std::uint64_t append_placed(std::span<Message> m, std::span<const PayloadAt> at) override { return log_->append(m, false, at); }
   void append_at(std::span<Message> m) override { log_->append(m, true); }
   void advance_to(std::uint64_t o) override { log_->advance_to(o); }
   std::vector<Message> read(std::uint64_t f, std::size_t n, std::size_t b) const override { return log_->read(f, n, b); }

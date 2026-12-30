@@ -18,6 +18,13 @@ namespace rstratix::storage {
 // On-disk record framing:  [u32 body_len][u32 crc32c(body)][body]
 // body = encode_message(...) and always begins with flags:u8, offset:varint, ts:svarint.
 inline constexpr std::size_t kRecordHeader = 8;
+// The two highest bits of body_len say what follows. Only replicated queues and streams
+// have the last two (see Log::write_block):
+//   none        a message
+//   kBlockBit   payloads of messages whose records come later, one after the other
+//   kPlacedBit  a message whose payload is in such a block of the same file: the body ends
+//               with how far back it is and its crc32c instead of the payload
+inline constexpr std::uint32_t kBlockBit = 1u << 31, kPlacedBit = 1u << 30, kLenMask = kPlacedBit - 1;
 // Default upper bound used to reject corrupt length fields during recovery; override via
 // LogConfig::max_record_bytes (0 = only bounded by the file size).
 inline constexpr std::size_t kDefaultMaxRecord = 0;

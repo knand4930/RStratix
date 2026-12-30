@@ -299,7 +299,9 @@ Check the installed version with `rstratix version`.
   No storage migration has been needed so far, and destructive migrations will never run
   implicitly.
   The format is 1. It becomes 2 when the node is started with `tier_dir` (0.17), because
-  older versions would not find the moved segments.
+  older versions would not find the moved segments. It becomes 3 when a cluster node is started with
+  `replication_write_once` (0.19, on by default), because older versions would cut a segment at the first payload
+  that was written before its message.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
 
@@ -309,6 +311,8 @@ Check the installed version with `rstratix version`.
 - **Clusters: upgrade every node, then do not go back to 0.18.** Soon after the last node runs 0.19 the
   replicas agree on a feature level ([REPLICATION.md](REPLICATION.md#mixed-versions)). 0.18 does not
   understand that record.
+- **A cluster node also refuses to go back by itself:** its storage format becomes 3 at the first start. To keep the
+  way back open while you try 0.19, set `replication_write_once = false` before that start.
 - A node that finds an entry it does not know now stops the group concerned and logs it. Before, it skipped it.
 
 ### Upgrading to 0.18

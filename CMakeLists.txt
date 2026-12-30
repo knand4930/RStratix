@@ -265,6 +265,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_trace.cpp
     tests/test_backup.cpp
     tests/test_online_backup.cpp
+    tests/test_write_once.cpp
     tests/test_membership.cpp
     tests/test_connect.cpp tests/test_object_store.cpp
   )

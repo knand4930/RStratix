@@ -288,6 +288,7 @@ const std::vector<Field>& fields() {
       boolean("replication_balance_leaders", &Config::replication_balance_leaders, false, "move the leaderships of queues and streams until every node leads about as many; a move interrupts the consumers attached to that leader (rsxctl replicas rebalance does it once)"),
       num("replication_election_ticks", &Config::replication_election_ticks, false, "election timeout in ticks"),
       boolean("replication_fsync", &Config::replication_fsync, false, "fdatasync the Raft log before acknowledging writes"),
+      boolean("replication_write_once", &Config::replication_write_once, false, "write large payloads once per node instead of also into the Raft log"),
       str("replication_tls_cert", &Config::replication_tls_cert, false, "this node's certificate for Raft TLS (PEM chain)"),
       str("replication_tls_key", &Config::replication_tls_key, false, "private key for replication_tls_cert"),
       str("replication_tls_ca", &Config::replication_tls_ca, false, "cluster CA that signs every node's certificate"),

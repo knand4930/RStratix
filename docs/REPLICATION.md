@@ -38,6 +38,7 @@ tcp_host             = 0.0.0.0
 | `replication_tick_ms`, `replication_election_ticks` | heartbeat period (default 100 ms) and election timeout in ticks (default 10) |
 | `replication_balance_leaders` | keep the leaderships of queues and streams shared between the nodes (default false, [more](#share-the-leaderships-between-the-nodes)) |
 | `replication_fsync` | `true` (default): the Raft log is fdatasync'ed before a write is acknowledged |
+| `replication_write_once` | `true` (default, since 0.19): large payloads are written once per node, not also into the Raft log ([how](ENGINEERING.md#large-messages-are-written-once)). `false` writes new ones twice, as before; what is on the disk stays readable |
 | `replication_spare` | `true` on an empty node that waits to take the place of a dead replica ([below](#let-a-spare-node-replace-a-dead-one)). Implies `replication_join` |
 | `replication_replace_after_ms` | How long a replica must be down, without a break, before a spare replaces it (default `0`: never by itself). Set it on every replica, to well above the time of a restart, e.g. `600000` |
 | `replication_join` | `true` on a node that is [added to a running cluster](#add-remove-and-replace-replicas). It waits to be added instead of starting a cluster. Only the first start looks at it |

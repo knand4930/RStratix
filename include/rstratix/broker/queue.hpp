@@ -226,7 +226,9 @@ class Queue {
   // `committed`: messages of a transaction that has been decided; limits no longer count.
   std::vector<std::optional<Result<std::uint64_t>>> prepare_replicated(std::vector<Message>& ms, bool committed = false);
   // Stores every message unconditionally; returns the first sequence assigned.
-  std::uint64_t apply_publish(std::vector<Message> ms);
+  // at: where the payloads are already (storage::Log::write_block); empty = nowhere.
+  std::uint64_t apply_publish(std::vector<Message> ms, std::span<const storage::PayloadAt> at = {});
+  storage::PartitionStore* store() const { return store_.get(); }
   // Settles (removes) sequences in any state; unknown ones are ignored.
   void apply_settle(std::span<const std::uint64_t> seqs);
   std::uint64_t next_seq() const;

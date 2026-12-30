@@ -48,7 +48,7 @@ void encode_message(Writer& w, const Message& m) {
   w.raw(m.payload);
 }
 
-Message decode_message(Reader& r, bool stored) {
+Message decode_message(Reader& r, bool stored, std::size_t* elsewhere) {
   Message m;
   auto f = r.u8();
   if ((f & kHasTxn) && !stored) throw DecodeError("reserved message flag");
@@ -74,8 +74,25 @@ Message decode_message(Reader& r, bool stored) {
     m.txn_id = r.fixed<std::uint64_t>();
     m.txn_item = static_cast<std::uint32_t>(r.varint());
   }
-  m.payload = r.str();
+  if (elsewhere) *elsewhere = r.varint();
+  else m.payload = r.str();
   return m;
+}
+
+std::string_view skip_message(Reader& r) {
+  auto f = r.u8();
+  if (f & kHasTxn) throw DecodeError("reserved message flag");
+  auto str = [&] { return r.str_view(); };
+  r.varint(), r.svarint(), str();
+  if (f & kHasKey) str();
+  if (f & kHasHeaders)
+    for (auto n = r.varint(); n; --n) str(), str();
+  if (f & kHasReply) str();
+  if (f & kHasMsgId) str();
+  if (f & kHasDeliverAt) r.svarint();
+  if (f & kHasExpires) r.svarint();
+  if (f & kHasPrio) r.u8();
+  return str();
 }
 
 }  // namespace rstratix

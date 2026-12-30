@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 
 #include "rstratix/storage/sync.hpp"
@@ -42,6 +43,15 @@ struct LogConfig {
   std::uint64_t tier_after_bytes = 0;
 };
 
+// Payloads that a replicated queue or stream has written before their messages (Log::write_block).
+struct Block {
+  std::uint64_t segment = 0, pos = 0, len = 0;  // base offset of the file; where the payloads begin there
+  std::uint32_t crc = 0;
+};
+struct PayloadAt {
+  std::uint64_t segment = 0, pos = 0;  // pos 0: not in a block
+};
+
 struct TierInfo {
   std::uint64_t segments = 0, bytes = 0;  // on the second tier
   std::uint64_t unreachable = 0;          // of those, segments that cannot be read now
@@ -64,7 +74,22 @@ class Log {
   // with a single write. Returns the first assigned offset.
   // keep_offsets: the messages already carry their offsets (a replica copying records
   // from another one, holes left by compaction included); they must continue the log.
-  std::uint64_t append(std::span<Message> msgs, bool keep_offsets = false);
+  // at: for each message, where write_block() put its payload already; only what is missing
+  // is written then.
+  std::uint64_t append(std::span<Message> msgs, bool keep_offsets = false, std::span<const PayloadAt> at = {});
+
+  // ---- payloads written once. The Raft log of a replicated queue or stream has to keep an
+  // entry on disk before it is decided, and the partition has to keep its messages after
+  // that. Large payloads go into the partition's file at once, and the Raft log only says
+  // where; when the entry is decided, append() writes the messages without them. A block
+  // whose entry is dropped stays as unused space until retention removes the file.
+  // `index`: the entry that needs the block. Until release_blocks(index) the file is kept,
+  // in `held/` when retention, compaction or tiering are done with it.
+  Block write_block(std::span<const std::string_view> payloads, std::uint64_t index);
+  void read_block(const Block& b, std::uint64_t index, std::string& out);  // throws unless it is all there
+  void start_block_flush();  // the disk may begin
+  void flush_blocks();       // everything written by write_block() is on disk
+  void release_blocks(std::uint64_t upto);
   // Makes `offset` the next offset to be assigned (no-op when already there): a replica
   // copying a log whose beginning or end was removed by retention.
   void advance_to(std::uint64_t offset);
@@ -117,6 +142,12 @@ class Log {
   struct Roll;
   std::vector<std::shared_ptr<Roll>> rolls_;
   bool rolling_locked(const Segment& s) const;
+  void hold_locked(const Segment& s);  // before its file goes: an entry of the Raft log may need it
+  std::filesystem::path held_file(std::uint64_t base) const { return dir_ / "held" / Segment::file_name(base, ".log"); }
+  std::map<std::uint64_t, std::uint64_t> pinned_;    // file -> newest entry that needs a block of it
+  std::set<std::uint64_t> held_;                     // files in held/
+  std::vector<std::shared_ptr<Segment>> unflushed_;  // blocks were written to them since flush_blocks()
+  std::set<std::uint64_t> block_dirs_;               // files whose name is on disk (flush_blocks() only)
   void finish_rolls_locked(std::size_t keep);  // seals those that are on disk; waits while more than `keep` are not
   void flush_locked();
 

@@ -394,6 +394,38 @@ Measured with the zeros on and off (`fsync=always`, messages per second):
   always get zeros.
 - What a confirmation means does not change. A log without zeros is what `fsync_write_ahead_bytes=0` always wrote.
 
+### Large messages are written once
+
+A replicated message used to reach each node's disk twice: in the Raft log before it was decided, and in the
+queue's or partition's segment after that. The disk was the limit for messages of 1 KiB and more.
+Since 0.19 (`replication_write_once`, on by default):
+
+1. When a node writes a Raft entry, payloads from 1 KiB go straight into the active segment, as one *block*.
+   The Raft log holds the rest of the entry and where the block is, with its CRC-32C.
+2. Both files are flushed before the node confirms the entry, as before. What a confirmation means does not change.
+3. When the entry is decided, the segment gets the messages without these payloads: each record says how far
+   back its payload is and has the payload's CRC. Readers skip blocks and never see an undecided message.
+
+- **Two flushes instead of one** take longer than writing a little twice. So a file gets a block only when one write
+  of the Raft log has at least 128 KiB for it. With 32 KiB, a single message of 64 KiB took 7 ms instead of 2.4 ms.
+- **The Raft log needs the file for longer** than retention, compaction or tiering may keep it. Before one of them
+  removes such a segment, the node links it into `held/`, and deletes the link once a snapshot covers the entry.
+- **An entry whose block is not complete** after a power failure ends the Raft log there, like a torn record.
+- **Unused space:** entries that a new leader replaces leave their block in the segment until retention removes it.
+
+Measured with `rstratix-repltest --scenario throughput`: three nodes on one AWS machine with 4 processors and one gp3
+volume, which was also compiling. Every pair of runs was made one after the other; range of two or three runs each:
+
+| Messages, senders × batch | Queue, off | Queue, on | Stream, off | Stream, on | Bytes on disk per byte, off / on |
+|---|---|---|---|---|---|
+| 1 KiB, 8 × 64 | 16.3k–16.6k/s | **27.0k–29.4k/s** | 15.5k–16.0k/s | **25.7k–29.5k/s** | 4.4–4.8 / 2.4–3.1 |
+| 4 KiB, 8 × 64 | 5.3k–5.7k/s | **10.9k–12.3k/s** | 6.0k/s | **11.3k–11.9k/s** | 2.1–2.2 / 1.1–1.2 |
+| 4 KiB, 64 × 1 | 3.0k–3.3k/s | 2.5k–3.5k/s | 3.3k/s | 3.3k–3.6k/s | 4.9–5.5 / 2.0–2.7 |
+| 64 KiB, 8 × 8 | 305–317/s | **609–625/s** | 139–346/s | **612–635/s** | 2.0–2.2 / 1.0 |
+
+Three nodes on one volume need three times the bandwidth, so these numbers compare the two ways; they are not
+what a cluster on separate machines reaches. Messages below 1 KiB are written as before.
+
 ### Network threads that rest
 
 Threads that share one event loop wake each other for almost every message: strace counted about 16

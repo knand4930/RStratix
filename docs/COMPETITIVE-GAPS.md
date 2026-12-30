@@ -57,9 +57,10 @@ reworked, with Kafka really flushing, which it did not in earlier runs
   most users notice first.
 - **Memory of small collections.** What is left is the broker in the same process, about 15 MiB.
 - **Several leaders per stream** do not raise the throughput where the disk is the limit
-  ([measured](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)): each message is
-  written twice per node. Plan: read partitions from the Raft log. Effort L. Accept when at least 1.6
-  times fewer bytes reach the disk per message.
+  ([measured](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)): each message was
+  written twice per node. Done on `main` for 0.19 for payloads from 1 KiB: 4 KiB messages in batches put 1.1 to 1.2 bytes
+  on the disk for each byte sent, before 2.1 to 2.2
+  ([how](ENGINEERING.md#large-messages-are-written-once)). Smaller messages are still written twice.
 
 **A crash found on the way.** The full test suite crashed once in a Kafka transaction test. The
 coordinator starts a commit for every partition from a loop, and the last commit could end, and

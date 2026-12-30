@@ -1945,7 +1945,7 @@ std::vector<std::optional<Result<std::uint64_t>>> Queue::prepare_replicated(std:
   return out;
 }
 
-std::uint64_t Queue::apply_publish(std::vector<Message> ms) {
+std::uint64_t Queue::apply_publish(std::vector<Message> ms, std::span<const storage::PayloadAt> at) {
   Effects fx;
   std::uint64_t first;
   {
@@ -1953,7 +1953,7 @@ std::uint64_t Queue::apply_publish(std::vector<Message> ms) {
     first = next_seq_;
     if (ms.empty()) return first;
     auto now = now_ms();
-    if (store_) store_->append(std::span<Message>(ms));
+    if (store_) at.empty() ? store_->append(std::span<Message>(ms)) : store_->append_placed(ms, at);
     else
       for (auto& m : ms) m.offset = next_seq_++;
     if (adm_) adm_->tasks.fetch_add(ms.size(), std::memory_order_relaxed);

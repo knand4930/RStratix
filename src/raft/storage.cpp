@@ -25,6 +25,9 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::uint8_t kEntry = 1, kHardState = 2, kReset = 3;
+// An entry whose large payloads are in the state machine's files (BlockSink).
+constexpr std::uint8_t kPlacedEntry = 4;
+constexpr std::size_t kMinPlaced = 128u << 10;  // per file and save(); below it a second flush takes longer than writing twice
 constexpr std::uint8_t kSnapVersion = 1;
 constexpr std::uint32_t kMaxRecord = 1u << 30;
 constexpr std::size_t kHeader = 8;
@@ -133,7 +136,89 @@ bool may_write_zeros(std::uint64_t n) {
 
 }  // namespace
 
-DiskStorage::DiskStorage(std::string dir, bool fsync) : dir_(std::move(dir)), fsync_(fsync) {}
+DiskStorage::DiskStorage(std::string dir, bool fsync, BlockSink* sink) : dir_(std::move(dir)), fsync_(fsync), sink_(sink) {}
+
+// [kind][term][index][type] n*([part][segment][pos][len][crc]) m*([bytes before it][block][len]) [the other bytes]
+bool DiskStorage::put_placed(std::string& buf, const Entry& e, const std::vector<BlockSink::Piece>& ps) {
+  if (ps.empty()) return false;
+  std::vector<std::uint32_t> parts;  // one block each
+  std::vector<std::vector<std::string_view>> of;
+  std::vector<std::size_t> which;
+  for (auto& p : ps) {
+    auto k = static_cast<std::size_t>(std::ranges::find(parts, p.part) - parts.begin());
+    if (k == parts.size()) parts.push_back(p.part), of.emplace_back();
+    of[k].push_back(std::string_view(e.data).substr(p.at, p.len));
+    which.push_back(k);
+  }
+  std::vector<storage::Block> blocks;
+  for (std::size_t k = 0; k < parts.size(); ++k) blocks.push_back(sink_->write(parts[k], of[k], e.index));
+  std::vector<BlockSink::Placed> where;
+  std::vector<std::uint64_t> next;
+  for (auto& b : blocks) next.push_back(b.pos);
+  put_record(buf, [&](Writer& w) {
+    w.u8(kPlacedEntry);
+    w.varint(e.term);
+    w.varint(e.index);
+    w.u8(static_cast<std::uint8_t>(e.type));
+    w.varint(blocks.size());
+    for (std::size_t k = 0; k < blocks.size(); ++k) {
+      w.varint(parts[k]);
+      w.varint(blocks[k].segment);
+      w.varint(blocks[k].pos);
+      w.varint(blocks[k].len);
+      w.fixed<std::uint32_t>(blocks[k].crc);
+    }
+    w.varint(ps.size());
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < ps.size(); ++i) {
+      w.varint(ps[i].at - at);
+      w.varint(which[i]);
+      w.varint(ps[i].len);
+      at = ps[i].at + ps[i].len;
+      where.push_back({ps[i].at, {blocks[which[i]].segment, next[which[i]]}});
+      next[which[i]] += ps[i].len;
+    }
+    at = 0;
+    for (auto& p : ps) w.raw(std::string_view(e.data).substr(at, p.at - at)), at = p.at + p.len;
+    w.raw(std::string_view(e.data).substr(at));
+  });
+  sink_->placed(e.index, std::move(where));
+  return true;
+}
+
+namespace {
+// The whole entry again; throws when a block is not complete.
+std::string assemble(Reader& r, BlockSink& sink, std::uint64_t index) {
+  std::vector<std::string> data(r.varint());
+  std::vector<storage::Block> blocks(data.size());
+  for (std::size_t k = 0; k < data.size(); ++k) {
+    auto part = static_cast<std::uint32_t>(r.varint());
+    auto& b = blocks[k];
+    b.segment = r.varint(), b.pos = r.varint(), b.len = r.varint(), b.crc = r.fixed<std::uint32_t>();
+    sink.read(part, b, index, data[k]);
+  }
+  struct P {
+    std::size_t before, block, len;
+  };
+  std::vector<P> ps(r.varint());
+  for (auto& p : ps) p.before = r.varint(), p.block = r.varint(), p.len = r.varint();
+  auto rest = r.rest();
+  std::string out;
+  std::vector<BlockSink::Placed> where;
+  std::vector<std::size_t> used(data.size(), 0);
+  for (auto& p : ps) {
+    if (p.block >= data.size() || p.before > rest.size() || p.len > data[p.block].size() - used[p.block]) throw DecodeError("raft storage: malformed entry");
+    out += rest.substr(0, p.before);
+    rest.remove_prefix(p.before);
+    where.push_back({out.size(), {blocks[p.block].segment, blocks[p.block].pos + used[p.block]}});
+    out.append(data[p.block], used[p.block], p.len);
+    used[p.block] += p.len;
+  }
+  out += rest;
+  sink.placed(index, std::move(where));
+  return out;
+}
+}  // namespace
 
 DiskStorage::~DiskStorage() {
   if (fd_ < 0) return;
@@ -163,11 +248,11 @@ void DiskStorage::zero_ahead(std::uint64_t n) {
   zeroed_end_ = to;
 }
 
-std::unique_ptr<DiskStorage> DiskStorage::open(const std::string& dir, bool fsync) {
+std::unique_ptr<DiskStorage> DiskStorage::open(const std::string& dir, bool fsync, BlockSink* sink) {
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) throw std::system_error(ec, "create " + dir);
-  std::unique_ptr<DiskStorage> s(new DiskStorage(dir, fsync));
+  std::unique_ptr<DiskStorage> s(new DiskStorage(dir, fsync, sink));
   auto path = dir + "/log";
   s->fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   if (s->fd_ < 0) fail("open " + path);
@@ -222,12 +307,14 @@ InitialState DiskStorage::load() {
     try {
       Reader r(p.payload);
       auto kind = r.u8();
-      if (kind == kEntry) {
+      if (kind == kEntry || kind == kPlacedEntry) {
         Entry e;
         e.term = r.varint();
         e.index = r.varint();
         e.type = static_cast<EntryType>(r.u8());
-        e.data = r.str();
+        if (kind == kEntry) e.data = r.str();
+        placed_records_.erase(placed_records_.lower_bound(e.index), placed_records_.end());
+        if (kind == kPlacedEntry) placed_records_[e.index] = std::string(p.payload);  // read below, if it is still needed
         auto last = base_ + offsets_.size();
         if (offsets_.empty() && base_ == 0 && e.index > 1) base_ = e.index - 1, last = base_;  // tolerate
         if (e.index <= base_ || e.index > last + 1) {
@@ -247,6 +334,7 @@ InitialState DiskStorage::load() {
         base_ = r.varint();
         offsets_.clear();
         ents.clear();
+        placed_records_.clear();
       } else {
         corrupt = true;
         break;
@@ -266,6 +354,33 @@ InitialState DiskStorage::load() {
   }
   log_size_ = pos;
   loaded_ = true;
+  if (sink_) {
+    for (auto& [index, rec] : placed_records_) {
+      if (index <= snap_.index) continue;
+      auto k = static_cast<std::size_t>(index - base_ - 1);
+      try {
+        Reader r(rec);
+        r.u8(), r.varint(), r.varint(), r.u8();
+        ents[k].data = assemble(r, *sink_, index);
+      } catch (const std::exception& ex) {
+        // As a torn end of the log: a power failure took a block that nobody was told about.
+        log::warn("raft storage {}: entry {}: {}; the log ends before it", dir_, index, ex.what());
+        std::string buf;
+        put_hard_state(buf, hs_);
+        log_size_ = offsets_[k];
+        if (::ftruncate(fd_, static_cast<off_t>(log_size_)) != 0) fail("ftruncate " + path);
+        write_all(fd_, buf.data(), buf.size(), log_size_, path);
+        log_size_ += buf.size();
+        if (fsync_ && ::fdatasync(fd_) != 0) fail("fdatasync " + path);
+        offsets_.resize(k);
+        ents.resize(k);
+        sink_->dropped_from(index);
+        break;
+      }
+    }
+    placed_records_.clear();
+    sink_->release(snap_.index);
+  }
 
   InitialState st;
   st.hard_state = hs_;
@@ -319,15 +434,32 @@ void DiskStorage::save(const Ready& r) {
   if (r.snapshot) {
     write_snapshot(*r.snapshot);
     append_reset(buf, r.snapshot->index);
+    if (sink_) sink_->dropped_from(0);
   }
+  bool placed = false;
   if (!r.entries.empty()) {
     auto first = r.entries.front().index;
+    if (sink_) sink_->dropped_from(first);
     auto last = base_ + offsets_.size();
     if (first <= base_ || first > last + 1) append_reset(buf, first - 1);  // should not happen
     else offsets_.resize(static_cast<std::size_t>(first - base_ - 1));
-    for (auto& e : r.entries) {
+    // A file with payloads is one more flush of this save: only for enough of them.
+    std::vector<std::vector<BlockSink::Piece>> pieces(r.entries.size());
+    std::size_t bytes = 0;
+    for (auto& e : r.entries) bytes += e.data.size();
+    if (sink_ && bytes >= kMinPlaced) {
+      std::map<std::uint32_t, std::size_t> total;
+      for (std::size_t i = 0; i < pieces.size(); ++i) {
+        if (r.entries[i].type == EntryType::normal) pieces[i] = sink_->pieces(r.entries[i].data);
+        for (auto& p : pieces[i]) total[p.part] += p.len;
+      }
+      for (auto& ps : pieces) std::erase_if(ps, [&](auto& p) { return total[p.part] < kMinPlaced; });
+    }
+    for (std::size_t i = 0; i < r.entries.size(); ++i) {
+      auto& e = r.entries[i];
       offsets_.push_back(log_size_ + buf.size());
-      put_entry(buf, e);
+      if (put_placed(buf, e, pieces[i])) placed = true;
+      else put_entry(buf, e);
     }
   }
   // Only term, vote, entries and snapshots must be durable before replying. The commit
@@ -344,9 +476,12 @@ void DiskStorage::save(const Ready& r) {
   write_all(fd_, buf.data(), buf.size(), log_size_, dir_ + "/log");
   log_size_ += buf.size();
   if (fsync_ && need_sync) {
+    if (placed) sink_->start_flush();  // both at once
     if (::fdatasync(fd_) != 0) fail("fdatasync " + dir_ + "/log");
+    if (placed) sink_->flush();
     ++syncs_;
   }
+  if (r.snapshot && sink_) sink_->release(r.snapshot->index);
   if (buf.capacity() > (8u << 20)) std::string().swap(buf);
 }
 
@@ -403,6 +538,7 @@ void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<N
   log_size_ = out.size();
   base_ = new_base;
   offsets_ = std::move(new_offsets);
+  if (sink_) sink_->release(new_base);
 }
 
 void DiskStorage::capture(storage::Capture& c) const {
@@ -465,7 +601,8 @@ std::string edit_log(const std::string& file, std::uint64_t size, const std::fun
 
 void make_single_voter(const std::string& dir, NodeId self, const std::function<void(Entry&)>& edit,
                        const std::function<std::string(const std::string&)>& edit_snapshot, const std::string& last) {
-  auto st = DiskStorage::open(dir, false)->load();
+  auto store = DiskStorage::open(dir, false);
+  auto st = store->load();
   if (!st.snapshot.empty()) {
     auto& s = st.snapshot;
     std::string out;
@@ -490,8 +627,12 @@ void make_single_voter(const std::string& dir, NodeId self, const std::function<
   });
   auto index = st.snapshot.index;
   for (auto& e : st.entries) {
-    edit(e);
-    put_entry(out, e);
+    if (auto it = store->placed_records_.find(e.index); it != store->placed_records_.end()) {
+      put_record(out, [&](Writer& w) { w.raw(it->second); });  // the state machine's files come along
+    } else {
+      edit(e);
+      put_entry(out, e);
+    }
     index = e.index;
   }
   HardState hs{st.hard_state.term + 1, 0, 0};

@@ -37,10 +37,14 @@ class Capture;
 
 namespace rstratix::raft {
 
+class BlockSink;  // raft/storage.hpp
+
 class StateMachine {
  public:
   virtual ~StateMachine() = default;
   // Committed normal entries, in order, exactly once per process lifetime after restore.
+  // Large payloads of the entries go there and not into the Raft log (nullptr: they do not).
+  virtual BlockSink* blocks() { return nullptr; }
   virtual void apply(const Entry& e) = 0;
   // Serialized current state (compaction / lagging followers).
   virtual std::string snapshot() = 0;

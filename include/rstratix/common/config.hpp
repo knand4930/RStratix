@@ -255,6 +255,7 @@ struct Config {
   std::uint32_t replication_election_ticks = 10;
   bool replication_balance_leaders = false;  // move leaderships by itself until every node leads about as many
   bool replication_fsync = true;           // fdatasync the Raft log before acknowledging
+  bool replication_write_once = true;      // large payloads are written once per node, not also into the Raft log
   // TLS between replicas (recommended off loopback): certificates signed by the cluster
   // CA; with a CN prefix, node N's certificate must have CN "<prefix>N".
   std::string replication_tls_cert, replication_tls_key, replication_tls_ca;

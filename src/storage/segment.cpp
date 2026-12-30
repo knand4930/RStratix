@@ -168,9 +168,10 @@ ScanResult Segment::scan(std::vector<RecordInfo>* out) const {
     buf.clear();
     if (read_at(pos, kRecordHeader, buf) != kRecordHeader) break;
     Reader hr(buf);
-    auto len = hr.fixed<std::uint32_t>();
+    auto word = hr.fixed<std::uint32_t>();
+    auto len = word & kLenMask;
     auto crc = hr.fixed<std::uint32_t>();
-    bool too_big = max_record_ && len > max_record_;
+    bool too_big = max_record_ && len > max_record_ && !(word & kBlockBit);
     if (len == 0 && crc == 0) {  // zeros written ahead of the appends: the end of the data
       r.zero_tail = true;
       break;
@@ -184,6 +185,10 @@ ScanResult Segment::scan(std::vector<RecordInfo>* out) const {
     if (crc32c(buf) != crc) {
       r.corrupted = true;
       break;
+    }
+    if (word & kBlockBit) {
+      pos += kRecordHeader + len;
+      continue;
     }
     try {
       Reader br(buf);

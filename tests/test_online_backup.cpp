@@ -145,6 +145,12 @@ std::set<std::string> in_stream(node::Runtime& rt, const std::string& name) {
 // Jobs that are still to be done.
 std::set<std::string> in_queue(client::Client& c, const std::string& name) {
   std::set<std::string> out;
+  // Each queue is a group of its own and elects its leader by itself after a start.
+  CHECK(rtest::eventually([&] {
+    auto i = c.admin({{"op", "queue.info"}, {"name", name}});
+    auto* r = i ? i->as_object().if_contains("replication") : nullptr;
+    return i && (!r || r->as_object().at("role").as_string() == "leader");
+  }, 20s));
   for (;;) {
     auto ds = REQUIRE_OK(c.get(name, 500));
     if (ds.empty()) return out;

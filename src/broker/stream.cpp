@@ -780,14 +780,19 @@ std::optional<DedupWindow::Hit> Stream::stored_duplicate(const Message& m, std::
   return dedup_.enabled() ? dedup_.check(m.msg_id, now) : std::nullopt;
 }
 
-std::uint64_t Stream::apply_publish(std::uint32_t p, std::span<Message> ms, std::int64_t ts) {
+storage::PartitionStore* Stream::store(std::uint32_t p) const {
+  std::shared_lock lk(mu_);
+  return p < parts_.size() ? parts_[p].get() : nullptr;
+}
+
+std::uint64_t Stream::apply_publish(std::uint32_t p, std::span<Message> ms, std::int64_t ts, std::span<const storage::PayloadAt> at) {
   std::uint64_t first;
   std::function<void(std::uint32_t, std::uint64_t)> hook;
   {
     std::shared_lock lk(mu_);
     {
       std::lock_guard pl(*part_mu_.at(p));
-      first = parts_[p]->append(ms);
+      first = at.empty() ? parts_[p]->append(ms) : parts_[p]->append_placed(ms, at);
       record_producers(p, ms, ts);
       trim_locked(p);
     }

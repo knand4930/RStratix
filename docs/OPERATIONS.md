@@ -284,6 +284,8 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
     [add the other nodes](REPLICATION.md#add-remove-and-replace-replicas), which start empty. The
     old cluster may still run: the new one does not contact it. Clients must not reach both.
   - The cache is not in it: it lives in memory. The files are not encrypted.
+  - Segments in a `held/` directory of a replicated queue or partition are part of it: the Raft log still needs
+    payloads that are in them. The node deletes them itself; do not delete them by hand.
 - **Consistent cold backup.** Stop the node (SIGTERM flushes everything), then
   `rstratix backup create DIR` (`--data-dir` or `--file` names the node). It copies the data
   directory and writes a manifest with the size and CRC-32C of every file. A running node

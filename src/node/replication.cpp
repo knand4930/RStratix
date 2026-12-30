@@ -146,10 +146,100 @@ Error write_error(const std::string& what, const raft::Result& r, const std::str
 
 }  // namespace
 
+// ------------------------------------------------------------------ payloads written once
+// Large payloads of a publish entry go into the files of the queue or the partitions when the
+// entry is written, not only when it is decided (storage::Log::write_block).
+struct Blocks final : raft::BlockSink {
+  static constexpr std::size_t kPayload = 1024;       // smaller ones are not worth a place of their own
+  std::function<storage::PartitionStore*(std::uint32_t)> store;
+  bool stream = false;
+  bool enabled = true;  // off: nothing new, but what the log names is still found
+  std::map<std::uint64_t, std::vector<Placed>> at;  // entries that are not applied yet
+  std::set<std::uint32_t> written, used;
+
+  std::vector<Piece> pieces(const std::string& d) override {
+    if (!enabled || d.size() < kPayload) return {};
+    std::vector<Piece> out;
+    try {
+      Reader r(d);
+      auto op = r.u8();
+      bool txn = stream ? op == kSTxn : op == kTxn;
+      if (!txn && op != (stream ? std::uint8_t{kSPublish} : std::uint8_t{kPublish})) return {};
+      if (stream) r.svarint(), r.varint();
+      if (txn) r.varint(), r.varint();
+      for (auto n = r.varint(); n; --n) {
+        if (txn) r.varint();
+        auto part = stream ? static_cast<std::uint32_t>(r.varint()) : 0;
+        auto s = skip_message(r);
+        if (s.size() < kPayload) continue;
+        out.push_back({part, static_cast<std::size_t>(s.data() - d.data()), s.size()});
+      }
+    } catch (const DecodeError&) {
+      return {};  // apply() says what is wrong with it
+    }
+    std::erase_if(out, [&](auto& p) {
+      auto* s = store(p.part);  // none: a partition whose creation has not been applied here yet
+      return !s || !s->keeps_blocks();
+    });
+    return out;
+  }
+  storage::Block write(std::uint32_t part, std::span<const std::string_view> ps, std::uint64_t index) override {
+    written.insert(part), used.insert(part);
+    return store(part)->write_block(ps, index);
+  }
+  void read(std::uint32_t part, const storage::Block& b, std::uint64_t index, std::string& out) override {
+    auto* s = store(part);
+    if (!s) throw std::runtime_error(std::format("partition {} is missing", part));
+    used.insert(part);
+    s->read_block(b, index, out);
+  }
+  void start_flush() override {
+    for (auto p : written) store(p)->start_block_flush();
+  }
+  void flush() override {
+    for (auto p : written) store(p)->flush_blocks();
+    written.clear();
+  }
+  void placed(std::uint64_t index, std::vector<Placed> ps) override { at[index] = std::move(ps); }
+  void dropped_from(std::uint64_t index) override { at.erase(at.lower_bound(index), at.end()); }
+  void release(std::uint64_t upto) override {
+    at.erase(at.begin(), at.upper_bound(upto));
+    if (std::exchange(started, true)) {
+      for (auto p : used) store(p)->release_blocks(upto);
+      return;
+    }
+    // The first call comes when the log has been read: what it does not name is not needed.
+    for (std::uint32_t p = 0;; ++p) {
+      auto* s = store(p);
+      if (!s) break;
+      if (mine(p)) s->release_blocks(upto);
+    }
+  }
+  bool started = false;
+  std::function<bool(std::uint32_t)> mine = [](std::uint32_t) { return true; };
+
+  // While an entry is applied: where the payload at `pos` of it is.
+  struct Cursor {
+    std::vector<Placed> ps;
+    std::size_t i = 0;
+    storage::PayloadAt take(std::size_t pos) {
+      while (i < ps.size() && ps[i].at < pos) ++i;
+      return i < ps.size() && ps[i].at == pos ? ps[i].where : storage::PayloadAt{};
+    }
+  };
+  Cursor applying(std::uint64_t index) {
+    Cursor c;
+    if (auto it = at.find(index); it != at.end()) c.ps = std::move(it->second), at.erase(it);
+    return c;
+  }
+};
+
 // ------------------------------------------------------------------ one replicated queue
 struct QueueSM final : raft::StateMachine {
   std::string name;
   std::shared_ptr<Queue> q;
+  std::unique_ptr<Blocks> once = std::make_unique<Blocks>();
+  raft::BlockSink* blocks() override { return once->store ? once.get() : nullptr; }
   std::uint64_t apply_seq = 0;  // the queue sequence the next publish entry starts at
   TxnMark txn_mark{0, 0};
   std::map<std::uint64_t, std::vector<std::uint64_t>> txn_seqs;  // raft index -> sequences (mu); kTxnApplied: skipped
@@ -201,12 +291,16 @@ struct QueueSM final : raft::StateMachine {
       auto n = r.varint();
       std::vector<Message> ms;
       std::vector<std::uint64_t> seqs;
+      std::vector<storage::PayloadAt> at;
+      auto placed = once->applying(e.index);
       ms.reserve(n);
       for (std::uint64_t i = 0; i < n; ++i) {
         auto txn = op == kTxn ? r.varint() : 0;
         auto m = decode_message(r);
+        auto where = placed.take(e.data.size() - r.remaining() - m.payload.size());
         bool take = op != kTxn || TxnMark{mark.first, txn} > txn_mark;
         if (op == kTxn) seqs.push_back(take ? apply_seq + ms.size() : Replication::kTxnApplied);
+        if (take && !placed.ps.empty()) at.push_back(where);
         if (take) ms.push_back(std::move(m));
       }
       n = ms.size();
@@ -216,13 +310,14 @@ struct QueueSM final : raft::StateMachine {
       if (apply_seq + n <= local) {
         // already stored before a restart: Raft replays entries after the snapshot
       } else if (apply_seq < local) {
-        ms.erase(ms.begin(), ms.begin() + static_cast<std::ptrdiff_t>(local - apply_seq));
-        q->apply_publish(std::move(ms));
+        auto skip = local - apply_seq;
+        ms.erase(ms.begin(), ms.begin() + static_cast<std::ptrdiff_t>(skip));
+        q->apply_publish(std::move(ms), at.empty() ? std::span<const storage::PayloadAt>{} : std::span<const storage::PayloadAt>(at).subspan(skip));
       } else {
         if (apply_seq > local)
           log::emit(log::Level::error, "replication", "queue copy is missing messages before a replicated publish",
                     {{"queue", name}, {"expected", std::to_string(apply_seq)}, {"local", std::to_string(local)}});
-        first = q->apply_publish(std::move(ms));
+        first = q->apply_publish(std::move(ms), at);
       }
       apply_seq = first + n;
       std::lock_guard lk(mu);
@@ -375,6 +470,8 @@ struct StreamSM final : raft::StateMachine {
   std::string name;
   Broker* broker = nullptr;
   std::shared_ptr<Stream> s;
+  std::unique_ptr<Blocks> once = std::make_unique<Blocks>();
+  raft::BlockSink* blocks() override { return once->store ? once.get() : nullptr; }
   std::uint64_t self = 0;
   // Of the stream's `count` groups, this is number `index`: it holds the partitions with
   // p % count == index. Number 0 also holds the configuration and the consumer groups.
@@ -430,13 +527,21 @@ struct StreamSM final : raft::StateMachine {
       TxnMark mark;
       if (op == kSTxn) mark.first = r.varint(), mark.second = r.varint();
       auto n = r.varint();
-      std::map<std::uint32_t, std::pair<std::vector<Message>, std::vector<std::size_t>>> by;
+      struct Batch {
+        std::vector<Message> first;
+        std::vector<std::size_t> second;
+        std::vector<storage::PayloadAt> at;
+      };
+      std::map<std::uint32_t, Batch> by;
+      auto placed = once->applying(e.index);
       for (std::uint64_t i = 0; i < n; ++i) {
         auto txn = op == kSTxn ? r.varint() : 0;
         auto p = static_cast<std::uint32_t>(r.varint());
         auto m = decode_message(r);
+        auto where = placed.take(e.data.size() - r.remaining() - m.payload.size());
         if (op == kSTxn && TxnMark{mark.first, txn} <= txn_mark) continue;
         auto& g = by[p];
+        if (!placed.ps.empty()) g.at.push_back(where);
         g.first.push_back(std::move(m));
         g.second.push_back(i);
       }
@@ -444,7 +549,7 @@ struct StreamSM final : raft::StateMachine {
       std::vector<std::uint64_t> offsets(n, Replication::kTxnApplied);
       if (!by.empty()) grow(by.rbegin()->first + 1);
       for (auto& [p, g] : by) {
-        auto& [ms, idx] = g;
+        auto& [ms, idx, at] = g;
         auto first = next_of(p);
         for (std::size_t k = 0; k < idx.size(); ++k) offsets[idx[k]] = first + k;
         next_of(p) = first + idx.size();
@@ -455,7 +560,8 @@ struct StreamSM final : raft::StateMachine {
         }
         // Entries after the last snapshot are replayed at a restart: skip what is stored.
         if (first + ms.size() <= local) continue;
-        s->apply_publish(p, std::span<Message>(ms).subspan(local - first), ts);
+        s->apply_publish(p, std::span<Message>(ms).subspan(local - first), ts,
+                         at.empty() ? std::span<const storage::PayloadAt>{} : std::span<const storage::PayloadAt>(at).subspan(local - first));
       }
       s->raise_duplicates(dups);
       if (is_leader) {
@@ -1305,6 +1411,8 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     rep->sm->name = name;
     rep->sm->q = q;
     rep->sm->self = o.id;
+    rep->sm->once->enabled = o.write_once;
+    rep->sm->once->store = [q](std::uint32_t p) { return p ? nullptr : q->store(); };
     rep->sm->marker = std::filesystem::path(o.dir) / std::format("q-{}", gid) / "copied";
     std::weak_ptr<Impl> wself = weak_from_this();
     rep->sm->peers = [wself] {
@@ -3032,6 +3140,10 @@ void Replication::Impl::open_stream(const Resource& res) {
     sm.self = o.id;
     sm.index = k;
     sm.count = count;
+    sm.once->enabled = o.write_once;
+    sm.once->stream = true;
+    sm.once->store = [s](std::uint32_t p) { return s->store(p); };
+    sm.once->mine = [k, count](std::uint32_t p) { return p % count == k; };
     sm.cfg_mu = cfg_mu;
     sm.next.assign(s->partition_count(), 0);
     sm.peers = [weak] {

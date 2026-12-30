@@ -238,8 +238,9 @@ void Runtime::lock_data_dir() {
   bool empty = fs::file_size(fmt, size_ec) == 0 && !size_ec;
   if (empty)
     log::emit(log::Level::warn, "recovery", "FORMAT is empty after a power failure during the first start; written again", {{"data_dir", cfg_.data_dir}});
-  // An older binary knows nothing of segments on a second volume and would skip them.
-  int version = 0, wanted = cfg_.tier_dir.empty() ? 1 : 2;
+  // An older binary knows nothing of segments on a second volume and would skip them, and it
+  // would cut a file at the first payload that was written before its message.
+  int version = 0, wanted = cfg_.replication_id && cfg_.replication_write_once ? 3 : cfg_.tier_dir.empty() ? 1 : 2;
   if (!empty && fs::exists(fmt)) {
     std::ifstream in(fmt);
     std::string name;
@@ -494,6 +495,7 @@ void Runtime::build_listeners() {
     ro.election_ticks = static_cast<int>(cfg_.replication_election_ticks);
     ro.balance_leaders = cfg_.replication_balance_leaders;
     ro.fsync = cfg_.replication_fsync;
+    ro.write_once = cfg_.replication_write_once;
     ro.tls_cert = cfg_.replication_tls_cert;
     ro.tls_key = cfg_.replication_tls_key;
     ro.tls_ca = cfg_.replication_tls_ca;

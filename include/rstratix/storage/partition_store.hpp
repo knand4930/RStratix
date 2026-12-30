@@ -26,6 +26,14 @@ class PartitionStore {
   // both can hold replicated streams.
   virtual bool replicable() const { return false; }
   virtual void append_at(std::span<Message>) { throw std::logic_error("storage backend cannot hold replicated streams"); }
+  // Payloads written once (see Log): only where keeps_blocks() is true.
+  virtual bool keeps_blocks() const { return false; }
+  virtual Block write_block(std::span<const std::string_view>, std::uint64_t) { throw std::logic_error("storage backend keeps no blocks"); }
+  virtual void read_block(const Block&, std::uint64_t, std::string&) { throw std::logic_error("storage backend keeps no blocks"); }
+  virtual void start_block_flush() {}
+  virtual void flush_blocks() {}
+  virtual void release_blocks(std::uint64_t) {}
+  virtual std::uint64_t append_placed(std::span<Message> msgs, std::span<const PayloadAt>) { return append(msgs); }
   virtual void advance_to(std::uint64_t) { throw std::logic_error("storage backend cannot hold replicated streams"); }
   virtual std::vector<Message> read(std::uint64_t from, std::size_t max_msgs, std::size_t max_bytes) const = 0;
   virtual std::optional<std::uint64_t> offset_for_timestamp(std::int64_t ts) const = 0;
