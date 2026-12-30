@@ -184,6 +184,39 @@ TEST("resources/memory pressure: producers refused (retryable), connections clos
   CHECK(cl->publish_queue("q", m).has_value());
 }
 
+TEST("resources/pages of mapped files are not the node's own memory: reading much history refuses nobody") {
+  TestNode n([](Config& c) {
+    fast_loop(c);
+    c.segment_bytes = 4 << 20;
+  });
+  auto cl = connect(n);
+  REQUIRE_OK(cl->admin({{"op", "stream.create"}, {"config", {{"name", "s"}}}}));
+  constexpr int kBatches = 200;
+  for (int i = 0; i < kBatches; ++i) {
+    std::vector<Message> ms(16);
+    for (auto& m : ms) m.payload.assign(64 << 10, static_cast<char>('a' + i % 26));
+    REQUIRE_OK(cl->publish_batch("s", std::move(ms)));
+  }
+  std::uint64_t at = 0;
+  while (at < kBatches * 16) {
+    auto ms = REQUIRE_OK(cl->fetch("s", 0, at, 16, 1 << 20, 1000));
+    if (!ms.empty()) at = ms.back().offset + 1;
+  }
+  auto usage = [&] { return get(n, "/api/v1/resources").at("usage").as_object(); };
+  auto num = [](const json::object& o, const char* k) { return json::value_to<std::uint64_t>(o.at(k)); };
+  constexpr std::uint64_t M = 1 << 20;
+  CHECK(rtest::eventually([&] { auto u = usage(); return num(u, "rss_bytes") > num(u, "own_memory_bytes") + 150 * M; }));
+  // A limit that the own memory keeps well, and that all resident pages exceed.
+  auto limit = num(usage(), "own_memory_bytes") * 3 / 2;
+  CHECK_EQ(put(n, "max_memory", std::to_string(limit)), 200u);
+  for (int i = 0; i < 10; ++i, std::this_thread::sleep_for(std::chrono::milliseconds(50)))
+    CHECK_EQ(jsonu::str(get(n, "/api/v1/resources").at("pressure").as_object(), "memory"), "ok");
+  // The fast reading may count as network pressure on a slow card; that passes.
+  Message m;
+  m.payload = "x";
+  CHECK(rtest::eventually([&] { return cl->publish_stream("s", m).has_value(); }));
+}
+
 TEST("resources/host short of memory: producers slowed, refused only when the broker holds the memory") {
   using node::memory_pressure_pct;
   constexpr std::uint64_t G = 1ull << 30;

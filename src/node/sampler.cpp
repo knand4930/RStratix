@@ -47,10 +47,12 @@ void MetricsSampler::sample() {
     sys_cpu = 100.0 * (1.0 - idle / tot);
   }
   auto mem_limit = sys.cgroup_mem_limit ? std::min(sys.cgroup_mem_limit, sys.mem_total) : sys.mem_total;
+  auto own = ops::memory_use().own;
   s["process"] = json::object{{"pid", ps.pid},
                               {"cpu_pct", cpu_pct},
                               {"cpu_pct_of_host", sys.cpus ? cpu_pct / sys.cpus : cpu_pct},
                               {"rss_bytes", ps.rss_bytes},
+                              {"own_memory_bytes", own},
                               {"threads", ps.threads},
                               {"open_fds", ps.open_fds},
                               {"fd_limit", ps.fd_limit},
@@ -66,7 +68,7 @@ void MetricsSampler::sample() {
                              {"load1", sys.load1},
                              {"load5", sys.load5},
                              {"load15", sys.load15}};
-  s["memory_pct"] = mem_limit ? 100.0 * static_cast<double>(ps.rss_bytes) / static_cast<double>(mem_limit) : 0.0;
+  s["memory_pct"] = mem_limit ? 100.0 * static_cast<double>(own) / static_cast<double>(mem_limit) : 0.0;
   auto disk = ops::disk_stats(cfg.data_dir);
   s["disk"] = json::object{{"path", cfg.data_dir},
                            {"total", disk.total},

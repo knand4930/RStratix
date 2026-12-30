@@ -108,15 +108,16 @@ json::object run_diagnostics(Runtime& rt, const json::object& opts) {
     auto ps = ops::process_stats();
     auto sys = ops::system_stats();
     auto limit = sys.cgroup_mem_limit ? std::min(sys.cgroup_mem_limit, sys.mem_total) : sys.mem_total;
-    double mpct = limit ? 100.0 * static_cast<double>(ps.rss_bytes) / static_cast<double>(limit) : 0;
+    auto own = ops::memory_use().own;  // without pages of files
+    double mpct = limit ? 100.0 * static_cast<double>(own) / static_cast<double>(limit) : 0;
     double host_avail = sys.mem_total ? 100.0 * static_cast<double>(sys.mem_available) / static_cast<double>(sys.mem_total) : 100;
-    auto md = json::object{{"rss", ps.rss_bytes}, {"limit", limit}, {"rss_pct", mpct}, {"host_available_pct", host_avail}};
+    auto md = json::object{{"rss", ps.rss_bytes}, {"own", own}, {"limit", limit}, {"own_pct", mpct}, {"host_available_pct", host_avail}};
     if (mpct > 90 || host_avail < 5)
-      checks.push_back(check("memory", "fail", std::format("memory pressure: RSS {} ({:.0f}% of limit), host {:.0f}% available", human_bytes(static_cast<double>(ps.rss_bytes)), mpct, host_avail),
+      checks.push_back(check("memory", "fail", std::format("memory pressure: {} in use ({:.0f}% of limit), host {:.0f}% available", human_bytes(static_cast<double>(own)), mpct, host_avail),
                              "large in-memory queues (non-lazy) or big outbound buffers",
                              "Use `lazy=true` for large durable queues, lower max_pending_bytes, add consumers to drain backlogs, or raise the memory limit.", md));
-    else if (mpct > 75) checks.push_back(check("memory", "warn", std::format("RSS at {:.0f}% of limit", mpct), "memory usage trending high", "Check queue depths (`rstratix queue list`).", md));
-    else checks.push_back(check("memory", "ok", std::format("RSS {} ({:.0f}% of limit)", human_bytes(static_cast<double>(ps.rss_bytes)), mpct), {}, {}, md));
+    else if (mpct > 75) checks.push_back(check("memory", "warn", std::format("memory at {:.0f}% of limit", mpct), "memory usage trending high", "Check queue depths (`rstratix queue list`).", md));
+    else checks.push_back(check("memory", "ok", std::format("{} in use ({:.0f}% of limit)", human_bytes(static_cast<double>(own)), mpct), {}, {}, md));
 
     double fpct = ps.fd_limit ? 100.0 * static_cast<double>(ps.open_fds) / static_cast<double>(ps.fd_limit) : 0;
     auto fd = json::object{{"open", ps.open_fds}, {"limit", ps.fd_limit}};

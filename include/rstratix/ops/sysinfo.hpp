@@ -39,6 +39,13 @@ struct DiskStats {
 };
 
 ProcessStats process_stats();
+struct MemoryUse {
+  std::uint64_t resident = 0;
+  // Without pages of files. Mapped segments count as resident too, but they are page cache:
+  // the system takes them back when it needs memory, nothing here has to give way for that.
+  std::uint64_t own = 0;
+};
+MemoryUse memory_use();  // one small read, no allocator walk
 std::vector<ThreadStat> thread_stats();
 SystemStats system_stats();
 DiskStats disk_stats(const std::string& path);

@@ -179,6 +179,9 @@ Done (v0.5):
 - **After v0.18.0 (on `main`, not released yet):**
   - fix: a broker that was stopped without ending its process kept the file of its transaction log
     open. The server ends with its process, so only programs that embed the broker were affected.
+  - fix: the overload protection counted the pages of mapped segment files as memory of the node. Reading much
+    stored data could slow producers down or refuse them, although the system can take those pages back at any time.
+    Now only the node's own memory counts, shown as `own_memory_bytes` next to `rss_bytes`. 0.18.0 has this fault;
 
 Next:
 

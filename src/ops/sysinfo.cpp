@@ -48,6 +48,17 @@ std::uint32_t current_tid() { return static_cast<std::uint32_t>(::syscall(SYS_ge
 
 void set_thread_name(const std::string& name) { ::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str()); }
 
+MemoryUse memory_use() {
+  std::FILE* f = std::fopen("/proc/self/statm", "r");
+  if (!f) return {};
+  unsigned long size = 0, resident = 0, shared = 0;
+  int n = std::fscanf(f, "%lu %lu %lu", &size, &resident, &shared);
+  std::fclose(f);
+  if (n != 3) return {};
+  auto page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+  return {resident * page, (resident - std::min(shared, resident)) * page};
+}
+
 ProcessStats process_stats() {
   ProcessStats p;
   p.pid = ::getpid();
