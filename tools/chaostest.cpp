@@ -4,7 +4,7 @@
 // and healed per direction, so network partitions are real (connections refused and
 // broken) without root privileges. Client connections go to the nodes directly.
 //
-//   rstratix-chaostest --daemon <rstratixd> [--nodes 3|5] [--scenario partition|ack-kill|soak]
+//   rstratix-chaostest --daemon <rstratixd> [--nodes 3|5] [--scenario partition|ack-kill|soak|mixed]
 //                      [--minutes N] [--backlog N] [--port P] [--data DIR] [--out FILE]
 //
 // partition  isolate the leader (failover; no write acknowledged without a majority),
@@ -16,6 +16,13 @@
 //            producers pausing above 50,000 outstanding jobs (steady state),
 //            a follower SIGKILL every 5 minutes and a leader SIGKILL every 15 minutes;
 //            one JSON line per minute (rates, publish p99, max replication lag, RSS per node)
+//
+// mixed      the queue workload of soak and, at the same time, a stream with 6 leaders and
+//            tiered storage, transactions, exactly-once processing over the Kafka protocol and
+//            the cache of every node (mixedload.hpp). Each message is checked while the test
+//            runs. A node is killed every --kill-every seconds (300), each third time the queue's
+//            leader. --tiered 1: the nodes have a tier_dir (always so in local mode). In
+//            remote mode the nodes need kafka_port (--kafka-port, 9092)
 //
 // Remote mode (--remote 1=10.0.1.10,2=10.0.2.10,3=10.0.3.10): the nodes are real servers
 // running the packaged rstratix service, reached at <host>:7420 (--client-port). The tool
@@ -71,6 +78,7 @@
 #include <thread>
 #include <vector>
 
+#include "mixedload.hpp"
 #include "rstratix/client/client.hpp"
 
 namespace fs = std::filesystem;
@@ -83,7 +91,8 @@ namespace {
 
 struct Args {
   std::string daemon = "rstratixd", data = "rstratix-chaostest-data", scenario = "partition", out;
-  int nodes = 3, port = 19700, minutes = 10;
+  int nodes = 3, port = 19700, minutes = 10, kill_every = 300, kafka_port = 9092, rate = 200;
+  bool tiered = false;
   std::uint64_t backlog = 200'000;
   // remote mode
   std::map<int, std::string> remote;  // replica id -> host
@@ -376,6 +385,7 @@ class Cluster {
   Net& links() { return net_ ? *net_ : static_cast<Net&>(links_); }
   int n() const { return a_.nodes; }
   int client_port(int i) const { return is_remote() ? a_.client_port : a_.port + i; }
+  int kafka_port(int i) const { return is_remote() ? a_.kafka_port : a_.port + 70 + i; }
   std::string host(int i) const { return is_remote() ? a_.remote.at(i) : "127.0.0.1"; }
   void start_links() {
     if (!is_remote()) links_.start(raft_);
@@ -450,6 +460,11 @@ class Cluster {
                                        "--replication_tick_ms=50",
                                        "--replication_election_ticks=10",
                                        "--replication_snapshot_every=5000"};
+      if (a_.scenario == "mixed") {
+        args.push_back(std::format("--kafka_port={}", kafka_port(i)));
+        args.push_back("--tier_dir=" + fs::absolute(fs::path(a_.data) / std::format("tier{}", i)).string());
+        fs::create_directories(fs::path(a_.data) / std::format("tier{}", i));
+      }
       std::vector<char*> argv;
       for (auto& s : args) argv.push_back(s.data());
       argv.push_back(nullptr);
@@ -488,6 +503,14 @@ class Cluster {
     for (std::string l; std::getline(in, l);)
       if (l.starts_with("VmRSS:")) return std::stoull(l.substr(6));
     return 0;
+  }
+  std::uint64_t open_files(int i) const {
+    if (!up(i)) return 0;
+    if (is_remote()) return std::strtoull(remote_.out(i, "sudo sh -c 'ls /proc/$(pidof -s rstratixd)/fd | wc -l'").c_str(), nullptr, 10);
+    std::error_code ec;
+    std::uint64_t n = 0;
+    for (fs::directory_iterator it(std::format("/proc/{}/fd", pid_.at(i)), ec), end; !ec && it != end; it.increment(ec)) ++n;
+    return n;
   }
   std::unique_ptr<client::Client> connect(int i, std::chrono::milliseconds wait = 5s) const {
     client::Options o;
@@ -1106,6 +1129,81 @@ int soak_scenario(Cluster& c, const std::string& q, const Args& a, json::object&
   return 0;
 }
 
+int mixed_scenario(Cluster& c, const std::string& q, const Args& a, json::object& result) {
+  tools::MixOptions mo;
+  for (int i = 1; i <= c.n(); ++i) mo.nodes.push_back({c.host(i), c.client_port(i), c.kafka_port(i)});
+  mo.token = a.token;
+  mo.stamp = std::to_string(std::time(nullptr));
+  mo.tiered = a.tiered || !c.is_remote();
+  mo.rate = a.rate;
+  if (a.minutes < 60) {  // small enough that segments are moved and removed in a short run
+    mo.segment_bytes = 1 << 20, mo.tier_after_bytes = 2 << 20, mo.retention_bytes = 64 << 20;
+    mo.reread_minutes = 1;
+  }
+  tools::MixedLoad mix(mo);
+  if (auto e = mix.setup(); !e.empty()) return fail("setup: " + e), 1;
+  Ledger L;
+  Workload w(c, q, L, 2, 10, 3, 50'000);
+  mix.start();
+  std::ofstream out;
+  if (!a.out.empty()) out.open(a.out, std::ios::app);
+  std::mt19937 rng(7);
+  std::uint64_t kills = 0, leader_kills = 0, prev_pub = 0;
+  json::object prev;
+  auto t0 = Clock::now(), next_kill = t0 + std::chrono::seconds(a.kill_every);
+  std::uint64_t last_event = 0;
+  for (int minute = 1; minute <= a.minutes; ++minute) {
+    std::string event;
+    while (Clock::now() < t0 + std::chrono::minutes(minute)) {
+      std::this_thread::sleep_for(100ms);
+      if (Clock::now() < next_kill || t0 + std::chrono::minutes(a.minutes) - Clock::now() < 20s) continue;
+      next_kill += std::chrono::seconds(a.kill_every);
+      int l = c.leader(q), f = 1 + static_cast<int>(rng() % static_cast<unsigned>(c.n()));
+      if (++kills % 3 == 0 && l) f = l;
+      leader_kills += f == l;
+      c.kill(f, SIGKILL);
+      std::this_thread::sleep_for(5s);
+      c.start(f);
+      last_event = static_cast<std::uint64_t>(minute);
+      event += std::format("{}node {} killed{}", event.empty() ? "" : ", ", f, f == l ? " (leader of the queue)" : "");
+    }
+    auto now = mix.counts();
+    std::uint64_t pub, ack;
+    std::vector<double> lat;
+    {
+      std::lock_guard lk(L.mu);
+      lat.swap(L.pub_lat_ms);
+      L.ok_at.clear();
+      pub = L.published.size(), ack = L.confirmed_acked.size();
+    }
+    std::sort(lat.begin(), lat.end());
+    json::object rss, files;
+    for (int i = 1; i <= c.n(); ++i) rss[std::to_string(i)] = c.rss_kib(i), files[std::to_string(i)] = c.open_files(i);
+    json::object row{{"minute", minute}, {"queue_published", pub}, {"queue_acked", ack}, {"queue_p99_ms", lat.empty() ? 0.0 : lat[lat.size() * 99 / 100]},
+                     {"mix", now}, {"rss_kib", rss}, {"open_files", files}, {"event", event}};
+    // A minute without a failure in which some part did nothing is a stall.
+    if (minute > 1 && last_event + 1 < static_cast<std::uint64_t>(minute)) {
+      for (const char* k : {"stream_sent", "stream_read", "txn_sent", "txn_read", "txn_jobs", "kafka_sent", "kafka_read", "cache_ops"})
+        if (now.at(k) == prev.at(k)) fail(std::format("minute {}: no progress of {}", minute, k));
+      if (pub == prev_pub) fail(std::format("minute {}: no progress of the queue", minute));
+    }
+    prev = now, prev_pub = pub;
+    std::cerr << json::serialize(row) << "\n";
+    if (out) out << json::serialize(row) << "\n" << std::flush;
+  }
+  w.stop();
+  for (int i = 1; i <= c.n(); ++i)
+    if (!c.up(i)) c.start(i);
+  json::object m;
+  for (auto& b : mix.finish(m)) fail(b);
+  result["mix"] = std::move(m);
+  result["minutes"] = a.minutes;
+  result["kills"] = kills;
+  result["leader_kills"] = leader_kills;
+  verify(c, q, L, result);
+  return 0;
+}
+
 // Every 200 ms until stopped: each reachable node's Raft view of q, one line per sample
 // (time since start, then per node: role/term/leader/commit and the leader's peers).
 class RaftProbe {
@@ -1412,6 +1510,10 @@ int main(int argc, char** argv) {
     else if (k == "--port") a.port = std::stoi(v);
     else if (k == "--nodes") a.nodes = std::stoi(v);
     else if (k == "--scenario") a.scenario = v;
+    else if (k == "--kill-every") a.kill_every = std::max(10, std::stoi(v));
+    else if (k == "--kafka-port") a.kafka_port = std::stoi(v);
+    else if (k == "--rate") a.rate = std::stoi(v);
+    else if (k == "--tiered") a.tiered = v == "1";
     else if (k == "--minutes") a.minutes = std::stoi(v);
     else if (k == "--backlog") a.backlog = std::stoull(v);
     else if (k == "--out") a.out = v;
@@ -1455,6 +1557,7 @@ int main(int argc, char** argv) {
   if (a.scenario == "partition") rc = partition_scenario(c, q, result);
   else if (a.scenario == "ack-kill") rc = ack_kill_scenario(c, q, a, result);
   else if (a.scenario == "soak") rc = soak_scenario(c, q, a, result);
+  else if (a.scenario == "mixed") rc = mixed_scenario(c, q, a, result);
   else if (a.scenario == "power-loss") rc = power_loss_scenario(c, q, result);
   else if (a.scenario == "bench") rc = bench_scenario(c, q, a, result);
   else if (a.scenario == "resync") rc = resync_scenario(c, q, a, result);

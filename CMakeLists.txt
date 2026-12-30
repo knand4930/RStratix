@@ -210,8 +210,8 @@ add_library(rstratix_faultfs SHARED tools/faultfs.c)  # LD_PRELOAD storage fault
 target_link_libraries(rstratix_faultfs PRIVATE dl)
 add_executable(rstratix-cachebench tools/cachebench.cpp)  # load generator for the RStratix cache (Redis protocol)
 target_link_libraries(rstratix-cachebench PRIVATE rstratix_options Threads::Threads)
-add_executable(rstratix-chaostest tools/chaostest.cpp)  # 3/5-node partitions, ack-time leader kill, cluster soak
-target_link_libraries(rstratix-chaostest PRIVATE rstratix_client rstratix_options)
+add_executable(rstratix-chaostest tools/chaostest.cpp tools/mixedload.cpp)  # 3/5-node partitions, ack-time leader kill, cluster soak
+target_link_libraries(rstratix-chaostest PRIVATE rstratix_server_lib rstratix_client rstratix_options)
 include(cmake/RStratixCompare.cmake)
 add_executable(rstratix-bench bench/bench.cpp bench/bench_crc.cpp bench/bench_compute.cpp)
 target_link_libraries(rstratix-bench PRIVATE rstratix_server_lib rstratix_client rstratix_options)
