@@ -360,11 +360,12 @@ template <class WsStream>
 class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
  public:
   WsSession(HttpServer& srv, WsStream ws, auth::Principal p, bool authed, std::string peer)
-      : srv_(srv), b_(srv.broker()), ws_(std::move(ws)), signal_(ws_.get_executor()), watch_timer_(ws_.get_executor()), owner_(b_.new_owner_id()),
+      : srv_(srv), b_(srv.broker()), ws_(std::move(ws)), signal_(ws_.get_executor()), watch_timer_(ws_.get_executor()), check_timer_(ws_.get_executor()), owner_(b_.new_owner_id()),
         principal_(std::move(p)), authed_(authed), peer_(std::move(peer)) {
     conn_ = b_.connections().open(owner_, "ws", peer_);
     b_.connections().identify(conn_, principal_.name, "websocket", principal_.token_id, principal_.tenant);
     signal_.expires_at(asio::steady_timer::time_point::max());
+    check_timer_.expires_at(asio::steady_timer::time_point::max());
     max_pending_ = b_.config().max_pending_bytes;
     m_ws_sessions.add(1);
   }
@@ -375,6 +376,7 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     ws_.set_option(ws::stream_base::timeout::suggested(beast::role_type::server));
     co_await ws_.async_accept(req, use_awaitable);
     asio::co_spawn(ws_.get_executor(), [self]() -> awaitable<void> { co_await self->writer(); }, asio::detached);
+    asio::co_spawn(ws_.get_executor(), [self]() -> awaitable<void> { co_await self->check_credentials(); }, asio::detached);
     try {
       beast::flat_buffer buf;
       for (;;) {
@@ -395,8 +397,9 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     if (log_sub_) log::unsubscribe(log_sub_);
     signal_.cancel();
     watch_timer_.cancel();
+    check_timer_.cancel();
     b_.on_disconnect(owner_);
-    b_.connections().close(owner_, "websocket closed");
+    b_.connections().close(owner_, close_reason_);
   }
 
  private:
@@ -461,6 +464,27 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     send(std::move(extra));
   }
 
+  // Ends the session when its token expires or is revoked, also while it only listens.
+  awaitable<void> check_credentials() {
+    auto self = this->shared_from_this();
+    while (!closed_) {
+      if (authed_ && !srv_.principal_still_valid(principal_)) {
+        log::emit(log::Level::warn, "auth", "closing session: access token revoked or expired",
+                  {{"connection", std::to_string(owner_)}, {"principal", principal_.name}, {"token_id", principal_.token_id}});
+        close_reason_ = "token revoked or expired";
+        beast::get_lowest_layer(ws_).close();  // run() ends the session
+        co_return;
+      }
+      // An expiry is known in advance; whether a token was revoked has to be asked.
+      std::int64_t wait = authed_ && !principal_.token_id.empty() ? 1000 : std::numeric_limits<std::int64_t>::max();
+      if (authed_ && principal_.expires_at_ms) wait = std::min(wait, std::max<std::int64_t>(1, principal_.expires_at_ms - now_ms()));
+      wait = std::min<std::int64_t>(wait, 3'600'000);  // the clock may be set meanwhile
+      check_timer_.expires_after(std::chrono::milliseconds(wait));
+      boost::system::error_code ec;
+      co_await check_timer_.async_wait(asio::redirect_error(use_awaitable, ec));
+    }
+  }
+
   // A node that no longer leads a replicated queue lets go of its consumers. Theirs would wait
   // for ever: they are told to attach to the new leader.
   awaitable<void> watch() {
@@ -507,6 +531,7 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
       if (!r) return error(o, r.error());
       principal_ = *r;
       authed_ = true;
+      check_timer_.cancel();  // other credentials, another expiry
       return ok(o, json::object{{"principal", principal_.name}});
     }
     if (!authed_) return error(o, {Errc::unauthenticated, "send {\"op\":\"connect\"} first"});
@@ -665,7 +690,8 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
   HttpServer& srv_;
   Broker& b_;
   WsStream ws_;
-  asio::steady_timer signal_, watch_timer_;
+  asio::steady_timer signal_, watch_timer_, check_timer_;
+  std::string close_reason_ = "websocket closed";
   std::set<std::pair<std::string, std::uint64_t>> watched_;  // consumers of replicated queues
   bool watching_ = false;
   std::uint64_t owner_;
@@ -700,6 +726,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
       for (;;) {
         beast::get_lowest_layer(stream_).expires_after(std::chrono::seconds(60));
         bhttp::request_parser<bhttp::string_body> parser;
+        parser.header_limit(16 * 1024);  // the token of an identity provider can fill most of the usual 8 KiB
         auto mp = b_.config().max_payload;
         parser.body_limit(mp ? mp + 4096 : std::numeric_limits<std::uint64_t>::max());
         co_await bhttp::async_read(stream_, buf, parser, use_awaitable);

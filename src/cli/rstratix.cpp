@@ -623,7 +623,7 @@ int main(int argc, char** argv) {
     auto p = profile(a);
     std::string tok = a.get("token");
     if (tok.empty() || tok == "-" || tok == "true") tok = read_secret("Paste access token: ");
-    if (!tok.starts_with("rsx_")) die("that does not look like an RStratix access token (expected rsx_...)");
+    if (!tok.starts_with("rsx_") && !tok.starts_with("eyJ")) die("that does not look like an access token (expected rsx_..., or a JWT of the identity provider)");
     if (a.has("token") && a.get("token") != "-" && a.get("token") != "true")
       std::cerr << "note: tokens passed on the command line can end up in shell history; prefer `--token -`\n";
     p.token = tok;
@@ -644,7 +644,7 @@ int main(int argc, char** argv) {
     save_creds(creds);
     std::cout << std::format("Logged in to {} (cluster {}, node {}) as {} [{}]\nToken {} stored in {} (mode 0600).\n", p.server,
                              jsonu::str(who, "cluster"), jsonu::str(who, "node_id"), jsonu::str(who, "name"),
-                             scalar(who["roles"]), jsonu::str(who, "token_id").empty() ? "" : "rsx_" + jsonu::str(who, "token_id") + "_…",
+                             scalar(who["roles"]), jsonu::str(who, "token_id").empty() ? "of the identity provider" : "rsx_" + jsonu::str(who, "token_id") + "_…",
                              cred_file().string());
     return 0;
   }
@@ -655,7 +655,7 @@ int main(int argc, char** argv) {
       auto who = api.call("GET", "/api/v1/whoami").as_object();
       auto id = jsonu::str(who, "token_id");
       if (!id.empty()) api.call("POST", "/api/v1/tokens/" + id + "/revoke");
-      std::cout << "token revoked on the server\n";
+      std::cout << (id.empty() ? "this token was not issued by RStratix: revoke it at the identity provider\n" : "token revoked on the server\n");
     }
     auto creds = load_creds();
     auto profs = jsonu::obj(creds, "profiles");

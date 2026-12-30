@@ -14,8 +14,10 @@ operation is authorized by capability, scoped by cluster and node, and audit-log
   leaked secrets.
 - **Properties.** Name, description, roles, expiry (`ttl`), cluster scope, node scope, IP
   allowlist (CIDRs) and tenant. Usage is tracked: last used, last IP and use count.
-- **Revocation.** Takes effect immediately for HTTP. Open binary-protocol sessions using
-  the token are closed within about one second.
+- **Revocation.** Takes effect immediately for HTTP. Open binary-protocol and WebSocket
+  sessions using the token are closed within about one second, also when it expires.
+- **Tokens of an identity provider** (JWT) are accepted in the same places when `oidc_issuer`
+  is set: [OPERATIONS.md](OPERATIONS.md#login-through-openid-connect).
 - **Rotation.** Issues a new token with the same scopes. The old one is revoked
   immediately, or after an optional grace period.
 - **No privilege escalation.** A token can only grant capabilities its creator holds, only

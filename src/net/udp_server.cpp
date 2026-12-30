@@ -161,7 +161,8 @@ const Result<auth::Principal>& UdpServer::login(const std::string& token, const 
     if (auto c = b_.tenants().confines(who->tenant)) who->confined = *c;
     else who = std::unexpected(c.error());
   }
-  return logins_.insert_or_assign(key, Login{std::move(who), gen, now + 1000}).first->second.who;
+  auto until = who && who->expires_at_ms ? std::min(now + 1000, who->expires_at_ms) : now + 1000;
+  return logins_.insert_or_assign(key, Login{std::move(who), gen, until}).first->second.who;
 }
 
 // publish_rate_limit counts per connection elsewhere; here, per source address.

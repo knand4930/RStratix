@@ -466,7 +466,7 @@ function setToken(t){token=!!t}
 function sessionLost(m){if(!me)return;setToken(false);me=null;showLogin("You were signed out: "+m+". Sign in again with a valid token.")}
 $("#loginForm").onsubmit=async e=>{
   e.preventDefault();const v=$("#tokIn").value.trim();
-  if(!/^rsx_[0-9a-f]{16}_\S+$/.test(v)){$("#loginMsg").innerHTML=`<div class="errbox" role="alert">That does not look like an RStratix access token. Tokens have the form <code>rsx_&lt;16 hex&gt;_&lt;secret&gt;</code>.</div>`;return}
+  if(!/^(rsx_[0-9a-f]{16}_\S+|eyJ[\w-]+\.[\w-]+\.[\w-]+)$/.test(v)){$("#loginMsg").innerHTML=`<div class="errbox" role="alert">That does not look like an RStratix access token. Tokens have the form <code>rsx_&lt;16 hex&gt;_&lt;secret&gt;</code>. A JWT of the identity provider is accepted as well when the node has one configured.</div>`;return}
   try{await api("POST","/api/v1/session",{token:v,remember:$("#remIn").checked},{noRedirect:true});$("#tokIn").value="";
     setToken(true);me=await get("/api/v1/whoami",{noRedirect:true});enter()}
   catch(err){$("#tokIn").value="";$("#loginMsg").innerHTML=errHtml(err)}

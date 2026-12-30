@@ -52,7 +52,7 @@ asio::awaitable<void> exchange(Stream& s, const ParsedUrl& u, const HttpClientRe
   co_await http::async_write(s, req, asio::use_awaitable);
   beast::flat_buffer buf;
   http::response_parser<http::string_body> parser;
-  parser.body_limit(256u << 20);
+  parser.body_limit(r.max_body);
   co_await http::async_read(s, buf, parser, asio::use_awaitable);
   auto res = parser.release();
   out.status = res.result_int();
@@ -97,7 +97,11 @@ Result<HttpClientResponse> http_fetch(const HttpClientRequest& r) {
     }
     done = true;
   }, [&](std::exception_ptr e) { failure = e; });
-  io.run_for(r.timeout);
+  if (r.cancel) {
+    for (auto end = t0 + r.timeout; !io.stopped() && !*r.cancel && std::chrono::steady_clock::now() < end;) io.run_for(std::chrono::milliseconds(100));
+  } else {
+    io.run_for(r.timeout);
+  }
   out.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   if (!done) {
     if (failure) {

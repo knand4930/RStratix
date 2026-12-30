@@ -824,18 +824,27 @@ Result<Principal> CompositeAuth::authenticate(const Credentials& c) {
   if (tokens_ && c.token.starts_with("rsx_")) return tokens_->authenticate(c.token, c.peer_ip, c.channel);
   if (tokens_ && !c.user.empty() && c.token.empty() && tokens_->has_user(c.user))
     return tokens_->authenticate_password(c.user, c.password, c.peer_ip, c.channel, c.surface);
+  if (oidc_ && oidc_->mine(c.token)) {
+    auto p = oidc_->check(c);
+    if (!p) metrics::Registry::global().counter("rstratix_auth_failures_total").inc();
+    if (tokens_) tokens_->record({now_ms(), p ? p->name : "token", "oidc", "", c.peer_ip, c.channel, p ? "" : p.error().message, p.has_value()});
+    if (!p) return err(Errc::unauthenticated, "invalid credentials");
+    return p;
+  }
   auto r = base_->authenticate(c);
+  if (!r && oidc_ && c.token.starts_with("eyJ")) r = err(Errc::unauthenticated, "not a token of oidc_issuer");  // one that differs in a "/" is common
   if (tokens_) {
     std::string who = !c.user.empty() ? c.user : !c.tls_subject.empty() ? c.tls_subject : (c.token.empty() ? "anonymous" : "token");
     if (r) tokens_->record({now_ms(), r->name, r->method, "", c.peer_ip, c.channel, "", true});
     else metrics::Registry::global().counter("rstratix_auth_failures_total").inc(), tokens_->record({now_ms(), who, c.token.empty() ? (c.tls_subject.empty() ? "password" : "mtls") : "token", "",
                           c.peer_ip, c.channel, r.error().message, false});
   }
+  if (!r && oidc_ && !c.token.empty()) return err(Errc::unauthenticated, "invalid credentials");
   return r;
 }
 
 bool CompositeAuth::still_valid(const Principal& p) const {
-  if (p.token_id.empty() || !tokens_) return true;
+  if (p.token_id.empty() || !tokens_) return !p.expires_at_ms || now_ms() < p.expires_at_ms;
   return tokens_->is_active(p.token_id);
 }
 

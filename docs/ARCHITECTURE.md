@@ -283,8 +283,9 @@ Status in 0.18:
 
 - **Authentication.** PBKDF2-SHA256 hashed passwords and tokens (the server never stores
   secrets in plaintext), TLS 1.2+ and mTLS identity mapping (RFC 2253 subject →
-  principal). Anonymous access is opt-in. Auth providers are pluggable (LDAP or OIDC as
-  plugins) and hot-reloaded on `SIGHUP`.
+  principal). Anonymous access is opt-in. JWT access tokens of an OpenID Connect
+  issuer are checked in `auth/oidc`. Auth providers are pluggable (LDAP as a plugin) and
+  hot-reloaded on `SIGHUP`.
 - **Authorization.** Role-based: roles grant `publish` / `subscribe` (subject filters)
   and `consume` / `manage` (resource globs); `deny_*` rules always win; `admin` grants
   everything. A registered tenant confines its principals to its

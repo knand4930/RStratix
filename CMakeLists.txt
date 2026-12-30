@@ -120,6 +120,7 @@ add_library(rstratix_core
   src/auth/auth.cpp
   src/auth/token_store.cpp
   src/auth/scram.cpp
+  src/auth/oidc.cpp
   src/net/codec.cpp
   src/net/http_client.cpp
   src/ops/sysinfo.cpp
@@ -241,6 +242,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_fault.cpp
     tests/test_tls.cpp
     tests/test_tokens.cpp
+    tests/test_oidc.cpp
     tests/test_logging.cpp
     tests/test_services.cpp
     tests/test_control_plane.cpp

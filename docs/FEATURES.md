@@ -111,6 +111,7 @@ documented feature sets in general terms, not a version-by-version audit.
 |---|---|---|---|
 | 40 | Multi-tenancy | ✅ registered tenants confine credentials to `<tenant>.`; soft and hard quotas; publish and delivery rate and memory per tenant; tenants [shared by the cluster](REPLICATION.md#shared-tenants-and-schemas) (0.18). Limits hold per node ([TENANTS.md](TENANTS.md)) | `broker/tenants`, `auth` |
 | 41 | Authentication | ✅ tokens (hashed, scoped, expiring, revocable, rotatable), Argon2id users with lockout, mTLS, per-service policies | `auth`, `token_store` |
+| 41a | Login through OpenID Connect | ✅ JWT access tokens (RS256, ES256) of one issuer on every protocol, `OAUTHBEARER` for Kafka clients; claims give roles and tenant; key rotation without restart (on the development branch for 0.19) ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect)) | `auth/oidc` |
 | 42 | RBAC | ✅ roles, allow / deny on subjects and resources | `auth`, `admin` |
 | 43 | TLS / mutual TLS | ✅ binary protocol, HTTP, and replication between nodes (mutual TLS with per-node certificate identity) | `tcp_server`, `http_server`, `raft/transport` |
 | 45 | Schema registry | 🟡 JSON Schema: versions, ids, validation in broker and client; [shared by the cluster](REPLICATION.md#shared-tenants-and-schemas) (0.18). Avro and Protocol Buffers ⏳ ([SCHEMAS.md](SCHEMAS.md)) | `broker/schema` |

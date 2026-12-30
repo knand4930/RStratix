@@ -183,6 +183,11 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
     base = auth::AuthProviders::instance().create("none");
   }
   auth_ = std::make_unique<auth::CompositeAuth>(std::move(base), tokens_, cfg_.auth_required);
+  if (!cfg_.oidc_issuer.empty()) {
+    auto oidc = std::make_unique<auth::OidcAuth>(auth::OidcOptions::from(cfg_), [t = tokens_](const std::string& role) { return t->resolve_role(role); });
+    oidc->wait_first(std::chrono::seconds(3));  // so that the first logins find the keys
+    auth_->set_oidc(std::move(oidc));
+  }
   if (cfg_.auth_mode("management") != "required")
     log::emit(log::Level::warn, "auth", "management API authentication is " + cfg_.auth_mode("management") +
                                             ": anyone who can reach it can administer this node (set auth_required=true or auth_management=required)");

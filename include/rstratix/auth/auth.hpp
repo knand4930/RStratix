@@ -59,7 +59,7 @@ struct Principal {
   // then confined to the namespace "<tenant>." and no control-plane capability applies.
   // A tenant label that is not registered keeps its old meaning (a label only).
   bool confined = false;
-  std::string method = "none";  // none | password | token | mtls | cluster
+  std::string method = "none";  // none | password | token | oidc | mtls | cluster
   std::string token_id;         // set when authenticated by an access token
   std::int64_t expires_at_ms = 0;  // token expiry (0 = none); sessions are re-checked when it passes
   std::vector<std::string> clusters, nodes;  // scope restrictions (empty = any)
@@ -85,12 +85,15 @@ struct Credentials {
 };
 
 // Authentication + authorization source. Built-ins: "none" (allow everything) and
-// "file" (JSON users/roles file, hot-reloadable). Plugins may add LDAP/OIDC/etc.
+// "file" (JSON users/roles file, hot-reloadable). JWTs of an OIDC issuer: auth/oidc.hpp.
+// Plugins may add LDAP etc.
 struct AuthProvider {
   virtual ~AuthProvider() = default;
   virtual Result<Principal> authenticate(const Credentials& c) = 0;
   virtual Result<void> reload() { return {}; }
   virtual bool required() const { return true; }
+  // Whether tokens of an identity provider are accepted (Kafka offers OAUTHBEARER then).
+  virtual bool bearer_enabled() const { return false; }
   // Challenge-response logins (auth/scram.hpp). The caller runs the exchange with the
   // stored verifier ("" = no such user) and reports the outcome, which counts like any
   // other login: account state, lockout, history.
