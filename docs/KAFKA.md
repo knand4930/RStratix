@@ -26,6 +26,7 @@ kafka_port = 9092
 | `kafka_topic_replicas` | 0 (every node) | in a cluster: copies of a new topic whose creator names no replication factor (-1), and of topics created on first use (since 0.19) |
 | `kafka_max_txn_bytes` | 64 MiB | largest open transaction; its records are held in memory until the commit |
 | `auth_scram_iterations` | 0 (off) | SCRAM logins, see [below](#authentication) |
+| `oidc_issuer`, `oidc_audience` | empty (off) | OAUTHBEARER logins, see [below](#authentication) |
 
 `kafka_advertised` is needed when clients reach the server through NAT, a proxy or a name:
 a Kafka client connects first to its `bootstrap.servers`, then to the advertised address.
@@ -174,6 +175,12 @@ permission.
   when a password is set and at the next password login of an existing user. A verifier is
   cheaper to attack than the Argon2id hash if the user file is stolen; that is why SCRAM
   is off by default. Users of a static `auth_file` cannot use SCRAM.
+- `SASL/OAUTHBEARER` (on the development branch for 0.19): JWT access tokens of the issuer in
+  `oidc_issuer`, see [OPERATIONS.md](OPERATIONS.md#login-through-openid-connect). Offered only
+  when an issuer is configured. The answer to a login tells the client how long it lasts, and
+  clients that support it (KIP-368) log in again on the open connection before that; other
+  connections are closed when the token expires. A connection cannot change its user or tenant.
+  Tokens can be replayed until they expire: use TLS.
 - Mutual TLS: the certificate's subject, as on the broker listener.
 
 ## What differs from Kafka

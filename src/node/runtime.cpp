@@ -61,6 +61,28 @@ class DenyAuth final : public auth::AuthProvider {
   bool required() const override { return true; }
 };
 
+// Neither auth_required nor a users file: whoever comes may do everything, unless a surface has
+// a policy of its own. Then only valid tokens and accounts (which are looked at before this) count
+// on that surface, and on the open ones a caller gets what an anonymous one gets there, no more:
+// the same login may be used for another class of operations.
+class OpenAuth final : public auth::AuthProvider {
+ public:
+  explicit OpenAuth(std::function<std::string(const std::string&)> mode) : mode_(std::move(mode)) {}
+  Result<auth::Principal> authenticate(const auth::Credentials& c) override {
+    auto none = [&](const std::string& s) { return mode_(s) == "none"; };
+    if (std::ranges::all_of(auth_surfaces(), none)) return auth::Principal::allow_all(c.user.empty() ? "anonymous" : c.user);
+    static const std::vector<std::string> classes{"broker", "producer", "consumer", "task"};
+    if (c.surface == "broker" ? std::ranges::all_of(classes, none) : none(c.surface)) return auth::surface_principal(c.surface);
+    return err(Errc::unauthenticated, "invalid credentials");
+  }
+  bool required() const override {
+    return std::ranges::any_of(auth_surfaces(), [&](const std::string& s) { return mode_(s) == "required"; });
+  }
+
+ private:
+  std::function<std::string(const std::string&)> mode_;
+};
+
 // ---- crash handler (async-signal-safe: only open/write/backtrace_symbols_fd/raise)
 char g_crash_path[1024];
 volatile sig_atomic_t g_crash_installed = 0;
@@ -180,9 +202,14 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
   } else if (cfg_.auth_required) {
     base = std::make_unique<DenyAuth>();
   } else {
-    base = auth::AuthProviders::instance().create("none");
+    base = std::make_unique<OpenAuth>([this](const std::string& s) { return policy(s).mode; });
   }
   auth_ = std::make_unique<auth::CompositeAuth>(std::move(base), tokens_, cfg_.auth_required);
+  if (!cfg_.oidc_issuer.empty()) {
+    auto oidc = std::make_unique<auth::OidcAuth>(auth::OidcOptions::from(cfg_), [t = tokens_](const std::string& role) { return t->resolve_role(role); });
+    oidc->wait_first(std::chrono::seconds(3));  // so that the first logins find the keys
+    auth_->set_oidc(std::move(oidc));
+  }
   if (cfg_.auth_mode("management") != "required")
     log::emit(log::Level::warn, "auth", "management API authentication is " + cfg_.auth_mode("management") +
                                             ": anyone who can reach it can administer this node (set auth_required=true or auth_management=required)");

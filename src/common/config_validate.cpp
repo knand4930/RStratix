@@ -9,6 +9,7 @@
 
 #include <openssl/opensslv.h>
 
+#include "rstratix/auth/oidc.hpp"
 #include "rstratix/compute/engine.hpp"
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/exec.hpp"
@@ -203,6 +204,29 @@ ConfigReport Config::validate() const {
     err("trace_endpoint must be an http:// or https:// URL");
   if (trace_sample_per_million > 1'000'000) err("trace_sample_per_million must be 0 to 1000000");
   if (auth_scram_iterations && auth_scram_iterations < 4096) err("auth_scram_iterations must be 0 or at least 4096");
+  if (!oidc_issuer.empty()) {
+    if (oidc_jwks_file.empty() && !oidc_issuer.starts_with("https://") && !auth::loopback_url(oidc_issuer))
+      err("oidc_issuer must be an https:// URL (http:// only on this machine), or set oidc_jwks_file");
+    if (trim(oidc_audience).find_first_not_of(", ") == std::string::npos) err("oidc_issuer needs oidc_audience: without it tokens for other services would be accepted");
+    // The provider of an open node accepts any credentials, a token that OIDC refuses included.
+    if (!auth_default_required()) err("oidc_issuer needs auth_required = true or an auth_file");
+    if (auth_provider == "none") err("oidc_issuer cannot be used with auth_provider = none, which accepts everybody");
+    bool any = false;
+    for (auto& a : split(oidc_algorithms, ','))
+      if (auto t = trim(a); t == "RS256" || t == "ES256") any = true;
+      else if (!t.empty()) err("oidc_algorithms: " + t + " is not supported (RS256, ES256)");
+    if (!any) err("oidc_algorithms must name RS256, ES256 or both");
+    if (trim(oidc_name_claim).empty() || trim(oidc_roles_claim).empty()) err("oidc_name_claim and oidc_roles_claim must not be empty");
+    if (!auth::parse_role_map(oidc_role_map)) err("oidc_role_map must be a list of claim value=role, separated by commas");
+    if (oidc_clock_skew_ms < 0 || oidc_clock_skew_ms > 300'000) err("oidc_clock_skew_ms must be 0 to 300000");
+    if (oidc_refresh_ms < 1000 || oidc_refresh_ms > 86'400'000) err("oidc_refresh_ms must be 1000 to 86400000");
+    if (oidc_kid_refresh_ms < 1000 || oidc_kid_refresh_ms > 3'600'000) err("oidc_kid_refresh_ms must be 1000 to 3600000");
+    if (oidc_cache_ms < oidc_refresh_ms || oidc_cache_ms > 30ll * 86'400'000) err("oidc_cache_ms must be at least oidc_refresh_ms and at most 30 days");
+    if (oidc_tenant_optional && oidc_tenant_claim.empty()) warn("oidc_tenant_optional has no effect without oidc_tenant_claim");
+    if (oidc_default_role == "super_admin" || oidc_default_role == "cluster_admin") warn("oidc_default_role = " + oidc_default_role + ": every user of the issuer administers this node");
+  } else if (!oidc_audience.empty() || !oidc_jwks_file.empty()) {
+    warn("oidc_audience and oidc_jwks_file have no effect without oidc_issuer");
+  }
   if (kafka_port) {
     if (!listener("broker").enabled) err("kafka_port belongs to the broker listener: it needs tcp_enabled=true");
     if (kafka_port == tcp_port || kafka_port == http_port) err("kafka_port must differ from tcp_port and http_port");

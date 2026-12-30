@@ -41,6 +41,7 @@ for debug and audit output.
 | placement | `tests/test_placement.cpp` | six nodes in three zones, three copies: requests through every node, a zone stops under load, copies move under load, a removed node, bytes on each disk, backup of a node without all of it |
 | cluster transactions | `tests/test_cluster_txn.cpp` | `publish_txn` over replicated streams and queues: all or nothing, leader changes, limits |
 | kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions on one node and on three (every coordinator and leader stopped between any two steps, checkpoints, timeouts), restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
+| oidc | `tests/test_oidc.cpp` | JWT logins: forged, altered, expired and foreign tokens, `none` and HMAC with the public key, key rotation, an issuer that is offline or hangs, HTTPS, claims to roles and tenants, sessions that end with their token on each protocol, Kafka OAUTHBEARER, a tenant's call passed on to another node |
 | trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |
 | backup | `tests/test_backup.cpp` | a restored node serves the same data; tiered segments, changed, missing and extra files, a damaged manifest, an unfinished restore, a running node |
 

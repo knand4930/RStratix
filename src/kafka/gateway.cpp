@@ -612,7 +612,7 @@ class Conn final : public net::SessionBase {
     });
     if (closed_) co_return "closed";
     if (!res) co_return refuse(user, "authentication failed");
-    if (authed_ && res->name != principal_.name) co_return refuse(user, "a connection cannot change its user");
+    if (authed_ && (res->name != principal_.name || res->tenant != principal_.tenant)) co_return refuse(user, "a connection cannot change its user");
     auto confined = b_.tenants().confines(res->tenant);
     if (!confined) co_return refuse(user, confined.error().message);
     if (*confined) {
@@ -623,9 +623,9 @@ class Conn final : public net::SessionBase {
       }
     }
     principal_ = std::move(*res);
+    authed_ = true;
     expires_ = principal_.expires_at_ms;
     if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
-    authed_ = true;
     b_.connections().identify(stats_, principal_.name, client_id_, principal_.token_id, principal_.tenant);
     log::audit(principal_.name, "connect", peer_, true, {{"method", principal_.method}, {"token_id", principal_.token_id}, {"protocol", "kafka"}});
     co_return std::nullopt;
@@ -646,6 +646,35 @@ class Conn final : public net::SessionBase {
     co_return co_await login(std::move(c), method);
   }
 
+  // OAUTHBEARER (RFC 7628): "n,a=<user>," ^A "auth=Bearer <token>" ^A [name=value ^A]... ^A
+  awaitable<std::optional<std::string>> sasl_bearer(std::string_view m) {
+    auto cut = [&](char c) {
+      auto at = m.find(c);
+      if (at == m.npos) throw DecodeError("malformed SASL/OAUTHBEARER message");
+      auto s = m.substr(0, at);
+      m.remove_prefix(at + 1);
+      return s;
+    };
+    auth::Credentials c;
+    try {
+      if (auto flag = cut(','); flag != "n" && flag != "y") throw DecodeError("channel binding is not offered");
+      if (auto who = cut(','); who.starts_with("a=")) c.user = who.substr(2);  // must be the token's own
+      else if (!who.empty()) throw DecodeError("malformed SASL/OAUTHBEARER message");
+      if (!cut('\x01').empty()) throw DecodeError("malformed SASL/OAUTHBEARER message");
+      for (auto kv = cut('\x01'); !kv.empty(); kv = cut('\x01'))
+        if (kv.starts_with("auth=")) {
+          kv.remove_prefix(5);
+          if (!kv.starts_with("Bearer ") && !kv.starts_with("bearer ")) throw DecodeError("not a bearer token");
+          kv.remove_prefix(std::min(kv.find_first_not_of(' ', 7), kv.size()));
+          c.token = kv;
+        }
+    } catch (const DecodeError& e) {
+      co_return e.what();
+    }
+    if (c.token.empty()) co_return "no token";
+    co_return co_await login(std::move(c), "token");
+  }
+
   // ------------------------------------------------------------- requests
   static const ApiRange* find_api(std::int16_t key) {
     for (auto& a : supported_apis())
@@ -657,7 +686,7 @@ class Conn final : public net::SessionBase {
   awaitable<bool> handle(std::string_view frame) {
     if (raw_sasl_) {  // SaslHandshake v0: the next frame is the bare mechanism message
       raw_sasl_ = false;
-      if (scram_) throw DecodeError("SCRAM needs SaslHandshake version 1");
+      if (scram_ || bearer_) throw DecodeError("SCRAM and OAUTHBEARER need SaslHandshake version 1");
       if (co_await sasl_plain(frame)) reason_ = "authentication failed", stop_ = true;
       co_return !stop_;
     }
@@ -735,12 +764,14 @@ class Conn final : public net::SessionBase {
     auto mech = in.str();
     std::vector<std::string> have{"PLAIN"};
     if (srv_.auth().scram_enabled()) have.insert(have.end(), {"SCRAM-SHA-256", "SCRAM-SHA-512"});
+    if (srv_.auth().bearer_enabled()) have.push_back("OAUTHBEARER");
     bool ok = std::ranges::contains(have, mech);
     out_.i16(ok ? ec::none : ec::unsupported_sasl_mechanism);
     out_.count(have.size());
     for (auto& m : have) out_.str(m);
     scram_.reset();
-    if (ok && mech != "PLAIN") scram_.emplace(mech.ends_with("512")), challenged_ = false;
+    bearer_ = ok && mech == "OAUTHBEARER";
+    if (ok && mech.starts_with("SCRAM-")) scram_.emplace(mech.ends_with("512")), challenged_ = false;
     raw_sasl_ = ok && v == 0;  // bare frames
     handshake_ = ok && v == 1;
   }
@@ -769,7 +800,7 @@ class Conn final : public net::SessionBase {
       if (why) code = ec::sasl_authentication_failed;
       scram_.reset();
     } else if (!handshake_) why = "SaslHandshake is missing", code = ec::illegal_sasl_state;
-    else if ((why = co_await sasl_plain(m))) code = ec::sasl_authentication_failed;
+    else if ((why = bearer_ ? co_await sasl_bearer(m) : co_await sasl_plain(m))) code = ec::sasl_authentication_failed;
     handshake_ = false;
     out_.i16(code);
     out_.nstr(why);
@@ -1910,6 +1941,7 @@ class Conn final : public net::SessionBase {
   }
 
   std::optional<auth::ScramServer> scram_;
+  bool bearer_ = false;  // the handshake chose OAUTHBEARER
   bool challenged_ = false;
   std::shared_ptr<Core> c_;
   net::TcpServer& srv_;

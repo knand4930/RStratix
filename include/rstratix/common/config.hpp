@@ -190,6 +190,20 @@ struct Config {
   std::string trace_ca;        // CA bundle for an https collector (empty = the system's)
   std::uint32_t trace_sample_per_million = 10'000;  // requests that start a new trace when they carry none
   std::uint32_t auth_scram_iterations = 0;  // keep SCRAM verifiers for users with this many rounds (0 = off)
+  // login with JWT access tokens of an OpenID Connect / OAuth 2 issuer (auth/oidc.hpp)
+  std::string oidc_issuer;                          // empty = off
+  std::string oidc_audience;                        // comma list; a token must be for one of them
+  std::string oidc_algorithms = "RS256,ES256";
+  std::string oidc_jwks_file;                       // keys from a file instead of the issuer
+  std::string oidc_ca;                              // CA bundle for the issuer (empty = the system's)
+  std::string oidc_name_claim = "sub", oidc_roles_claim = "roles", oidc_tenant_claim;
+  bool oidc_tenant_optional = false;                // a token without the tenant claim: accept, in no tenant
+  std::string oidc_role_map;                        // claim value=role,...
+  std::string oidc_default_role;                    // empty = a token without a role is refused
+  std::int64_t oidc_clock_skew_ms = 30'000;
+  std::int64_t oidc_refresh_ms = 300'000;           // read the keys again this often
+  std::int64_t oidc_cache_ms = 24ll * 3600 * 1000;  // use them this long while the issuer is offline
+  std::int64_t oidc_kid_refresh_ms = 10'000;        // at most one extra read per this time for unknown key ids
   std::string profile = "standalone";  // minimal | standard | full | standalone | cluster | production | management | custom
   std::string enabled_services;                       // comma list: start only these services (empty = all)
 

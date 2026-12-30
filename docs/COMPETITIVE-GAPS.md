@@ -86,6 +86,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
 | 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | **closed** on `main` | L |
 | 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | medium | M |
+| 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | **closed** on `main` | M |
 | 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium | L |
 | 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium | L |
 | 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium | M, replication L |
@@ -245,7 +246,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 10. Login through OIDC or OAuth
 
-- **Status now:** RStratix has tokens, passwords, SCRAM, client certificates and roles. `src/` has no OIDC, OAuth, JWT, LDAP or Kerberos code. Kafka logins support PLAIN and SCRAM only. A plugin can add a provider (`include/rstratix/auth/auth.hpp:90-99`).
+- **Status now:** **Closed** on the development branch for version 0.19, for JWT access tokens. A node checks RS256 and ES256 tokens of one issuer against its keys, from a file or fetched and cached, and maps claims to roles and tenant. HTTP, the native protocol, WebSocket, the cache and Kafka (`OAUTHBEARER`) take them, and connections end when the token expires ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect); tests `oidc/…`). Not there: several issuers, opaque tokens (introspection), the browser login flow of the dashboard, LDAP, Kerberos.
 - **Who does better:** [Kafka](https://kafka.apache.org/44/security/authentication-using-sasl/) has OAUTHBEARER. [RabbitMQ](https://www.rabbitmq.com/docs/oauth2) has OAuth 2. [Pulsar](https://pulsar.apache.org/docs/next/security-openid-connect/) validates OIDC tokens in the broker. [Redpanda](https://docs.redpanda.com/current/manage/security/authentication/) has OIDC and Kerberos with an enterprise licence. NATS can delegate through [auth callout](https://docs.nats.io/running-a-nats-service/configuration/securing_nats/auth_callout).
 - **Gap:** Functional. Companies with central login must manage a second set of accounts.
 - **Root cause:** The account system was built to work with no outside service.

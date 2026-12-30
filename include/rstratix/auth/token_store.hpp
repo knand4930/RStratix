@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "rstratix/auth/auth.hpp"
+#include "rstratix/auth/oidc.hpp"
 #include "rstratix/storage/meta_store.hpp"
 
 namespace rstratix::auth {
@@ -190,13 +191,19 @@ class TokenStore {
   std::size_t history_cap_ = 10'000;
 };
 
-// Auth provider used by all listeners: rsx_ tokens via the TokenStore, everything else
+// Auth provider used by all listeners: rsx_ tokens via the TokenStore, JWTs that name the
+// configured issuer via OidcAuth, everything else
 // via the configured base provider (file users, mTLS, plugins). Records history.
 class CompositeAuth final : public AuthProvider {
  public:
   CompositeAuth(std::unique_ptr<AuthProvider> base, std::shared_ptr<TokenStore> tokens, bool force_required);
   Result<Principal> authenticate(const Credentials& c) override;
-  Result<void> reload() override { return base_->reload(); }
+  Result<void> reload() override {
+    if (oidc_) (void)oidc_->reload();
+    return base_->reload();
+  }
+  void set_oidc(std::unique_ptr<OidcAuth> o) { oidc_ = std::move(o); }  // before the listeners start
+  bool bearer_enabled() const override { return oidc_ != nullptr; }
   bool required() const override;
   bool scram_enabled() const override { return tokens_ && tokens_->scram_enabled(); }
   std::string scram_verifier(const std::string& user, bool sha512) override { return tokens_ ? tokens_->scram_verifier(user, sha512) : std::string(); }
@@ -205,12 +212,13 @@ class CompositeAuth final : public AuthProvider {
     return tokens_->authenticate_scram(c.user, proof_ok, c.peer_ip, c.channel, c.surface);
   }
   void set_required(bool r) { force_required_ = r; }
-  // Rechecks a principal obtained earlier (revocation / expiry of its token).
+  // Rechecks a principal obtained earlier (revocation / expiry of its token or JWT).
   bool still_valid(const Principal& p) const;
 
  private:
   std::unique_ptr<AuthProvider> base_;
   std::shared_ptr<TokenStore> tokens_;
+  std::unique_ptr<OidcAuth> oidc_;
   std::atomic<bool> force_required_;
 };
 

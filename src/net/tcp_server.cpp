@@ -218,6 +218,7 @@ class Session final : public SessionBase {
       mode_ = Mode::resp;
       authed_ = a.authed;
       principal_ = std::move(a.principal);
+      expires_ = principal_.expires_at_ms;
       resp_ = std::move(a.resp);
       resp_->set_hooks(resp_hooks());
     }
@@ -260,20 +261,28 @@ class Session final : public SessionBase {
     });
   }
 
-  std::int64_t expires_at() const override { return authed_ ? principal_.expires_at_ms : 0; }
+  std::int64_t expires_at() const override { return expires_.load(); }
 
   std::size_t pending_bytes() override {
     std::lock_guard lk(out_mu_);
     return closed_out_ ? 0 : out_buf_.size() + out_ref_bytes_ + writing_bytes_;
   }
 
-  // Closes the session if its credentials were revoked or expired (token sessions).
+  // Closes the session if its credentials were revoked or expired (token sessions). On the
+  // session's own strand: another CONNECT may be replacing them.
   void revalidate() override {
-    if (authed_ && !srv_.principal_valid(principal_)) {
+    if (!authed_) return;
+    asio::post(stream_.get_executor(), [self = std::static_pointer_cast<Session>(shared_from_this())] {
+      if (self->migrated_) {
+        if (auto n = self->successor_.lock()) n->revalidate();
+        return;
+      }
+      if (self->closed_ || self->srv_.principal_valid(self->principal_)) return;
       log::emit(log::Level::warn, "auth", "closing session: access token revoked or expired",
-                {{"connection", std::to_string(owner_)}, {"principal", principal_.name}, {"token_id", principal_.token_id}});
-      close_with("token revoked or expired");
-    }
+                {{"connection", std::to_string(self->owner_)}, {"principal", self->principal_.name}, {"token_id", self->principal_.token_id}});
+      if (self->close_reason_.empty()) self->close_reason_ = "token revoked or expired";
+      self->do_close();
+    });
   }
 
  private:
@@ -825,8 +834,9 @@ class Session final : public SessionBase {
         res->confined = *confined;
       }
       principal_ = *res;
-      if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
       authed_ = true;
+      expires_ = principal_.expires_at_ms;
+      if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
       b_.connections().identify(conn_, principal_.name, "resp", principal_.token_id, principal_.tenant);
       log::audit(principal_.name, "connect", peer_, true, {{"method", principal_.method}, {"protocol", "resp"}});
       return *res;
@@ -2287,12 +2297,16 @@ class Session final : public SessionBase {
     // every operation is then checked against its own class policy.
     bool any_anonymous = pol.mode != "required";
     for (auto* cls : {"producer", "consumer", "task"}) any_anonymous |= pols().policy(cls).mode != "required";
-    if (pol.mode == "none" || (!has_creds && any_anonymous)) {
+    auto anonymous = [&] {
       reply_json(corr, server_info());
       b_.connections().identify(conn_, "anonymous", client_id_, "", "");
       return true;
-    }
-    if (has_creds && !pol.allows(method)) {
+    };
+    // An open broker port asks for nothing, but one class of operations, or management, may:
+    // a login that is valid counts there, any other is ignored.
+    const bool open = pol.mode == "none";
+    if ((open && c.user.empty() && c.token.empty()) || (!has_creds && any_anonymous)) return anonymous();
+    if (has_creds && !open && !pol.allows(method)) {
       b_.connections().reject("authentication method not allowed");
       close_reason_ = "method " + method + " not allowed";
       reply_err(corr, {Errc::unauthenticated, std::format("authentication method '{}' is not allowed on the broker (allowed: {})", method,
@@ -2300,6 +2314,7 @@ class Session final : public SessionBase {
       return false;
     }
     auto res = srv_.auth().authenticate(c);
+    if (!res && open) return anonymous();
     if (!res) {
       b_.connections().reject("authentication failed");
       log::audit(c.user.empty() ? peer_ : c.user, "connect", peer_, false);
@@ -2317,13 +2332,16 @@ class Session final : public SessionBase {
     }
     if (*confined) {
       res->confined = true;
-      if (auto q = b_.tenants().on_connect(res->tenant); !q) {
+      // A client that sends CONNECT again, with a new token before the old one expires, is
+      // still one connection.
+      if (auto q = tenant_counted_ == res->tenant ? Result<void>{} : b_.tenants().on_connect(res->tenant); !q) {
         b_.connections().reject("tenant quota");
         close_reason_ = q.error().message;
         log::audit(res->name, "connect", peer_, false, {{"tenant", res->tenant}, {"reason", q.error().message}});
         reply_err(corr, q.error());
         return false;
       }
+      if (!tenant_counted_.empty() && tenant_counted_ != res->tenant) b_.tenants().on_disconnect(tenant_counted_);
       tenant_counted_ = res->tenant;
       std::lock_guard lk(out_mu_);
       if (meter_) meter_->buffered.fetch_sub(std::exchange(metered_, 0), std::memory_order_relaxed);
@@ -2331,8 +2349,9 @@ class Session final : public SessionBase {
       note_buffered_locked();
     }
     principal_ = *res;
-    if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
     authed_ = true;
+    expires_ = principal_.expires_at_ms;
+    if (principal_.expires_at_ms) srv_.note_expiry(principal_.expires_at_ms);
     b_.connections().identify(conn_, principal_.name, client_id_, principal_.token_id, principal_.tenant);
     log::audit(principal_.name, "connect", peer_, true, {{"method", principal_.method}, {"token_id", principal_.token_id}});
     reply_json(corr, server_info());
@@ -2447,7 +2466,8 @@ class Session final : public SessionBase {
   std::unique_ptr<cache::RespSession> resp_;
   std::vector<std::string_view> resp_argv_;
 
-  bool authed_ = false;
+  std::atomic<bool> authed_{false};
+  std::atomic<std::int64_t> expires_{0};  // when the credentials end (0 = never)
   auth::Principal principal_;
   std::string tls_subject_, client_id_, peer_, close_reason_;
   std::map<std::string, auth::Principal> anon_;
@@ -2818,6 +2838,8 @@ awaitable<void> TcpServer::refresh_loop() {
     auto now = now_ms();
     if (rev == last_revision_ && now < next_expiry_.load()) continue;
     last_revision_ = rev;
+    // Before the sessions are read: a login during the sweep notes its expiry for the next one.
+    next_expiry_ = std::numeric_limits<std::int64_t>::max();
     std::vector<std::shared_ptr<SessionBase>> live;
     {
       std::lock_guard lk(mu_);
@@ -2830,7 +2852,7 @@ awaitable<void> TcpServer::refresh_loop() {
       s->revalidate();
       if (auto e = s->expires_at(); e > now) next = std::min(next, e);
     }
-    next_expiry_ = next;
+    note_expiry(next);
   }
 }
 

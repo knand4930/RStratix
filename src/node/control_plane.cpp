@@ -331,6 +331,7 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
   if (op == "auth.methods") {
     return json::value(json::array{
         json::object{{"method", "token"}, {"description", "rsx_ access tokens: SHA-256 stored, expiry, revocation, rotation, cluster/node/IP scopes"}},
+        json::object{{"method", "oidc"}, {"description", "JWT access tokens (RS256, ES256) of the issuer in oidc_issuer; sent like a token and allowed where the method token is"}},
         json::object{{"method", "password"}, {"description", "username/password users, Argon2id hashes, lockout after repeated failures"}},
         json::object{{"method", "mtls"}, {"description", "client certificates (tls_verify_client); subject mapped to a user in the auth file"}},
         json::object{{"method", "auth_file"}, {"description", "static users/roles JSON file (auth_file), reloaded on SIGHUP"}},

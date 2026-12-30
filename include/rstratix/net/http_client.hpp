@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <string>
@@ -16,6 +17,8 @@ struct HttpClientRequest {
   std::chrono::milliseconds timeout{3000};  // whole exchange: resolve + connect + TLS + I/O
   std::string ca_file;                      // https: CA bundle (empty = system default)
   bool verify_tls = true;
+  std::uint64_t max_body = 256u << 20;      // a longer answer is an error
+  const std::atomic<bool>* cancel = nullptr;  // set to true: give up within 100 ms
 };
 
 struct HttpClientResponse {

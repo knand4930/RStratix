@@ -64,6 +64,75 @@ did not reach the disk. RStratix sets them aside, logs a warning and does not re
    (`acme.>`) and resource glob (`acme-*`). Add `deny_*` entries for reserved prefixes.
 5. **Audit.** `AUDIT principal=… action=… target=… result=allow|deny` lines go to
    stderr. Ship them with your log pipeline.
+6. **Central login.** Access tokens of an OpenID Connect or OAuth 2 server are accepted next
+   to RStratix's own accounts, see [below](#login-through-openid-connect).
+
+### Login through OpenID Connect
+
+On the development branch for 0.19. RStratix checks JWT access tokens of one issuer
+itself, with the issuer's public keys. Tokens, users, certificates and `auth_file` keep
+working as before: only a JWT whose `iss` is `oidc_issuer` goes this way. It was tested with
+an issuer made for the tests, not yet with a particular identity product. As Kafka clients,
+librdkafka and the Java client of Kafka 4.1 logged in and renewed tokens of 8 seconds on open
+connections.
+
+```ini
+auth_required     = true
+oidc_issuer       = https://id.example.com/realms/prod   # exactly as in the tokens
+oidc_audience     = rstratix
+oidc_roles_claim  = realm_access.roles
+oidc_role_map     = mq-admins=cluster_admin, mq-apps=app
+oidc_tenant_claim = org                                  # optional
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `oidc_issuer` | empty (off) | the issuer. `https://`, or `http://` on this machine only |
+| `oidc_audience` | none, required | comma list; a token must be for one of them |
+| `oidc_algorithms` | `RS256,ES256` | accepted signatures. There are no others |
+| `oidc_jwks_file` | empty | read the public keys from this file; the issuer is then never contacted |
+| `oidc_ca` | system | CA bundle for the connection to the issuer |
+| `oidc_name_claim` | `sub` | the user's name. Take a claim that users cannot change themselves |
+| `oidc_roles_claim` | `roles` | an array, or words in one string such as `scope`. `a.b` means `b` inside `a` |
+| `oidc_role_map` | empty | `claim value=role,...`; other values then give nothing. Without it the values are names of roles |
+| `oidc_default_role` | empty | the role of a token that gives none. Empty: it is refused |
+| `oidc_tenant_claim` | empty | the tenant. A token without it is refused |
+| `oidc_tenant_optional` | `false` | accept such tokens. Their users are in no tenant and **not confined** |
+| `oidc_clock_skew_ms` | 30000 | tolerated clock difference, at most 5 minutes |
+| `oidc_refresh_ms` | 300000 | how often the keys are read again |
+| `oidc_cache_ms` | 86400000 | how long they stay in use when the issuer does not answer |
+| `oidc_kid_refresh_ms` | 10000 | see "Key rotation" |
+
+All of them need a restart. Set them on every node of a cluster.
+
+- **Sending the token.** Where an RStratix token goes: `Authorization: Bearer`, the token of
+  the native protocol and of UDP, `?token=` or `connect` on a WebSocket, `AUTH` for the cache,
+  the sign-in of the dashboard, `rstratix login`, and
+  [`OAUTHBEARER`](KAFKA.md#authentication) for Kafka clients. It is allowed where the method `token` is. The limit is 12 KiB, and 16 KiB for all
+  headers of an HTTP request.
+- **Roles** are the built-in ones and those made with `rstratix role create`, not those of an
+  `auth_file`. Without `oidc_role_map` whoever controls the claim can give out
+  `super_admin`: use the map unless the claim holds roles made for RStratix only.
+- **Tenants** confine as always ([TENANTS.md](TENANTS.md)): register the tenant first. On a
+  single node where no tenant was ever registered, the default `unknown_tenant = auto` takes the
+  name as a label that confines nobody. Set `unknown_tenant = refuse` to rule that out.
+- **Expiry.** Connections of the native protocol, WebSocket, cache and Kafka are closed within
+  about a second after the token expires (plus `oidc_clock_skew_ms`). A Kafka client renews by
+  itself. A client of the native protocol may send `CONNECT` again on the open connection
+  with a new token; the client library does not, so connect again with it.
+- **No revocation.** A token is valid until it expires, also when the issuer has blocked the
+  user. Let the issuer give tokens a short life.
+- **Key rotation** needs no restart. The keys are read every `oidc_refresh_ms`. A token with an
+  unknown key id is refused and has them read early, at most once per `oidc_kid_refresh_ms`,
+  so that the next attempt succeeds. `SIGHUP` reads them at once. A key that the issuer has
+  removed is no longer accepted; open connections stay until their token expires.
+- **Issuer offline.** A thread of its own fetches the keys, a login never waits for it. Logins go
+  on for `oidc_cache_ms`. The keys are kept in memory only: a node that starts while the issuer
+  is away refuses these tokens until it is back. `oidc_jwks_file` avoids that.
+- **A refused token** gets the same short answer whatever is wrong. The reason is in
+  `rstratix auth history --failures` and in the log, without the token.
+- **Metrics.** `rstratix_oidc_keys` (0: nobody can log in this way),
+  `rstratix_oidc_key_reads_total`, `rstratix_oidc_key_read_errors_total`.
 
 ## Deployment
 
