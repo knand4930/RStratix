@@ -123,7 +123,7 @@ class ResourceManager {
   double cpu_ewma_ = 0, sync_ewma_ms_ = 0;
   std::uint64_t prev_lag_ = 0;
   metrics::Histogram::Snapshot prev_sync_[2];
-  std::uint64_t fd_base_ = 0, rss_base_ = 0;
+  std::uint64_t fd_base_ = 0, mem_base_ = 0;
   double per_conn_bytes_ = 6144;  // refined from measurements once enough connections exist
   std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> queue_prev_;  // published, acked
   // action state

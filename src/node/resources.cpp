@@ -22,6 +22,7 @@
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/node/runtime.hpp"
+#include "rstratix/ops/sysinfo.hpp"
 
 namespace rstratix::node {
 namespace fs = std::filesystem;
@@ -359,18 +360,12 @@ void ResourceManager::measure_locked(std::int64_t now) {
   prev_cpu_ticks_ = ticks;
   cpu_ewma_ = cpu_ewma_ == 0 ? cpu_pct : cpu_ewma_ * 0.6 + cpu_pct * 0.4;
   // memory
-  std::uint64_t rss = 0;
-  {
-    std::istringstream sm(slurp("/proc/self/statm"));
-    std::uint64_t size = 0, res = 0;
-    sm >> size >> res;
-    rss = res * static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
-  }
+  const auto mem = ops::memory_use();
   auto& b = rt_.broker();
   // The cache has its own limit (cache_max_memory) and evicts within it: its memory must
   // not make the broker slow or refuse publishes, so it is left out of the pressure figure.
   std::uint64_t cache_bytes = b.cache().used_memory();
-  std::uint64_t own = rss > cache_bytes ? rss - cache_bytes : 0;
+  std::uint64_t own = mem.own > cache_bytes ? mem.own - cache_bytes : 0;
   auto conns = b.connections().active();
   // file descriptors: counting /proc/self/fd is O(n); with many connections estimate
   // from the connection count and the descriptors in use before them.
@@ -382,8 +377,8 @@ void ResourceManager::measure_locked(std::int64_t now) {
   } else {
     fds = fd_base_ + conns;
   }
-  if (!rss_base_ || conns < 10) rss_base_ = rss;
-  if (conns >= 1000 && rss > rss_base_) per_conn_bytes_ = std::clamp(static_cast<double>(rss - rss_base_) / static_cast<double>(conns), 2048.0, 262144.0);
+  if (!mem_base_ || conns < 10) mem_base_ = mem.own;
+  if (conns >= 1000 && mem.own > mem_base_) per_conn_bytes_ = std::clamp(static_cast<double>(mem.own - mem_base_) / static_cast<double>(conns), 2048.0, 262144.0);
   // I/O rates
   std::uint64_t io_r = 0, io_w = 0;
   {
@@ -423,7 +418,8 @@ void ResourceManager::measure_locked(std::int64_t now) {
   double disk_used = cap_.disk_total ? 100.0 - pct(static_cast<double>(cap_.disk_available), static_cast<double>(cap_.disk_total)) : 0;
   usage_ = json::object{{"cpu_pct", cpu_ewma_},
                         {"cpu_pct_of_budget", pct(cpu_ewma_, 100.0 * lim("cores"))},
-                        {"rss_bytes", rss},
+                        {"rss_bytes", mem.resident},
+                        {"own_memory_bytes", mem.own},
                         {"memory_pct", pct(static_cast<double>(own), lim("memory"))},
                         {"cache_bytes", cache_bytes},
                         {"connections", conns},

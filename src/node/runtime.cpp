@@ -39,15 +39,6 @@
 namespace rstratix::node {
 namespace {
 auto& m_tls_expiry = metrics::Registry::global().gauge("rstratix_tls_certificate_expiry_seconds", "", "End of the listeners' certificate, in seconds since 1970 (0 = no TLS)");
-// Resident set size from /proc/self/statm (one small read; no allocator walk).
-std::uint64_t current_rss_bytes() {
-  std::FILE* f = std::fopen("/proc/self/statm", "r");
-  if (!f) return 0;
-  unsigned long size = 0, resident = 0;
-  int n = std::fscanf(f, "%lu %lu", &size, &resident);
-  std::fclose(f);
-  return n == 2 ? static_cast<std::uint64_t>(resident) * static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE)) : 0;
-}
 }  // namespace
 
 
@@ -947,13 +938,13 @@ void Runtime::build_services() {
         // when there is a lot to return: malloc_trim walks every arena under allocator
         // locks and can stall message threads for milliseconds, which showed up as
         // occasional p99.9 latency spikes when it ran unconditionally every 30 s.
-        auto rss = current_rss_bytes();
-        if (!trim_floor_rss_) trim_floor_rss_ = rss;
-        if (rss > trim_floor_rss_ + (64ull << 20)) {
+        auto own = ops::memory_use().own;
+        if (!trim_floor_) trim_floor_ = own;
+        if (own > trim_floor_ + (64ull << 20)) {
           ::malloc_trim(0);
-          trim_floor_rss_ = current_rss_bytes();
-        } else if (rss < trim_floor_rss_) {
-          trim_floor_rss_ = rss;
+          trim_floor_ = ops::memory_use().own;
+        } else if (own < trim_floor_) {
+          trim_floor_ = own;
         }
 #endif
       }));
