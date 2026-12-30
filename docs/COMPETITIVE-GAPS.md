@@ -16,7 +16,7 @@ or **partly closed**, with the tests that show it.
 - **Level:** Raft replication, dynamic membership, several leaders per stream, Kafka transactions on a cluster, S3 tiering, tenant quotas, priorities, delays, retry backoff and deduplication all exist in the code.
 - **Closed while this report was written:** batches that wait (`linger`), a crash of the Kafka transaction coordinator (below), dead letters for a replicated queue were lost (gap 1), a tenant's token was not confined on a node that did not know the tenant (first part of gap 2), and new certificates needed a restart (first part of gap 8).
 - **Behind on cluster-wide state:** tenants, schemas, exchanges and bindings can be shared since 0.18; pipelines stay per node.
-- **Behind on operations:** no upgrade gate, no backup of a running node, no automatic replacement of a dead replica.
+- **Behind on operations:** an upgrade gate for only some changes, no backup of a running node, no automatic replacement of a dead replica.
 - **Behind on scale-out:** every replicated queue or stream has a copy on every voter, so more nodes do not add storage.
 - **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
 - **Shown for queues only:** 24 hours without a loss ([report](benchmarks/reliability.md#passed-0170)). Streams, Kafka transactions and tiering have no long run.
@@ -78,7 +78,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 1 | [Safe dead-lettering with replicated queues](#1-safe-dead-lettering-with-replicated-queues) | RabbitMQ | **closed** | – |
 | 2 | [Tenants and schemas shared by the cluster](#2-tenants-and-schemas-shared-by-the-cluster) | Redpanda, Pulsar (schemas); RabbitMQ (definitions) | **closed** in 0.18 | M |
 | 3 | [A passed endurance run](#3-a-passed-endurance-run) | others: not checked | high | S code, days of running |
-| 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | high | M |
+| 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | high (**partly closed**: changes new in 0.18) | M |
 | 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | medium (**partly closed**: routing, shared exchanges) | M |
 | 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders) | M |
 | 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | medium | M |
@@ -136,7 +136,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 4. Feature gate for rolling upgrades
 
-- **Status now:** The docs say "Upgrade every node first" for several features ([REPLICATION.md](REPLICATION.md), [KAFKA.md](KAFKA.md)). Nothing enforces it. Queue and stream state machines skip entry types they do not know (`src/node/replication.cpp:183-235`, `390-447`). The Raft handshake has no version (`src/raft/transport.cpp:100-101`). Gossip already carries each member's version (`src/node/cluster.cpp:60-78`).
+- **Status now:** **Partly closed** in 0.18. `queue.update`, `queue.purge` and changes of shared exchanges, tenants and schemas are refused until every connected replica confirms that it understands them (`level_reached` in `src/node/replication.cpp`). A replica that is down is not checked. For the other features the docs say "Upgrade every node first" ([REPLICATION.md](REPLICATION.md), [KAFKA.md](KAFKA.md)), and nothing enforces it. Queue and stream state machines skip entry types they do not know (`src/node/replication.cpp:183-235`, `390-447`). The Raft handshake has no version (`src/raft/transport.cpp:100-101`). Gossip already carries each member's version (`src/node/cluster.cpp:60-78`).
 - **Who does better:** RabbitMQ has [feature flags](https://www.rabbitmq.com/docs/feature-flags). Kafka finishes an upgrade with `kafka-features.sh upgrade` ([upgrade guide](https://kafka.apache.org/42/getting-started/upgrade/)).
 - **Gap:** Functional. If a new feature is used too early, an old replica skips the entry and its data differs from then on, without an error.
 - **Root cause:** Entry types were added one release at a time, with a rule in the docs in place of a check.
@@ -261,7 +261,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 11. Disaster recovery to a second cluster
 
-- **Status now:** Federation pulls streams from another cluster, with one source per link (`src/node/federation.cpp`, [FEDERATION.md](FEDERATION.md)). It does not copy consumer group positions, has no failover command, and cannot write into a replicated queue (`src/node/federation.cpp:282`).
+- **Status now:** Federation pulls streams from another cluster, with one source per link (`src/node/federation.cpp`, [FEDERATION.md](FEDERATION.md)). It does not copy consumer group positions and has no failover command. Since 0.18 it writes into replicated queues.
 - **Who does better:** Kafka's MirrorMaker 2 copies topics, settings, group offsets and access rules ([geo-replication](https://kafka.apache.org/42/operations/geo-replication-cross-cluster-data-mirroring/)). Pulsar has geo-replication with replicated subscriptions ([geo-replication](https://pulsar.apache.org/docs/next/administration-geo/)). Redpanda Shadowing keeps offsets and can fail over one topic or all; it needs an enterprise licence ([failover](https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/failover/)).
 - **Gap:** Functional. After a switch, consumers do not know where to continue.
 - **Root cause:** Federation was built to move messages, not to keep a standby cluster.
