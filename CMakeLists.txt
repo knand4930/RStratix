@@ -93,6 +93,7 @@ add_library(rstratix_core
   src/common/message.cpp
   src/common/config_validate.cpp
   src/storage/object_store.cpp
+  src/common/lz4.cpp
   src/storage/keyring.cpp
   src/storage/coded_file.cpp
   src/storage/survey.cpp
@@ -274,6 +275,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_online_backup.cpp
     tests/test_write_once.cpp
     tests/test_encryption.cpp
+    tests/test_compression.cpp
     tests/test_placement.cpp
     tests/test_membership.cpp
     tests/test_connect.cpp tests/test_object_store.cpp
@@ -290,6 +292,10 @@ if(RSTRATIX_BUILD_TESTS)
   foreach(suite storage/ stream/ queue/ broker/ "write once" backup tier replicated)
     add_test(NAME "rstratix_tests_encrypted_${suite}" COMMAND rstratix_tests ${suite})
     set_tests_properties("rstratix_tests_encrypted_${suite}" PROPERTIES ENVIRONMENT RSTRATIX_TEST_ENCRYPT=1)
+  endforeach()
+  foreach(suite kafka backup "write once" replicated mirror)
+    add_test(NAME "rstratix_tests_compressed_${suite}" COMMAND rstratix_tests ${suite})
+    set_tests_properties("rstratix_tests_compressed_${suite}" PROPERTIES ENVIRONMENT RSTRATIX_TEST_COMPRESS=1)
   endforeach()
   # The cache suites again with each fixed threading mode (the runs above use auto).
   foreach(mode single multi)

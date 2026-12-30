@@ -58,7 +58,8 @@ class Broker {
   // retention, compaction, expiry, metadata; stream compaction is skipped under resource pressure
   void run_housekeeping(std::int64_t now_ms, bool compact_streams = true, bool move_segments = true);
   void move_segments(std::int64_t now_ms, std::stop_token st);  // tiered storage; can take long
-  void rewrite_segments(std::stop_token st);  // that are not encrypted as new ones are; can take long
+  void rewrite_segments(std::stop_token st);  // that are not encrypted or compressed as they should be; can take long
+  storage::Codec codec_for(const Stream& s);  // raises the storage format when it is the first that is compressed
   const storage::Crypt& crypt() const { return crypt_; }
   bool run_pipelines_once();                   // true if any pipeline made progress
   void wait_pipeline_work(std::chrono::milliseconds max, std::stop_token st = {});
@@ -306,6 +307,7 @@ class Broker {
   mutable std::mutex cfg_mu_;
   Config cfg_;
   storage::Crypt crypt_;
+  std::atomic<bool> format_raised_{false};  // see codec_for()
   std::map<std::pair<bool, std::string>, boost::json::object> unopened_;  // (is a queue, name): settings of what is on disk and could not be opened
   std::unique_ptr<storage::MetaStore> meta_;
   SubscriptionIndex subs_;

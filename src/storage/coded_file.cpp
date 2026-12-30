@@ -11,15 +11,16 @@
 #include <mutex>
 
 #include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/lz4.hpp"
 
 namespace rstratix::storage {
 
 namespace {
 constexpr std::uint32_t kMagic = 0xF1585352;  // "RSX\xF1"
 constexpr std::uint8_t kVersion = 1, kAesGcm = 1;
-constexpr std::size_t kIdAt = 8, kKeyIdAt = 24, kNonceAt = 32, kWrappedAt = 44, kWrapTagAt = 76, kReservedAt = 92, kCrcAt = 124;
-// word of a frame: bit 31 always, bit 28 an epoch, bits 0..23 the stored length
-constexpr std::uint32_t kFrameBit = 1u << 31, kEpochBit = 1u << 28, kStoredMask = (1u << 24) - 1;
+constexpr std::size_t kCodecAt = 6, kIdAt = 8, kKeyIdAt = 24, kNonceAt = 32, kWrappedAt = 44, kWrapTagAt = 76, kReservedAt = 92, kCrcAt = 124;
+// word of a frame: bit 31 always, bit 28 an epoch, bits 24..27 the codec, bits 0..23 the stored length
+constexpr std::uint32_t kFrameBit = 1u << 31, kEpochBit = 1u << 28, kStoredMask = (1u << 24) - 1, kCodecMask = 15u << 24;
 constexpr std::size_t kEpochBody = 40, kSalt = 32;
 constexpr std::uint64_t kMarkEvery = 16 << 10;  // physical bytes: what a read decodes in vain, at most, and a frame
 
@@ -140,7 +141,14 @@ struct CodedFile::Frame {
   std::uint32_t word = 0, stored = 0, plain = 0;
   std::uint64_t counter = 0;
   bool epoch = false;
+  Codec codec = Codec::none;
 };
+
+std::optional<Codec> codec_of(std::string_view name) {
+  if (name == "off") return Codec::none;
+  if (name == "lz4") return Codec::lz4;
+  return std::nullopt;
+}
 
 CodedFile::~CodedFile() { OPENSSL_cleanse(key_.data(), key_.size()); }
 
@@ -168,13 +176,15 @@ bool CodedFile::written_with(const MasterKey* key) const {
   return key ? cipher_ && std::memcmp(header_.data() + kKeyIdAt, key->id.data(), key->id.size()) == 0 : !cipher_;
 }
 
-std::unique_ptr<CodedFile> CodedFile::create(const MasterKey* key, std::string name) {
+std::unique_ptr<CodedFile> CodedFile::create(const MasterKey* key, std::string name, Codec codec) {
   std::unique_ptr<CodedFile> c(new CodedFile());
   c->name_ = std::move(name);
   auto& h = c->header_;
   put(h, kMagic);
   h += static_cast<char>(kVersion);
   h += static_cast<char>(key ? kAesGcm : 0);
+  h += static_cast<char>(codec);
+  c->codec_ = codec;
   h.resize(kHeader, '\0');
   if (RAND_bytes(uc(h.data()) + kIdAt, 16) != 1) crypto_failed("random numbers");
   if (key) {
@@ -195,12 +205,13 @@ std::unique_ptr<CodedFile> CodedFile::create(const MasterKey* key, std::string n
 
 std::unique_ptr<CodedFile> CodedFile::open(std::string_view head, const Keyring* keys, std::string name) {
   if (head.size() < kHeader || !is_coded(head, name)) throw Damaged(name + ": the header of this file is not complete");
-  if (static_cast<std::uint8_t>(head[4]) != kVersion || static_cast<std::uint8_t>(head[5]) > kAesGcm)
+  if (static_cast<std::uint8_t>(head[4]) != kVersion || static_cast<std::uint8_t>(head[5]) > kAesGcm || static_cast<std::uint8_t>(head[kCodecAt]) > static_cast<std::uint8_t>(Codec::lz4))
     throw std::runtime_error(name + " was written by a newer RStratix");
   std::unique_ptr<CodedFile> c(new CodedFile());
   c->name_ = std::move(name);
   c->header_ = head.substr(0, kHeader);
   c->cipher_ = static_cast<std::uint8_t>(head[5]);
+  c->codec_ = static_cast<Codec>(head[kCodecAt]);
   if (c->cipher_) {
     auto key = keys ? keys->find(uc(head.data()) + kKeyIdAt) : nullptr;
     if (!key) throw KeyMissing(c->name_, key_of(head), keys != nullptr);
@@ -231,7 +242,10 @@ bool CodedFile::parse(std::string_view head, Frame& f) {
   f.counter = r.fixed<std::uint64_t>();
   f.stored = f.word & kStoredMask;
   f.epoch = f.word & kEpochBit;
-  if ((f.word & ~(kStoredMask | kEpochBit)) != kFrameBit) return false;
+  if ((f.word & ~(kStoredMask | kCodecMask | kEpochBit)) != kFrameBit) return false;
+  auto codec = (f.word & kCodecMask) >> 24;
+  f.codec = static_cast<Codec>(codec);
+  if (codec) return codec <= static_cast<std::uint32_t>(Codec::lz4) && !f.epoch && f.stored > 0 && f.stored < f.plain && f.plain <= kBlock;
   if (f.epoch) return f.stored == kEpochBody && f.plain == 0 && f.counter == 0;
   return f.stored == f.plain && f.plain > 0 && f.plain <= kBlock;
 }
@@ -270,8 +284,37 @@ void CodedFile::put_frame(std::string& out, Epoch& e, std::uint32_t word, std::u
   out.resize(at + stored + kTag, '\0');  // one size for both: positions do not depend on the cipher
 }
 
+// `body` has n bytes. Compressed when that saves a sixteenth of them or more.
+void CodedFile::put_block(std::string& out, Epoch& e, std::uint64_t logical, std::size_t n, std::span<const iovec> body) const {
+  auto plain = static_cast<std::uint32_t>(n);
+  if (codec_ == Codec::lz4) {
+    static thread_local Lz4Encoder lz4;
+    static thread_local std::string whole, small;
+    std::string_view in(static_cast<const char*>(body[0].iov_base), body[0].iov_len);
+    if (body.size() > 1) {
+      whole.clear();
+      for (auto& v : body) whole.append(static_cast<const char*>(v.iov_base), v.iov_len);
+      in = whole;
+    }
+    small.clear();
+    if (lz4.encode(in, small, n - n / 16 - 1)) {
+      iovec v{small.data(), small.size()};
+      return put_frame(out, e, kFrameBit | static_cast<std::uint32_t>(Codec::lz4) << 24 | static_cast<std::uint32_t>(small.size()), plain, e.counter++, logical, {&v, 1});
+    }
+  }
+  put_frame(out, e, kFrameBit | plain, plain, e.counter++, logical, body);
+}
+
 // `whole`: the frame from its header to its tag. The contents go to `to` (f.plain bytes).
 bool CodedFile::open_frame(const Frame& f, Epoch& e, std::uint64_t logical, std::string_view whole, char* to) const {
+  // Checked first and unpacked then: the decoder sees nothing that was not written by us.
+  static thread_local std::string packed;
+  auto* const contents = to;
+  if (f.codec != Codec::none) {
+    packed.resize(f.stored);
+    to = packed.data();
+  }
+  auto unpack = [&] { return f.codec == Codec::none || lz4_decode(packed, contents, f.plain); };
   std::string aad(whole.substr(0, kFrameHead));
   put(aad, logical);
   auto body = whole.substr(kFrameHead, f.stored);
@@ -280,10 +323,11 @@ bool CodedFile::open_frame(const Frame& f, Epoch& e, std::uint64_t logical, std:
   if (e.aead) {
     unsigned char nonce[12];
     nonce_of(f.counter, nonce);
-    return e.aead->open(nonce, aad, body, tag.data(), to);
+    return e.aead->open(nonce, aad, body, tag.data(), to) && unpack();
   }
   if (Reader(tag).fixed<std::uint32_t>() != crc32c(crc32c(aad), body.data(), body.size())) return false;
   if (tag.substr(4).find_first_not_of('\0') != std::string_view::npos) return false;
+  if (f.codec != Codec::none) return lz4_decode(body, contents, f.plain);
   if (!body.empty()) std::memcpy(to, body.data(), body.size());
   return true;
 }
@@ -330,7 +374,7 @@ CodedFile::Pending CodedFile::encode(std::span<const iovec> pieces, std::string&
       if (used == pieces[i].iov_len) ++i, used = 0;
     }
     if (where() - last >= kMarkEvery) last = where(), p.marks.push_back({p.logical, last});
-    put_frame(out, *epoch, kFrameBit | static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(n), epoch->counter++, p.logical, part);
+    put_block(out, *epoch, p.logical, n, part);
     p.logical += n;
     total -= n;
   }

@@ -403,11 +403,18 @@ void Broker::move_segments(std::int64_t now, std::stop_token st) {
   } catch (const std::exception& e) {
     if (!st.stop_requested()) log::error("deleting expired segments from the object store failed, it is tried again: {}", e.what());
   }
-  for (auto& s : streams()) s->move_segments(now, st);
+  for (auto& s : streams()) s->move_segments(now, st, codec_for(*s));
+}
+
+storage::Codec Broker::codec_for(const Stream& s) {
+  auto c = s.compression(config().storage_compression);
+  // Older versions would take the file for a damaged one: they must not open the directory.
+  if (c != storage::Codec::none && !format_raised_) storage::raise_format(config().data_dir, storage::kFormatCoded), format_raised_ = true;
+  return c;
 }
 
 void Broker::rewrite_segments(std::stop_token st) {
-  if (!config().encryption_rewrite) return;
+  bool keys = config().encryption_rewrite;
   auto begun = std::chrono::steady_clock::now();
   std::uint64_t done = 0;
   std::mutex m;
@@ -425,7 +432,9 @@ void Broker::rewrite_segments(std::stop_token st) {
     std::unique_lock lk(m);
     if (due > now) cv.wait_until(lk, st, due, [] { return false; });
   };
-  for (auto& s : streams()) s->rewrite_segments(pace, st);
+  for (auto& s : streams())
+    if (auto codec = codec_for(*s); keys || codec != storage::Codec::none) s->rewrite_segments({keys, codec, pace}, st);
+  if (!keys) return;
   for (auto& q : queues()) q->rewrite_segments(pace, st);
 }
 

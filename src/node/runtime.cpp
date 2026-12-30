@@ -13,6 +13,8 @@
 #include <execinfo.h>
 #include <malloc.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -975,12 +977,15 @@ void Runtime::build_services() {
   {
     auto self = std::make_shared<std::weak_ptr<LoopService>>();
     auto rewriter = std::make_shared<LoopService>(
-        "segment-rewriter", "worker", "Writes closed segments again that are not stored as the settings say (encryption_rewrite)",
+        "segment-rewriter", "worker", "Compresses closed segments, and encrypts those that are not as the settings say",
         std::vector<std::string>{"broker"}, [cfgv] { return static_cast<std::int64_t>(std::max<std::uint32_t>(100, cfgv().retention_check_ms)); },
         [this, self](std::stop_token st) {
           storage::copy_progress = [self] {
             if (auto s = self->lock()) s->beat();
           };
+          // Behind everything that somebody waits for.
+          static thread_local bool nice = ::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 10) == 0;
+          (void)nice;
           broker_->rewrite_segments(st);
         },
         /*grace_ms=*/120'000);

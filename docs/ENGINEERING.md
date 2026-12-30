@@ -551,3 +551,21 @@ Recovery cuts off what it cannot read after a crash. With the wrong key it could
 | all of these in a backup | sizes and times of files, and the length of every write |
 
 Subjects, keys and headers of messages are part of the segments, so they are encrypted. If a name must be secret, do not put it into the name of a stream, a queue or a group.
+
+## 11. Compression of closed segments
+
+Since 0.19, off by default (`storage_compression`, or `compression` of a stream, [OPERATIONS.md](OPERATIONS.md#compression)).
+A compressed segment has the format of [chapter 10](#positions-stay-what-they-were): a header, and frames of up to 64 KiB of contents. The
+frame says which codec it uses. Positions count the contents, so indexes, the Raft log's references and `held/` stay right.
+
+- **Codec:** the LZ4 block format, with an encoder of our own (`common/lz4.hpp`): hash chains of 24 steps and one step of looking ahead. The
+  decoder checks every length before it reads or writes. Both were compared with the reference library: each reads what the other writes.
+- **Checksums:** every frame has a CRC-32C of what is stored, or the tag of AES-GCM. It is checked before anything is unpacked.
+  Each message still has its own CRC.
+- **Blocks of 64 KiB** do not depend on each other. The index file says where they are, so reading one message costs one block, or two when it lies across a border.
+- **A block that does not shrink** by a sixteenth is stored as it is. Eight blocks of a segment are tried first; if they do not
+  shrink by a tenth, the segment is left alone.
+- **Crash safety:** the new file is forced to disk, read back and compared by checksum. The old index file is removed, then a rename puts the new file
+  in place. Whenever the process ends, there is one complete segment under its name; a copy that was not finished is deleted at the next start.
+- **A backup, a reader or `held/`** that has the old file open or linked keeps it.
+- **Not compressed:** the active segment, queues, Raft logs, and traffic between nodes.

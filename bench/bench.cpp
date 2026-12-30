@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <iostream>
 #include <memory>
+#include <format>
 #include <fstream>
 #include <numeric>
+#include <random>
 
 #include <netinet/in.h>
 #include <sys/resource.h>
@@ -38,6 +40,8 @@ struct Opts {
   std::string server;
   std::size_t msgs = 200'000, size = 128, batch = 500, producers = 1;
   std::string fsync = "interval", only, data_dir = "./rstratix-bench-data";  // real disk: /tmp is often tmpfs, where fsync is free;
+  std::string compression;  // of the stream: "" = as the node is set
+  bool json = false;        // events with ids, times and numbers that differ, instead of one text
   std::size_t connections = 10'000;
   int server_pid = 0;
   // --only=connections
@@ -47,6 +51,16 @@ struct Opts {
   unsigned client_threads = 4;
   unsigned io_threads = 0, partitions = 1;
 };
+
+// An event as a web shop would write it, about 400 bytes.
+std::string event(std::uint64_t i) {
+  std::mt19937_64 r(i);
+  auto hex = [&] { return std::format("{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}", r() & 0xffffffff, r() & 0xffff, r() & 0xfff, r() & 0xfff, r() & 0xffffffffffff); };
+  std::string items;
+  for (auto n = r() % 4 + 1; n; --n) items += std::format(R"({}{{"sku":"SKU-{:06}","quantity":{},"unit_price":{}.{:02},"currency":"EUR"}})", items.empty() ? "" : ",", r() % 100000, r() % 5 + 1, r() % 200, r() % 100);
+  return std::format(R"({{"event_id":"{}","type":"order.created","occurred_at":"2026-12-30T{:02}:{:02}:{:02}.{:03}Z","customer":{{"id":{},"email":"user{}@example.com","country":"DE"}},"items":[{}],"status":"pending"}})",
+                     hex(), r() % 24, r() % 60, r() % 60, r() % 1000, r() % 10000000, r() % 1000000, items);
+}
 
 std::unique_ptr<client::Client> connect(const std::string& host, std::uint16_t port) {
   client::Options o;
@@ -516,6 +530,8 @@ int main(int argc, char** argv) {
     if (a.starts_with("--server=")) o.server = v();
     else if (a.starts_with("--msgs=")) o.msgs = std::stoull(v());
     else if (a.starts_with("--size=")) o.size = std::stoull(v());
+    else if (a == "--json") o.json = true;
+    else if (a.starts_with("--compression=")) o.compression = v();
     else if (a.starts_with("--batch=")) o.batch = std::stoull(v());
     else if (a.starts_with("--producers=")) o.producers = std::stoull(v());
     else if (a.starts_with("--fsync=")) o.fsync = v();
@@ -539,6 +555,7 @@ int main(int argc, char** argv) {
     else {
       std::cout << "usage: rstratix-bench [--server=host:port] [--msgs=N] [--size=B] [--batch=N]\n"
                    "                      [--producers=N] [--fsync=always|interval|never] [--only=core|stream|queue|latency|durable|connections|crc|compute]\n"
+                   "  stream: [--json] [--compression=off|lz4]\n"
                    "  connections: [--connections=N] [--servers=h:p,h:p] [--server-pids=P,P] [--source-ips=A-B,C]\n"
                    "               [--inflight=2000] [--mem-guard-mb=2048] [--hold-sec=5] [--active-sec=3] [--client-threads=4]\n"
                    "               [--connect-timeout-ms=30000] [--hold-until-file=PATH] [--label=NAME]\n";
@@ -618,12 +635,16 @@ int main(int argc, char** argv) {
     report("core pub->sub end-to-end", got.load(), o.size, clk::now() - t0);
   }
   if (want("stream")) {  // durable batched appends, then replay
-    (void)admin->admin({{"op", "stream.create"}, {"config", {{"name", "bench"}, {"partitions", 4}, {"dedup_window_ms", 0}}}});
+    if (auto r = admin->admin({{"op", "stream.create"}, {"config", {{"name", "bench"}, {"partitions", 4}, {"dedup_window_ms", 0}, {"compression", o.compression}}}}); !r) std::cerr << r.error().message << "\n";
     std::vector<Message> batch(o.batch);
+    std::vector<std::string> events;
+    for (std::uint64_t i = 0; o.json && i < 200'000; ++i) events.push_back(event(i));
     for (auto& m : batch) m.payload = payload;
     auto t0 = clk::now();
     std::size_t sent = 0;
+    std::size_t bytes = 0;
     while (sent < o.msgs) {
+      for (std::size_t i = 0; o.json && i < batch.size(); ++i) batch[i].payload = events[(sent + i) % events.size()], bytes += batch[i].payload.size();
       auto r = admin->publish_batch("bench", batch);
       if (!r) {
         std::cerr << r.error().message << "\n";
@@ -631,6 +652,7 @@ int main(int argc, char** argv) {
       }
       sent += batch.size();
     }
+    if (o.json) o.size = bytes / sent;
     report("stream publish (acked batches)", sent, o.size, clk::now() - t0);
     t0 = clk::now();
     std::size_t read = 0;

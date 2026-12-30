@@ -88,8 +88,8 @@ class Segment {
   void renamed(const std::filesystem::path& to) { path_ = to; }
   void save_index() const { write_index(dir_); }
   // Writes a file with these logical contents, forced to disk, for a segment that is replaced:
-  // encrypted as new files are. `give` returns the next bytes, up to `len`; empty: the end.
-  static void write_file(const std::filesystem::path& to, const Crypt& crypt, const std::function<std::string_view(std::size_t len)>& give);
+  // encrypted as new files are, and compressed. `give` returns the next bytes, up to `len`; empty: the end.
+  static void write_file(const std::filesystem::path& to, const Crypt& crypt, Codec codec, const std::function<std::string_view(std::size_t len)>& give);
   bool moved() const { return moved_; }
   bool in_object_store() const { return object_; }  // reads can take long: not on an event loop
   bool reachable() const;  // moved: the file is there and has its size (object store: the last read worked)
@@ -135,6 +135,9 @@ class Segment {
   std::string key() const;  // name of the master key it needs; "" = not encrypted
   // Encrypted with the current key, or not at all, as new files are.
   bool as_new(const Crypt& c) const;
+  Codec codec() const;  // what it was compressed with
+  // Whether compressing it is worth while, judged by some of its blocks. The answer is kept.
+  bool shrinks(Codec codec) const;
   std::int64_t max_timestamp() const { return max_ts_; }
   std::uint64_t record_count() const { return count_; }
   bool sealed() const { return sealed_; }
@@ -167,6 +170,7 @@ class Segment {
   std::uint64_t zeroed_end_ = 0;  // file bytes [disk_, zeroed_end_) are zeros we wrote
   Crypt crypt_;
   bool coded_disk_ = false;
+  mutable std::atomic<std::uint8_t> kept_{0};  // the codec that does not make it smaller
   mutable std::mutex coded_mu_;               // a moved segment finds its frames when it is read
   mutable std::unique_ptr<CodedFile> coded_;  // of a coded file
   std::string enc_;

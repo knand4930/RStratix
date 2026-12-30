@@ -94,7 +94,8 @@ destinations all refused the message was answered with 200 and empty lists.
 
 **Stream**: `name`, `description`, `subjects[]`, `partitions`, `storage`
 (`file`|`memory`|plugin), `tier_after_ms`, `tier_after_bytes` (move old segments to the
-node's `tier_dir`, [OPERATIONS.md](OPERATIONS.md#tiered-storage)), `retention_bytes`, `retention_ms`, `max_msgs`,
+node's `tier_dir`, [OPERATIONS.md](OPERATIONS.md#tiered-storage)), `compression` (`off`|`lz4`, empty = the
+node's `storage_compression`), `retention_bytes`, `retention_ms`, `max_msgs`,
 `max_msg_size`, `retention` (`limits`|`interest`), `compact`, `dedup_window_ms`,
 `dedup_max_entries`, `partitioner`, `partitioner_params`, `segment_bytes`, `fsync`,
 `deny_purge`, `sealed`, `producer_sequences`, `max_producers`, `replicas`, `follower_reads`,

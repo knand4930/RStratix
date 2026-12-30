@@ -301,8 +301,8 @@ Check the installed version with `rstratix version`.
   The format is 1. It becomes 2 when the node is started with `tier_dir` (0.17), because
   older versions would not find the moved segments. It becomes 3 when a cluster node is started with
   `replication_write_once` (0.19, on by default), because older versions would cut a segment at the first payload
-  that was written before its message. It becomes 4 when `encryption_key_file` is set (0.19), because older
-  versions would take encrypted files for damaged ones.
+  that was written before its message. It becomes 4 when `encryption_key_file` is set or the first
+  segment is compressed (0.19), because older versions would take such files for damaged ones.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
 

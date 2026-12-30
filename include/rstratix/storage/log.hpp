@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -59,6 +60,15 @@ struct PayloadAt {
 struct CodingInfo {
   std::uint64_t encrypted = 0, plain = 0;  // segments
   std::uint64_t old_key = 0;               // of the encrypted ones: not with the current key
+  std::uint64_t compressed = 0;
+  std::uint64_t logical = 0, disk = 0;     // bytes that the compressed ones hold and take
+};
+inline std::atomic<bool> test_disk_full{false};  // for tests: no room for a second copy of a segment
+// Which closed segments Log::rewrite_segment() writes again.
+struct Rewrite {
+  bool keys = true;           // those that are not encrypted as new files are
+  Codec codec = Codec::none;  // those that are not compressed with it, when it saves something
+  std::function<void(std::size_t)> pace;  // told the bytes just read; may wait, or throw to give up
 };
 
 struct TierInfo {
@@ -132,13 +142,13 @@ class Log {
   // Moves at most one due segment to the second tier; true if it did. The local file is
   // deleted after its copy was read back, and after `tiered.json` durably says where it is.
   // Readers and writers go on meanwhile.
-  bool move_segment(std::int64_t now_ms);
+  // `codec`: a segment that is not compressed with it yet is compressed first, if that helps.
+  bool move_segment(std::int64_t now_ms, Codec codec = Codec::none);
   void set_tiering(std::int64_t after_ms, std::uint64_t after_bytes);
-  // Writes one closed segment again that is not encrypted as new files are (encryption turned
-  // on, or off, or another current key); true if there was one. Positions in it stay the same.
-  // Its file is replaced in one step after the new one was forced to disk and compared.
-  // `pace` is told the bytes just read; it may wait, or throw to give up.
-  bool rewrite_segment(const std::function<void(std::size_t)>& pace = nullptr);
+  // Writes one closed segment again; true if there was one. Positions in it stay the same. Its
+  // file is replaced in one step after the new one was forced to disk and compared. After an
+  // error there is nothing to do for a minute.
+  bool rewrite_segment(const Rewrite& what = {});
   CodingInfo coding_info() const;
   TierInfo tier_info() const;
   // A read from this offset asks the object store: not for an event loop.
@@ -155,7 +165,7 @@ class Log {
   std::unique_ptr<Segment> open_segment(std::uint64_t base, bool recover = true) const {
     return Segment::open(dir_, base, recover, cfg_.index_interval, cfg_.max_record_bytes, cfg_.crypt);
   }
-  bool replace_file(const std::shared_ptr<Segment>& seg, const std::function<void(std::size_t)>& pace);
+  std::shared_ptr<Segment> replace_file(const std::shared_ptr<Segment>& seg, Codec codec, const std::function<void(std::size_t)>& pace);
   // A full segment whose data and index are still on their way to disk while appends go on
   // in the next one. A marker file says so, for recovery after a power failure.
   struct Roll;
@@ -178,6 +188,7 @@ class Log {
   // moved meanwhile.
   std::map<std::uint64_t, std::shared_ptr<Segment>> segs_;
   std::mutex move_mu_;     // one move or rewrite at a time
+  std::chrono::steady_clock::time_point rewrite_after_{};  // not before, after an error
   std::atomic<bool> going_{false};  // destroy() waits for it
   std::mutex tiered_mu_;   // tiered_ and its file; taken after mu_ or alone
   std::map<std::uint64_t, Segment::Moved> tiered_;

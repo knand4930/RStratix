@@ -1,13 +1,14 @@
 #pragma once
-// The outer format of files whose contents are encrypted (docs/ENGINEERING.md, "Encryption at
-// rest"). What the file holds, the logical bytes, is what it would hold without: positions in
+// The outer format of files whose contents are encrypted or compressed (docs/ENGINEERING.md,
+// "Encryption at rest" and "Compression of closed segments"). What the file holds, the logical bytes, is what it would hold without: positions in
 // it are positions in these bytes, so that indexes, payload references and the Raft log mean the
 // same place whatever a file looks like on disk.
 //
-//   header  128 bytes: magic, cipher, file id, id of the master key, the file's own key wrapped
+//   header  128 bytes: magic, cipher, codec, file id, id of the master key, the file's own key wrapped
 //           with the master key, crc32c
 //   frame   [u32 word][u32 plain length][u64 counter] stored bytes, then 16 bytes of tag
-//           (cipher none: crc32c). At most kBlock logical bytes, always decoded as a whole.
+//           (cipher none: crc32c). At most kBlock logical bytes, always decoded as a whole. The
+//           stored bytes are compressed when that makes them fewer, and then encrypted.
 //   epoch   a frame that carries [32 random bytes][u64 logical position]: what follows is
 //           encrypted with a key made from the file's key and these bytes, and continues at this
 //           position. Each process that appends to a file begins with one, so no key ever meets
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -42,6 +44,10 @@ struct KeyMissing : std::runtime_error {
   std::string key;
 };
 
+// How the contents are compressed. The number is in the files.
+enum class Codec : std::uint8_t { none = 0, lz4 = 1 };
+std::optional<Codec> codec_of(std::string_view name);  // off | lz4
+
 class CodedFile {
  public:
   static constexpr std::size_t kHeader = 128, kFrameHead = 16, kTag = 16;
@@ -60,7 +66,7 @@ class CodedFile {
 
   ~CodedFile();
   // For a new file. The header comes with the first encode().
-  static std::unique_ptr<CodedFile> create(const MasterKey* key, std::string name);
+  static std::unique_ptr<CodedFile> create(const MasterKey* key, std::string name, Codec codec = Codec::none);
   // For a file that exists; walk() or load() next. Throws KeyMissing, Damaged.
   static std::unique_ptr<CodedFile> open(std::string_view head, const Keyring* keys, std::string name);
 
@@ -68,6 +74,7 @@ class CodedFile {
   std::string key() const { return key_of(header_); }
   bool written_with(const MasterKey* key) const;  // nullptr: not encrypted
   bool encrypted() const { return cipher_ != 0; }
+  Codec codec() const { return codec_; }
   std::uint64_t logical() const { return logical_; }    // bytes it holds
   std::uint64_t physical() const { return physical_; }  // bytes it takes on disk
 
@@ -113,11 +120,13 @@ class CodedFile {
   static bool parse(std::string_view head, Frame& f);
   std::shared_ptr<Epoch> make_epoch(std::uint64_t physical, std::uint64_t logical, std::string_view salt) const;
   void put_frame(std::string& out, Epoch& e, std::uint32_t word, std::uint32_t plain, std::uint64_t counter, std::uint64_t logical, std::span<const iovec> body) const;
+  void put_block(std::string& out, Epoch& e, std::uint64_t logical, std::size_t n, std::span<const iovec> body) const;
   bool open_frame(const Frame& f, Epoch& e, std::uint64_t logical, std::string_view whole, char* to) const;
   const std::shared_ptr<Epoch>& epoch_at(std::uint64_t physical) const;
 
   std::string name_, header_;
   std::uint8_t cipher_ = 0;
+  Codec codec_ = Codec::none;
   std::array<unsigned char, 32> key_{};
   std::vector<Mark> marks_;                     // some frames, every epoch: where to begin
   std::vector<std::shared_ptr<Epoch>> epochs_;  // by position

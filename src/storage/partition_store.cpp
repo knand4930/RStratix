@@ -34,11 +34,11 @@ class FileStore final : public PartitionStore {
   std::size_t truncate_prefix(std::uint64_t o) override { return log_->truncate_prefix(o); }
   std::size_t compact() override { return log_->compact(); }
   VerifyReport verify() const override { return log_->verify(); }
-  bool move_segment(std::int64_t now) override { return log_->move_segment(now); }
+  bool move_segment(std::int64_t now, Codec codec) override { return log_->move_segment(now, codec); }
   void set_tiering(std::int64_t ms, std::uint64_t bytes) override { log_->set_tiering(ms, bytes); }
   TierInfo tier_info() const override { return log_->tier_info(); }
   bool slow(std::uint64_t from) const override { return log_->slow(from); }
-  bool rewrite_segment(const std::function<void(std::size_t)>& pace) override { return log_->rewrite_segment(pace); }
+  bool rewrite_segment(const Rewrite& what) override { return log_->rewrite_segment(what); }
   CodingInfo coding_info() const override { return log_->coding_info(); }
   void set_retention(std::uint64_t b, std::int64_t ms) override { log_->set_retention(b, ms); }
   void capture(Capture& c) const override { log_->capture(c); }

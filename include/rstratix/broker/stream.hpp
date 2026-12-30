@@ -61,6 +61,7 @@ struct StreamConfig {
   // while a partition keeps more than this many bytes in data_dir. 0 = off.
   std::int64_t tier_after_ms = 0;
   std::uint64_t tier_after_bytes = 0;
+  std::string compression;            // closed segments: "" = broker default (storage_compression), else off|lz4
   std::string fsync;                  // "" = broker default, else always|interval|never
   bool deny_purge = false;
   bool sealed = false;                // read-only (JetStream sealed streams)
@@ -131,9 +132,11 @@ class Stream {
   // (or nullopt when no group consumes the partition).
   void enforce_retention(std::int64_t now, const std::function<std::optional<std::uint64_t>(std::uint32_t)>& interest_floor);
   // Moves segments that are due to the second storage tier; returns how many.
-  std::size_t move_segments(std::int64_t now, std::stop_token st = {});
-  // Closed segments that are not encrypted as new files are (storage::Log::rewrite_segment).
-  std::size_t rewrite_segments(const std::function<void(std::size_t)>& pace, std::stop_token st = {});
+  std::size_t move_segments(std::int64_t now, std::stop_token st = {}, storage::Codec codec = storage::Codec::none);
+  // Closed segments that are not encrypted or not compressed as they should be (storage::Log::rewrite_segment).
+  std::size_t rewrite_segments(const storage::Rewrite& what, std::stop_token st = {});
+  // How its closed segments are compressed, given the node's setting.
+  storage::Codec compression(const std::string& node_default) const;
   Result<void> purge(std::optional<std::uint64_t> up_to = std::nullopt);
   std::size_t compact();
   storage::VerifyReport verify() const;

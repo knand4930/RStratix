@@ -187,7 +187,7 @@ Messaging
 Streams (Kafka / Redpanda / Pulsar / JetStream style logs)
   stream create <name> [--subjects a.>,b] [--partitions N] [--storage file|memory]
                 [--retention-ms MS] [--retention-bytes B] [--max-msgs N] [--retention limits|interest]
-                [--compact] [--dedup-window-ms MS] [--partitioner hash|round_robin|random|header]
+                [--compact] [--compression off|lz4] [--dedup-window-ms MS] [--partitioner hash|round_robin|random|header]
                 [--replicas N (2 up to the number of nodes)] [--producer-sequences]
                 [--json '{...full config...}']
   stream update <name> --json '{...}'      stream ls | info <name> | rm <name> | purge <name>
@@ -323,6 +323,7 @@ int main(int argc, char** argv) {
       if (a.has("max-msgs")) cfg["max_msgs"] = a.num("max-msgs", 0);
       if (a.has("retention")) cfg["retention"] = a.get("retention");
       if (a.has("compact")) cfg["compact"] = true;
+      if (a.has("compression")) cfg["compression"] = a.get("compression");
       if (a.has("deny-purge")) cfg["deny_purge"] = true;
       if (a.has("sealed")) cfg["sealed"] = true;
       if (a.has("replicas")) cfg["replicas"] = a.num("replicas", 1);

@@ -1,6 +1,7 @@
 #pragma once
 // RSTRATIX_TEST_ENCRYPT=1: the suites that store something run with encryption at rest, so that
-// all of them are tests of it as well.
+// all of them are tests of it as well. RSTRATIX_TEST_COMPRESS=1: complete nodes have small
+// segments and compress them as soon as they are closed.
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -31,7 +32,14 @@ inline const std::string& key_file() {
   }();
   return file;
 }
-inline void maybe_encrypt(rstratix::Config& c) { c.encryption_key_file = key_file(); }
+inline void maybe_encrypt(rstratix::Config& c) {
+  c.encryption_key_file = key_file();
+  if (!std::getenv("RSTRATIX_TEST_COMPRESS")) return;
+  c.storage_compression = "lz4";
+  c.storage_rewrite_mb_per_s = 0;
+  c.segment_bytes = 64 << 10;
+  c.retention_check_ms = 50;
+}
 inline rstratix::storage::Crypt maybe_crypt() { return {rstratix::storage::Keyring::open(key_file()), true}; }
 
 }  // namespace rtest

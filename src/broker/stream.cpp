@@ -51,6 +51,7 @@ json::object StreamConfig::to_json() const {
   o["segment_bytes"] = segment_bytes;
   if (tier_after_ms) o["tier_after_ms"] = tier_after_ms;
   if (tier_after_bytes) o["tier_after_bytes"] = tier_after_bytes;
+  if (!compression.empty()) o["compression"] = compression;
   o["fsync"] = fsync;
   o["deny_purge"] = deny_purge;
   o["sealed"] = sealed;
@@ -111,6 +112,8 @@ Result<StreamConfig> StreamConfig::from_json(const json::object& o) {
   if (c.tier_after_ms < 0) return err(Errc::invalid_argument, "tier_after_ms must not be negative");
   if (c.tiered() && c.storage != "file") return err(Errc::invalid_argument, "tiered storage needs storage=file");
   if (c.tiered() && c.compact) return err(Errc::invalid_argument, "a compacted stream cannot use tiered storage: moved segments are not rewritten");
+  c.compression = jsonu::str(o, "compression");
+  if (!c.compression.empty() && !storage::codec_of(c.compression)) return err(Errc::invalid_argument, "compression must be off|lz4");
   c.fsync = jsonu::str(o, "fsync");
   if (!c.fsync.empty() && c.fsync != "always" && c.fsync != "interval" && c.fsync != "never")
     return err(Errc::invalid_argument, "fsync must be always|interval|never");
@@ -909,7 +912,13 @@ void Stream::enforce_retention(std::int64_t now,
   }
 }
 
-std::size_t Stream::move_segments(std::int64_t now, std::stop_token st) {
+storage::Codec Stream::compression(const std::string& node_default) const {
+  std::shared_lock lk(mu_);
+  if (cfg_.storage != "file") return storage::Codec::none;
+  return storage::codec_of(cfg_.compression.empty() ? node_default : cfg_.compression).value_or(storage::Codec::none);
+}
+
+std::size_t Stream::move_segments(std::int64_t now, std::stop_token st, storage::Codec codec) {
   std::size_t n = 0;
   for (std::uint32_t p = 0;; ++p) {
     // The lock is given up between segments: copying one can take seconds.
@@ -917,7 +926,7 @@ std::size_t Stream::move_segments(std::int64_t now, std::stop_token st) {
       std::shared_lock lk(mu_);
       if (p >= parts_.size() || st.stop_requested()) return n;
       try {
-        if (!parts_[p]->move_segment(now)) break;
+        if (!parts_[p]->move_segment(now, codec)) break;
         ++n;
       } catch (const std::exception& e) {
         if (st.stop_requested()) return n;  // given up on purpose
@@ -930,19 +939,20 @@ std::size_t Stream::move_segments(std::int64_t now, std::stop_token st) {
   }
 }
 
-std::size_t Stream::rewrite_segments(const std::function<void(std::size_t)>& pace, std::stop_token st) {
+std::size_t Stream::rewrite_segments(const storage::Rewrite& what, std::stop_token st) {
   struct GiveUp {};
+  auto mine = what;
+  mine.pace = [&](std::size_t bytes) {
+    if (changing_) throw GiveUp{};
+    if (what.pace) what.pace(bytes);
+  };
   std::size_t n = 0;
   for (std::uint32_t p = 0;; ++p)
     for (;;) {
       std::shared_lock lk(mu_);  // given up between segments, and when somebody wants to change the stream
       if (p >= parts_.size() || st.stop_requested()) return n;
       try {
-        if (!parts_[p]->rewrite_segment([&](std::size_t bytes) {
-              if (changing_) throw GiveUp{};
-              if (pace) pace(bytes);
-            }))
-          break;
+        if (!parts_[p]->rewrite_segment(mine)) break;
         ++n;
       } catch (const GiveUp&) {
         return n;  // later
@@ -997,7 +1007,7 @@ json::object Stream::info() const {
   json::object o;
   o["config"] = cfg_.to_json();
   json::array parts;
-  std::uint64_t msgs = 0, bytes = 0, published = 0, tiered = 0, unreachable = 0;
+  std::uint64_t msgs = 0, bytes = 0, published = 0, tiered = 0, unreachable = 0, compressed = 0, unpacked = 0;
   for (std::uint32_t p = 0; p < parts_.size(); ++p) {
     json::object po;
     auto s = parts_[p]->start_offset(), e = parts_[p]->end_offset(), b = parts_[p]->size_bytes();
@@ -1012,6 +1022,10 @@ json::object Stream::info() const {
       tiered += t.bytes;
       unreachable += t.unreachable;
     }
+    if (auto c = parts_[p]->coding_info(); c.compressed) {
+      po["compressed_segments"] = c.compressed;
+      compressed += c.disk, unpacked += c.logical;
+    }
     msgs += e - s;
     published += e;  // every message ever stored has an offset below the end
     bytes += b;
@@ -1021,6 +1035,7 @@ json::object Stream::info() const {
   o["messages"] = msgs;
   o["bytes"] = bytes;
   if (tiered) o["tiered_bytes"] = tiered, o["tiered_unreachable"] = unreachable;
+  if (compressed) o["compressed_bytes"] = compressed, o["compressed_from_bytes"] = unpacked;  // in data_dir
   o["published"] = published;
   o["duplicates"] = duplicates_.load();
   o["persistent"] = parts_.empty() ? false : parts_[0]->persistent();

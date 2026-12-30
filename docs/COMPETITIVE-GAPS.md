@@ -87,7 +87,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | **closed** on `main` | L |
 | 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | **closed** on `main` | M |
 | 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium (**partly closed**: streams) | L |
-| 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium | L |
+| 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium (**partly closed**: closed segments) | L |
 | 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium | M, replication L |
 | 14 | [Client libraries](#14-client-libraries) | others: not checked | medium | L |
 | 15 | [Avro and Protobuf schemas](#15-avro-and-protobuf-schemas) | Redpanda, Pulsar | low | M |
@@ -283,16 +283,16 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 12. Compression kept on disk and on the wire
 
-- **Status now:** Kafka batches are unpacked on arrival (`src/kafka/record_batch.cpp:47-53`) and sent to consumers unpacked (`src/kafka/record_batch.cpp:103`). The record format has no compression flag, and all eight flag bits are used (`src/common/message.cpp:6-9`). Only decoders exist (`include/rstratix/common/decompress.hpp`). The native protocol, Raft traffic and S3 objects are not compressed.
+- **Status now:** **Partly closed** on `main`: closed segments of streams and tier objects are compressed with an in-house LZ4 encoder ([OPERATIONS.md](OPERATIONS.md#compression), [design and measurements](ENGINEERING.md#11-compression-of-closed-segments)). Still open: Kafka batches are unpacked on arrival (`src/kafka/record_batch.cpp:47-53`) and sent to consumers unpacked (`src/kafka/record_batch.cpp:103`). The active segment, queues, the native protocol and Raft traffic are not compressed.
 - **Who does better:** Kafka keeps the producer's compressed batch on disk and sends it on unchanged ([design](https://kafka.apache.org/42/design/design/)). NATS has S2 compression per stream ([stream API](https://docs.nats.io/reference/2.12/jetstream/api/stream/create)).
 - **Gap:** Functional. More disk, network and S3 use for data that compresses well. The effect on speed: measured, see above, if that section covers it.
 - **Root cause:** One record format for all protocols, stored one message at a time.
 - **Improvement:** Start where data is cold: compress closed segments and tier objects. Then compressed blocks in the live log.
 - **Architecture change:** A block format with a codec id and an index from offset to block. Offsets, indexes and compaction must work with blocks.
 - **Plan:**
-  1. Add LZ4 and Zstandard encoders.
-  2. Compress tier objects.
-  3. Compress closed local segments in the background.
+  1. Add LZ4 (done) and Zstandard encoders.
+  2. Compress tier objects (done).
+  3. Compress closed local segments in the background (done).
   4. Compress Raft append messages between nodes.
   5. Consider passing Kafka batches through unchanged.
 - **Dependencies and risks:** Gap 4, because old versions cannot read the new blocks. Reading one message costs a block. In-house encoders need fuzzing. Many small independent payloads compress poorly.

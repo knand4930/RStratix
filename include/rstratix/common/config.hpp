@@ -51,6 +51,7 @@ struct Config {
   std::string encryption_key_file;   // master keys for the stored data, one per line, the first for new files; "" = off
   bool encryption_new_files = true;  // false: the keys only read what is encrypted
   bool encryption_rewrite = false;   // closed segments that are not as new files are get written again
+  std::string storage_compression = "off";  // closed segments of streams without a setting: off | lz4
   std::uint32_t storage_rewrite_mb_per_s = 50;  // the most that is read for it
   std::string tier_dir;  // second volume for old stream segments (tiered storage), or s3://bucket/prefix; empty = none
   std::string tier_s3_endpoint;          // "" = Amazon S3 in tier_s3_region

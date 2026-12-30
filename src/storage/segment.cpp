@@ -16,6 +16,7 @@
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/log.hpp"
+#include "rstratix/common/lz4.hpp"
 #include "rstratix/common/metrics.hpp"
 #include "rstratix/storage/object_store.hpp"
 #include "rstratix/storage/sync.hpp"
@@ -377,6 +378,29 @@ bool Segment::as_new(const Crypt& c) const {
   return x ? x->written_with(k.get()) : !k;
 }
 
+Codec Segment::codec() const {
+  auto* x = coding();
+  return x ? x->codec() : Codec::none;
+}
+
+bool Segment::shrinks(Codec codec) const {
+  if (codec == Codec::none || !size_ || kept_ == static_cast<std::uint8_t>(codec)) return false;
+  constexpr std::uint64_t kSamples = 8;
+  Lz4Encoder lz4;
+  std::string block, small;
+  std::uint64_t before = 0, after = CodedFile::kHeader;
+  auto step = std::max<std::uint64_t>(CodedFile::kBlock, size_ / kSamples);
+  for (std::uint64_t at = 0; at < size_; at += step) {
+    block.clear(), small.clear();
+    auto n = read_at(at, CodedFile::kBlock, block);
+    if (!lz4.encode(block, small, n)) small = block;
+    before += n, after += small.size() + CodedFile::kOverhead;
+  }
+  if (after < before - before / 10) return true;
+  kept_ = static_cast<std::uint8_t>(codec);
+  return false;
+}
+
 std::size_t Segment::read_some(std::uint64_t pos, std::size_t len, std::string& out, bool* damaged) const {
   if (pos >= size_) return 0;
   len = static_cast<std::size_t>(std::min<std::uint64_t>(len, size_ - pos));
@@ -585,12 +609,12 @@ Segment::Moved Segment::copy_to(const std::filesystem::path& dir) const {
   return {base_, size_, next_, count_, max_ts_, dir, coded_disk_ ? disk_ : 0, key()};
 }
 
-void Segment::write_file(const std::filesystem::path& to, const Crypt& crypt, const std::function<std::string_view(std::size_t len)>& give) {
+void Segment::write_file(const std::filesystem::path& to, const Crypt& crypt, Codec codec, const std::function<std::string_view(std::size_t len)>& give) {
   File out;
   out.fd = ::open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (out.fd < 0) throw_errno("open " + to.string());
   std::unique_ptr<CodedFile> coded;
-  if (auto key = crypt.key_for_new()) coded = CodedFile::create(key.get(), to.string());
+  if (auto key = crypt.key_for_new(); key || codec != Codec::none) coded = CodedFile::create(key.get(), to.string(), codec);
   std::string buf;
   std::uint64_t at = 0;
   for (;;) {

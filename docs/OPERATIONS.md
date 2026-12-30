@@ -322,6 +322,36 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
 `rstratix_tier_errors_total`, `rstratix_tier_requests_total`,
 `rstratix_tier_request_errors_total`, `rstratix_tier_read_bytes_total`.
 
+## Compression
+
+Since 0.19, off by default. Closed segments of streams are compressed in the background with LZ4. Messages keep their offsets,
+and every protocol reads them as before.
+
+```bash
+rsxctl stream update orders --compression lz4    # one stream
+```
+
+```ini
+storage_compression = lz4         # streams that do not say `off` or `lz4` themselves; can be set at runtime
+# storage_rewrite_mb_per_s = 50   # how fast segments are read for it; 0 = no limit
+```
+
+- **When:** after a segment is full (`segment_bytes`, 256 MiB). The one being written is never compressed, so a small stream does not
+  shrink. The service `segment-rewriter` does it with low priority.
+- **How:** the segment is written to a new file, forced to disk, read back and compared. Then the new file takes the place of the old one in one step.
+  It needs free space for one segment.
+- **Data that does not shrink** by a tenth, such as images or messages that the producer compressed, is left as it is.
+- **What it saves:** `stream.info` shows `compressed_bytes` and `compressed_from_bytes`. Measurements: [ENGINEERING.md](ENGINEERING.md#11-compression-of-closed-segments).
+- **`retention_bytes` counts bytes on disk,** so a stream keeps more messages when it is compressed. Replicas compress at different moments, so
+  for a while they may have deleted different old segments.
+- **Second tier:** a segment is compressed before it moves. Segments that moved earlier stay as they are.
+- **Encryption:** compressed first, then encrypted. The size of a block then says how well it compressed. If somebody can publish
+  text of their choice next to a secret in one stream and also watch the file sizes, leave compression off for that stream.
+- **Reading one message** reads and unpacks a block of 64 KiB.
+- **Queues** are not compressed: their segments go when the messages are acknowledged.
+- **Turning it off** stops it; compressed segments stay as they are and readable.
+- **Going back:** once a segment was compressed, versions before 0.19 refuse the data directory.
+
 ## Encryption at rest
 
 Since 0.19, off by default. RStratix encrypts stored messages with AES-256-GCM. Use it when a rule demands encryption by the
@@ -360,7 +390,7 @@ encryption_rewrite = true                          # also encrypt what is alread
 - **In a cluster** each node has its own setting and its own keys. Turn it on node by node; replicas may differ. Traffic between nodes is protected by TLS, not by this.
 - **Going back:** once it was on, versions before 0.19 refuse the data directory.
 
-Metrics: `rstratix_storage_rewrite_errors_total`.
+Metrics: `rstratix_storage_rewrite_errors_total` (it also counts failed compressions).
 
 ## Backup and recovery
 

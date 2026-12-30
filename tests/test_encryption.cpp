@@ -600,7 +600,7 @@ TEST("encryption/a rewrite that ends at any point leaves one complete segment, a
       failed = x.what();
     }
   });
-  CHECK(throws<std::runtime_error>([&] { log->rewrite_segment([](std::size_t) { throw std::runtime_error("enough"); }); }));
+  CHECK(throws<int>([&] { log->rewrite_segment({true, Codec::none, [](std::size_t) { throw 1; }}); }));
   while (log->rewrite_segment()) {}
   stop = true;
   reader.join();

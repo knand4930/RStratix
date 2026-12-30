@@ -49,12 +49,12 @@ class PartitionStore {
   // For a backup of the running node. Backends that keep nothing on disk have nothing to add.
   virtual void capture(Capture&) const {}
   // Tiered storage (see Log): backends without it ignore the settings.
-  virtual bool move_segment(std::int64_t) { return false; }
+  virtual bool move_segment(std::int64_t, Codec) { return false; }
   virtual void set_tiering(std::int64_t, std::uint64_t) {}
   virtual TierInfo tier_info() const { return {}; }
   virtual bool slow(std::uint64_t) const { return false; }
-  // Encryption at rest (see Log).
-  virtual bool rewrite_segment(const std::function<void(std::size_t)>&) { return false; }
+  // Encryption at rest and compression (see Log).
+  virtual bool rewrite_segment(const Rewrite&) { return false; }
   virtual CodingInfo coding_info() const { return {}; }
   virtual void set_retention(std::uint64_t bytes, std::int64_t ms) = 0;
   virtual bool persistent() const = 0;

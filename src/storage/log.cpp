@@ -220,7 +220,7 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
       l->segs_.emplace(base, l->open_segment(base));
     } else if (active->size_bytes()) {  // blocks only: the next file would have the same name
       active->seal();
-      l->replace_file(active, nullptr);
+      l->replace_file(active, Codec::none, nullptr);
       l->segs_[active->base_offset()] = l->open_segment(active->base_offset());
     }
   }
@@ -820,7 +820,17 @@ void Log::drop_moved(const std::vector<std::shared_ptr<Segment>>& gone) {
   for (auto& s : gone) s->remove();
 }
 
-bool Log::move_segment(std::int64_t now) {
+namespace {
+// A copy exists beside the original for a while. Messages that arrive need the last space more than it does.
+bool has_room(const Segment& s, std::uint64_t* free = nullptr) {
+  std::error_code ec;
+  auto n = fs::space(s.path().parent_path(), ec).available;
+  if (free) *free = n;
+  return !test_disk_full && (ec || n >= s.disk_bytes() + (64u << 20));
+}
+}  // namespace
+
+bool Log::move_segment(std::int64_t now, Codec codec) {
   std::lock_guard one(move_mu_);
   std::shared_ptr<Segment> seg;
   std::filesystem::path to;
@@ -838,6 +848,13 @@ bool Log::move_segment(std::int64_t now) {
     bool old = cfg_.tier_after_ms > 0 && seg->max_timestamp() < now - cfg_.tier_after_ms;
     bool full = cfg_.tier_after_bytes && local > cfg_.tier_after_bytes;
     if (!old && !full) return false;
+  }
+  // On a disk that is almost full it moves as it is: the move makes room, waiting for room does not.
+  if (seg->codec() != codec && has_room(*seg) && seg->shrinks(codec)) {
+    seg = replace_file(seg, codec, [](std::size_t) {
+      if (copy_progress) copy_progress();
+    });
+    if (!seg) return true;  // removed meanwhile
   }
   auto m = seg->copy_to(to);  // copied, forced to disk, read back
   {
@@ -878,6 +895,7 @@ CodingInfo Log::coding_info() const {
   auto key = cfg_.crypt.keys ? cfg_.crypt.keys->current() : nullptr;
   for (auto& [_, s] : segs_) {
     if (s->moved() || !s->disk_bytes()) continue;
+    if (s->codec() != Codec::none) ++c.compressed, c.logical += s->size_bytes(), c.disk += s->disk_bytes();
     auto k = s->key();
     if (k.empty()) ++c.plain;
     else ++c.encrypted, c.old_key += !key || k != key->name();
@@ -885,25 +903,35 @@ CodingInfo Log::coding_info() const {
   return c;
 }
 
-bool Log::rewrite_segment(const std::function<void(std::size_t)>& pace) {
+bool Log::rewrite_segment(const Rewrite& what) {
   std::lock_guard one(move_mu_);
-  std::shared_ptr<Segment> seg;
+  if (std::chrono::steady_clock::now() < rewrite_after_) return false;
+  std::vector<std::shared_ptr<Segment>> closed;
   {
     std::shared_lock lk(mu_);
     for (auto& [_, s] : segs_)
-      if (s->sealed() && !s->moved() && !s->as_new(cfg_.crypt)) {
-        seg = s;
-        break;
-      }
+      if (s->sealed() && !s->moved()) closed.push_back(s);
   }
-  if (!seg) return false;
-  replace_file(seg, pace);
-  return true;
+  for (auto& s : closed) {
+    try {
+      bool keys = what.keys && !s->as_new(cfg_.crypt);
+      if (!keys && (s->codec() == what.codec || !s->shrinks(what.codec))) continue;
+      std::uint64_t free = 0;
+      if (!has_room(*s, &free)) throw std::runtime_error(std::format("{}: {} bytes are free, too few to write {} again", s->path().parent_path().string(), free, s->path().filename().string()));
+      // Turning compression off does not make files larger that are written for another reason.
+      replace_file(s, what.codec == Codec::none ? s->codec() : what.codec, what.pace);
+      return true;
+    } catch (const std::exception&) {
+      rewrite_after_ = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+      throw;
+    }
+  }
+  return false;
 }
 
-// The same contents in another file; false: the segment was removed meanwhile. Holds move_mu_,
-// or the log is not used by anybody else yet.
-bool Log::replace_file(const std::shared_ptr<Segment>& seg, const std::function<void(std::size_t)>& pace) {
+// The same contents in another file. Returns the segment that takes the place, or nullptr when
+// the old one was removed meanwhile. Holds move_mu_, or the log is not used by anybody else yet.
+std::shared_ptr<Segment> Log::replace_file(const std::shared_ptr<Segment>& seg, Codec codec, const std::function<void(std::size_t)>& pace) {
   auto base = seg->base_offset();
   auto tmp = dir_ / Segment::file_name(base, ".log.tmp");  // removed by open() after a crash
   struct Remove {
@@ -920,7 +948,7 @@ bool Log::replace_file(const std::shared_ptr<Segment>& seg, const std::function<
   std::string buf;
   std::uint64_t at = 0;
   std::uint32_t crc = 0;
-  Segment::write_file(tmp, cfg_.crypt, [&](std::size_t len) {
+  Segment::write_file(tmp, cfg_.crypt, codec, [&](std::size_t len) {
     buf.clear();
     seg->read_at(at, len, buf);
     if (buf.empty() && at != seg->size_bytes()) throw std::runtime_error("short read of " + seg->path().string());
@@ -943,7 +971,7 @@ bool Log::replace_file(const std::shared_ptr<Segment>& seg, const std::function<
     if (copy->size_bytes() != seg->size_bytes() || at != seg->size_bytes() || back != crc) throw std::runtime_error("the new file " + tmp.string() + " differs from " + seg->path().string());
     std::unique_lock lk(mu_);
     auto it = segs_.find(base);
-    if (it == segs_.end() || it->second != seg) return false;
+    if (it == segs_.end() || it->second != seg) return nullptr;
     // Blocks that the Raft log needs are at the same places in the new file. Its old index
     // says nothing about it: without one the file is read once at the next start.
     std::error_code ec;
@@ -959,7 +987,7 @@ bool Log::replace_file(const std::shared_ptr<Segment>& seg, const std::function<
     std::error_code ec;
     fs::remove(dir_ / Segment::file_name(base, ".idx"), ec);
   }
-  return true;
+  return copy;
 }
 
 void Log::destroy() {
@@ -1027,7 +1055,8 @@ std::size_t Log::compact() {
     auto base = it->first;
     auto tmp = dir_ / Segment::file_name(base, ".log.cleaned");
     std::string_view left = out;
-    Segment::write_file(tmp, cfg_.crypt, [&](std::size_t len) {
+    // Not compressed here, where everybody waits: rewrite_segment() does it later.
+    Segment::write_file(tmp, cfg_.crypt, Codec::none, [&](std::size_t len) {
       auto part = left.substr(0, len);
       left.remove_prefix(part.size());
       return part;

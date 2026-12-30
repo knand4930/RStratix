@@ -730,6 +730,41 @@ TEST("kafka/a copy of another cluster's stream takes no records until it is prom
   CHECK(!srv.broker->stream("copy")->mirror_append("dr", 0, 0, 2, 3, {}));
 }
 
+TEST("kafka/consumers read compressed segments, from any offset and by time") {
+  KServer srv({}, [](Config& c) {
+    c.segment_bytes = 100'000;
+    c.storage_compression = "lz4";
+  });
+  Kc c(srv.port());
+  CHECK_EQ(c.create("t", 1), 0);
+  auto value = [](int i) { return std::format(R"({{"event":"order.created","number":{},"customer":"customer-{}","status":"pending"}})", i, i * 7919 % 1000); };
+  for (int i = 0; i < 6000; i += 100) {
+    std::vector<Rec> rs;
+    for (int k = i; k < i + 100; ++k) rs.push_back({"k" + std::to_string(k), value(k)});
+    CHECK_EQ(c.produce("t", 0, batch(rs)).base, i);
+  }
+  auto s = srv.broker->stream("t");
+  for (int i = 0; i < 100 && !s->info().contains("compressed_bytes"); ++i) {
+    std::this_thread::sleep_for(20ms);
+    srv.broker->rewrite_segments({});
+  }
+  srv.broker->rewrite_segments({});
+  auto info = s->info();
+  CHECK(info.at("compressed_bytes").to_number<int>() * 10 < info.at("compressed_from_bytes").to_number<int>() * 4);
+  for (int start : {0, 1, 777, 2999, 5990})
+    for (int at = start; at < 6000;) {
+      auto g = c.fetch("t", 0, at, 0, 50'000);
+      CHECK(g.code == 0 && !g.ms.empty());
+      for (auto& m : g.ms) {
+        if (static_cast<int>(m.offset) < at) continue;  // the batch may begin before
+        CHECK_EQ(static_cast<int>(m.offset), at);
+        CHECK_EQ(m.payload, value(at));
+        ++at;
+      }
+      if (start) break;
+    }
+}
+
 TEST("kafka/authentication: SASL/PLAIN, permissions, refused logins") {
   rtest::TempDir d;
   auto file = d.path / "users.json";

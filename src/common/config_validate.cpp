@@ -14,6 +14,7 @@
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/exec.hpp"
 #include "rstratix/common/config.hpp"
+#include "rstratix/storage/coded_file.hpp"
 #include "rstratix/storage/keyring.hpp"
 
 namespace rstratix {
@@ -272,6 +273,7 @@ ConfigReport Config::validate() const {
   } else if (encryption_rewrite) {
     warn("encryption_rewrite has no effect without encryption_key_file");
   }
+  if (!storage::codec_of(storage_compression)) err("storage_compression must be off|lz4");
   if (!backup_dir.empty()) {
     auto in = std::filesystem::weakly_canonical(backup_dir), of = std::filesystem::weakly_canonical(data_dir);
     if (std::mismatch(of.begin(), of.end(), in.begin(), in.end()).first == of.end()) err("backup_dir must not be inside data_dir");
