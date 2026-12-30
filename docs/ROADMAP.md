@@ -209,7 +209,7 @@ Done (v0.5):
 Next:
 
 - 24-hour runs with replicated streams, Kafka transactions and tiering (those with queues
-  [passed](benchmarks/reliability.md#passed-0170)).
+  [passed](benchmarks/reliability.md#passed-0180)).
 - Faster replicated queues and streams when every message is flushed first: Redpanda is 19 to 113 % ahead
   ([measured](benchmarks/comparison.md#three-copies-on-three-machines-2026-12-30)). Candidates: go on while a flush runs, write small batches
   once, give workers new jobs before their acknowledgements are on a majority.

@@ -437,7 +437,7 @@ node could also hang while stopping. The tests in one process had not shown any 
 Speed of a queue: 465,000 messages/s published in batches; one at a time p50 2.8 ms, p99 3.4 ms;
 336,000/s consumed and acknowledged. The control-plane checks passed 19 of 19.
 
-**Not covered:** these runs take minutes. The new code has had no 24-hour run.
+**Not covered:** these runs take minutes. The 24-hour runs of 0.18.0 [passed](reliability.md#passed-0180) the day after.
 
 ## A dead machine replaced by itself, and a backup under load (0.19, 2026-12-30)
 

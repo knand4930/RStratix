@@ -4,8 +4,8 @@ Audience: engineers deciding whether RStratix is reliable enough to run, and any
 reproducing the tests.
 
 > **Version.** Measured with RStratix **0.6.0** (commit `c036c8d` or later) on
-> 2026-12-02/03. Of these tests, only the soaks were rerun for a later release: **both passed on
-> 0.17.0** ([below](#passed-0170)). The two bugs found here were fixed in 0.6.0. The
+> 2026-12-02/03. Of these tests, only the soaks were rerun for later releases: **both passed on
+> 0.17.0 and on 0.18.0** ([below](#passed-0180)). The two bugs found here were fixed in 0.6.0. The
 > admission rule both soaks failed on was changed in 0.7.0. Later releases changed
 > large-payload handling (0.7.0), subscriber backpressure (0.9.0) and added the cache
 > (0.10.0, 0.11.0). 0.14.0 to 0.17.0 changed Raft
@@ -287,6 +287,29 @@ memory. Data: [reliability/soak/](reliability/soak/) (one JSON line per minute).
 other processes.** That rule has been changed (see [After the soaks](#after-the-soaks)).
 Rerun on 0.17.0, both passed.
 
+### Passed (0.18.0)
+
+2026-12-29/30, with the released 0.18.0 packages (`1e93b1b`), the same test on the same kind of machines as
+[for 0.17.0](#passed-0170): one node, and three nodes in three availability zones. Final lines:
+[results-0.18.0.txt](reliability/soak/results-0.18.0.txt).
+
+| Measure | Single node, 2,000 msg/s | Three nodes, 2 producers and 3 consumers, 10 % of deliveries retried |
+|---|---|---|
+| Length | 1,440 minutes | 1,440 minutes |
+| SIGKILLs | none | 96 leaders, 192 followers |
+| Messages | 172,800,008 sent and delivered | 42,517,697 confirmed |
+| Lost / confirmed acks that came back | 0 / 0 | **0 / 0**, the copies identical |
+| Failed publishes | 0 | 192, 2 at every leader kill: the requests in flight |
+| Latency, median minute | delivery p50 0.23 ms, p99 1.03 ms, p99.9 1.38 ms | publish p50 4.3 ms, p99 5.8 ms, p99.9 7.3 ms |
+| Worst | 13.0 ms, a single message | p99 of one minute 6.5 ms (0.17.0: 44 ms) |
+| Memory, last 6 hours against hours 2 to 8 | heap 10 to 11 MiB | resident 35 to 36 MiB per node; −0.3 %, −1.8 %, +0.6 % |
+| Open files | 30 to 31 | at most 42, no growth |
+
+- **No slow minutes.** The slowest one published 447 messages/s, the median is 494. The three slow minutes of 0.17.0 did not come back.
+- **`max_replication_lag` in the final line is not a real lag.** Right after a leader is killed, the new one counts its whole
+  log for a node it has not heard from. Since 0.18 this no longer slows producers.
+- **Not covered:** replicated streams, Kafka, tiered storage and the cache for 24 hours; higher rates.
+
 ### Passed (0.17.0)
 
 2026-12-28/29, with the released 0.17.0 packages (commit `631a58b`) on machines used for nothing
@@ -377,7 +400,7 @@ level to **elevated** (producers slowed, no refusals), and to critical only whil
 itself holds at least 40 % of its budget. Both thresholds are settings
 (`host_memory_low_pct`, `host_memory_critical_own_pct`). Covered by the test "resources/host short of
 memory". The change shipped in **v0.7.0** and is in every release since, including
-0.11.0. With it, both soaks [passed on 0.17.0](#passed-0170).
+0.11.0. With it, both soaks passed on [0.17.0](#passed-0170) and [0.18.0](#passed-0180).
 
 ## Not yet measured
 

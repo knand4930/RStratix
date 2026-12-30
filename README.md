@@ -23,7 +23,7 @@ persisted for replay and queued for workers.
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration. Compression is on the
-> roadmap. 24-hour runs with queues passed on 0.17; 0.18 has not had one yet: read
+> roadmap. 24-hour runs with queues passed on 0.18; streams and Kafka have not had one yet: read
 > [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) before using it for data you cannot lose.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
