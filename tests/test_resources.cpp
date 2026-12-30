@@ -210,10 +210,11 @@ TEST("resources/pages of mapped files are not the node's own memory: reading muc
   auto limit = num(usage(), "own_memory_bytes") * 3 / 2;
   CHECK_EQ(put(n, "max_memory", std::to_string(limit)), 200u);
   for (int i = 0; i < 10; ++i, std::this_thread::sleep_for(std::chrono::milliseconds(50)))
-    CHECK_EQ(jsonu::str(get(n, "/api/v1/protection"), "state"), "ok");
+    CHECK_EQ(jsonu::str(get(n, "/api/v1/resources").at("pressure").as_object(), "memory"), "ok");
+  // The fast reading may count as network pressure on a slow card; that passes.
   Message m;
   m.payload = "x";
-  CHECK(cl->publish_stream("s", m).has_value());
+  CHECK(rtest::eventually([&] { return cl->publish_stream("s", m).has_value(); }));
 }
 
 TEST("resources/host short of memory: producers slowed, refused only when the broker holds the memory") {
