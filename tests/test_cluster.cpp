@@ -119,3 +119,18 @@ TEST("cluster/membership, coordinator, token replication, forwarding, drain, fai
   // the node-down incident resolves? (node removed -> rule only tracks members) ; diagnostics still runs
   CHECK_EQ(n1.api("GET", "/api/v1/diagnostics?verify_storage=false&probe_peers=true", ops_t).first, 200u);
 }
+
+TEST("cluster/a tenant stays confined when a node passes its call on to another") {
+  TestNode n1(cluster_cfg(""), "node-1");
+  TestNode n2(cluster_cfg(n1.url()), "node-2");
+  auto root = n1.bootstrap_token();
+  for (auto* n : {&n1, &n2}) REQUIRE_OK(n->rt->broker().tenants().create("acme", {}));
+  auto made = n1.api("POST", "/api/v1/tokens", root, {{"name", "acme"}, {"roles", {"super_admin"}}, {"tenant", "acme"}});
+  CHECK_EQ(made.first, 200u);
+  auto acme = tok_of(made.second);
+  CHECK(rtest::eventually([&] { return n1.api("GET", "/api/v1/services?node=node-2", root).first == 200u; }, 10s));
+  CHECK_EQ(n1.api("GET", "/api/v1/services", acme).first, 403u);
+  CHECK_EQ(n1.api("GET", "/api/v1/services?node=node-2", acme).first, 403u);
+  CHECK_EQ(n1.api("POST", "/api/v1/nodes/node-2/drain", acme).first, 403u);
+  CHECK(!n2.rt->draining());
+}
