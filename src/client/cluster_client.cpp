@@ -61,18 +61,30 @@ Result<std::unique_ptr<ClusterClient>> ClusterClient::connect(ClusterOptions opt
 ClusterClient::~ClusterClient() { close(); }
 
 void ClusterClient::close() {
-  if (closed_.exchange(true)) return;
-  thread_.request_stop();
-  cv_.notify_all();
-  if (thread_.joinable()) thread_.join();
-  std::map<std::string, Ptr> all;
-  std::list<Ptr> lost;
+  if (!closed_.exchange(true)) {
+    thread_.request_stop();
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+  std::list<Ptr> all;
   {
     std::lock_guard lk(mu_);
-    all.swap(conns_);
-    lost.swap(lost_);
+    all.swap(lost_);
+    for (auto& [_, c] : conns_) all.push_back(std::move(c));
+    conns_.clear();
   }
-  for (auto& [_, c] : all) c->close();
+  // A handler may be calling this client at this moment. All connections end first, so that
+  // no call waits for an answer; then every handler returns, and only then a connection is
+  // freed: a handler that held the last reference would have waited for its own thread.
+  for (auto& c : all) c->close();
+  for (auto it = all.begin(); it != all.end();) {
+    auto next = std::next(it);
+    if (!(*it)->close_and_wait()) {  // called from this one's own handler: the destructor waits
+      std::lock_guard lk(mu_);
+      lost_.splice(lost_.end(), all, it);
+    }
+    it = next;
+  }
 }
 
 std::string ClusterClient::next_id() { return id_prefix_ + std::to_string(next_msg_.fetch_add(1)); }
@@ -481,6 +493,7 @@ void ClusterClient::maintain(std::stop_token st) {
       for (auto& s : subs_) subs.push_back(s);
       for (auto& k : consumers_) consumers.push_back(k);
     }
+    for (auto& c : dead) (void)c->close_and_wait();  // first: a handler must not free its own connection
     dead.clear();  // outside the lock: joins their threads
     if (o_.on_connection)
       for (auto& ep : gone) o_.on_connection(ep, false);

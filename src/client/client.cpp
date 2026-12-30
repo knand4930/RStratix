@@ -76,6 +76,15 @@ void Client::close() {
   cb_cv_.notify_all();
 }
 
+bool Client::close_and_wait() {
+  close();
+  if (cb_thread_.get_id() == std::this_thread::get_id()) return false;
+  cb_thread_.request_stop();
+  cb_cv_.notify_all();
+  if (cb_thread_.joinable()) cb_thread_.join();
+  return true;
+}
+
 // closed_ is set: every request waiting for a reply gets an error, blocking and
 // asynchronous ones alike. Callbacks run without the lock, they may call back in.
 void Client::fail_pending(const char* why) {

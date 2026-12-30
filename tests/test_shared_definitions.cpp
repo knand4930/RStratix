@@ -213,3 +213,34 @@ TEST("shared definitions/tenants: changes reach a node that was down, a purge re
   }, 20s));
   for (int i = 0; i < 3; ++i) CHECK(!t.rt[i]->broker().tenants().confines("acme"));  // its tokens do not become free
 }
+
+// The handler could hold the last reference to its own connection and wait for its own thread.
+TEST("cluster client/closed while its handlers publish: every handler returns first") {
+  Trio t(50);
+  auto c = t.client();
+  REQUIRE_OK(c->admin(request_queue()));
+  REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "out"}, {"replicas", 3}}}}));
+  std::atomic<bool> stop{false};
+  std::jthread feed([&] {
+    while (!stop) (void)c->publish_queue("q", Message{.payload = "x"});
+  });
+  std::atomic<int> handled{0};
+  for (int round = 0; round < 40; ++round) {
+    auto w = t.client();
+    std::atomic<bool> gone{false};
+    std::atomic<int> late{0};
+    REQUIRE_OK(w->consume("q", 16, [&, p = w.get()](client::Delivery d, client::Client& on) {
+      if (gone) ++late;
+      if (p->publish_queue("out", Message{.payload = "y"})) (void)on.ack("q", d.tag);
+      if (gone) ++late;
+      ++handled;
+    }));
+    auto from = handled.load();
+    CHECK(rtest::eventually([&] { return handled > from + round % 5; }, 10s));
+    w->close();
+    gone = true;
+    w.reset();
+    CHECK_EQ(late.load(), 0);
+  }
+  stop = true;
+}

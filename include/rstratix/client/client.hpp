@@ -84,6 +84,9 @@ class Client {
   // Also from the destructor. Requests sent without waiting (acks) reach the server first,
   // if it answers within a second.
   void close();
+  // Closes and waits until no callback runs any more. False (and no waiting) when called
+  // from a callback of this client, which cannot wait for itself.
+  bool close_and_wait();
   bool connected() const { return !closed_; }
   const boost::json::object& server_info() const { return info_; }
 
