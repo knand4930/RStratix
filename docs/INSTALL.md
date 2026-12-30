@@ -258,6 +258,8 @@ Precedence, from lowest to highest:
 | `config validate` | local file if present, otherwise the running node |
 | `config set KEY VALUE` | live change on the running node (dynamic keys) |
 | `config history`, `overrides`, `reset KEY`, `backup`, `backups`, `restore NAME` | node-side history and snapshots |
+| `backup start [NAME] [--wait]`, `backup status`, `backup list` | backup of the running node into its `backup_dir` ([OPERATIONS.md](OPERATIONS.md)) |
+| `backup restore DIR --new-cluster [--replica-id N]` | makes a new one-node cluster of the backup of one replica |
 | `rstratix reload` | apply file edits without restarting |
 | `rstratixd --check-config --config=FILE` | validate before deploying (exit code 2 if invalid) |
 
@@ -300,6 +302,14 @@ Check the installed version with `rstratix version`.
   older versions would not find the moved segments.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.19 (not released yet)
+
+- No data migration.
+- **Clusters: upgrade every node, then do not go back to 0.18.** Soon after the last node runs 0.19 the
+  replicas agree on a feature level ([REPLICATION.md](REPLICATION.md#mixed-versions)). 0.18 does not
+  understand that record.
+- A node that finds an entry it does not know now stops the group concerned and logs it. Before, it skipped it.
 
 ### Upgrading to 0.18
 

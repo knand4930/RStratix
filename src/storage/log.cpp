@@ -1,4 +1,5 @@
 #include "rstratix/storage/log.hpp"
+#include "rstratix/storage/capture.hpp"
 #include "rstratix/storage/object_store.hpp"
 
 #include <fcntl.h>
@@ -693,6 +694,20 @@ std::size_t Log::compact() {
     dropped += seg_dropped;
   }
   return dropped;
+}
+
+void Log::capture(Capture& c) const {
+  std::shared_lock lk(mu_);
+  for (auto& [base, s] : segs_) {
+    auto file = dir_ / Segment::file_name(base, ".log");
+    if (s->moved()) {
+      c.moved(file, s->path(), s->size_bytes());
+      continue;
+    }
+    c.file(file, s->size_bytes());
+    if (s->sealed()) c.file_if_exists(dir_ / Segment::file_name(base, ".idx"));  // otherwise it is built again
+    else c.file_if_exists(dir_ / Segment::file_name(base, kRollMark));
+  }
 }
 
 VerifyReport Log::verify() const {

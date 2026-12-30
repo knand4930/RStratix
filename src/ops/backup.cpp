@@ -66,7 +66,8 @@ struct Copied {
 };
 
 // Reads `from`, and writes what it read to `to` (durably) unless `to` is empty.
-Copied stream_file(const fs::path& from, const fs::path& to, unsigned mode) {
+using Progress = std::function<void(std::uint64_t)>;  // bytes just written
+Copied stream_file(const fs::path& from, const fs::path& to, unsigned mode, std::uint64_t limit = UINT64_MAX, const Progress& progress = nullptr) {
   Fd in(::open(from.c_str(), O_RDONLY | O_CLOEXEC));
   if (in.fd < 0) fail_io("cannot read " + from.string());
   ::posix_fadvise(in.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -74,8 +75,8 @@ Copied stream_file(const fs::path& from, const fs::path& to, unsigned mode) {
   if (!to.empty() && out.fd < 0) fail_io("cannot create " + to.string());
   std::vector<char> buf(1 << 20);
   Copied c;
-  for (;;) {
-    auto n = ::read(in.fd, buf.data(), buf.size());
+  while (c.bytes < limit) {
+    auto n = ::read(in.fd, buf.data(), static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), limit - c.bytes)));
     if (n < 0 && errno == EINTR) continue;
     if (n < 0) fail_io("cannot read " + from.string());
     if (n == 0) break;
@@ -87,12 +88,13 @@ Copied stream_file(const fs::path& from, const fs::path& to, unsigned mode) {
       if (w < 0) fail_io("cannot write " + to.string());
       off += w;
     }
+    if (progress) progress(static_cast<std::uint64_t>(n));
   }
   if (out.fd >= 0 && (::fchmod(out.fd, mode & 0777) != 0 || ::fsync(out.fd) != 0)) fail_io("cannot write " + to.string());
   return c;
 }
 
-Copied download(const fs::path& object, std::uint64_t size, const fs::path& to) {
+Copied download(const fs::path& object, std::uint64_t size, const fs::path& to, const Progress& progress = nullptr) {
   Fd out(::open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
   if (out.fd < 0) fail_io("cannot create " + to.string());
   Copied c;
@@ -106,6 +108,7 @@ Copied download(const fs::path& object, std::uint64_t size, const fs::path& to) 
       if (w < 0) fail_io("cannot write " + to.string());
       off += static_cast<std::size_t>(w);
     }
+    if (progress) progress(part.size());
   }
   if (::fchmod(out.fd, 0644) != 0 || ::fsync(out.fd) != 0) fail_io("cannot write " + to.string());
   return c;
@@ -119,7 +122,7 @@ void sync_dir(const fs::path& d) {
 // What a node recreates or what only describes the machine it ran on.
 bool excluded(const std::string& rel) {
   auto top = rel.substr(0, rel.find('/'));
-  return top == ".lock" || top == ".running" || top == ".write-probe" || top == "TIER-OWNER" || top == "crash" || top == "logs" || top == kRestoreMarker;
+  return top == ".lock" || top == ".running" || top == ".write-probe" || top == "TIER-OWNER" || top == "crash" || top == "logs" || top == kRestoreMarker || top == kStageDir;
 }
 
 bool safe_relative(const std::string& p) {
@@ -179,6 +182,8 @@ Manifest read_manifest(const fs::path& backup) {
       m.info.created_ms = jsonu::num<std::int64_t>(o, "created_ms", 0);
       m.info.version = jsonu::str(o, "version");
       m.info.clean = o.contains("clean") && o.at("clean") == true;
+      m.info.online = o.contains("online") && o.at("online") == true;
+      m.info.replica = jsonu::num<std::uint64_t>(o, "replica", 0);
       first = false;
       continue;
     }
@@ -191,6 +196,26 @@ Manifest read_manifest(const fs::path& backup) {
   }
   if (!ended) fail(Errc::invalid_argument, "the manifest is cut short");
   return m;
+}
+
+// Ends a backup: directories to disk, then the manifest.
+void finish_backup(const fs::path& dest, std::string text, std::size_t entries, const std::vector<fs::path>& dirs) {
+  text += json::serialize(json::object{{"end", entries}, {"crc32c", crc32c(text)}}) + "\n";
+  for (auto& d : dirs) sync_dir(d);
+  auto tmp = dest / "MANIFEST.tmp";
+  {
+    Fd out(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+    if (out.fd < 0) fail_io("cannot create " + tmp.string());
+    for (std::size_t off = 0; off < text.size();) {
+      auto w = ::write(out.fd, text.data() + off, text.size() - off);
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0) fail_io("cannot write " + tmp.string());
+      off += static_cast<std::size_t>(w);
+    }
+    if (::fsync(out.fd) != 0) fail_io("cannot write " + tmp.string());
+  }
+  fs::rename(tmp, dest / "MANIFEST");
+  sync_dir(dest);
 }
 
 template <class F>
@@ -280,24 +305,116 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
       }
       text += json::serialize(o) + "\n";
     }
-    text += json::serialize(json::object{{"end", found.size()}, {"crc32c", crc32c(text)}}) + "\n";
-    for (auto& d : dirs) sync_dir(d);
-    auto tmp = dest / "MANIFEST.tmp";
-    {
-      Fd out(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
-      if (out.fd < 0) fail_io("cannot create " + tmp.string());
-      for (std::size_t off = 0; off < text.size();) {
-        auto w = ::write(out.fd, text.data() + off, text.size() - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w < 0) fail_io("cannot write " + tmp.string());
-        off += static_cast<std::size_t>(w);
-      }
-      if (::fsync(out.fd) != 0) fail_io("cannot write " + tmp.string());
-    }
-    fs::rename(tmp, dest / "MANIFEST");
-    sync_dir(dest);
+    finish_backup(dest, text, found.size(), dirs);
     return Result<BackupInfo>(info);
   });
+}
+
+Result<BackupInfo> write_backup(const storage::Capture& c, const fs::path& dest, BackupInfo info, const std::function<bool(std::uint64_t)>& progress, const fs::path& previous) {
+  return guarded([&] {
+    if (inside(dest, c.data_dir())) fail(Errc::invalid_argument, "the backup cannot be inside the data directory");
+    require_empty(dest, "backup directory");
+    fs::create_directories(dest);
+    if (::chmod(dest.c_str(), 0700) != 0) fail_io("cannot restrict " + dest.string());
+    fs::create_directory(dest / "data");
+    struct Remove {  // half a backup is of no use to anybody
+      const fs::path& d;
+      bool on = true;
+      ~Remove() {
+        std::error_code ec;
+        if (on) fs::remove_all(d, ec);
+      }
+    } remove{dest};
+    std::uint64_t written = 0;
+    auto step = [&](std::uint64_t n) {
+      written += n;
+      if (progress && !progress(written)) fail(Errc::unavailable, "the backup was stopped");
+    };
+    std::map<std::string, Entry> had;
+    if (!previous.empty())
+      for (auto& e : read_manifest(previous).entries)
+        if (!e.dir && e.path.ends_with(".log") && e.size) had.emplace(e.path, e);
+    auto items = c.items();
+    std::map<std::string, std::string> lines;  // by path: a directory comes before what it holds
+    std::vector<fs::path> dirs{dest / "data"};
+    auto directory = [&](const fs::path& rel) {
+      fs::path at;
+      for (auto& part : rel) {
+        at /= part;
+        auto [it, fresh] = lines.try_emplace(at.generic_string());
+        if (!fresh) continue;
+        struct stat st {};
+        if (::stat((c.data_dir() / at).c_str(), &st) != 0) st.st_mode = 0755;  // deleted meanwhile
+        fs::create_directory(dest / "data" / at);
+        dirs.push_back(dest / "data" / at);
+        it->second = json::serialize(json::object{{"path", at.generic_string()}, {"mode", st.st_mode & 0777}, {"type", "dir"}}) + "\n";
+        if (at == "raft") info.replicated = true;
+      }
+    };
+    auto copy = [&](const std::string& rel, const storage::Capture::Item& it) {
+      directory(fs::path(rel).parent_path());
+      auto to = dest / "data" / rel;
+      unsigned mode = 0644;
+      if (struct stat st {}; !it.moved && ::stat(it.from.c_str(), &st) == 0) mode = st.st_mode & 0777;
+      if (auto old = had.find(rel); old != had.end() && !it.moved && old->second.size == it.size) {
+        auto here = stream_file(it.from, {}, 0, it.size, step);
+        auto there = previous / "data" / rel;
+        struct stat st {};
+        if (here.crc == old->second.crc && ::stat(there.c_str(), &st) == 0 && static_cast<std::uint64_t>(st.st_size) == it.size && ::link(there.c_str(), to.c_str()) == 0) {
+          lines[rel] = json::serialize(json::object{{"path", rel}, {"mode", mode}, {"type", "file"}, {"size", here.bytes}, {"crc32c", here.crc}}) + "\n";
+          ++info.files, info.bytes += here.bytes, info.shared_bytes += here.bytes;
+          return;
+        }
+      }
+      auto got = it.moved && storage::ObjectStore::is(it.from) ? download(it.from, it.size, to, step) : stream_file(it.from, to, mode, it.size, step);
+      if (got.bytes != it.size) fail(Errc::internal, std::format("{}: {} bytes instead of {}", rel, got.bytes, it.size));
+      lines[rel] = json::serialize(json::object{{"path", rel}, {"mode", mode}, {"type", "file"}, {"size", got.bytes}, {"crc32c", got.crc}}) + "\n";
+      ++info.files, info.bytes += got.bytes;
+    };
+    // Segments on the second storage tier are not held by a link. When retention deletes one
+    // meanwhile, the stream begins after it, as it does on the node; so does the backup.
+    std::map<fs::path, std::vector<std::string>> moved;
+    for (auto& [rel, it] : items)
+      if (it.moved) moved[fs::path(rel).parent_path()].push_back(rel);
+    for (auto& [dir, rels] : moved) {
+      std::ranges::sort(rels, std::greater{});  // the newest first
+      for (auto& rel : rels) {
+        auto& from = items.at(rel).from;
+        bool failed = false;
+        std::string why;
+        try {
+          copy(rel, items.at(rel));
+        } catch (const Fail& x) {
+          failed = true, why = x.e.message;
+        } catch (const std::exception& x) {
+          failed = true, why = x.what();
+        }
+        if (!failed) continue;
+        // Asked again, so that a store that is only away is not taken for a deleted segment (throws).
+        bool there = storage::ObjectStore::is(from) ? storage::ObjectStore::instance().get(from).has_value() : fs::exists(from) || !fs::exists(from.parent_path());
+        if (there) fail(Errc::internal, why);
+        std::error_code ec;
+        fs::remove(dest / "data" / rel, ec);
+        break;
+      }
+    }
+    for (auto& [rel, it] : items)
+      if (!it.moved) copy(rel, it);
+    info.created_ms = info.created_ms ? info.created_ms : now_ms();
+    info.version = RSTRATIX_VERSION;
+    info.online = true;
+    json::object head{{"backup", "rstratix"}, {"format", 1}, {"version", info.version}, {"created_ms", info.created_ms}, {"clean", info.clean}, {"online", true}};
+    if (info.replica) head["replica"] = info.replica;
+    auto text = json::serialize(head) + "\n";
+    for (auto& [_, line] : lines) text += line;
+    finish_backup(dest, std::move(text), lines.size(), dirs);
+    remove.on = false;
+    return Result<BackupInfo>(info);
+  });
+}
+
+Result<BackupInfo> read_backup_info(const fs::path& backup) {
+  return guarded([&] { return Result<BackupInfo>(read_manifest(backup).info); });
 }
 
 Result<BackupInfo> verify_backup(const fs::path& backup, std::vector<std::string>* problems) {
@@ -333,10 +450,12 @@ Result<BackupInfo> verify_backup(const fs::path& backup, std::vector<std::string
   });
 }
 
-Result<BackupInfo> restore_backup(const fs::path& backup, const fs::path& data_dir) {
+Result<BackupInfo> restore_backup(const fs::path& backup, const fs::path& data_dir, const std::function<void(const BackupInfo&)>& finish) {
   return guarded([&] {
     auto m = read_manifest(backup);
     if (inside(data_dir, backup)) fail(Errc::invalid_argument, "the data directory cannot be inside the backup");
+    if (m.info.online && m.info.replicated && !finish)
+      fail(Errc::invalid_argument, "this backup is one replica of a running cluster; it restores as a new cluster only: add --new-cluster, then let the other nodes join (docs/OPERATIONS.md)");
     require_empty(data_dir, "data directory");
     fs::create_directories(data_dir);
     Fd lock(lock_dir(data_dir));
@@ -357,6 +476,7 @@ Result<BackupInfo> restore_backup(const fs::path& backup, const fs::path& data_d
       sync_dir(data_dir / e->path);
       if (::chmod((data_dir / e->path).c_str(), e->mode & 0777) != 0) fail_io("cannot set permissions of " + e->path);
     }
+    if (finish) finish(m.info);
     sync_dir(data_dir);
     fs::remove(marker);
     sync_dir(data_dir);

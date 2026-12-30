@@ -173,6 +173,9 @@ class Queue {
   std::size_t purge();
   void compact();
   void flush();
+  // For a backup: first which jobs are done, later (not under the same lock) the jobs.
+  void capture_settled(storage::Capture& c) const;
+  void capture_messages(storage::Capture& c) const;
   void destroy();
 
   bool idle_expired(std::int64_t now) const;

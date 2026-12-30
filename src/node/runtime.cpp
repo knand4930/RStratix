@@ -230,6 +230,7 @@ void Runtime::lock_data_dir() {
   }
   if (fs::exists(fs::path(cfg_.data_dir) / ops::kRestoreMarker))
     throw std::runtime_error("data_dir " + cfg_.data_dir + " holds a restore that did not finish: remove it and run `rstratix backup restore` again");
+  OnlineBackup::clean(cfg_.data_dir);
   auto fmt = fs::path(cfg_.data_dir) / "FORMAT";
   // Up to 0.15 this file was not forced to disk: a power failure in the first seconds of
   // a new node left it empty. Those versions knew one format only, so it is known.
@@ -486,7 +487,9 @@ void Runtime::build_listeners() {
     ro.peers = std::move(*peers);
     ro.clients = std::move(*clients);
     ro.dir = (fs::path(cfg_.data_dir) / "raft").string();
-    ro.join = cfg_.replication_join;
+    ro.join = cfg_.replication_join || cfg_.replication_spare;
+    ro.spare = cfg_.replication_spare;
+    ro.replace_after_ms = cfg_.replication_replace_after_ms;
     ro.tick_ms = static_cast<int>(cfg_.replication_tick_ms);
     ro.election_ticks = static_cast<int>(cfg_.replication_election_ticks);
     ro.balance_leaders = cfg_.replication_balance_leaders;
@@ -503,6 +506,7 @@ void Runtime::build_listeners() {
     broker_->await_cluster();
     tcp_->set_replication(repl_.get());
   }
+  backup_ = std::make_unique<OnlineBackup>(*broker_, repl_.get());
   if (blc.enabled) listeners_.push_back({"tcp-listener", "tcp", {"broker"}, blc, blc.tls && tls_, nullptr, tcp_.get()});
   if (cfg_.task_enabled) {
     auto tlc = cfg_.listener("task");
@@ -1012,6 +1016,7 @@ void Runtime::stop() {
   if (started_) {
     log::emit(log::Level::info, "node", "graceful shutdown started");
     set_draining(true);
+    if (backup_) backup_->stop();
     if (repl_) broker_->cluster_part(Broker::kRunning, false);
     if (tcp_) tcp_->set_replication(nullptr);
     for (auto& h : http_servers_) h->set_replication(nullptr);

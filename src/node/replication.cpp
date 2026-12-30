@@ -29,6 +29,8 @@
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/raft/group.hpp"
+#include "rstratix/raft/storage.hpp"
+#include "rstratix/storage/capture.hpp"
 #include "rstratix/raft/transport.hpp"
 
 namespace rstratix {
@@ -79,11 +81,17 @@ enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3, kTxn = 4, kPurge = 
 enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5, kSTxn = 6 };  // stream groups
 constexpr std::uint8_t kStreamManifest = 1;
 constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
-constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11, kDefsReq = 12;  // transport side channels
-// What the entries of the logs may contain. A replica skips an entry it does not know, and
-// its copy would then differ: such entries are written once every replica in reach has at
-// least their level. 1: changing and emptying queues (0.18).
-constexpr std::uint64_t kEntryLevel = 2;
+constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11, kDefsReq = 12, kSpare = 13;  // transport side channels
+// What the entries of the logs may contain. The metadata group keeps the level that every
+// replica confirmed; it only rises, and an entry is written once it has at least the entry's
+// level. A replica that finds an entry it does not know stops that group instead of skipping
+// it, and applies it once a newer version runs. Versions before 0.19 skip.
+// 2: changing and emptying queues, shared exchanges and definitions (0.18).
+// 3: the level itself (0.19).
+constexpr std::uint64_t kEntryLevel = 3;
+[[noreturn]] void unknown_entry(const std::string& what, const std::string& kind) {
+  throw std::runtime_error(std::format("{} has an entry of a kind this version does not know ({}): install the version of the other nodes. Nothing is skipped or lost", what, kind));
+}
 constexpr std::uint64_t kCaughtUp = 2'000;  // entries a replica may be behind and still count as up to date
 constexpr std::size_t kMaxReplicas = 9;
 constexpr std::uint64_t kPartGroupStep = 1ull << 40;  // group ids of a stream's other leaders
@@ -250,6 +258,8 @@ struct QueueSM final : raft::StateMachine {
       std::lock_guard lk(mu);
       purged[e.index] = n;
       while (purged.size() > 1'000) purged.erase(purged.begin());
+    } else {
+      unknown_entry("queue " + name, std::to_string(op));
     }
   }
   // The snapshot is a manifest (source replica, next sequence): cheap to take, never
@@ -383,6 +393,9 @@ struct StreamSM final : raft::StateMachine {
   std::uint64_t source = 0;         // replica that took the installed snapshot
   std::atomic<bool> synced{true}, started{false}, stopping{false};
   std::map<std::uint64_t, std::vector<std::uint64_t>> results;  // raft index -> offsets, leader only
+  // While a backup is being captured the transaction log keeps what is done; removed later.
+  bool keep = false;
+  std::map<std::uint32_t, std::uint64_t> kept;
 
   std::atomic<bool> is_leader{false};
   std::atomic<bool> led{false};  // a leader was known at some time
@@ -459,10 +472,14 @@ struct StreamSM final : raft::StateMachine {
       auto n = r.varint();
       for (std::uint64_t i = 0; i < n; ++i) {
         auto p = static_cast<std::uint32_t>(r.varint());
-        s->apply_truncate(p, r.varint());
+        auto upto = r.varint();
+        if (keep) kept[p] = std::max(kept[p], upto);
+        else s->apply_truncate(p, upto);
       }
     } else if (op == kSConfig) {
       apply_config(r.str());
+    } else {
+      unknown_entry("stream " + name, std::to_string(op));
     }
   }
   // The groups of a stream do not wait for each other: records of a new partition can come
@@ -653,12 +670,16 @@ struct MetaSM final : raft::StateMachine {
   std::set<std::pair<bool, std::string>> dropped;  // deleted in the replayed part of the log
   void on_replay_done() override;
   std::atomic<bool> is_leader{false};
-  std::atomic<std::uint64_t> leader{0};
+  std::atomic<std::uint64_t> leader{0}, term{0}, ready_term{0};
+  bool serving() const { return is_leader && ready_term == term; }
+  void on_term_start(std::uint64_t t, bool leading) override {
+    if (leading) ready_term = t;
+  }
   void apply(const raft::Entry& e) override;
   std::string snapshot() override;
   void restore(const std::string& data) override;
-  void on_role_change(raft::Role role, raft::NodeId l, std::uint64_t term) override {
-    (void)term;
+  void on_role_change(raft::Role role, raft::NodeId l, std::uint64_t t) override {
+    term = t;
     is_leader = role == raft::Role::leader;
     leader = l;
   }
@@ -788,12 +809,44 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     return members;
   }
   json::object members_json() const;
+  void catch_up(const raft::Group& g, const std::string& what, const std::function<bool()>& complete);
   void set_members(std::uint64_t e, const json::object& list);
   bool move_group(raft::Group& g, const std::string& what);
   void keep_members();
   std::optional<std::uint64_t> applied_on(std::uint64_t peer, std::uint64_t gid);
   std::optional<Result<json::value>> member_admin(const auth::Principal& who, const std::string& op, const json::object& req);
   json::object members_info() const;
+  bool commit_meta(const json::object& entry);  // keeper thread: gives up when the node stops
+  // ---- what every replica understands (see kEntryLevel)
+  // The tests let a node pose as an older version, never as a newer one.
+  const std::uint64_t own_level = [] {
+    auto* e = std::getenv("RSTRATIX_TEST_FEATURE_LEVEL");
+    return e ? std::min<std::uint64_t>(kEntryLevel, std::strtoull(e, nullptr, 10)) : kEntryLevel;
+  }();
+  std::atomic<std::uint64_t> cluster_level{0};  // 0: versions before 0.19 were among them, or not agreed yet
+  std::map<std::uint64_t, std::uint64_t> told_level;  // keeper thread: confirmed by each replica on its present connection
+  void set_level(std::uint64_t level) {
+    if (level > own_level)
+      throw std::runtime_error(std::format("this cluster uses feature level {}, and this version knows only up to {}: install the version of the other nodes", level, own_level));
+    if (level <= cluster_level) return;
+    cluster_level = level;
+    log::emit(log::Level::info, "replication", "every replica runs a version with this feature level", {{"level", std::to_string(level)}});
+  }
+  std::uint64_t level_of(std::uint64_t id, int tenths);  // 0: no answer, or a version before 0.18
+  std::uint64_t known_level(std::uint64_t id);           // keeper thread
+  void agree_level();
+  // ---- spare nodes (mem_mu): fresh ones that offer to take the place of a dead replica
+  struct Spare {
+    std::string raft, client;
+    std::uint64_t level = 0;
+    std::int64_t heard_ms = 0;  // monotonic
+  };
+  std::map<std::uint64_t, Spare> spares;
+  std::map<std::uint64_t, std::int64_t> down_since;  // on the metadata leader (mem_mu, monotonic ms)
+  std::atomic<std::uint64_t> replaced{0};
+  void offer_spare();
+  void on_spare(std::uint64_t from, std::string_view bytes);
+  void replace_dead(bool settled);
   // chunk transfer requests in flight (this node pulling)
   std::mutex fetch_mu;
   std::map<std::uint64_t, std::shared_ptr<std::promise<std::string>>> fetches;
@@ -908,6 +961,8 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     }
     raft::Group* g = gid == kMetaGroup ? (meta_up ? meta.get() : nullptr) : q ? q->group.get() : s ? s->group.get() : nullptr;
     if (!g || (s && !s->sm->synced) || (q && !q->sm->synced)) return w.u8(1);
+    // A new leader has first to apply what its predecessor confirmed.
+    if (gid == kMetaGroup ? meta_sm.is_leader && !meta_sm.serving() : q ? q->sm->is_leader && !q->sm->serving() : s->sm->is_leader && !s->sm->serving()) return w.u8(1);
     auto st = g->status();
     if (st.stopped) return w.u8(1);
     w.u8(0);
@@ -1013,6 +1068,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       return;
     }
     if (channel == kAddress) return learn_address(from, bytes);
+    if (channel == kSpare) return on_spare(from, bytes);
     if (channel == kRebalance) {
       rebalance_until = now_ms() + kRebalanceMs;
       keeper_cv.notify_all();
@@ -1021,7 +1077,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     if (channel == kLevelReq) {
       if (bytes.size() < 8 || !transport) return;
       std::string out(bytes.substr(0, 8));
-      Writer(out).varint(kEntryLevel);
+      Writer(out).varint(own_level);
       transport->send_raw(from, kFetchResp, out);
       return;
     }
@@ -1321,11 +1377,16 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     return s;
   }
 
-  // Whether every replica in reach understands entries of kEntryLevel. Older versions do not
+  // Whether every replica in reach understands entries of level `need`. Versions before 0.18 do not
   // answer. One that is down is taken to be of the same version (management calls only).
   // One that did confirm it and is silent now is in trouble, not old.
+  // Once the metadata group has the level, nobody has to be asked, and one that is down has
+  // confirmed it before. `need` above 2 is refused until then.
   std::set<std::uint64_t> level_seen;  // defs_mu
-  Result<void> level_reached(const std::string& op) {
+  Result<void> level_reached(const std::string& op, std::uint64_t need = 2) {
+    if (cluster_level >= need) return {};
+    if (need > 2)
+      return err(Errc::conflict, std::format("{} needs feature level {} and the cluster has {}: every replica must run a version that has it and be up once (`rsxctl replicas`)", op, need, cluster_level.load()));
     for (auto id : voters()) {
       if (id == o.id || !transport || !transport->connected(id)) continue;
       auto a = request(id, kLevelReq, [](Writer&) {}, 20);
@@ -1336,11 +1397,11 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
       }
       {
         std::lock_guard lk(defs_mu);
-        if (level >= kEntryLevel) level_seen.insert(id);
+        if (level >= need) level_seen.insert(id);
         else if (a) level_seen.erase(id);
         else if (level_seen.contains(id) && transport->connected(id)) return err(Errc::unavailable, std::format("replica {} did not answer, nothing was changed; retry", id));
       }
-      if (level < kEntryLevel && transport->connected(id))
+      if (level < need && transport->connected(id))
         return err(Errc::conflict, std::format("{} needs version 0.18 or later on every replica; replica {} did not confirm it", op, id));
     }
     return {};
@@ -1467,6 +1528,10 @@ void MetaSM::apply(const raft::Entry& e) {
     }
   } else if (op == "replicas") {
     r->set_members(jsonu::num<std::uint64_t>(v, "epoch", 0), jsonu::obj(v, "replicas"));
+  } else if (op == "level") {
+    r->set_level(jsonu::num<std::uint64_t>(v, "level", 0));
+  } else {
+    unknown_entry("the cluster metadata", op);
   }
 }
 
@@ -1500,8 +1565,9 @@ std::string MetaSM::snapshot() {
     a.push_back(std::move(o));
   }
   // The plain list, which older versions read, for as long as nothing else was ever used.
-  if (!r->epoch && r->shared_exchanges.empty() && !r->shares_definitions) return json::serialize(a);
+  if (!r->epoch && r->shared_exchanges.empty() && !r->shares_definitions && !r->cluster_level) return json::serialize(a);
   json::object all{{"resources", std::move(a)}};
+  if (r->cluster_level) all["level"] = r->cluster_level.load();
   if (r->epoch) all["epoch"] = r->epoch, all["replicas"] = r->members_json();
   if (!r->shared_exchanges.empty()) {
     json::array xs;
@@ -1514,10 +1580,13 @@ std::string MetaSM::snapshot() {
 
 void MetaSM::restore(const std::string& data) {
   json::array a, xs;
+  std::uint64_t level = 0;
   try {
     auto v = json::parse(data);
     if (v.is_object()) {
       auto& o = v.as_object();
+      level = jsonu::num<std::uint64_t>(o, "level", 0);
+      if (level > r->own_level) r->set_level(level);  // throws
       r->set_members(jsonu::num<std::uint64_t>(o, "epoch", 0), jsonu::obj(o, "replicas"));
       a = o.at("resources").as_array();
       if (auto* x = o.if_contains("exchanges")) xs = x->as_array();
@@ -1530,8 +1599,10 @@ void MetaSM::restore(const std::string& data) {
       a = v.as_array();
     }
   } catch (...) {
+    if (level > r->own_level) throw;
     return;
   }
+  r->set_level(level);
   std::map<std::string, Replication::Impl::Resource> next;
   for (auto& x : a) {
     auto& o = x.as_object();
@@ -2107,8 +2178,12 @@ bool Replication::Impl::move_group(raft::Group& g, const std::string& what) {
 
   for (auto id : learn)
     if (!want.contains(id)) return change(raft::ConfChange::Op::remove_voter, id, "removed before it was complete");
-  for (auto id : want)
-    if (!have.contains(id) && !learn.contains(id)) return change(raft::ConfChange::Op::add_learner, id, "added, copying the data");
+  for (auto id : want) {
+    if (have.contains(id) || learn.contains(id)) continue;
+    // It would not understand what is in the log. (It is also known to answer by now.)
+    if (cluster_level && known_level(id) < cluster_level) return false;
+    return change(raft::ConfChange::Op::add_learner, id, "added, copying the data");
+  }
   for (auto id : learn)
     if (up_to_date(id)) return change(raft::ConfChange::Op::add_voter, id, "complete, now votes");
   if (!std::ranges::includes(have, want)) return false;  // still copying: nothing is removed yet
@@ -2183,10 +2258,143 @@ void Replication::Impl::keep_members() {
       balance();
       if (o.balance_leaders || now_ms() < rebalance_until) balance_all();
     }
+    agree_level();
+    offer_spare();
+    replace_dead(settled);
     std::unique_lock lk(keeper_mu);
     if (!running) break;
     keeper_cv.wait_for(lk, std::chrono::milliseconds(settled ? 1000 : 200));
   }
+}
+
+bool Replication::Impl::commit_meta(const json::object& entry) {
+  auto p = std::make_shared<std::promise<bool>>();
+  auto f = p->get_future();
+  meta->propose(json::serialize(entry), [p](const raft::Result& r) { p->set_value(r.ok()); });
+  for (int i = 0; i < 100 && running; ++i)
+    if (f.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready) return f.get();
+  return false;
+}
+
+std::uint64_t Replication::Impl::level_of(std::uint64_t id, int tenths) {
+  auto a = request(id, kLevelReq, [](Writer&) {}, tenths);
+  try {
+    if (a) return Reader(*a).varint();
+  } catch (const std::exception&) {
+  }
+  return 0;
+}
+
+// Asked once per connection: another version means that the node was started again.
+std::uint64_t Replication::Impl::known_level(std::uint64_t id) {
+  if (id == o.id) return own_level;
+  if (!transport) return 0;
+  if (!transport->connected(id)) told_level.erase(id);
+  else if (auto it = told_level.find(id); it != told_level.end()) return it->second;
+  auto level = level_of(id, 5);  // also opens the connection
+  if (level) told_level[id] = level;
+  return level;
+}
+
+// The metadata leader raises the cluster's level once every replica has confirmed it, those
+// included that are on their way in or out.
+void Replication::Impl::agree_level() {
+  if (!meta_sm.is_leader || cluster_level >= own_level) return;
+  auto st = meta->status();
+  if (st.applied < st.commit) return;
+  std::set<std::uint64_t> all(st.voters.begin(), st.voters.end());
+  all.insert(st.learners.begin(), st.learners.end());
+  for (auto id : voters()) all.insert(id);
+  for (auto id : all) {
+    if (id == o.id) continue;
+    if (!transport->connected(id)) return;
+    told_level.erase(id);
+    if (known_level(id) < own_level) return;
+  }
+  commit_meta({{"op", "level"}, {"level", own_level}});
+}
+
+// A node that never belonged to a cluster tells the replicas, once a second, that it can
+// take the place of one. One with old data does not: an administrator has to look at it.
+void Replication::Impl::offer_spare() {
+  if (!o.spare || !base_voters.empty()) return;
+  auto st = meta->status();
+  if (st.last_index || !st.voters.empty()) return;
+  auto raft = o.peers.find(o.id), client = o.clients.find(o.id);
+  if (raft == o.peers.end() || client == o.clients.end()) return;
+  std::string s;
+  Writer w(s);
+  w.varint(own_level);
+  w.str(raft->second);
+  w.str(client->second);
+  for (auto& [id, _] : transport->peers())
+    if (id != o.id) transport->send_raw(id, kSpare, s);
+}
+
+void Replication::Impl::on_spare(std::uint64_t from, std::string_view bytes) {
+  try {
+    Reader r(bytes);
+    Spare s;
+    s.level = r.varint();
+    s.raft = r.str();
+    s.client = r.str();
+    s.heard_ms = mono_us() / 1000;
+    if (!is_host_port(s.raft) || !is_host_port(s.client) || s.raft == s.client) return;
+    std::lock_guard lk(mem_mu);
+    if (members.contains(from)) return;
+    for (auto& [_, m] : members)
+      if (m.raft == s.raft || m.client == s.client) return;  // the address of a replica: a mistake in its configuration
+    if (!spares.contains(from) && spares.size() >= 64) return;
+    if (!spares.contains(from))
+      log::emit(log::Level::info, "replication", "a spare node is ready to replace a replica", {{"replica", std::to_string(from)}, {"address", s.raft}});
+    spares[from] = std::move(s);
+  } catch (const std::exception&) {
+  }
+}
+
+// On the metadata leader: a replica that has been down for replace_after_ms without a break
+// gives its place to a spare. Both changes are one entry, and move_group() removes the dead
+// one only after the spare has the data. One at a time, and only while all others are up:
+// with two down something larger is wrong, and copying would add load to what is left.
+void Replication::Impl::replace_dead(bool settled) {
+  auto now = mono_us() / 1000;
+  auto st = meta->status();
+  std::uint64_t dead = 0, by = 0, ep = 0, down = 0;
+  std::int64_t since = 0;
+  Spare spare;
+  {
+    std::lock_guard lk(mem_mu);
+    std::erase_if(spares, [&](auto& x) { return now - x.second.heard_ms > 10'000 || members.contains(x.first); });
+    if (st.role != raft::Role::leader) return down_since.clear();
+    std::erase_if(down_since, [&](auto& x) { return !members.contains(x.first); });
+    for (auto& p : st.peers) {
+      if (!members.contains(p.id)) continue;
+      // By the last message, not by looking now and then: a node that was back for a moment
+      // between two looks begins again.
+      if (p.active) down_since.erase(p.id);
+      else down_since[p.id] = p.heard_ms;
+    }
+    if (!o.replace_after_ms || !settled || st.applied < st.commit) return;
+    for (auto& [id, t] : down_since) {
+      ++down;
+      if (now - t >= static_cast<std::int64_t>(o.replace_after_ms)) dead = id, since = t;
+    }
+    if (!dead || down > 1) return;
+    for (auto& [id, s] : spares)
+      if (s.level >= cluster_level && !by) by = id, spare = s;
+    if (!by) return;
+    ep = epoch;
+  }
+  // Every group must have finished what was asked before, wherever its leader is.
+  auto info = members_info();
+  if (!info["finished"].as_bool()) return;
+  json::object rs;
+  for (auto& [id, m] : member_list())
+    if (id != dead) rs[std::to_string(id)] = json::object{{"raft", m.raft}, {"client", m.client}, {"runtime", m.runtime}};
+  rs[std::to_string(by)] = json::object{{"raft", spare.raft}, {"client", spare.client}, {"runtime", true}};
+  log::emit(log::Level::warn, "replication", "a replica is dead, a spare node takes its place",
+            {{"replica", std::to_string(dead)}, {"down_ms", std::to_string(now - since)}, {"spare", std::to_string(by)}, {"address", spare.raft}});
+  if (commit_meta({{"op", "replicas"}, {"epoch", ep + 1}, {"replicas", rs}})) ++replaced;
 }
 
 json::object Replication::Impl::members_info() const {
@@ -2233,8 +2441,18 @@ json::object Replication::Impl::members_info() const {
   for (auto& [id, m] : list) add(id, m, in[id].first == groups ? "member" : "joining");
   for (auto& [id, n] : std::map(in))
     if (!list.contains(id)) add(id, Member{}, "leaving");
+  json::array free;
+  {
+    auto now = mono_us() / 1000;
+    std::lock_guard lk(mem_mu);
+    for (auto& r : rs)
+      if (auto it = down_since.find(r.as_object()["id"].to_number<std::uint64_t>()); it != down_since.end()) r.as_object()["down_ms"] = now - it->second;
+    for (auto& [id, s] : spares)
+      if (now - s.heard_ms <= 10'000) free.push_back(json::object{{"id", id}, {"raft", s.raft}, {"client", s.client}});
+  }
   return {{"replicas", std::move(rs)}, {"groups", groups}, {"finished", open == 0 && groups == resources + 1}, {"pending", open},
-          {"pending_groups", std::move(pending)}, {"changes", ep}};
+          {"pending_groups", std::move(pending)}, {"changes", ep}, {"spares", std::move(free)}, {"replace_after_ms", o.replace_after_ms},
+          {"replaced", replaced.load()}, {"feature_level", cluster_level.load()}, {"supported_level", own_level}};
 }
 
 std::optional<Result<json::value>> Replication::Impl::member_admin(const auth::Principal& who, const std::string& op, const json::object& req) {
@@ -2418,6 +2636,125 @@ void Replication::stop() {
 
 // The local copy is visible a moment before its group runs (and after it stopped): it is
 // a replicated queue all the same, answered with a retryable not_leader.
+// ------------------------------------------------------------------ backup of a running node
+// Waits until this copy of a group has applied everything that any client was told is stored.
+void Replication::Impl::catch_up(const raft::Group& g, const std::string& what, const std::function<bool()>& complete) {
+  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  std::optional<std::uint64_t> target;
+  while (running) {
+    auto st = g.status();
+    if (st.stopped) throw std::runtime_error("backup: " + what + " is not running on this node");
+    if (!target && st.leader && (st.leader != o.id || complete())) {
+      // The leader's word counts, together with a majority: alone it might have been replaced.
+      std::size_t heard = std::ranges::count(st.voters, o.id);
+      bool leader = st.leader == o.id;
+      std::uint64_t most = st.applied;
+      for (auto v : st.voters) {
+        if (v == o.id) continue;
+        if (heard > st.voters.size() / 2 && leader) break;
+        if (auto a = applied_on(v, st.group_id)) ++heard, leader |= v == st.leader, most = std::max(most, *a);
+      }
+      if (leader && heard > st.voters.size() / 2 && g.status().leader == st.leader) target = most;
+    }
+    if (target && g.status().applied >= *target && complete()) return;
+    if (std::chrono::steady_clock::now() > end)
+      throw std::runtime_error("backup: this node's copy of " + what + (target ? " does not catch up with the others: take the backup on another replica" : " has no leader and majority to compare itself with"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(target ? 5 : 100));
+  }
+  throw std::runtime_error("backup: the node is stopping");
+}
+
+void Replication::capture(storage::Capture& c) {
+  using namespace std::chrono_literals;
+  auto& I = *impl_;
+  if (!I.running || !I.meta) throw std::runtime_error("backup: replication is not running");
+  struct Part {
+    std::shared_ptr<QueueReplica> q;
+    std::shared_ptr<StreamReplica> s;
+    std::string name, dir;
+    std::uint64_t settled = 0;    // applied when "what is done" was captured
+    std::uint32_t partitions = 0;
+    bool log = false;             // the transaction log
+    raft::Group& group() const { return q ? *q->group : *s->group; }
+  };
+  std::vector<Part> parts;
+  std::optional<Broker::Captured> own;
+  struct Release {
+    Impl& I;
+    std::vector<Part>& parts;
+    ~Release() {
+      I.broker.release_capture();
+      I.meta->release();
+      for (auto& p : parts) {
+        if (p.log)
+          p.group().hold([sm = p.s->sm.get()](std::uint64_t) {
+            sm->keep = false;
+            for (auto& [part, upto] : sm->kept) sm->s->apply_truncate(part, upto);
+            sm->kept.clear();
+          }, 30s);
+        p.group().release();
+      }
+    }
+  } release{I, parts};
+  const auto root = std::filesystem::path(I.o.dir);
+  auto behind = [](const std::string& what) { return std::runtime_error("backup: " + what + " was replaced by a newer copy meanwhile, or is busy; try again"); };
+
+  // 1. What exists, and what is done. Replicated queues and streams are created and deleted
+  // on the metadata group's strand, so the list, its log and the node's journal agree.
+  I.catch_up(*I.meta, "the cluster metadata", [&] { return !I.meta_sm.is_leader || I.meta_sm.serving(); });
+  bool ok = I.meta->hold([&](std::uint64_t) {
+    own = I.broker.capture_settled(c);
+    std::lock_guard lk(I.mu);
+    for (auto& [name, rep] : I.queues) parts.push_back({rep, nullptr, "queue " + name, std::format("q-{}", rep->group_id), 0, 0, false});
+    for (auto& [name, home] : I.streams) {
+      auto res = I.meta_state.find(Impl::key(true, name));
+      if (res == I.meta_state.end()) continue;
+      for (std::uint32_t k = 0; k < home->leaders(); ++k) {
+        auto rep = group_of(home, k);
+        parts.push_back({nullptr, rep, "stream " + label(*rep), Impl::stream_dir(res->second.group, k), 0, home->sm->s->partition_count(), name == kTransactionsStream});
+      }
+    }
+  }, 30s);
+  if (!ok || !I.meta->capture(c, nullptr, 30s)) throw behind("the cluster metadata");
+  for (auto& p : parts)
+    if (!p.group().hold([&](std::uint64_t applied) {
+          p.settled = applied;
+          if (p.q) p.q->sm->q->capture_settled(c);
+          if (p.log) p.s->sm->keep = true;
+        }, 30s))
+      throw behind(p.name);
+
+  // 2. The messages, the transaction log last: what a destination has is in it.
+  std::ranges::stable_partition(parts, [](auto& p) { return !p.log; });
+  for (auto& p : parts) {
+    if (p.log) I.broker.capture_messages(c, *own);
+    I.catch_up(p.group(), p.name, [&] {
+      auto ready = [](auto& sm) { return sm.synced && (!sm.is_leader || sm.serving()); };
+      return p.q ? ready(*p.q->sm) : ready(*p.s->sm);
+    });
+    auto stores = [&] {
+      if (p.q) p.q->sm->q->capture_messages(c);
+      else p.s->sm->s->capture(c, std::max(p.partitions, p.s->sm->s->partition_count()), p.s->sm->index, p.s->sm->count);
+      c.file_if_exists(root / p.dir / "copied");
+    };
+    if (!p.group().capture(c, stores, 30s)) throw behind(p.name);
+  }
+  if (parts.empty() || !parts.back().log) I.broker.capture_messages(c, *own);
+
+  // 3. The groups' logs reach further than what was captured as done. Later entries that say
+  // so are taken out: what they followed from may be in another group, and missing there.
+  for (auto& p : parts) {
+    auto file = root / p.dir / "log";
+    auto it = c.find(file);
+    if (!it) continue;
+    c.replace(file, raft::edit_log(it->from.string(), it->size, [&](raft::Entry& e) {
+      if (e.index <= p.settled || e.type != raft::EntryType::normal || e.data.empty()) return;
+      auto op = static_cast<std::uint8_t>(e.data[0]);
+      if (p.q ? op == kSettle : op == kSCommit || op == kSDropGroup || (p.log && op == kSTruncate)) e.data.clear();
+    }));
+  }
+}
+
 bool Replication::is_replicated(const std::string& queue) const {
   if (impl_->find(queue)) return true;
   auto q = impl_->broker.queue(queue);

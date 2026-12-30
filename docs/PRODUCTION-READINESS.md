@@ -60,7 +60,7 @@ be produced again or is backed up.
 | Tenant quotas | Verified | connections, consumers, storage, memory, message size, publish and delivery rate; per node, not per cluster |
 | Metrics, alerts, p50 to p99.99 | Verified | quantiles are bucket bounds, at most 25 % too high |
 | Trace export (OTLP) | Lightly tested | requests and publishes; tested against a stub, not a real collector. No delivery or replication spans |
-| Backup, verify, restore | Verified | node stopped; no online or incremental backup |
+| Backup, verify, restore | Verified | node stopped. Online and incremental backup is on the development branch for 0.19: tested under load in one process, not yet on separate machines |
 | Tiered storage, second volume | Lightly tested | crash at each step of a move, damaged copy, missing volume; not yet under SIGKILL or on a slow volume |
 | Tiered storage, S3-compatible store | Lightly tested | failures, outage, damage and lost objects against a small store in the tests; 100 MB in Amazon S3 with 8 kills during uploads, all read back right; no long run |
 | Stream processing | Lightly tested | stateless pipelines in the broker; windows, joins and look-ups in `rstratix-connect`, state in memory; tested on three machines with faults; no long run |

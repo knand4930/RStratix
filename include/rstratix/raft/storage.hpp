@@ -26,11 +26,17 @@
 //
 // Not thread-safe: the owning Group calls it from its strand only.
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "rstratix/raft/raft.hpp"
+
+namespace rstratix::storage {
+class Capture;
+}
 
 namespace rstratix::raft {
 
@@ -54,6 +60,9 @@ class DiskStorage {
   // Writes the snapshot file, then rewrites the log without entries <= index (new file,
   // fdatasync, rename, fsync dir). No-op when index <= the current snapshot index.
   void compact(std::uint64_t index, std::uint64_t term, std::vector<NodeId> voters, std::vector<NodeId> learners, std::string data);
+
+  // For a backup: the files as they are now.
+  void capture(storage::Capture& c) const;
 
   std::uint64_t bytes() const;       // log + snapshot file sizes
   std::uint64_t last_index() const;  // last entry index (snapshot index when the log is empty)
@@ -83,5 +92,20 @@ class DiskStorage {
   std::uint64_t syncs_ = 0;
   std::string scratch_;
 };
+
+// Work on the files of a group that is not running (a backup, or a restored directory).
+// The log of `file` (its first `size` bytes) with every entry passed through `edit`.
+std::string edit_log(const std::string& file, std::uint64_t size, const std::function<void(Entry&)>& edit);
+// Makes the group in `dir` one whose only voter is `self`: everything in its log counts as
+// committed, `edit` sees every entry and `edit_snapshot` the snapshot's data; then come `last`
+// (unless it is empty) and the change of the members.
+void make_single_voter(const std::string& dir, NodeId self, const std::function<void(Entry&)>& edit,
+                       const std::function<std::string(const std::string&)>& edit_snapshot, const std::string& last);
+
+// What a group stores as its snapshot: the state machine's image and the members' addresses.
+std::string wrap_snapshot(const std::map<NodeId, std::string>& addrs, const std::string& user);
+void unwrap_snapshot(const std::string& data, std::map<NodeId, std::string>& addrs, std::string& user);
+// The same without the addresses, and the image passed through `edit`.
+std::string snapshot_without_addresses(const std::string& wrapped, const std::function<std::string(std::string)>& edit);
 
 }  // namespace rstratix::raft

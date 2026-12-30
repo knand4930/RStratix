@@ -38,6 +38,8 @@ class PartitionStore {
   virtual std::size_t truncate_prefix(std::uint64_t offset) = 0;
   virtual std::size_t compact() { return 0; }
   virtual VerifyReport verify() const { return {}; }
+  // For a backup of the running node. Backends that keep nothing on disk have nothing to add.
+  virtual void capture(Capture&) const {}
   // Tiered storage (see Log): backends without it ignore the settings.
   virtual bool move_segment(std::int64_t) { return false; }
   virtual void set_tiering(std::int64_t, std::uint64_t) {}

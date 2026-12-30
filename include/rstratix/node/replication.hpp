@@ -36,7 +36,13 @@
 // leader of every group then moves its own group there, one step at a time: a new replica
 // joins as a learner (it copies the data, without a vote), becomes a voter once it has it,
 // and only when every wanted replica votes is one that is not wanted removed. Each step can
-// be repeated, so a leader that fails in between is simply followed by the next one.
+// be repeated, so a leader that fails in between is simply followed by the next one. With
+// `replace_after_ms` the metadata leader makes such a change by itself: a replica that is
+// dead for so long gives its place to a node that was started as a spare.
+//
+// Versions: the metadata group keeps the feature level that every replica has confirmed.
+// What older versions do not understand is refused until the level is high enough, and a
+// replica that meets an entry it does not know stops that group until it is upgraded.
 //
 // Streams: duplicates are decided by the leader before it proposes, against what is stored
 // and what is in flight; a new leader serves only once it has applied everything committed
@@ -66,6 +72,8 @@ struct ReplicationOptions {
   std::map<std::uint64_t, std::string> peers;    // every replica's Raft address (may include self)
   std::map<std::uint64_t, std::string> clients;  // every replica's client address
   bool join = false;  // first start of a replica being added to a running cluster
+  bool spare = false;  // with join: offers itself as the replacement of a dead replica
+  std::uint64_t replace_after_ms = 0;  // a replica down for so long gives its place to a spare (0: never)
   std::string dir;
   int tick_ms = 100;
   int election_ticks = 10;
@@ -89,6 +97,11 @@ class Replication {
   void start();  // throws on bind failure
   void reload_tls();  // new connections between the nodes use the files as they are now; throws
   void stop();
+  // The replicated part of a backup of this running node, and what belongs to this node alone
+  // (Broker::capture_settled says in which order, and why). Everything that was confirmed
+  // before the call is in it: this copy first catches up with the leaders. Throws when it
+  // cannot, or is too far behind.
+  void capture(storage::Capture& c);
 
   using Done = std::function<void(Result<void>)>;
   using PublishDone = std::function<void(std::vector<Result<std::uint64_t>>)>;

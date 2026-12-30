@@ -322,3 +322,144 @@ TEST("membership/a node that is behind in everything learns the new replicas bef
   CHECK(t.finished(2, {2, 3, 4}));
   t.stop(2);  // and it stops
 }
+
+namespace {
+json::object replica(const json::object& info, int i) {
+  for (auto& r : info.at("replicas").as_array())
+    if (r.as_object().at("id").to_number<int>() == i + 1) return r.as_object();
+  return {};
+}
+std::uint64_t num(const json::object& o, const char* k) { return o.at(k).to_number<std::uint64_t>(); }
+// While it exists, nodes that are started pose as an older version.
+struct Older {
+  explicit Older(int level) { ::setenv("RSTRATIX_TEST_FEATURE_LEVEL", std::to_string(level).c_str(), 1); }
+  ~Older() { ::unsetenv("RSTRATIX_TEST_FEATURE_LEVEL"); }
+};
+}  // namespace
+
+TEST("membership/a dead replica is replaced by a spare without a command; one that comes back in time is not") {
+  Cluster t(200, [](Config& c, int i) {
+    c.replication_replace_after_ms = 8'000;
+    c.replication_spare = i >= 3;
+  });
+  create(t);
+  t.start(3);
+  auto spares = [&] {
+    int m = t.metadata_leader();
+    return m < 0 ? std::size_t{0} : t.info(m)["spares"].as_array().size();
+  };
+  CHECK(rtest::eventually([&] { return spares() == 1; }, 10s));
+  Load l(t, "auto");
+  // Down for a while, again and again: together longer than the limit, never at once.
+  for (int k = 0; k < 4; ++k) {
+    t.stop(2);
+    std::this_thread::sleep_for(2500ms);
+    t.start(2);
+    auto from = std::chrono::steady_clock::now();
+    CHECK(rtest::eventually([&] { int m = t.metadata_leader(); return m >= 0 && t.finished(m, {0, 1, 2}) && (m == 2 || replica(t.info(m), 2).at("up").as_bool()); }, 20s));
+    std::printf("    up again %lld ms after its start\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count()));
+  }
+  CHECK_EQ(num(t.info(0), "changes"), 0u);
+  // For good, and it is the leader of the metadata if possible: the next one counts from zero.
+  int dead = std::max(0, t.metadata_leader());
+  std::set<int> rest{0, 1, 2, 3};
+  rest.erase(dead);
+  t.stop(dead);
+  CHECK(t.finished(3, rest, 60s));
+  CHECK(rtest::eventually([&, from = l.done.load()] { return l.done > from + 10; }, 20s));
+  l.finish();
+  CHECK(t.converged("s"));
+  for (int i : rest) check_all(t, i, l);
+  // The old machine comes back with its old data. It does not offer itself, and is not used.
+  t.start(dead);
+  std::this_thread::sleep_for(1500ms);
+  CHECK_EQ(spares(), 0u);
+  REQUIRE_OK(t.client()->publish_stream("s", msg("still", "x")));
+  CHECK(t.finished(3, rest));
+}
+
+TEST("membership/without a spare, or with two replicas down, nothing is replaced") {
+  Cluster t(200, [](Config& c, int i) {
+    c.replication_replace_after_ms = 1'000;
+    c.replication_spare = i >= 3;
+  });
+  create(t);
+  t.stop(2);
+  std::this_thread::sleep_for(2500ms);
+  int m = -1;
+  CHECK(rtest::eventually([&] { return (m = t.metadata_leader()) >= 0; }, 10s));
+  auto info = t.info(m);
+  CHECK_EQ(num(info, "changes"), 0u);
+  CHECK(num(replica(info, 2), "down_ms") > 1'000);
+  // Without a majority nobody may decide anything, spare or not.
+  t.stop(m);
+  t.start(3);
+  std::this_thread::sleep_for(3000ms);
+  int left = m == 0 ? 1 : 0;
+  CHECK_EQ(num(t.info(left), "changes"), 0u);
+  t.start(m);
+  CHECK(t.finished(3, {0, 1, 3}, 60s));  // now it can
+}
+
+TEST("membership/the feature level rises when every replica has it, and guards the cluster from then on") {
+  auto level = [](Cluster& t, int i) { return num(t.info(i), "feature_level"); };
+  std::unique_ptr<Cluster> t;
+  {
+    Older two(2);
+    t = std::make_unique<Cluster>();
+  }
+  create(*t);
+  auto supported = [&] { return num(t->info(0), "supported_level"); };
+  CHECK_EQ(supported(), 2u);
+  // Changes of level 2 work as before: everybody who is up has confirmed it.
+  REQUIRE_OK(t->client()->admin({{"op", "queue.update"}, {"config", {{"name", "q"}, {"durable", true}, {"max_length", 5000}, {"replicas", 3}}}}));
+  std::this_thread::sleep_for(1200ms);
+  // An upgrade, one node after the other: the level stays until the last one has it.
+  for (int i = 0; i < 3; ++i) {
+    CHECK(rtest::eventually([&] { return t->metadata_leader() >= 0; }, 10s));
+    t->stop(i);
+    t->start(i);
+    if (i < 2) {
+      std::this_thread::sleep_for(1500ms);
+      CHECK(level(*t, i) < 3);
+    }
+  }
+  const auto now = supported();
+  CHECK(now >= 3);
+  CHECK(rtest::eventually([&] { return level(*t, 0) == now && level(*t, 1) == now && level(*t, 2) == now; }, 15s));
+  // Also across a restart, and with one down: it has confirmed it.
+  t->stop(2);
+  REQUIRE_OK(t->client()->admin({{"op", "queue.update"}, {"config", {{"name", "q"}, {"durable", true}, {"max_length", 6000}, {"replicas", 3}}}}));
+  // An older version on its data: it stops instead of skipping, and disturbs nobody.
+  {
+    Older two(2);
+    try {
+      t->start(2);
+    } catch (const std::exception& e) {
+      CHECK(std::string(e.what()).contains("feature level"));  // when a snapshot has the level
+      t->rt[2].reset();
+    }
+  }
+  REQUIRE_OK(t->client()->publish_queue("q", msg("with-an-old-one", "x")));
+  std::this_thread::sleep_for(500ms);
+  if (t->rt[2]) CHECK_EQ(t->rt[2]->broker().queue("q") ? t->rt[2]->broker().queue("q")->config().max_length : 0u, 5000u);
+  t->stop(2);
+  // The right version again: it has everything.
+  t->start(2);
+  CHECK(rtest::eventually([&] {
+    auto q = t->rt[2]->broker().queue("q");
+    return q && q->config().max_length == 6000u && q->next_seq() == t->rt[0]->broker().queue("q")->next_seq();
+  }, 20s));
+  // A node of an older version cannot join.
+  {
+    Older two(2);
+    t->start(3);
+  }
+  REQUIRE_OK(t->add(3));
+  std::this_thread::sleep_for(2500ms);
+  CHECK(replica(t->info(0), 3).at("copying").to_number<int>() == 0);
+  CHECK(!t->info(0)["finished"].as_bool());
+  t->stop(3);
+  t->start(3);
+  CHECK(t->finished(0, {0, 1, 2, 3}));
+}

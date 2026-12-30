@@ -141,6 +141,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | systemd integration | ✅ units, reload via SIGHUP, CLI delegates to systemctl / journalctl | `packaging/systemd`, `rstratix_system.inc` |
 | Profiles | ✅ minimal, standard, full, cluster, production, management, custom | `config_validate.cpp` |
 | Install / uninstall / components | ✅ wizard, prefix installs, dry-run, levels, data preserved by default | `rstratix_system.inc` |
+| Backup | ✅ of the running node, incremental, verified by checksums; a replica's backup restores as a new cluster (on `main`, for 0.19) | `node/online_backup.cpp`, `ops/backup.cpp` |
 | Upgrades | ✅ apt/dnf delegation; a running node is restarted on package upgrade; binary update with SHA-256, config pre-check, backup, health-checked rollback; storage format guard | `rstratix_system.inc`, `runtime.cpp`, `packaging/` |
 | Service supervision | ✅ systemd for the process; in-process supervisor for worker threads | `ops/service` |
 | Windows / macOS | ❌ not supported (Linux-specific runtime) | |

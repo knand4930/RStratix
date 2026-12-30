@@ -16,7 +16,7 @@ or **partly closed**, with the tests that show it.
 - **Level:** Raft replication, dynamic membership, several leaders per stream, Kafka transactions on a cluster, S3 tiering, tenant quotas, priorities, delays, retry backoff and deduplication all exist in the code.
 - **Closed while this report was written:** batches that wait (`linger`), a crash of the Kafka transaction coordinator (below), dead letters for a replicated queue were lost (gap 1), a tenant's token was not confined on a node that did not know the tenant (first part of gap 2), and new certificates needed a restart (first part of gap 8).
 - **Behind on cluster-wide state:** tenants, schemas, exchanges and bindings can be shared since 0.18; pipelines stay per node.
-- **Behind on operations:** an upgrade gate for only some changes, no backup of a running node, no automatic replacement of a dead replica.
+- **Operations:** the upgrade gate, the backup of a running node and the automatic replacement of a dead replica are done on `main` for 0.19 (gaps 4, 6, 7).
 - **Behind on scale-out:** every replicated queue or stream has a copy on every voter, so more nodes do not add storage.
 - **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
 - **Shown for queues only:** 24 hours without a loss ([report](benchmarks/reliability.md#passed-0170)). Streams, Kafka transactions and tiering have no long run.
@@ -78,10 +78,10 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 1 | [Safe dead-lettering with replicated queues](#1-safe-dead-lettering-with-replicated-queues) | RabbitMQ | **closed** | – |
 | 2 | [Tenants and schemas shared by the cluster](#2-tenants-and-schemas-shared-by-the-cluster) | Redpanda, Pulsar (schemas); RabbitMQ (definitions) | **closed** in 0.18 | M |
 | 3 | [A passed endurance run](#3-a-passed-endurance-run) | others: not checked | high | S code, days of running |
-| 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | high (**partly closed**: changes new in 0.18) | M |
+| 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | **closed** on `main` (from 0.19 on) | M |
 | 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | medium (**partly closed**: routing, shared exchanges) | M |
-| 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders) | M |
-| 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | medium | M |
+| 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders; replacement on `main`) | M |
+| 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | **closed** on `main` | M |
 | 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
 | 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | medium | L |
 | 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | medium | M |
@@ -136,7 +136,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 4. Feature gate for rolling upgrades
 
-- **Status now:** **Partly closed** in 0.18. `queue.update`, `queue.purge` and changes of shared exchanges, tenants and schemas are refused until every connected replica confirms that it understands them (`level_reached` in `src/node/replication.cpp`). A replica that is down is not checked. For the other features the docs say "Upgrade every node first" ([REPLICATION.md](REPLICATION.md), [KAFKA.md](KAFKA.md)), and nothing enforces it. Queue and stream state machines skip entry types they do not know (`src/node/replication.cpp:183-235`, `390-447`). The Raft handshake has no version (`src/raft/transport.cpp:100-101`). Gossip already carries each member's version (`src/node/cluster.cpp:60-78`).
+- **Status now:** **Closed** on `main` for version 0.19, for upgrades from 0.19 on. The replicas agree on a feature level, kept in the metadata group; it rises when every replica has confirmed it. Changes that need more are refused, a replica that has not confirmed the level gets no data, and an entry that a node does not know stops the group instead of being skipped ([REPLICATION.md](REPLICATION.md#mixed-versions); test `membership/the feature level…`). Limit: versions up to 0.18 have none of this, so the step from 0.18 still needs the manual rule "upgrade every node first". Not yet tested with two released versions that both have it, because there is only one.
 - **Who does better:** RabbitMQ has [feature flags](https://www.rabbitmq.com/docs/feature-flags). Kafka finishes an upgrade with `kafka-features.sh upgrade` ([upgrade guide](https://kafka.apache.org/42/getting-started/upgrade/)).
 - **Gap:** Functional. If a new feature is used too early, an old replica skips the entry and its data differs from then on, without an error.
 - **Root cause:** Entry types were added one release at a time, with a rule in the docs in place of a check.
@@ -172,7 +172,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 6. Automatic leader balancing and replica replacement
 
-- **Status now:** **Partly closed** in 0.18. `rsxctl replicas rebalance` shares the leaderships of all queues and streams, and `replication_balance_leaders` does it all the time, off by default because a move interrupts attached consumers (test `replicated queue/rebalance…`). Still open: a dead replica stays until someone runs the add and remove commands.
+- **Status now:** **Partly closed** in 0.18. `rsxctl replicas rebalance` shares the leaderships of all queues and streams, and `replication_balance_leaders` does it all the time, off by default because a move interrupts attached consumers (test `replicated queue/rebalance…`). On `main` for version 0.19 a spare node replaces a dead replica after `replication_replace_after_ms`, off by default ([REPLICATION.md](REPLICATION.md#let-a-spare-node-replace-a-dead-one); tests `membership/a dead replica…`, `membership/without a spare…`). Still open: this was not yet tested on separate machines.
 - **Who does better:** Kafka moves leaders back by default ([broker configs](https://kafka.apache.org/44/configuration/broker-configs/)). Redpanda balances leaders by default; continuous balancing after a failure needs its enterprise licence ([cluster balancing](https://docs.redpanda.com/current/manage/cluster-maintenance/cluster-balancing/)). RabbitMQ has `rabbitmq-queues rebalance` and membership reconciliation ([quorum queues](https://www.rabbitmq.com/docs/quorum-queues)).
 - **Gap:** Functional. After a rolling restart, one node can lead most queues until a person acts. After a lost machine, the cluster runs with less safety.
 - **Root cause:** Balancing was built for one feature. There is no component that owns the desired state of the cluster.
@@ -189,7 +189,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 7. Backup of a running node
 
-- **Status now:** Backup takes the lock of the data directory and refuses if a node runs on it (`src/ops/backup.cpp:142-150`, `209-216`). There is no incremental backup and no backup of a single stream.
+- **Status now:** **Closed** on `main` for version 0.19, except for single streams. `rstratix backup start` backs up the running node: local and replicated data at one consistent state, incremental in space, restored as a node or as a new cluster ([OPERATIONS.md](OPERATIONS.md#backup-and-recovery); tests `online backup/…`, under load). Still open: a backup of one stream or queue alone, and a schedule.
 - **Who does better:** NATS takes a snapshot of a live stream with its consumers ([backup](https://docs.nats.io/learn/backup-recovery/stream-backup-restore)). Redis saves in the background ([persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)). RabbitMQ exports definitions from a running node, without messages ([definitions](https://www.rabbitmq.com/docs/definitions)).
 - **Gap:** Functional. A consistent backup means downtime of the node, and of all nodes for a replicated cluster.
 - **Root cause:** The tool copies files and knows nothing about open segments, journals and Raft state.

@@ -179,6 +179,12 @@ Done (v0.5):
 - **After v0.18.0 (on `main`, not released yet):**
   - fix: a broker that was stopped without ending its process kept the file of its transaction log
     open. The server ends with its process, so only programs that embed the broker were affected.
+  - replicas agree on a feature level; an entry that a node does not know stops the group instead of
+    being skipped ([REPLICATION.md](REPLICATION.md#mixed-versions));
+  - a spare node takes the place of a replica that stays down: `replication_spare`,
+    `replication_replace_after_ms`, off by default ([REPLICATION.md](REPLICATION.md#let-a-spare-node-replace-a-dead-one));
+  - backup of a running node, incremental, also as the start of a new cluster: `rstratix backup start`
+    ([OPERATIONS.md](OPERATIONS.md#backup-and-recovery)).
 
 Next:
 

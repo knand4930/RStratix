@@ -45,6 +45,9 @@ struct Config {
   std::string node_id = "node-1";
   std::string region;  // geo identity (e.g. "eu-west"); shown to peers and federation links
   std::string data_dir = "./data";
+  // Backups of the running node (rstratix backup start) go here; empty = off. Best another disk.
+  std::string backup_dir;
+  std::uint64_t backup_max_mb_per_s = 200;  // how fast they are copied; 0 = no limit
   std::string tier_dir;  // second volume for old stream segments (tiered storage), or s3://bucket/prefix; empty = none
   std::string tier_s3_endpoint;          // "" = Amazon S3 in tier_s3_region
   std::string tier_s3_region = "us-east-1";
@@ -244,6 +247,10 @@ struct Config {
   // First start of a replica that is added to a running cluster: it waits to be admitted
   // (`rsxctl replicas add`) instead of forming a cluster with replication_peers.
   bool replication_join = false;
+  // A fresh node that waits to take the place of a dead replica (implies replication_join),
+  // and how long a replica must be down for that (0: never by itself).
+  bool replication_spare = false;
+  std::uint64_t replication_replace_after_ms = 0;
   std::uint32_t replication_tick_ms = 100;
   std::uint32_t replication_election_ticks = 10;
   bool replication_balance_leaders = false;  // move leaderships by itself until every node leads about as many

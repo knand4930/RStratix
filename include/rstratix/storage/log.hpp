@@ -17,6 +17,8 @@
 
 namespace rstratix::storage {
 
+class Capture;
+
 struct LogConfig {
   std::size_t segment_bytes = 256 * 1024 * 1024;
   FsyncPolicy fsync = FsyncPolicy::interval;
@@ -90,6 +92,8 @@ class Log {
   // Returns the number of records removed.
   std::size_t compact();
   VerifyReport verify() const;
+  // For a backup: every segment, up to the last record appended. Appends wait meanwhile.
+  void capture(Capture& c) const;
 
   // Moves at most one due segment to the second tier; true if it did. The local file is
   // deleted after its copy was read back, and after `tiered.json` durably says where it is.

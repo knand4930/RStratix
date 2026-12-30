@@ -1,5 +1,7 @@
 #include "rstratix/raft/storage.hpp"
 
+#include "rstratix/storage/capture.hpp"
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -403,11 +405,151 @@ void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<N
   offsets_ = std::move(new_offsets);
 }
 
+void DiskStorage::capture(storage::Capture& c) const {
+  c.file(dir_ + "/log", log_size_);
+  c.file_if_exists(dir_ + "/snapshot");
+}
+
+namespace {
+// Every record of a log, up to the first that is torn.
+void each_record(std::string_view file, const std::function<void(std::string_view whole, std::string_view payload)>& fn) {
+  for (std::size_t pos = 0; pos < file.size();) {
+    Parsed p;
+    if (!parse_record(file, pos, p)) return;
+    fn(file.substr(pos, kHeader + p.len), p.payload);
+    pos += kHeader + p.len;
+  }
+}
+Entry entry_of(std::string_view payload) {
+  Reader r(payload);
+  r.u8();
+  Entry e;
+  e.term = r.varint();
+  e.index = r.varint();
+  e.type = static_cast<EntryType>(r.u8());
+  e.data = r.str();
+  return e;
+}
+std::string read_file(const std::string& path) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) fail("open " + path);
+  try {
+    auto s = read_all(fd, path);
+    ::close(fd);
+    return s;
+  } catch (...) {
+    ::close(fd);
+    throw;
+  }
+}
+}  // namespace
+
+std::string edit_log(const std::string& file, std::uint64_t size, const std::function<void(Entry&)>& edit) {
+  auto in = read_file(file);
+  if (in.size() > size) in.resize(size);
+  std::string out;
+  out.reserve(in.size());
+  each_record(in, [&](std::string_view whole, std::string_view payload) {
+    if (payload.empty() || static_cast<std::uint8_t>(payload[0]) != kEntry) {
+      out += whole;
+      return;
+    }
+    auto e = entry_of(payload);
+    auto before = e;
+    edit(e);
+    if (e.data == before.data && e.type == before.type) out += whole;
+    else put_entry(out, e);
+  });
+  return out;
+}
+
+void make_single_voter(const std::string& dir, NodeId self, const std::function<void(Entry&)>& edit,
+                       const std::function<std::string(const std::string&)>& edit_snapshot, const std::string& last) {
+  auto st = DiskStorage::open(dir, false)->load();
+  if (!st.snapshot.empty()) {
+    auto& s = st.snapshot;
+    std::string out;
+    put_record(out, [&](Writer& w) {
+      w.u8(kSnapVersion);
+      w.varint(s.index);
+      w.varint(s.term);
+      w.varint(s.voters.size());
+      for (auto v : s.voters) w.varint(v);
+      w.str(edit_snapshot(s.data));
+      if (!s.learners.empty()) {
+        w.varint(s.learners.size());
+        for (auto v : s.learners) w.varint(v);
+      }
+    });
+    write_durable(dir + "/snapshot", out, 0644, true);
+  }
+  std::string out;
+  put_record(out, [&](Writer& w) {
+    w.u8(kReset);
+    w.varint(st.snapshot.index);
+  });
+  auto index = st.snapshot.index;
+  for (auto& e : st.entries) {
+    edit(e);
+    put_entry(out, e);
+    index = e.index;
+  }
+  HardState hs{st.hard_state.term + 1, 0, 0};
+  auto add = [&](EntryType type, std::string data) {
+    Entry e;
+    e.term = hs.term;
+    e.index = ++index;
+    e.type = type;
+    e.data = std::move(data);
+    put_entry(out, e);
+  };
+  if (!last.empty()) add(EntryType::normal, last);
+  add(EntryType::conf_change, ConfChange{ConfChange::Op::remove_voter, 0, {}, {self}, {}}.encode());
+  hs.commit = index;
+  put_hard_state(out, hs);
+  write_durable(dir + "/log", out, 0644, true);
+}
+
 std::uint64_t DiskStorage::bytes() const { return log_size_ + snap_file_bytes_; }
 std::uint64_t DiskStorage::last_index() const {
   auto l = base_ + offsets_.size();
   return offsets_.empty() ? std::max(l, snap_.index) : l;
 }
 std::uint64_t DiskStorage::first_index() const { return base_ + 1; }
+
+namespace {
+constexpr std::uint8_t kWrapVersion = 1;
+}
+
+std::string wrap_snapshot(const std::map<NodeId, std::string>& addrs, const std::string& user) {
+  std::string out;
+  Writer w(out);
+  w.u8(kWrapVersion);
+  w.varint(addrs.size());
+  for (auto& [id, a] : addrs) {
+    w.varint(id);
+    w.str(a);
+  }
+  w.str(user);
+  return out;
+}
+
+void unwrap_snapshot(const std::string& data, std::map<NodeId, std::string>& addrs, std::string& user) {
+  Reader r(data);
+  if (r.u8() != kWrapVersion) throw DecodeError("raft group: unknown snapshot wrapper version");
+  auto n = r.varint();
+  for (std::uint64_t i = 0; i < n; ++i) {
+    auto id = r.varint();
+    addrs[id] = r.str();
+  }
+  user = r.str();
+}
+
+std::string snapshot_without_addresses(const std::string& wrapped, const std::function<std::string(std::string)>& edit) {
+  std::map<NodeId, std::string> addrs;
+  std::string user;
+  unwrap_snapshot(wrapped, addrs, user);
+  return wrap_snapshot({}, edit(std::move(user)));
+}
 
 }  // namespace rstratix::raft

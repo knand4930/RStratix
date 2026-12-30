@@ -1,5 +1,7 @@
 #include "rstratix/broker/queue.hpp"
 
+#include "rstratix/storage/capture.hpp"
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1722,6 +1724,16 @@ void Queue::flush() {
   if (store_) store_->flush();
   if (ack_fd_ >= 0) ::fdatasync(ack_fd_);
   ack_dirty_ = false;
+}
+
+void Queue::capture_settled(storage::Capture& c) const {
+  std::lock_guard lk(mu_);
+  if (store_ && ack_fd_ >= 0) c.file(dir_ / "acks.wal", ack_pos_);
+}
+
+void Queue::capture_messages(storage::Capture& c) const {
+  std::lock_guard lk(mu_);
+  if (store_) store_->capture(c);
 }
 
 void Queue::destroy() {

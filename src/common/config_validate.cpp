@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <filesystem>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/network_v4.hpp>
 #include <boost/asio/ip/network_v6.hpp>
@@ -233,6 +235,13 @@ ConfigReport Config::validate() const {
   } else if (!trim(cluster_seeds).empty()) {
     err("cluster_seeds requires cluster_secret (node-to-node calls are always authenticated)");
   }
+  if (!backup_dir.empty()) {
+    auto in = std::filesystem::weakly_canonical(backup_dir), of = std::filesystem::weakly_canonical(data_dir);
+    if (std::mismatch(of.begin(), of.end(), in.begin(), in.end()).first == of.end()) err("backup_dir must not be inside data_dir");
+  }
+  if (replication_spare && !replication_id) err("replication_spare needs replication_id, replication_peers and replication_clients, as a replica does");
+  if (replication_replace_after_ms && replication_replace_after_ms < 60'000)
+    warn("replication_replace_after_ms below one minute: a restart of a node would already start copying everything to a spare");
   for (auto& [k, v] : auth_modes)
     if (std::find(auth_surfaces().begin(), auth_surfaces().end(), k) == auth_surfaces().end()) err("unknown auth surface " + k);
   if (password_memory_kib < 8192) warn("password_memory_kib below 8 MiB weakens Argon2id");

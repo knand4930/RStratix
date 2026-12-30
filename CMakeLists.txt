@@ -95,6 +95,7 @@ add_library(rstratix_core
   src/storage/object_store.cpp
   src/storage/segment.cpp
   src/storage/log.cpp
+  src/storage/capture.cpp
   src/storage/meta_store.cpp
   src/storage/partition_store.cpp
   src/broker/strategies.cpp
@@ -124,6 +125,7 @@ add_library(rstratix_core
   src/ops/sysinfo.cpp
   src/ops/service.cpp
   src/ops/backup.cpp
+  src/ops/new_cluster.cpp
 )
 target_include_directories(rstratix_core PUBLIC include)
 target_link_libraries(rstratix_core PUBLIC rstratix_boost Threads::Threads OpenSSL::SSL OpenSSL::Crypto ${RSTRATIX_COMPUTE_LIBS} PRIVATE rstratix_options)
@@ -151,6 +153,7 @@ add_library(rstratix_server_lib
   src/raft/transport.cpp
   src/raft/group.cpp
   src/node/replication.cpp
+  src/node/online_backup.cpp
   src/node/transactions.cpp
   src/node/federation.cpp
 )
@@ -261,6 +264,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_kafka.cpp
     tests/test_trace.cpp
     tests/test_backup.cpp
+    tests/test_online_backup.cpp
     tests/test_membership.cpp
     tests/test_connect.cpp tests/test_object_store.cpp
   )

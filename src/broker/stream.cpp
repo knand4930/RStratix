@@ -1,5 +1,7 @@
 #include "rstratix/broker/stream.hpp"
 
+#include "rstratix/storage/capture.hpp"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -878,6 +880,13 @@ std::size_t Stream::compact() {
   if (!cfg_.compact) return 0;
   for (auto& p : parts_) n += p->compact();
   return n;
+}
+
+void Stream::capture(storage::Capture& c, std::uint32_t partitions, std::uint32_t index, std::uint32_t count) const {
+  std::shared_lock lk(mu_);
+  // The state first: it never knows of messages that the logs do not have.
+  if (!parts_.empty() && parts_.front()->persistent()) c.file_if_exists(dir_ / "state");
+  for (std::uint32_t p = index; p < std::min<std::size_t>(partitions, parts_.size()); p += count) parts_[p]->capture(c);
 }
 
 storage::VerifyReport Stream::verify() const {

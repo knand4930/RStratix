@@ -127,6 +127,8 @@ class Stream {
   Result<void> purge(std::optional<std::uint64_t> up_to = std::nullopt);
   std::size_t compact();
   storage::VerifyReport verify() const;
+  // For a backup: the partitions p < `partitions` with p % count == index.
+  void capture(storage::Capture& c, std::uint32_t partitions, std::uint32_t index = 0, std::uint32_t count = 1) const;
   boost::json::object info() const;
   void destroy();
   void flush();

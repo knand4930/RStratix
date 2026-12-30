@@ -255,6 +255,35 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
 
 ## Backup and recovery
 
+- **Backup of a running node** (since 0.19). Set `backup_dir`, best on another disk, then:
+
+  ```bash
+  rstratix backup start [NAME] --wait     # without --wait: rstratix backup status
+  rstratix backup list
+  rstratix backup verify DIR/NAME         # reads every file again
+  ```
+
+  The node goes on serving. It pauses one queue or partition at a time, for as long as it takes to
+  note and link its files; the copying comes afterwards, at most `backup_max_mb_per_s` (200).
+  - **What it holds:** everything confirmed before the backup began, and part of what came during it. A
+    transaction is in it as a whole or not at all. An acknowledgement or a group offset is in it only
+    together with what was published before it. So after a restore some jobs may be done a second time, as after
+    a crash.
+  - **Later backups** in the same directory link the segments that the latest one already holds, so they take
+    little space. Every backup is complete by itself; any of them can be deleted. A damaged
+    shared segment is damaged in all of them: keep copies on another machine.
+  - **Space:** the links keep segments on the disk that retention deletes meanwhile, until the backup ends.
+  - **In a cluster** back up one replica. It first catches up with the others. The backup restores
+    as a **new cluster**, not as a member of the old one:
+
+    ```bash
+    rstratix backup restore DIR/NAME --data-dir /var/lib/rstratix --new-cluster
+    ```
+
+    Start that node with its old `replication_id` and only itself in `replication_peers` and `replication_clients`, then
+    [add the other nodes](REPLICATION.md#add-remove-and-replace-replicas), which start empty. The
+    old cluster may still run: the new one does not contact it. Clients must not reach both.
+  - The cache is not in it: it lives in memory. The files are not encrypted.
 - **Consistent cold backup.** Stop the node (SIGTERM flushes everything), then
   `rstratix backup create DIR` (`--data-dir` or `--file` names the node). It copies the data
   directory and writes a manifest with the size and CRC-32C of every file. A running node
@@ -269,7 +298,7 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
     together. Never bring back one replica from an older backup: it would forget writes it
     has acknowledged. To replace one replica, start it with an empty data directory; it copies
     the data from the others.
-- **Hot backup.** Snapshot the volume (LVM, ZFS, EBS or CSI snapshot). On restore, crash
+- **Volume snapshot.** Snapshot the volume (LVM, ZFS, EBS or CSI snapshot). On restore, crash
   recovery truncates any torn tails, the same way it would after a power loss. Then run
   `rsxctl verify`.
 - **Integrity check.** `rsxctl verify` re-reads every segment and checks CRCs and offset

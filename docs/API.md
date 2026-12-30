@@ -270,5 +270,6 @@ forwarded over signed internal RPC.
 | GET, POST | `/alerts`, `/alerts/history`, `/alerts/{id}`, POST `/alerts/{id}/{ack\|resolve}`, `/alerts/rules`, `/alerts/channels`, POST `/alerts/channels/{name}/test` | `alerts.*` | alerts.read / alerts.manage |
 | GET | `/diagnostics?verify_storage=&probe_peers=`, `/diagnostics/report?download=true`, `/diagnostics/crashes`, `/diagnostics/connectivity` | `diagnostics.*` | diagnostics.run |
 | GET, PUT | `/config`, `/config/{key}`, `/config/validate`, `/config/history`, `/config/overrides`; DELETE `/config/overrides/{key}`; POST `/config/backup`, `/config/restore`, `/config/reload`; GET `/config/backups` | `config.*` | config.read / config.write |
+| GET, POST | `/backups`; GET `/backups/status`; POST body `{"name": "..."}` (optional) starts a backup of the running node | `backup.create`, `backup.status`, `backup.list` | config.read / config.write |
 | GET | `/plugins` | `plugins.list` | config.read |
 | POST | `/internal/v1/gossip`, `/internal/v1/admin` | node-to-node (HMAC-signed, never user credentials) | — |

@@ -1,5 +1,9 @@
 #include "rstratix/storage/object_store.hpp"
 #include "rstratix/broker/broker.hpp"
+
+#include "rstratix/storage/capture.hpp"
+#include <fstream>
+#include <iterator>
 #include <cstring>
 #include <tuple>
 
@@ -221,6 +225,44 @@ void Broker::replay_metadata() {
   log::info("metadata recovered: {} streams, {} queues, {} exchanges, {} pipelines ({} journal entries)",
             streams_.size(), queues_.size(), exchanges_.size(), pipelines.size(), entries.size());
   compact_metadata();
+}
+
+Broker::Captured Broker::capture_settled(storage::Capture& c) {
+  {
+    std::unique_lock lk(txn_mu_);
+    txn_cv_.wait(lk, [&] { return !txn_truncating_; });
+    txn_hold_ = true;
+  }
+  Captured out;
+  {
+    std::shared_lock lk(mu_);  // nothing is created or deleted between the list and the journal
+    for (auto& [_, s] : streams_)
+      if (!s->replicated() && s->config().replicas <= 1) out.streams.push_back({s, s->partition_count()});
+    for (auto& [_, q] : queues_)
+      if (q->config().replicas <= 1) out.queues.push_back(q);
+    c.file_if_exists(fs::path(c.data_dir()) / "meta" / "journal");
+  }
+  for (auto& q : out.queues) q->capture_settled(c);
+  return out;
+}
+
+void Broker::capture_messages(storage::Capture& c, const Captured& what) {
+  for (auto& s : what.streams) s.s->capture(c, s.partitions);
+  for (auto& q : what.queues) q->capture_messages(c);
+  // Last: a transaction of which some messages were captured is here, and is completed when
+  // the restored node starts. The file is emptied in place later: its contents are taken now.
+  std::lock_guard lk(txn_mu_);
+  if (txn_fd_ < 0) return;
+  auto path = fs::path(c.data_dir()) / "meta" / "txn.wal";
+  std::ifstream in(path, std::ios::binary);
+  std::string data((std::istreambuf_iterator<char>(in)), {});
+  data.resize(std::min<std::size_t>(data.size(), txn_bytes_));
+  c.replace(path, data);
+}
+
+void Broker::release_capture() {
+  std::lock_guard lk(txn_mu_);
+  txn_hold_ = false;
 }
 
 void Broker::compact_metadata() {
@@ -1784,7 +1826,7 @@ void Broker::recover_txns(const std::string& data) {
 
 void Broker::truncate_txn_log() {
   std::unique_lock lk(txn_mu_);
-  if (txn_fd_ < 0 || txn_keep_ || (!txn_bytes_ && txn_touched_.empty())) return;
+  if (txn_fd_ < 0 || txn_hold_ || txn_keep_ || (!txn_bytes_ && txn_touched_.empty())) return;
   txn_truncating_ = true;  // new transactions wait, so this cannot be starved
   txn_cv_.wait(lk, [&] { return txn_active_ == 0; });
   try {

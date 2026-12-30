@@ -38,6 +38,8 @@ tcp_host             = 0.0.0.0
 | `replication_tick_ms`, `replication_election_ticks` | heartbeat period (default 100 ms) and election timeout in ticks (default 10) |
 | `replication_balance_leaders` | keep the leaderships of queues and streams shared between the nodes (default false, [more](#share-the-leaderships-between-the-nodes)) |
 | `replication_fsync` | `true` (default): the Raft log is fdatasync'ed before a write is acknowledged |
+| `replication_spare` | `true` on an empty node that waits to take the place of a dead replica ([below](#let-a-spare-node-replace-a-dead-one)). Implies `replication_join` |
+| `replication_replace_after_ms` | How long a replica must be down, without a break, before a spare replaces it (default `0`: never by itself). Set it on every replica, to well above the time of a restart, e.g. `600000` |
 | `replication_join` | `true` on a node that is [added to a running cluster](#add-remove-and-replace-replicas). It waits to be added instead of starting a cluster. Only the first start looks at it |
 | `replication_snapshot_every` | Raft entries between snapshots (default 20,000). A replica further behind resynchronizes in chunks |
 | `replication_tls_cert`, `replication_tls_key`, `replication_tls_ca` | mutual TLS between replicas (TLS 1.2+); every node's certificate must be signed by the cluster CA |
@@ -464,6 +466,24 @@ rsxctl replicas            # wait for "finished": true, then stop node 1
 **Replace a dead machine:** add the new one, then remove the dead one. The writes go on
 throughout, as long as a majority is up.
 
+### Let a spare node replace a dead one
+
+Since 0.19, off by default. Start an empty node with its own unused id, the replicas plus itself in
+`replication_peers` and `replication_clients`, and `replication_spare = true`. Set
+`replication_replace_after_ms` on the replicas. `rsxctl replicas` lists the spare under `spares`.
+
+When a replica was down for that long without a break, the leader of the metadata group gives
+its place to a spare. It is the same change as `replicas add` and `replicas remove` in one: the
+dead replica loses its votes only after the spare has all data.
+
+- **It waits** while more than one replica is down, while another change is unfinished, and without a
+  spare. The time begins again when the metadata group gets a new leader.
+- **Two replicas down at once are not replaced.** That is more often a network or power problem than
+  two dead machines; decide it yourself.
+- **The dead machine** is not used any more when it comes back, and does not offer itself: it has old
+  data. Empty its `data_dir` and give it a new id to make it the next spare.
+- `down_ms` in `rsxctl replicas` shows how long a replica has been away.
+
 What happens during a change:
 
 - The new replica first copies the data without a vote, so a slow or absent one never holds
@@ -491,6 +511,20 @@ What to know:
 - **The control plane is separate:** set `cluster_seeds` on the new node as well
   ([above](#cluster-membership-and-the-control-plane)).
 - `replicas add` and `replicas remove` need the `cluster.write` capability.
+
+## Mixed versions
+
+Since 0.19 the replicas agree on a **feature level**: the entries that all of them understand.
+`feature_level` in `rsxctl replicas` shows it, `supported_level` what this node could do.
+
+- It rises by itself once every replica runs the newer version and has said so. It never falls.
+- A change that needs a higher level is refused until then, with the reason.
+- **Once it has risen, an older version cannot join.** A new replica is given data only after it has
+  confirmed the level.
+- **A node never skips an entry it does not know.** It stops the group concerned, without marking the entry as
+  done, and says so in the log; with the right version it goes on from there.
+- These rules protect upgrades from 0.19 on. Versions up to 0.18 ignore what they do not know: upgrade such a
+  cluster completely before you use new features, and do not go back to 0.18 afterwards.
 
 ## Leases and cancellation
 

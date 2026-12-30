@@ -446,10 +446,13 @@ Server configuration (local file; default ./rstratix.conf or $RSTRATIX_CONFIG)
   config file get [KEY] | set KEY VALUE | unset KEY | validate | backup | restore BACKUP   [--file F]
   config history | overrides | reset KEY | backup | backups | restore NAME    (running node)
 
-Data backup (the node must be stopped; every file is checksummed)
-  backup create DIR [--data-dir D | --file CONF]      copy the data directory, with a manifest
+Data backup (every file is checksummed)
+  backup start [NAME] [--wait]                        of the running node, into its backup_dir
+  backup status | list                                how it goes; what is in backup_dir
+  backup create DIR [--data-dir D | --file CONF]      of a stopped node: copy the data directory
   backup verify DIR                                   re-read and check every file
   backup restore DIR [--data-dir D | --file CONF]     into an empty data directory
+                 [--new-cluster [--replica-id N]]     one replica's backup becomes a new cluster of one
 
 Lifecycle
   start [SERVICE...] [--file F]   start the local node (or start services on a running node)
@@ -582,7 +585,7 @@ int main(int argc, char** argv) {
   if (cmd == "install") return cmd_install(a);
   if (cmd == "uninstall") return cmd_uninstall(a);
   if (cmd == "component") return cmd_component(a);
-  if (cmd == "backup") return cmd_backup(a);
+  if (cmd == "backup" && sub != "start" && sub != "status" && sub != "list") return cmd_backup(a);
   if (cmd == "update" || cmd == "upgrade") return cmd_update(a);
   if (cmd == "config" && sub == "show") {
     Args b = a;
@@ -693,6 +696,17 @@ int main(int argc, char** argv) {
     if (sub == "history") return table(v, {{"TIME", "ts_ms", time_col}, {"ACTION", "action"}, {"KEY", "key"}, {"VALUE", "value"}, {"OLD", "old"}, {"BY", "by"}}, a), 0;
     if (sub == "backups") return table(v, {{"BACKUP", "name"}, {"BYTES", "bytes"}}, a, "(no backups)"), 0;
     return print_json(v), 0;
+  }
+  if (cmd == "backup") {
+    if (sub == "list")
+      return table(api.call("GET", "/api/v1/backups"), {{"BACKUP", "name"}, {"CREATED", "created_ms", time_col}, {"FILES", "files"}, {"BYTES", "bytes"}, {"VERSION", "version"}, {"PROBLEM", "error"}}, a, "(no backups)"), 0;
+    auto v = sub == "start" ? api.call("POST", "/api/v1/backups", json::object{{"name", a.pos.size() > 2 ? a.pos[2] : ""}}) : api.call("GET", "/api/v1/backups/status");
+    while (a.has("wait") && (v.as_object()["state"] == "capturing" || v.as_object()["state"] == "copying")) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      v = api.call("GET", "/api/v1/backups/status");
+    }
+    print_json(v);
+    return v.as_object()["state"] == "failed" ? 1 : 0;
   }
   if (cmd == "config" && sub == "reset") return api.call("DELETE", "/api/v1/config/overrides/" + arg(2, "key")), std::cout << "override removed\n", 0;
   if (cmd == "config" && sub == "backup") return print_json(api.call("POST", "/api/v1/config/backup")), 0;

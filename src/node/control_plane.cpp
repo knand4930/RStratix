@@ -983,6 +983,16 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
                                     {"systemd", std::getenv("INVOCATION_ID") != nullptr},
                                     {"pid", static_cast<std::int64_t>(::getpid())}});
   }
+  if (op == "backup.create" || op == "backup.status" || op == "backup.list") {
+    if (auto r = need(who, op == "backup.create" ? cap::config_write : cap::config_read); !r) return std::unexpected(r.error());
+    if (op == "backup.status") return json::value(backup_->status());
+    if (op == "backup.create") {
+      auto r = backup_->start(name, who.name);
+      return r ? Result<json::value>(json::value(std::move(*r))) : std::unexpected(r.error());
+    }
+    auto r = backup_->list();
+    return r ? Result<json::value>(json::value(std::move(*r))) : std::unexpected(r.error());
+  }
   if (op == "config.reset" || op == "config.backup" || op == "config.restore") {
     if (auto r = need(who, cap::config_write); !r) return std::unexpected(r.error());
     if (op == "config.reset") {
@@ -1165,6 +1175,9 @@ std::optional<http::ApiReply> Runtime::handle_api(const http::ApiRequest& req, c
   else if (is("GET", 2, {"config", "history"})) op = with_query({{"op", "config.history"}});
   else if (is("GET", 2, {"config", "overrides"})) op = {{"op", "config.overrides"}};
   else if (is("DELETE", 3, {"config", "overrides", nullptr})) op = {{"op", "config.reset"}, {"key", R[2]}};
+  else if (is("POST", 1, {"backups"})) op = {{"op", "backup.create"}, {"name", jsonu::str(body, "name")}};
+  else if (is("GET", 1, {"backups"})) op = {{"op", "backup.list"}};
+  else if (is("GET", 2, {"backups", "status"})) op = {{"op", "backup.status"}};
   else if (is("POST", 2, {"config", "backup"})) op = {{"op", "config.backup"}};
   else if (is("POST", 2, {"config", "reload"})) op = {{"op", "config.reload"}};
   else if (is("GET", 1, {"system"})) op = {{"op", "system.info"}};

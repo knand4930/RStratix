@@ -303,7 +303,16 @@ int cmd_backup(const Args& a) {
   // Segments in an object store belong into the backup: --file says how to reach it.
   storage::ObjectStore::instance().configure({c.tier_s3_endpoint, c.tier_s3_region, c.tier_s3_credentials_file, c.tier_s3_ca_file, c.tier_cache_bytes});
   std::vector<std::string> problems;
-  auto r = sub == "create" ? ops::create_backup(data, a.pos[2]) : sub == "verify" ? ops::verify_backup(a.pos[2], &problems) : ops::restore_backup(a.pos[2], data);
+  std::function<void(const ops::BackupInfo&)> finish;
+  if (a.has("new-cluster"))
+    finish = [&](const ops::BackupInfo& i) {
+      auto id = a.has("replica-id") ? std::strtoull(a.get("replica-id").c_str(), nullptr, 10) : i.replica;
+      if (!id) throw std::runtime_error("--replica-id N is needed: the replication_id of the node that this backup is from");
+      ops::make_new_cluster(fs::path(data) / "raft", id);
+      std::cout << "replica " << id << " is now a cluster of its own. Start it with replication_id=" << id
+                << " and only itself in\nreplication_peers and replication_clients; then add the others: rstratix replicas add (they start empty)\n";
+    };
+  auto r = sub == "create" ? ops::create_backup(data, a.pos[2]) : sub == "verify" ? ops::verify_backup(a.pos[2], &problems) : ops::restore_backup(a.pos[2], data, finish);
   for (auto& p : problems) std::cerr << "  " << p << "\n";
   if (!r) die(r.error().message);
   if (a.get("output") == "json") {
@@ -316,7 +325,7 @@ int cmd_backup(const Args& a) {
   if (sub == "verify") std::cout << "backup is intact (" << what << ", written by RStratix " << r->version << ")\n";
   if (sub == "restore") std::cout << "restored " << a.pos[2] << " to " << data << " (" << what << "); the files belong to the user that ran this\n";
   if (!r->clean) std::cout << "note: the node had not shut down cleanly; it recovers when it starts\n";
-  if (r->replicated && sub != "verify")
+  if (r->replicated && sub != "verify" && !finish)
     std::cout << "note: this node replicates data. Restore the backups of all replicas together; to replace one\n"
                  "replica, start it with an empty data directory instead and it copies the data from the others\n";
   return 0;

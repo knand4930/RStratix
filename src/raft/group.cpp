@@ -4,6 +4,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <future>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -75,36 +76,6 @@ boost::json::object GroupStatus::to_json() const {
                                                                     {"histogram", std::move(hist)}}}};
 }
 
-namespace {
-
-constexpr std::uint8_t kWrapVersion = 1;
-
-std::string wrap_snapshot(const std::map<NodeId, std::string>& addrs, const std::string& user) {
-  std::string out;
-  Writer w(out);
-  w.u8(kWrapVersion);
-  w.varint(addrs.size());
-  for (auto& [id, a] : addrs) {
-    w.varint(id);
-    w.str(a);
-  }
-  w.str(user);
-  return out;
-}
-
-void unwrap_snapshot(const std::string& data, std::map<NodeId, std::string>& addrs, std::string& user) {
-  Reader r(data);
-  if (r.u8() != kWrapVersion) throw DecodeError("raft group: unknown snapshot wrapper version");
-  auto n = r.varint();
-  for (std::uint64_t i = 0; i < n; ++i) {
-    auto id = r.varint();
-    addrs[id] = r.str();
-  }
-  user = r.str();
-}
-
-}  // namespace
-
 struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
   Impl(asio::any_io_executor exec, Transport& t, GroupOptions o, StateMachine& s)
       : strand(asio::make_strand(exec)), transport(t), opts(std::move(o)), sm(s), timer(strand) {}
@@ -119,6 +90,9 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
 
   // ---- strand state
   bool stopped = false;
+  std::map<NodeId, std::int64_t> heard;  // since this node leads (monotonic ms)
+  std::int64_t leads_since = 0;
+  bool held = false, held_broken = false;  // a backup is being captured
   std::uint64_t applied = 0, applied_term = 0, snap_index = 0, replay_upto = 0;
   bool replayed = false;
   std::string snap_data;  // wrapped state at snap_index (fills outgoing snapshot messages)
@@ -245,7 +219,10 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
       for (auto& p : props) finish(p.cb, Result{ProposeStatus::stopped, 0, 0, 0});
       return;
     }
-    for (auto& m : msgs) node->step(m);
+    for (auto& m : msgs) {
+      heard[m.from] = mono_us() / 1000;
+      node->step(m);
+    }
     for (auto& p : props) {
       ++metrics.proposals;
       if (p.admit && !p.admit()) {
@@ -333,6 +310,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     applied_term = s.term;
     snap_data = s.data;
     pending_snap.reset();
+    held_broken = true;
     ++metrics.snapshots_installed;
     while (!waiters.empty() && waiters.begin()->first <= s.index) {
       auto w = std::move(waiters.begin()->second);
@@ -395,6 +373,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
       waiters.clear();
       for (auto& [idx, w] : ws) fail(w, ProposeStatus::leadership_lost, leader);
     }
+    if (role == Role::leader && last_role != Role::leader) heard.clear(), leads_since = mono_us() / 1000;
     bool campaigning = role == Role::pre_candidate || role == Role::candidate;
     bool was_campaigning = last_role == Role::pre_candidate || last_role == Role::candidate;
     if (campaigning && !was_campaigning) ++metrics.elections_started;
@@ -430,7 +409,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
   }
 
   void maybe_compact() {
-    if (opts.compact_every == 0 || stopped) return;
+    if (opts.compact_every == 0 || stopped || held) return;
     if (!pending_snap && applied >= snap_index + opts.compact_every) {
       PendingSnap ps{applied, applied_term, std::vector<NodeId>(node->voters().begin(), node->voters().end()),
                      std::vector<NodeId>(node->learners().begin(), node->learners().end()),
@@ -489,7 +468,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
     s.voters = ns.voters;
     s.learners = ns.learners;
     for (auto& p : ns.progress)
-      if (p.id != ns.id) s.peers.push_back({p.id, p.match, ns.last_index > p.match ? ns.last_index - p.match : 0, p.active, p.can_vote, p.state});
+      if (p.id != ns.id) s.peers.push_back({p.id, p.match, ns.last_index > p.match ? ns.last_index - p.match : 0, p.active, p.can_vote, p.state, heard.contains(p.id) ? heard.at(p.id) : leads_since});
     s.stopped = stopped;
     s.pending_proposals = waiters.size();
     s.syncs = storage->syncs();
@@ -562,6 +541,61 @@ void Group::transfer_leadership(NodeId to) {
 
 void Group::campaign() {
   impl_->post_op([](Impl& s) { s.node->campaign(); });
+}
+
+namespace {
+// Runs `f` on the strand and waits; after `wait` it is given up and will not run any more.
+template <class Strand>
+bool run_on(Strand& strand, std::function<bool()> f, std::chrono::milliseconds wait) {
+  struct Shared {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false, given_up = false, result = false;
+    std::exception_ptr error;
+  };
+  auto s = std::make_shared<Shared>();
+  asio::post(strand, [s, f = std::move(f)] {
+    std::lock_guard lk(s->mu);  // held while it runs: it is not given up in the middle
+    if (s->given_up) return;
+    try {
+      s->result = f();
+    } catch (...) {
+      s->error = std::current_exception();
+    }
+    s->done = true;
+    s->cv.notify_all();
+  });
+  std::unique_lock lk(s->mu);
+  if (!s->cv.wait_for(lk, wait, [&] { return s->done; })) {
+    s->given_up = true;
+    return false;
+  }
+  if (s->error) std::rethrow_exception(s->error);
+  return s->result;
+}
+}  // namespace
+
+bool Group::hold(std::function<void(std::uint64_t)> now, std::chrono::milliseconds wait) {
+  return run_on(impl_->strand, [i = impl_, now = std::move(now)] {
+    if (i->stopped) return false;
+    i->held = true;
+    i->held_broken = false;
+    now(i->applied);
+    return true;
+  }, wait);
+}
+
+bool Group::capture(storage::Capture& c, std::function<void()> more, std::chrono::milliseconds wait) {
+  return run_on(impl_->strand, [i = impl_, &c, more = std::move(more)] {
+    if (i->stopped || !i->held || i->held_broken) return false;
+    i->storage->capture(c);
+    if (more) more();
+    return true;
+  }, wait);
+}
+
+void Group::release() {
+  impl_->post_op([](Impl& s) { s.held = false; });
 }
 
 void Group::stop() { impl_->request_stop(); }

@@ -224,6 +224,21 @@ class Broker {
   boost::json::object overview() const;
   boost::json::object verify();  // CRC-verify every persistent log
   void compact_metadata();
+  // A backup while the node runs. What says "done" is captured first (acknowledgements,
+  // offsets of consumer groups), the messages after that, the transactions last. So a message
+  // that was acknowledged because its result had been published elsewhere is never in the
+  // backup without that result; one in between is delivered again, as after a crash.
+  struct Captured {
+    struct StreamPart {
+      std::shared_ptr<Stream> s;
+      std::uint32_t partitions = 0;
+    };
+    std::vector<StreamPart> streams;  // of this node alone, not the replicated ones
+    std::vector<std::shared_ptr<Queue>> queues;
+  };
+  Captured capture_settled(storage::Capture& c);  // transactions stay in their log from here on
+  void capture_messages(storage::Capture& c, const Captured& what);
+  void release_capture();
   const std::string& node_id() const { return node_id_; }
 
  private:
@@ -293,6 +308,7 @@ class Broker {
   std::condition_variable txn_cv_;
   std::size_t txn_active_ = 0;
   bool txn_truncating_ = false;
+  bool txn_hold_ = false;  // a backup is being captured: nothing leaves the log
   bool txn_offsets_ = false;  // group offsets were committed since the last truncation
   bool txn_keep_ = false;  // a committed item could not be applied: recovery needs the log
   std::map<std::string, std::shared_ptr<std::mutex>> txn_queue_mu_;

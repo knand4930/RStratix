@@ -21,6 +21,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/json.hpp>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -29,6 +30,10 @@
 
 #include "rstratix/raft/raft.hpp"
 #include "rstratix/raft/transport.hpp"
+
+namespace rstratix::storage {
+class Capture;
+}
 
 namespace rstratix::raft {
 
@@ -96,6 +101,8 @@ struct GroupStatus {
     std::uint64_t match = 0, lag = 0;
     bool active = false, can_vote = false;
     std::string state;
+    // When this leader last heard from it, or began to lead if that was later (monotonic ms).
+    std::int64_t heard_ms = 0;
   };
   std::vector<Peer> peers;  // leader only
   bool stopped = false;
@@ -139,6 +146,14 @@ class Group {
   void campaign();
   // Fails pending proposals with `stopped`, stops ticking and detaches from the
   // transport. Blocks until done unless called on the group's strand.
+  // A backup of the running group. hold(): `now` runs on the strand and is told the index
+  // applied last; from then on the log is not compacted. capture(): the group's files, and
+  // `more` (the state machine's) at the same moment; false when they no longer continue what
+  // hold() saw, because a snapshot of the leader was installed. Both false: stopped, or busy
+  // for longer than `wait`. release() ends the hold.
+  bool hold(std::function<void(std::uint64_t applied)> now, std::chrono::milliseconds wait);
+  bool capture(storage::Capture& c, std::function<void()> more, std::chrono::milliseconds wait);
+  void release();
   void stop();
 
   GroupStatus status() const;

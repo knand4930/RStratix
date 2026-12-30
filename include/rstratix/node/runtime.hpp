@@ -20,6 +20,7 @@
 #include "rstratix/broker/admin.hpp"
 #include "rstratix/broker/broker.hpp"
 #include "rstratix/node/federation.hpp"
+#include "rstratix/node/online_backup.hpp"
 #include "rstratix/node/replication.hpp"
 #include "rstratix/node/transactions.hpp"
 #include "rstratix/common/config.hpp"
@@ -317,6 +318,7 @@ class Runtime {
   std::unique_ptr<Broker> broker_;
   std::unique_ptr<ReplicatedTransactions> txns_;  // outlives repl_, which may still answer it
   std::unique_ptr<Replication> repl_;  // Raft-replicated queues (replication_id != 0)
+  std::unique_ptr<OnlineBackup> backup_;
   std::unique_ptr<Federation> federation_;  // links pulling remote streams/queues
   std::shared_ptr<auth::TokenStore> tokens_;
   std::unique_ptr<auth::CompositeAuth> auth_;
