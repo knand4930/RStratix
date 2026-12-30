@@ -193,6 +193,10 @@ Done (v0.5):
   - a second cluster follows the streams of the first and can take over ([FEDERATION.md](FEDERATION.md#a-standby-cluster-mirror-mode));
   - login with OpenID Connect tokens on every protocol, `OAUTHBEARER` for Kafka clients
     ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect));
+  - encryption of stored data with AES-256-GCM, with keys that change while the node runs
+    ([OPERATIONS.md](OPERATIONS.md#encryption-at-rest));
+  - compression of closed stream segments, `storage_compression = lz4`, off by default
+    ([OPERATIONS.md](OPERATIONS.md#compression));
   - snapshots of the cache, so that it is warm after a restart ([CACHE.md](CACHE.md#snapshots));
   - **security fix:** with one surface set to `required` but neither `auth_required` nor `auth_file`, a node accepted
     everyone as administrator. Until 0.18.0, also set `auth_required = true`;
@@ -202,8 +206,10 @@ Done (v0.5):
 Next:
 
 - 24-hour runs with replicated streams, Kafka transactions and tiering (those with queues
-  [passed](benchmarks/reliability.md#passed-0170)), and compare with
-  other brokers with copies on several machines.
+  [passed](benchmarks/reliability.md#passed-0170)).
+- Faster replicated queues and streams when every message is flushed first: Redpanda is 19 to 113 % ahead
+  ([measured](benchmarks/comparison.md#three-copies-on-three-machines-2026-12-30)). Candidates: go on while a flush runs, write small batches
+  once, give workers new jobs before their acknowledgements are on a majority.
 - Fewer, larger flushes for queues with many shards, `fsync=always` and large messages ([why](benchmarks/comparison.md#more-shards)).
 - Queues that remember the ids of finished jobs across a restart ([API.md](API.md#configuration-objects)).
 - Subject capture on replicated streams.

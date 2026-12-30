@@ -432,7 +432,6 @@ storage::Codec Broker::codec_for(const Stream& s) {
 }
 
 void Broker::rewrite_segments(std::stop_token st) {
-  bool keys = config().encryption_rewrite;
   auto begun = std::chrono::steady_clock::now();
   std::uint64_t done = 0;
   std::mutex m;
@@ -450,10 +449,15 @@ void Broker::rewrite_segments(std::stop_token st) {
     std::unique_lock lk(m);
     if (due > now) cv.wait_until(lk, st, due, [] { return false; });
   };
-  for (auto& s : streams())
-    if (auto codec = codec_for(*s); keys || codec != storage::Codec::none) s->rewrite_segments({keys, codec, pace}, st);
-  if (!keys) return;
-  for (auto& q : queues()) q->rewrite_segments(pace, st);
+  // In turns: one that is written to all the time always has another segment to give.
+  for (std::size_t n = 1; n && !st.stop_requested();) {
+    n = 0;
+    bool keys = config().encryption_rewrite;
+    for (auto& s : streams())
+      if (auto codec = codec_for(*s); keys || codec != storage::Codec::none) n += s->rewrite_segments({keys, codec, pace}, st);
+    if (!keys) continue;
+    for (auto& q : queues()) n += q->rewrite_segments(pace, st);
+  }
 }
 
 void Broker::run_housekeeping(std::int64_t now, bool compact_streams, bool move_segments) {
@@ -1776,6 +1780,7 @@ Result<void> Broker::set_config(const std::string& key, const std::string& value
   if (!Config::is_dynamic(key)) return err(Errc::invalid_argument, key + " is not a dynamic setting (restart required)");
   if (key == "cache_eviction_policy" && !cache::parse_policy(value))
     return err(Errc::invalid_argument, "cache_eviction_policy must be one of noeviction, allkeys-lru, allkeys-lfu, allkeys-random, volatile-lru, volatile-lfu, volatile-random, volatile-ttl");
+  if (key == "storage_compression" && !storage::codec_of(value)) return err(Errc::invalid_argument, "storage_compression must be off|lz4");
   std::lock_guard lk(cfg_mu_);
   if (!cfg_.set(key, value)) return err(Errc::invalid_argument, "invalid value for " + key);
   if (key.starts_with("cache_") || key == "max_memory") apply_cache_settings();

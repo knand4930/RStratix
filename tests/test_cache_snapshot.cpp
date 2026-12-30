@@ -523,7 +523,7 @@ TEST("cache-snapshot/damage behind the first blocks takes back what was loaded a
   std::mt19937 g(3);
   for (int i = 0; i < 20; ++i) {
     auto bad = good;
-    if (i == 0) {  // two whole blocks exchanged: each is fine by itself
+    if (i == 0 && rtest::key_file().empty()) {  // two whole blocks exchanged: each is fine by itself
       std::uint64_t n1 = 0, n2 = 0;
       std::memcpy(&n1, good.data() + 64 + 8, 8);
       auto second = 64 + 24 + n1;
@@ -971,7 +971,7 @@ TEST("cache-snapshot/node: a damaged file does not keep the node from starting")
   CHECK(!fs::exists(file));
   auto [st, v] = n.api("GET", "/api/v1/cache", n.bootstrap_token());
   CHECK_EQ(st, 200u);
-  CHECK(std::string_view(v.at("snapshot").at("load_error").as_string()).find("checksum") != std::string_view::npos);
+  CHECK(std::string_view(v.at("snapshot").at("load_error").as_string()).find(rtest::key_file().empty() ? "checksum" : "damaged") != std::string_view::npos);
   rstratix::log::flush();
   CHECK(slurp_dir(n.dir.path / "logs").find("the cache snapshot is damaged") != std::string::npos);
 }

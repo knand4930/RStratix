@@ -162,10 +162,15 @@ class Kc {  // one connection
     g.start = in.i64();
     in.count(), in.i32();
     std::vector<Batch> bs;
-    auto e = decode_batches(in.bytes(), 1 << 30, bs);
+    auto raw = in.bytes();
+    auto e = decode_batches(raw, 1 << 30, bs);
     CHECK(!e);
-    for (auto& b : bs)
-      for (auto& m : b.messages) g.ms.push_back(m);
+    In heads(raw);
+    for (auto& b : bs) {
+      auto offset = static_cast<std::uint64_t>(heads.i64());  // the decoder is for producers and leaves it out
+      heads.raw(static_cast<std::size_t>(heads.i32()));
+      for (auto& m : b.messages) g.ms.push_back(m), g.ms.back().offset = offset++;
+    }
     return g;
   }
   std::pair<std::int64_t, std::int16_t> init(std::optional<std::string> tid, std::int16_t* code = nullptr) {
@@ -755,6 +760,7 @@ TEST("kafka/consumers read compressed segments, from any offset and by time") {
     for (int at = start; at < 6000;) {
       auto g = c.fetch("t", 0, at, 0, 50'000);
       CHECK(g.code == 0 && !g.ms.empty());
+      if (static_cast<int>(g.ms.back().offset) < at) throw rtest::Failure(std::format("asked for {}, got {} to {}", at, g.ms.front().offset, g.ms.back().offset));
       for (auto& m : g.ms) {
         if (static_cast<int>(m.offset) < at) continue;  // the batch may begin before
         CHECK_EQ(static_cast<int>(m.offset), at);

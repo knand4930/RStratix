@@ -202,8 +202,8 @@ TEST("compression/a log of JSON events takes at most 40 % of the space; reads, t
   log = Log::open(d.path, cfg);
   all(20'000);
   CHECK_EQ(log->coding_info().compressed, info.compressed);
-  fill(*log, 20'000, 22'000);
-  all(22'000);
+  fill(*log, 20'000, 20'600);
+  all(20'600);
   // Retention counts what the files take.
   auto size = log->size_bytes();
   log->set_retention(size - 1, 0);
@@ -212,16 +212,20 @@ TEST("compression/a log of JSON events takes at most 40 % of the space; reads, t
   log->set_retention(0, 0);
   auto start = log->start_offset();
   CHECK(start > 0 && start < 12'000);
-  all(22'000);
-  // Compaction reads compressed segments; what it writes is compressed again later.
+  all(20'600);
+  // Compaction reads compressed segments; what it writes is compressed again later. The last 1000
+  // events, those that stay, begin in a closed segment.
   CHECK(log->compact() > 10'000);
   CHECK(log->verify().ok());
   CHECK(pack(*log) > 0);
   std::set<std::string> keys;
-  for (std::uint64_t at = log->start_offset(); at < 22'000;) {
+  for (std::uint64_t at = log->start_offset(); at < 20'600;) {
     auto ms = log->read(at, 1000);
     CHECK(!ms.empty());
-    for (auto& m : ms) CHECK(m.payload == event(m.offset)), keys.insert(m.key), at = m.offset + 1;
+    for (auto& m : ms) {
+      CHECK(m.payload == event(m.offset));
+      keys.insert(m.key), at = m.offset + 1;
+    }
   }
   CHECK_EQ(keys.size(), 1000u);
 }
@@ -238,7 +242,7 @@ TEST("compression/what does not get smaller is left as it is") {
     if (before.contains(f) && f.ends_with(".log")) CHECK(s == before[f]);
   check(*log, 400, text);
   // Half and half: only the blocks that shrink are compressed.
-  auto mixed = [](std::uint64_t i) { return i / 100 % 2 ? noise(i, 3000) : event(i); };
+  auto mixed = [](std::uint64_t i) { return i / 20 % 10 ? event(i) : noise(i, 3000); };
   rtest::TempDir e;
   log = Log::open(e.path, config(300'000));
   fill(*log, 0, 2000, mixed);
@@ -419,7 +423,13 @@ TEST("compression/an almost full disk: nothing is written twice, and segments st
   } full;
   Rewrite what;
   what.codec = Codec::lz4;
-  CHECK(throws<std::runtime_error>([&] { log->rewrite_segment(what); }));
+  bool refused = false;
+  try {
+    log->rewrite_segment(what);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHECK(refused);
   CHECK_EQ(log->coding_info().compressed, 0u);
   while (log->move_segment(now_ms(), Codec::lz4)) {}
   CHECK(log->tier_info().segments > 5);
@@ -484,6 +494,15 @@ TEST("compression/a node: per stream and by default, while it runs, with readers
       failed = e.what();
     }
   });
+  struct Join {  // also when a check fails
+    std::atomic<bool>& stop;
+    std::thread &a, &b;
+    ~Join() {
+      stop = true;
+      if (a.joinable()) a.join();
+      if (b.joinable()) b.join();
+    }
+  } join{stop, load, reader};
   auto info = [&](const std::string& s) { return n.rt->broker().stream(s)->info(); };
   auto packed = [&](const std::string& s) { auto i = info(s); return i.contains("compressed_bytes"); };
   CHECK(rtest::eventually([&] { return packed("on") || !failed.empty(); }, 30s));

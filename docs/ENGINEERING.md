@@ -570,3 +570,17 @@ frame says which codec it uses. Positions count the contents, so indexes, the Ra
   in place. Whenever the process ends, there is one complete segment under its name; a copy that was not finished is deleted at the next start.
 - **A backup, a reader or `held/`** that has the old file open or linked keeps it.
 - **Not compressed:** the active segment, queues, Raft logs, and traffic between nodes.
+- **Turns:** each stream and queue gives one segment per partition and turn. One that is written to all the time does not keep the others waiting.
+
+Measured on 2026-12-30 with 5 million JSON events of 393 bytes on average (order events with ids, times and prices that differ), on three
+machines with 2 processors and an SSD volume each. Median of 9 runs each, taken in turns:
+
+| | off | `lz4` | |
+|---|---|---|---|
+| space on disk, once the closed segments are done | 2,010 MB | 704 MB | 35 % |
+| publishing at full speed, compression at work | 895k/s | 850k/s | −5 % |
+| reading everything at full speed meanwhile | 2.00M/s | 1.90M/s | −5 % |
+| processor time of the node for all of it | 4.7 s | 17 s | about 6 s per GB of events |
+
+With `segment_bytes` of 64 MiB; at the default limit of 50 MB/s the work took 42 s. Data of another kind shrinks more or less than this.
+Repeat it: `rstratix-bench --only=stream --json --compression=lz4`.

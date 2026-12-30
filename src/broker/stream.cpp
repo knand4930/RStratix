@@ -947,23 +947,20 @@ std::size_t Stream::rewrite_segments(const storage::Rewrite& what, std::stop_tok
     if (what.pace) what.pace(bytes);
   };
   std::size_t n = 0;
-  for (std::uint32_t p = 0;; ++p)
-    for (;;) {
-      std::shared_lock lk(mu_);  // given up between segments, and when somebody wants to change the stream
-      if (p >= parts_.size() || st.stop_requested()) return n;
-      try {
-        if (!parts_[p]->rewrite_segment(mine)) break;
-        ++n;
-      } catch (const GiveUp&) {
-        return n;  // later
-      } catch (const std::exception& e) {
-        if (st.stop_requested()) return n;
-        static auto& errors = metrics::Registry::global().counter("rstratix_storage_rewrite_errors_total", "", "Segments that could not be written again (they stay as they are)");
-        errors.inc();
-        log::error("stream {}: writing a segment again failed, it stays as it is: {}", cfg_.name, e.what());
-        break;
-      }
+  for (std::uint32_t p = 0;; ++p) {
+    std::shared_lock lk(mu_);  // given up between segments, and when somebody wants to change the stream
+    if (p >= parts_.size() || st.stop_requested()) return n;
+    try {
+      n += parts_[p]->rewrite_segment(mine);
+    } catch (const GiveUp&) {
+      return n;  // later
+    } catch (const std::exception& e) {
+      if (st.stop_requested()) return n;
+      static auto& errors = metrics::Registry::global().counter("rstratix_storage_rewrite_errors_total", "", "Segments that could not be written again (they stay as they are)");
+      errors.inc();
+      log::error("stream {}: writing a segment again failed, it stays as it is: {}", cfg_.name, e.what());
     }
+  }
 }
 
 Result<void> Stream::purge(std::optional<std::uint64_t> up_to) {

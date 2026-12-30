@@ -1743,10 +1743,10 @@ std::size_t Queue::rewrite_segments(const std::function<void(std::size_t)>& pace
   lk.unlock();
   std::size_t n = 0;
   try {
-    while (!st.stop_requested() && store_->rewrite_segment({true, storage::Codec::none, [&](std::size_t bytes) {
+    n += !st.stop_requested() && store_->rewrite_segment({true, storage::Codec::none, [&](std::size_t bytes) {
       if (destroying_) throw std::runtime_error("the queue is being deleted");
       if (pace) pace(bytes);
-    }})) ++n;
+    }});
   } catch (const std::exception& e) {
     if (!st.stop_requested() && !destroying_) log::error("queue {}: writing a segment again failed, it stays as it is: {}", name_, e.what());
   }

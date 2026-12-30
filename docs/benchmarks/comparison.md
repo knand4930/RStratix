@@ -19,6 +19,91 @@ the limits of the measurements themselves.
 The newest measurements come first. The [older matrix](#results) (0.6.0, 2026-12-02/03)
 covers more processor and memory limits and larger messages.
 
+## Three copies on three machines, 2026-12-30
+
+The first comparison with replication: every message is on three machines, and a majority must have it before the
+producer gets its confirmation. RStratix is the code for 0.19.
+
+**Result**
+
+- **Flushed on a majority first** (the default of RStratix, Redpanda and RabbitMQ): **Redpanda is faster than RStratix in all four
+  throughput tests**, by 19 % and 34 % for events and by 113 % and 40 % for jobs. RStratix is 2 to 6 times as fast as RabbitMQ.
+- **In the memory of a majority, flushed later** (the default of Kafka and NATS): RStratix has 2.3 and 2.8 times Kafka's throughput for
+  events. For small jobs Kafka is 35 % ahead, for 4 KiB jobs they are equal.
+- **Delay at 10,000 messages/s:** with flushes RStratix has the lowest p50 and p99 for small events. For small jobs RabbitMQ's
+  p99 is lower, for 4 KiB events Redpanda's p50 and p99, for 4 KiB jobs RabbitMQ's. Without flushes RStratix has the lowest p50 and p99 in all four.
+- **Processor time at that rate:** with flushes RStratix needs a fifth of Redpanda's. Without, it needs 2 to 4.5 times Kafka's.
+- **Nothing was lost, doubled or refused** by any broker, except that NATS with `sync_interval: always` did not finish (†).
+
+### Throughput with three copies
+
+Messages per second, median of 4 runs, lowest and highest in brackets.
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| *Flushed on a majority before the confirmation* | | | | |
+| RStratix | 137k [135k–140k] | 51k [50k–52k] | 216k [210k–218k] | 61k [59k–63k] |
+| Redpanda | **163k [160k–166k]** | **68k [67k–70k]** | **460k [445k–478k]** | **85k [84k–87k]** |
+| RabbitMQ | 24k [24k–24k] | 16k [16k–16k] | 46k [46k–47k] | 28k [27k–28k] |
+| NATS JetStream, `sync_interval: always` | 59k [55k–64k] | 14k [3.1k–16k] † | 6.1k [6.1k–6.3k] † | 3.0k [3.0k–11k] † |
+| Kafka, `log.flush.interval.messages=1` | 38k [37k–38k] | 6.8k [6.7k–6.9k] | 1.5k [1.0k–1.9k] | 16k [16k–17k] |
+| *In the memory of a majority before the confirmation* | | | | |
+| RStratix, `replication_fsync = false` | **495k [448k–536k]** | **98k [97k–103k]** | 488k [461k–502k] | 77k [76k–82k] |
+| Kafka, its defaults | 215k [202k–224k] | 35k [34k–36k] | **658k [486k–707k]** | **78k [77k–81k]** |
+| NATS JetStream, its defaults | 181k [161k–201k] | 58k [52k–61k] | 117k [107k–124k] | 52k [49k–57k] |
+
+† In some or all runs a few of the messages (at most some hundred of a million) had not been delivered 120 s after the last one was sent. We stopped waiting; this
+does not show that they were lost. The rate of such a run includes these 120 s, so without them it would be several times higher. Nobody runs Kafka with this setting for speed: Kafka relies on copies in memory.
+
+### Delay at 10,000 messages/s with three copies
+
+From sending to the consumer: p50 / p99 / p99.9 in ms.
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| *Flushed on a majority before the confirmation* | | | | |
+| RStratix | **2.3 / 4.6 / 6.1** | 5.1 / 13 / 28 | **3.0** / 6.6 / 14 | 6.3 / 37 / 63 |
+| Redpanda | 3.6 / 6.2 / 17 | **4.4 / 7.2 / 17** | 4.1 / 84 / 152 | 6.6 / 85 / 155 |
+| RabbitMQ | 4.6 / 8.5 / 24 | 6.7 / 54 / 66 | 4.0 / **5.6 / 7.1** | **4.8 / 14 / 40** |
+| NATS JetStream, `sync_interval: always` ‡ | 52 / 110 / 199 | 104 / 249 / 279 | 143 / 267 / 301 | 159 / 299 / 331 |
+| *In the memory of a majority before the confirmation* | | | | |
+| RStratix, `replication_fsync = false` | **0.43 / 1.8 / 9.4** | **0.54 / 28 / 50** | **0.38 / 1.1 / 2.7** | **0.50 / 18 / 38** |
+| Kafka, its defaults | 1.7 / 4.4 / 23 | 2.2 / 35 / 59 | 2.6 / 85 / 157 | 2.7 / 83 / 155 |
+| NATS JetStream, its defaults | 25 / 50 / 50 | 26 / 50 / 51 | 96 / 189 / 191 ‡ | 97 / 190 / 193 ‡ |
+
+‡ below 9,900 messages/s. Kafka with a flush per message did not reach the rate and is left out. The p99 of Kafka and Redpanda for jobs includes
+the first moments after their consumers were given partitions.
+
+Processor time of the three nodes together, in seconds, for these 80,000 messages (the whole machines, so the operating system is in it):
+
+| Broker | events, 256 B | events, 4 KiB | jobs, 256 B | jobs, 4 KiB |
+|---|---|---|---|---|
+| RStratix | 5.4 | 6.9 | 6.2 | 8.2 |
+| Redpanda (it polls instead of sleeping) | 27.9 | 29.3 | 44.9 | 45.0 |
+| RabbitMQ | 19.1 | 24.9 | 15.7 | 20.0 |
+| RStratix, `replication_fsync = false` | 20.1 | 22.6 | 25.4 | 24.4 |
+| Kafka, its defaults | 5.8 | 5.1 | 9.5 | 11.1 |
+| NATS JetStream, its defaults | 25.2 | 26.6 | 25.5 | 26.6 |
+
+### Why RStratix is behind Redpanda here
+
+Read from the code, not yet proven by a change:
+
+- A replicated queue or partition waits for one flush at a time, and a confirmation that arrives meanwhile is only looked at afterwards.
+- Payloads below 1 KiB are still written twice on each node ([ENGINEERING.md](../ENGINEERING.md#large-messages-are-written-once)).
+- A worker gets new jobs only when its acknowledgements are stored on a majority.
+- Redpanda had 8 partitions for jobs, with leaders on all three machines. The RStratix queue had one leader.
+
+### Setup with three copies
+
+- **Machines:** three nodes with 2 processors (AMD EPYC 9V45) and 8 GB, clients on a fourth with 4 processors and 16 GB. Azure, one zone, Ubuntu 24.04. TCP round trip 0.14 ms.
+- **Disk of each node:** Premium SSD v2 with 8,000 operations/s and 234 MB/s. We measured 2.0 ms for a small flushed write and 339 MB/s for one direct writer.
+- **Versions:** Kafka 4.4.0, Redpanda 26.3.1, RabbitMQ 4.4.2 (official container image), NATS 2.15.3. Pulsar was not measured.
+- **Settings:** three copies, two must have a message. Kafka `acks=all`, `min.insync.replicas=2`; RabbitMQ quorum queues.
+- **Workloads and clients** as [below](#setup). 1M messages of 256 B, 500,000 of 4 KiB; a tenth of it for Kafka with a flush per message. RStratix's events are a stream that is written and read at its leader.
+- **Order:** all brokers one after the other, 2 runs each, then again in reverse. Every broker started on an empty disk.
+- **Repeat it:** `bench/matrix/run_cluster.sh`.
+
 ## Comparison of 2026-12-28
 
 RStratix (the code of 0.17.0) and five other brokers on one kind of AWS machine, NATS with and
@@ -220,7 +305,7 @@ million messages, then p50 / p99 in ms:
 ### Limits
 
 - One machine and loopback: no network delay and no replication. Replicated writes of RStratix are in
-  [multi-node-aws.md](multi-node-aws.md); the other brokers were not measured with copies.
+  [multi-node-aws.md](multi-node-aws.md); the other brokers were measured with copies on 2026-12-30 ([above](#three-copies-on-three-machines-2026-12-30)).
 - A network volume. Local disks flush faster, which helps the second class most.
 - Four broker processors. Brokers that spread work over many cores gain more on larger machines.
 - Raw data is not kept in the repository. Reproduce with

@@ -133,7 +133,7 @@ class Stream {
   void enforce_retention(std::int64_t now, const std::function<std::optional<std::uint64_t>(std::uint32_t)>& interest_floor);
   // Moves segments that are due to the second storage tier; returns how many.
   std::size_t move_segments(std::int64_t now, std::stop_token st = {}, storage::Codec codec = storage::Codec::none);
-  // Closed segments that are not encrypted or not compressed as they should be (storage::Log::rewrite_segment).
+  // At most one closed segment of each partition that is not encrypted or not compressed as it should be (storage::Log::rewrite_segment).
   std::size_t rewrite_segments(const storage::Rewrite& what, std::stop_token st = {});
   // How its closed segments are compressed, given the node's setting.
   storage::Codec compression(const std::string& node_default) const;

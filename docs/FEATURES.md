@@ -98,7 +98,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 37 | Flow control | ✅ prefetch credit, long-poll fetch | `queue`, `tcp_server` |
 | 38 | Rate limiting | ✅ per-connection token bucket, runtime-tunable | `tcp_server` |
 | 39 | Consumer load balancing | ✅ 4 dispatch policies + 4 assignors, pluggable | `strategies` |
-| 44 | Compression | ⏳ (zstd / lz4 per batch; codec negotiated in CONNECT) | |
+| 44 | Compression | 🟡 closed segments of streams are compressed with LZ4 since 0.19, off by default ([OPERATIONS.md](OPERATIONS.md#compression)); not yet between client and server | |
 | 62 | Zero-copy transfer | 🟡 mmap sealed segments, coalesced writes; large payloads (≥ `zero_copy_min_bytes`) read in place, written with `pwritev` and shared by all subscribers with gathered writes; sendfile ⏳ | `segment`, `log`, `tcp_server`, `broker` |
 | 63 | Batch processing | ✅ batch append (one write), batch fetch, pipeline batches; queue batch publish and batch ack; the C++ client batches automatically (`queue_producer`, `stream_producer`, `ack_batcher`), and sizes its batches by the measured delay with `target_ms` (0.17) | `log`, `PUB_BATCH`, `PUB_QUEUE_BATCH`, `Q_ACK_BATCH` |
 | 64 | Asynchronous I/O | ✅ Asio + C++20 coroutines | `net`, `http` |
