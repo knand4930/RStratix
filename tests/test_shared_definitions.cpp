@@ -220,9 +220,14 @@ TEST("cluster client/closed while its handlers publish: every handler returns fi
   auto c = t.client();
   REQUIRE_OK(c->admin(request_queue()));
   REQUIRE_OK(c->admin({{"op", "queue.create"}, {"config", {{"name", "out"}, {"replicas", 3}}}}));
+  CHECK(rtest::eventually([&] {  // a client may reach any node
+    for (auto& r : t.rt)
+      if (r && (!r->broker().queue("q") || !r->broker().queue("out"))) return false;
+    return true;
+  }, 20s));
   std::atomic<bool> stop{false};
-  std::jthread feed([&] {
-    while (!stop) (void)c->publish_queue("q", Message{.payload = "x"});
+  std::jthread feed([&](std::stop_token st) {  // also ends when a check fails, instead of hanging
+    while (!stop && !st.stop_requested()) (void)c->publish_queue("q", Message{.payload = "x"});
   });
   std::atomic<int> handled{0};
   for (int round = 0; round < 40; ++round) {
