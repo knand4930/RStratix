@@ -176,6 +176,9 @@ Done (v0.5):
   - fix: the downloaded `.deb` did not ask for `adduser`, so it did not install on minimal systems and
     in containers that lack it;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
+- **After v0.18.0 (on `main`, not released yet):**
+  - fix: a broker that was stopped without ending its process kept the file of its transaction log
+    open. The server ends with its process, so only programs that embed the broker were affected.
 
 Next:
 

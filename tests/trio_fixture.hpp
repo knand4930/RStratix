@@ -20,10 +20,11 @@ namespace asio = boost::asio;
 // a port must still be free when a stopped node comes back on it, also when several test
 // processes run at once. Each port is reserved for this process by a UDP socket on the same
 // number, which does not hinder TCP: otherwise a client of a stopped node could reach the
-// cluster of another process.
-inline std::vector<int> free_ports(int n) {
+// cluster of another process. The sockets go to `reserved`, or stay open until the process ends.
+inline std::vector<int> free_ports(int n, std::vector<asio::ip::udp::socket>* reserved = nullptr) {
   static asio::io_context io;
-  static std::vector<asio::ip::udp::socket> reserved;
+  static std::vector<asio::ip::udp::socket> forever;
+  if (!reserved) reserved = &forever;
   std::vector<int> out;
   std::random_device rd;
   for (int p = 20000 + static_cast<int>(rd() % 12000); static_cast<int>(out.size()) < n; p = p >= 32000 ? 20000 : p + 1) {
@@ -36,7 +37,7 @@ inline std::vector<int> free_ports(int n) {
     u.open(asio::ip::udp::v4(), ec);
     u.bind({asio::ip::make_address("127.0.0.1"), static_cast<std::uint16_t>(p)}, ec);
     if (ec) continue;
-    reserved.push_back(std::move(u));
+    reserved->push_back(std::move(u));
     out.push_back(p);
   }
   return out;
@@ -46,7 +47,8 @@ struct Trio {
   static constexpr int kMax = 5;
   std::array<rtest::TempDir, kMax> dirs;
   std::array<std::unique_ptr<node::Runtime>, kMax> rt;
-  std::vector<int> ports = free_ports(3 * kMax);  // client 0-2, Raft 3-5, Kafka 6-8; then three per added node
+  std::vector<asio::ip::udp::socket> reserved;  // given back with the cluster: a process may have only 1,024 open files
+  std::vector<int> ports = free_ports(3 * kMax, &reserved);  // client 0-2, Raft 3-5, Kafka 6-8; then three per added node
   int port(int i, int kind) const { return ports[i < 3 ? kind * 3 + i : 9 + (i - 3) * 3 + kind]; }
   std::uint32_t snapshot_every;
 

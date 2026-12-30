@@ -221,3 +221,22 @@ TEST("cluster dead letters/rejected, expired and routed jobs reach a replicated 
     all_there();
   }
 }
+
+TEST("cluster/a node that stopped has no file of its data directory open") {
+  auto open_files = [] {
+    std::multiset<std::string> out;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("/proc/self/fd"))
+      if (auto f = std::filesystem::read_symlink(e.path(), ec).string(); f.contains("rstratix-test-") && !f.contains("/logs/")) out.insert(f);  // the log is the process's
+    return out;
+  };
+  auto before = open_files();
+  {
+    Trio t;
+    CHECK(open_files().size() > before.size());
+  }
+  std::string left;
+  for (auto& f : open_files())
+    if (!before.contains(f)) left += f + "; ";
+  CHECK_EQ(left, "");
+}

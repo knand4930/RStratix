@@ -107,6 +107,7 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
 Broker::~Broker() {
   metrics::Registry::global().remove_collector(collector_id_);
   stop();
+  if (txn_fd_ >= 0) ::close(txn_fd_);
 }
 
 storage::LogConfig Broker::log_defaults() const {
