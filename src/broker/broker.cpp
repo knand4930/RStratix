@@ -51,6 +51,7 @@ std::string safe_dir(const std::string& n) {
 
 Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
   cache_ = std::make_unique<cache::Cache>(cfg_.cache_shards, cfg_.cache_threading == "single");
+  snapshots_ = std::make_unique<cache::Snapshots>(*cache_, fs::path(cfg_.data_dir) / "cache" / "snapshot.rsc");
   apply_cache_settings();
   if (cfg_.cache_enabled) cache_->start();
   register_builtin_strategies();
@@ -70,6 +71,9 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
       meta_.get());
   replay_metadata();
   open_txn_log();  // after streams and queues are open: recovery re-applies into them
+  // Last, and in the background: the disk belongs to the recovery first, and streams and queues
+  // are served while the cache still answers that it is loading.
+  if (cfg_.cache_enabled && cfg_.cache_snapshot_load) snapshots_->load_in_background();
 
   auto& reg = metrics::Registry::global();
   collector_id_ = reg.add_collector([this](std::string& out) {
@@ -105,6 +109,19 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
         "# TYPE rstratix_cache_pubsub_published_total counter\nrstratix_cache_pubsub_published_total {}\n",
         cs.keys, cs.keys_with_ttl, cs.used_memory, cs.max_memory, cs.hits, cs.misses, cs.writes, cs.expired, cs.evicted, cs.oom_rejections,
         cache_->pubsub().channel_count(false) + cache_->pubsub().channel_count(true), cache_->pubsub().patterns(), cache_->pubsub().published());
+    auto sn = snapshots_->info();
+    out += std::format(
+        "# TYPE rstratix_cache_loading gauge\nrstratix_cache_loading {}\n"
+        "# TYPE rstratix_cache_loaded_keys gauge\nrstratix_cache_loaded_keys {}\n"
+        "# TYPE rstratix_cache_snapshot_in_progress gauge\nrstratix_cache_snapshot_in_progress {}\n"
+        "# TYPE rstratix_cache_snapshots_total counter\nrstratix_cache_snapshots_total {}\n"
+        "# TYPE rstratix_cache_snapshot_failures_total counter\nrstratix_cache_snapshot_failures_total {}\n"
+        "# TYPE rstratix_cache_snapshot_timestamp_seconds gauge\nrstratix_cache_snapshot_timestamp_seconds {}\n"
+        "# TYPE rstratix_cache_snapshot_duration_seconds gauge\nrstratix_cache_snapshot_duration_seconds {}\n"
+        "# TYPE rstratix_cache_snapshot_bytes gauge\nrstratix_cache_snapshot_bytes {}\n"
+        "# TYPE rstratix_cache_snapshot_keys gauge\nrstratix_cache_snapshot_keys {}\n",
+        sn.loading ? 1 : 0, sn.loaded_keys, sn.saving ? 1 : 0, sn.saves, sn.failures, sn.last_content_ms / 1000,
+        static_cast<double>(std::max<std::int64_t>(0, sn.last_took_ms)) / 1000.0, sn.last_bytes, sn.last_keys);
   });
 }
 
@@ -304,6 +321,7 @@ void Broker::start() {
 
 void Broker::stop() {
   if (stopped_.exchange(true)) return;
+  if (snapshots_) snapshots_->stop();
   if (cache_) cache_->stop();
   if (ticker_.joinable()) {
     ticker_.request_stop();
@@ -1618,6 +1636,9 @@ void Broker::apply_cache_settings() {
   s.compact_max_value = cfg_.cache_compact_max_value_bytes;
   s.expiry_interval_ms = cfg_.cache_expiry_interval_ms;
   cache_->configure(s);
+  snapshots_->configure({.interval_s = cfg_.cache_enabled ? cfg_.cache_snapshot_interval_s : 0,
+                         .on_shutdown = cfg_.cache_enabled && cfg_.cache_snapshot_on_shutdown,
+                         .max_mb_per_s = cfg_.cache_snapshot_max_mb_per_s});
 }
 
 Result<void> Broker::set_config(const std::string& key, const std::string& value) {

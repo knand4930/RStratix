@@ -283,7 +283,7 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
     Start that node with its old `replication_id` and only itself in `replication_peers` and `replication_clients`, then
     [add the other nodes](REPLICATION.md#add-remove-and-replace-replicas), which start empty. The
     old cluster may still run: the new one does not contact it. Clients must not reach both.
-  - The cache is not in it: it lives in memory. The files are not encrypted.
+  - The cache is not in it, nor its snapshot (`cache/` in the data directory). The files are not encrypted.
 - **Consistent cold backup.** Stop the node (SIGTERM flushes everything), then
   `rstratix backup create DIR` (`--data-dir` or `--file` names the node). It copies the data
   directory and writes a manifest with the size and CRC-32C of every file. A running node

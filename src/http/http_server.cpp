@@ -871,9 +871,11 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
                                           {"threading", st.single ? "single" : b_.config().cache_threading},
                                           {"threads", metrics::Registry::global().gauge("rstratix_cache_threads").value()},
                                           {"table_slots", st.table_slots},
+                                          {"snapshot", snapshot_json(c)},
                                           {"commands", metrics::Registry::global().counter("rstratix_cache_commands_total").value()},
                                           {"connections", metrics::Registry::global().gauge("rstratix_cache_connections").value()}});
     }
+    if (c.loading()) return reply_err({Errc::unavailable, "the cache is loading its snapshot"});
     if (P.size() == 4 && P[3] == "flush" && method == bhttp::verb::post) {
       if (auto e = need("cache.admin")) return e;
       c.flush();
@@ -966,6 +968,14 @@ class HttpSession : public std::enable_shared_from_this<HttpSession<Stream>> {
   static json::value text_or_b64(std::string_view v) {
     if (valid_utf8(v)) return json::string(v);
     return json::object{{"base64", b64_encode(v)}};
+  }
+  static json::value snapshot_json(cache::Cache& c) {
+    auto* s = c.snapshots();
+    if (!s) return nullptr;
+    auto i = s->info();
+    return json::object{{"loading", i.loading}, {"load_error", i.load_error}, {"loaded_keys", i.loaded_keys}, {"in_progress", i.saving},
+                        {"content_ms", i.last_content_ms}, {"keys", i.last_keys}, {"bytes", i.last_bytes}, {"took_ms", i.last_took_ms},
+                        {"ok", i.last_ok}, {"error", i.last_error}, {"interval_s", s->settings().interval_s}};
   }
   json::object collection_json(cache::Cache& c, const std::string& key, cache::Type ty, const Target& t) {
     auto limit = std::clamp<std::uint64_t>(t.qn("limit", 100), 1, 10000);

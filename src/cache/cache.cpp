@@ -15,6 +15,7 @@
 #include <limits>
 
 #include "rstratix/cache/slab.hpp"
+#include "rstratix/cache/snapshot.hpp"
 #include "rstratix/cache/types.hpp"
 #include "rstratix/common/clock.hpp"
 
@@ -102,16 +103,6 @@ inline void free_entry(char* e) {
   if (is_coll(e)) delete obj_of(e);
   entry_release(e);
 }
-Obj* new_obj(Type t) {
-  switch (t) {
-    case Type::hash: return new HashObj;
-    case Type::list: return new ListObj;
-    case Type::set: return new SetObj;
-    case Type::zset: return new ZSetObj;
-    case Type::string: break;
-  }
-  return nullptr;
-}
 inline std::string_view ptr_bytes(Obj* const& o) { return {reinterpret_cast<const char*>(&o), sizeof o}; }
 
 // New entry holding key and the concatenation of the value parts.
@@ -143,6 +134,16 @@ inline std::uint64_t mix(std::uint64_t a, std::uint64_t b) {
   auto r = static_cast<u128>(a) * b;
   return static_cast<std::uint64_t>(r) ^ static_cast<std::uint64_t>(r >> 64);
 }
+
+// Where a walk meets a key: the bits that choose its slot, the lowest first.
+inline std::uint64_t walk_place(std::uint64_t h) {
+  auto x = static_cast<std::uint32_t>(h);
+  x = (x >> 1 & 0x55555555u) | (x & 0x55555555u) << 1;
+  x = (x >> 2 & 0x33333333u) | (x & 0x33333333u) << 2;
+  x = (x >> 4 & 0x0F0F0F0Fu) | (x & 0x0F0F0F0Fu) << 4;
+  return std::byteswap(x);
+}
+constexpr std::uint64_t kWalkEnd = std::uint64_t{1} << 32;
 
 inline std::uint64_t next_rand(std::uint64_t& s) {  // xorshift64*
   s ^= s >> 12;
@@ -285,6 +286,11 @@ struct Cache::Shard {
   std::uint64_t hits = 0, misses = 0, writes = 0, deletes = 0, expired = 0, evicted = 0;
   std::uint64_t rng = 0;
   std::size_t index = 0;
+  // Snapshots: the walk has handed out the keys whose place (walk_place) is below walk_pos.
+  // pin: a large value being copied in parts (a string's entry or a collection's object);
+  // whoever changes or frees it clears this.
+  std::uint64_t walk_pos = 0;
+  const void* pin = nullptr;
   std::uint32_t tick = 0;  // LRU: logical clock of this shard (one step per access)
   std::size_t types[5] = {};  // keys per Type
   std::uint64_t ver[64] = {};  // WATCH: write counters striped by key hash
@@ -574,6 +580,10 @@ void rehash(Cache::Shard& s, std::size_t cap) {
 
 }  // namespace
 
+static inline void unpin(Cache::Shard& s, const void* value) {
+  if (s.pin == value) s.pin = nullptr;
+}
+
 // Removes slot i (frees the entry, keeps probe chains intact by backward shifting).
 // keep_obj: the collection object moves to another entry (RENAME) and is not destroyed.
 static void remove_at(Cache& c, Cache::Shard& s, std::size_t i, void (*acct)(Cache&, Cache::Shard&, std::int64_t), bool keep_obj = false) {
@@ -582,6 +592,7 @@ static void remove_at(Cache& c, Cache::Shard& s, std::size_t i, void (*acct)(Cac
   --s.types[hdr(e)->type];
   ++s.ver[ver_stripe(Cache::hash(key_of(e)))];
   acct(c, s, -static_cast<std::int64_t>(usable(e) + obj_mem(e)));
+  if (s.pin) unpin(s, is_coll(e) ? static_cast<const void*>(obj_of(e)) : e);
   if (keep_obj) entry_release(e);
   else free_entry(e);
   --s.size;
@@ -629,6 +640,7 @@ std::size_t insert_new(Cache& c, Cache::Shard& s, char* e, std::uint64_t h) {
 // Replaces the entry in slot i by `e` (same key), freeing the old one.
 void replace_at(Cache& c, Cache::Shard& s, std::size_t i, char* e) {
   char* old = ptr_of(s.slots[i]);
+  unpin(s, old);
   if (hdr(old)->flags & kTTL) --s.ttl;
   if (hdr(e)->flags & kTTL) ++s.ttl;
   RSX_ACCT(c, s, static_cast<std::int64_t>(usable(e)) - static_cast<std::int64_t>(usable(old)));
@@ -830,6 +842,7 @@ static void store(Cache& c, Cache::Shard& s, std::size_t i, std::string_view key
     char* e = ptr_of(s.slots[i]);
     std::size_t have = capacity(e);
     if (have >= need && have <= need * 2 + 64) {  // rewrite in place
+      unpin(s, e);
       auto* hd = hdr(e);
       bool had = hd->flags & kTTL;
       if (had != ttl) {
@@ -951,6 +964,7 @@ Status Cache::append(std::string_view key, std::string_view value, std::size_t& 
   new_len = hdr(e)->vlen + value.size();
   std::size_t need = entry_size(key.size(), new_len, hdr(e)->flags & kTTL);
   if (capacity(e) >= need) {  // room in the block: append in place
+    unpin(s, e);
     std::memcpy(val_ptr(e) + hdr(e)->vlen, value.data(), value.size());
     ++s.ver[ver_stripe(h)];
     hdr(e)->vlen = static_cast<std::uint32_t>(new_len);
@@ -1286,6 +1300,9 @@ void Cache::flush() {
         freed += static_cast<std::int64_t>(usable(e) + obj_mem(e));
         free_entry(e);
       }
+    s.pin = nullptr;
+    if (s.size)
+      for (auto& v : s.ver) ++v;  // WATCH: these keys are gone
     std::size_t old = s.cap();
     std::free(s.slots);
     s.slots = alloc_slots(kMinCap);
@@ -1297,6 +1314,7 @@ void Cache::flush() {
     used_.fetch_add(s.bytes - s.published, std::memory_order_relaxed);
     s.published = s.bytes;
   }
+  if (snapshots_) snapshots_->flushed();
 }
 
 // ---------------------------------------------------------------- collections
@@ -1328,6 +1346,7 @@ Status Cache::with(std::string_view key, Type t, Access a, FnRef<void(Obj*)> fn)
   auto before = o->mem();
   fn(o);
   if (a != Access::read) {
+    unpin(s, o);
     ++s.writes;
     ++s.ver[ver_stripe(h)];
     if ((t == Type::list || t == Type::zset) && o->size() && waiters_.load(std::memory_order_relaxed)) wake(key);
@@ -1406,6 +1425,7 @@ Status Cache::with_keys(std::span<KeyOp> ops, FnRef<void()> fn) {
     auto& s = *shards_[sh[l.k]];
     account(s, static_cast<std::int64_t>(l.o->mem()) - static_cast<std::int64_t>(l.before));
     if (writes) {
+      unpin(s, l.o);
       ++s.writes;
       ++s.ver[ver_stripe(hs[l.k])];
       auto ty = ops[l.k].type;
@@ -1476,6 +1496,7 @@ Status Cache::rename(std::string_view from, std::string_view to, bool nx, bool& 
   insert_new(*this, st, n, ht);
   if (coll) account(st, static_cast<std::int64_t>(om));
   ++st.writes;
+  if (walking_.load(std::memory_order_relaxed)) note_renamed(from, to, walk_place(ht) < st.walk_pos);
   (void)s;
   done = true;
   return Status::ok;
@@ -1594,6 +1615,127 @@ void Cache::wake(std::string_view key) {
     for (auto it = a; it != b; ++it) fns.push_back(it->second.second);
   }
   for (auto& f : fns) (*f)();  // wakers only post to their session
+}
+
+// ---------------------------------------------------------------- snapshots
+static Item item_of(Cache::Shard& s, char* e, bool lfu, std::uint32_t clock_s, std::uint32_t decay_min) {
+  Item it{key_of(e), exp_of(e), static_cast<Type>(hdr(e)->type), 0, {}, nullptr};
+  it.age = lfu ? lfu_decayed(hdr(e)->access, clock_s, decay_min) : s.tick - hdr(e)->access;
+  if (is_coll(e)) it.obj = obj_of(e);
+  else it.value = val_of(e);
+  return it;
+}
+
+bool Cache::lfu() const { return is_lfu(static_cast<Policy>(policy_.load(std::memory_order_relaxed))); }
+
+void Cache::walk_begin() {
+  {
+    std::lock_guard lk(renamed_mu_);
+    renamed_.clear();
+    renamed_bytes_ = 0, renamed_missed_ = 0;
+  }
+  for (auto& s : shards_) {
+    std::lock_guard lk(s->mu);
+    s->walk_pos = 0;
+    s->pin = nullptr;
+  }
+  walking_ = true;
+}
+
+void Cache::walk_end() {
+  walking_ = false;
+  for (auto& s : shards_) {
+    std::lock_guard lk(s->mu);
+    s->pin = nullptr;
+  }
+  std::lock_guard lk(renamed_mu_);
+  renamed_ = {};
+}
+
+bool Cache::walk(std::size_t& shard, std::size_t max_keys, std::size_t max_bytes, FnRef<std::size_t(const Item&)> fn) {
+  if (shard >= shards_.size()) return false;
+  auto& s = *shards_[shard];
+  auto now = now_ms();
+  auto decay = lfu_decay_min_.load(std::memory_order_relaxed);
+  bool by_lfu = lfu();
+  std::lock_guard lk(s.mu);
+  std::size_t keys = 0, bytes = 0;
+  for (int buckets = 0; s.walk_pos < kWalkEnd && buckets < 512 && keys < max_keys && bytes < max_bytes; ++buckets) {
+    // The keys whose first slot is `home`, except those handed out while the table was larger.
+    std::size_t home = walk_place(s.walk_pos) & s.mask;
+    for (std::size_t i = home; s.slots[i]; i = (i + 1) & s.mask) {
+      char* e = ptr_of(s.slots[i]);
+      auto h = hash(key_of(e));
+      if ((h & s.mask) != home || walk_place(h) < s.walk_pos || is_dead(e, now)) continue;
+      bytes += fn(item_of(s, e, by_lfu, lru_now(), decay));
+      ++keys;
+    }
+    auto width = kWalkEnd / s.cap();
+    s.walk_pos = (s.walk_pos & ~(width - 1)) + width;
+  }
+  if (s.walk_pos >= kWalkEnd) ++shard;
+  return true;
+}
+
+// `passed`: the walk will not come to the new name any more.
+void Cache::note_renamed(std::string_view from, std::string_view to, bool passed) {
+  constexpr std::size_t kMax = 16u << 20;
+  std::lock_guard lk(renamed_mu_);
+  if (renamed_.erase(std::string(from))) renamed_bytes_ -= from.size() + 64;  // one name per key, however often it moves
+  if (!passed) return;
+  if (renamed_bytes_ + to.size() + 64 > kMax) return void(++renamed_missed_);
+  if (renamed_.emplace(to).second) renamed_bytes_ += to.size() + 64;
+}
+
+std::vector<std::string> Cache::walk_renamed(std::uint64_t& missed) {
+  std::lock_guard lk(renamed_mu_);
+  std::vector<std::string> v(renamed_.begin(), renamed_.end());
+  renamed_.clear();
+  renamed_bytes_ = 0;
+  missed = renamed_missed_;
+  return v;
+}
+
+Cache::Part Cache::walk_value(std::string_view key, const void*& pin, FnRef<bool(const Item&)> fn) {
+  auto h = hash(key);
+  auto& s = shard_of(h);
+  std::lock_guard lk(s.mu);
+  if (pin && s.pin != pin) return Part::changed;
+  // Found by name again: an expiry that was set meanwhile moved the entry of a collection.
+  auto i = find_slot(s, key, h);
+  if (i == npos || (!pin && is_dead(ptr_of(s.slots[i]), now_ms()))) return s.pin = nullptr, Part::gone;
+  auto it = item_of(s, ptr_of(s.slots[i]), lfu(), lru_now(), lfu_decay_min_.load(std::memory_order_relaxed));
+  if (!pin) pin = s.pin = it.obj ? static_cast<const void*>(it.obj) : ptr_of(s.slots[i]);
+  if (!fn(it)) return Part::more;
+  s.pin = nullptr;
+  return Part::done;
+}
+
+Status Cache::restore(const Item& it, std::unique_ptr<Obj> obj, bool by_lfu) {
+  if (it.key.size() > kMaxKey) return Status::too_large;
+  auto h = hash(it.key);
+  RSX_MAKE_ROOM(h);
+  auto& s = shard_of(h);
+  std::lock_guard lk(s.mu);
+  if (auto i = find_slot(s, it.key, h); i != npos) remove_at(*this, s, i, RSX_ACCT);
+  std::uint32_t access;
+  if (by_lfu != lfu()) access = RSX_NEW_ACCESS;
+  else if (by_lfu) access = (lfu_now_minutes(lru_now()) << 8) | std::min(it.age, 255u);
+  else access = s.tick - it.age;  // as far behind the shard's clock as it was
+  Obj* o = obj.get();
+  insert_new(*this, s, make_entry(s.slab, it.key, o ? ptr_bytes(o) : it.value, {}, it.expire_at_ms, it.type, access), h);
+  if (o) account(s, static_cast<std::int64_t>(o->mem()));
+  (void)obj.release();
+  return Status::ok;
+}
+
+std::uint64_t Cache::revision() const {
+  std::uint64_t n = 0;
+  for (auto& s : shards_) {
+    std::lock_guard lk(s->mu);
+    for (auto v : s->ver) n += v;
+  }
+  return n;
 }
 
 Stats Cache::stats() const {

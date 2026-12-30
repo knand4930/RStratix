@@ -10,10 +10,12 @@ It speaks the Redis protocol, so Redis clients, libraries and `redis-cli` work w
 unchanged. It listens on the broker port (default **7420**), so there is no extra port,
 service or process to run.
 
-> **Memory only, and separate on every node.** The cache is never written to disk and never
-> replicated. A restart, a crash or a failover empties it, and each node of a cluster holds
-> different keys. This also applies in a cluster where queues and streams are replicated.
-> Keep only what can be rebuilt from elsewhere; durable data belongs in streams and queues.
+> **In memory, and separate on every node.** The cache is not replicated: each node of a
+> cluster holds different keys, also where queues and streams are replicated. By default a
+> restart, a crash or a failover empties it. [Snapshots](CACHE.md#snapshots) (on the development
+> branch for 0.19, off by default) let a restarted node fill its cache again, but they are not
+> durability: a crash loses what was written since the last one. Keep only what can be rebuilt
+> from elsewhere; durable data belongs in streams and queues.
 
 Contents:
 
@@ -427,6 +429,29 @@ element longer than `cache_compact_max_value_bytes` (64). Raise them to save mem
 many small collections; lower them if commands on mid-sized collections are slow.
 `OBJECT ENCODING <key>` shows which form a key uses.
 
+**Keeping the cache warm across restarts** (on the development branch for 0.19). By default a
+restarted node starts with an empty cache, and the database behind it takes the full load.
+With these two settings the node writes its cache to disk every five minutes, and once more
+when it stops, and fills it again at start:
+
+```bash
+rstratix config set cache_snapshot_interval_s 300
+rstratix config set cache_snapshot_on_shutdown true
+```
+
+Before you turn it on, know what it does not do:
+
+- **It is not durability.** A crash loses what was written since the last snapshot began:
+  up to the interval plus the time two snapshots take.
+- **Old values can return.** A key that you deleted or changed after the last snapshot has its
+  old value again after a crash. If your application invalidates keys, give them a TTL as well.
+- **It uses the disk of your streams and queues.** Each snapshot writes the whole cache, and
+  two copies exist for a moment.
+- While a large cache is loaded, cache commands answer `LOADING`. Streams and queues work.
+
+The details, and what is true for several keys that change together, are in the
+[reference](CACHE.md#snapshots).
+
 ## 6. Configuration cheat sheet
 
 Set these in `rstratix.conf`, or change them while the node runs with
@@ -448,8 +473,12 @@ Set these in `rstratix.conf`, or change them while the node runs with
 | `cache_shards` | `0` (automatic) | leave it alone unless support asks; needs a restart |
 | `cache_threading` | `auto` | `single` keeps the cache on one core, for small or shared machines; `multi` uses all its threads from the start. `auto` adds threads while the cache is busy. See [threading modes](CACHE.md#threading-modes). Needs a restart. |
 | `cache_io_threads` | `0` (one per core) | event loops serving cache connections; with `auto`, the most it may use. Lower it, for example to half the cores, on a node where the broker also carries heavy traffic, so cache clients cannot take every core. Needs a restart. |
+| `cache_snapshot_interval_s` | `0` (off) | 300 keeps the cache warm across restarts, see section 5 |
+| `cache_snapshot_on_shutdown` | `false` | `true` to lose nothing in a planned restart |
+| `cache_snapshot_load` | `true` | `false` to start empty although there is a snapshot. Needs a restart. |
+| `cache_snapshot_max_mb_per_s` | `200` | lower it when snapshots slow down streams and queues on the same disk |
 
-The same settings are editable in the dashboard's **Cache** section.
+The settings for memory, eviction and packed collections are also editable in the dashboard's **Cache** section.
 
 ## 7. Dashboard, HTTP API and monitoring
 
@@ -464,8 +493,8 @@ shows:
 
 Administrators also get a **Flush** button.
 
-**From a Redis client.** `INFO` (sections `server`, `clients`, `memory`, `stats`,
-`keyspace`), `DBSIZE`, `MEMORY USAGE <key>`, `OBJECT ENCODING <key>`, `CLIENT LIST`.
+**From a Redis client.** `INFO` (sections `server`, `clients`, `memory`, `persistence`,
+`stats`, `keyspace`), `DBSIZE`, `MEMORY USAGE <key>`, `OBJECT ENCODING <key>`, `CLIENT LIST`.
 
 **HTTP.** `GET /api/v1/cache` returns keys, memory, hits, misses, hit ratio, evictions,
 expirations and connections. `GET /api/v1/cache/keys?match=user:*&type=hash` lists
@@ -479,6 +508,7 @@ alerts to set:
 | `rstratix_cache_memory_bytes / rstratix_cache_max_memory_bytes > 0.9` for 10 minutes | the cache is full; evictions are about to rise |
 | `rate(rstratix_cache_evicted_total[5m])` is high | the cache is too small for the working set |
 | `rate(rstratix_cache_oom_rejections_total[5m]) > 0` | writes are being refused (`noeviction`, or nothing can be evicted) |
+| `rstratix_cache_snapshot_failures_total` rises, or `time() - rstratix_cache_snapshot_timestamp_seconds` is far above your interval while keys change | snapshots fail (the log says why: often too little disk space) |
 | the hit ratio drops: `rate(hits) / (rate(hits) + rate(misses))` | keys expire too early, or the cache is too small |
 
 ## 8. Security: tokens, roles and tenants
@@ -487,7 +517,7 @@ alerts to set:
 |---|---|
 | `cache.read` | reading keys (`GET`, `HGETALL`, `SCAN`, ...) |
 | `cache.write` | everything in `cache.read`, plus writing and deleting keys |
-| `cache.admin` | `FLUSHALL`, `FLUSHDB`, `CONFIG SET`, `CONFIG RESETSTAT` |
+| `cache.admin` | `FLUSHALL`, `FLUSHDB`, `SAVE`, `BGSAVE`, `LASTSAVE`, `CONFIG SET`, `CONFIG RESETSTAT` |
 
 - Give applications the built-in `cache_client` role (`cache.read` and `cache.write`).
 - Give a read-only reporting job a custom role with only `cache.read`:
@@ -519,7 +549,9 @@ alerts to set:
 | `EXEC` returns nil | A watched key changed. Retry the transaction; see section 4. |
 | `EXECABORT Transaction discarded` | A command queued after `MULTI` was invalid. Fix it; nothing ran. |
 | A `BLPOP` never returns | Nothing was pushed to those keys and the timeout is `0` (wait forever). Use a timeout. |
-| All keys are gone after a restart | Expected: the cache lives in memory only. |
+| All keys are gone after a restart | Expected, unless snapshots are on (section 5). If they are, look in the log for `cache snapshot`. |
+| Keys are back with old values after a crash | They come from the last snapshot. Use a TTL, a shorter interval, or `FLUSHALL`. |
+| `LOADING the cache is loading its snapshot` | The node has just started. Try again; most clients do so by themselves. |
 | A low hit ratio | Keys expire too soon, or the cache is too small (check evictions). |
 
 ## 10. What is not supported
@@ -529,7 +561,7 @@ These commands return a clear error rather than a wrong answer:
 | Feature | Commands | Use instead |
 |---|---|---|
 | Lua scripting and functions | `EVAL`, `EVALSHA`, `SCRIPT`, `FUNCTION`, `FCALL` | `MULTI` / `EXEC` with `WATCH` (section 4) |
-| Persistence | `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `DUMP`, `RESTORE` | Keep durable data in RStratix streams and queues. Cache snapshots are on the [roadmap](ROADMAP.md). |
+| Append-only file, single-key dumps | `BGREWRITEAOF`, `DUMP`, `RESTORE` | Keep durable data in RStratix streams and queues. [Snapshots](CACHE.md#snapshots) are supported. |
 | Multiple databases | `SELECT 1`, `MOVE`, `SWAPDB` | key prefixes, or tenants |
 | Replication between nodes | (each node has its own cache) | point clients that must share data at the same node |
 
@@ -555,8 +587,12 @@ Redis streams (`X*`; RStratix has its own streams), hash-field expiry (`HEXPIRE`
   on the same list, each push wakes them all and one of them gets the element.
 - **Lexicographic ranges** (`ZRANGEBYLEX` and similar) walk the whole sorted set. They
   are fine for sets of thousands of members, but slow on millions.
-- **No persistence and no replication.** A node restart starts with an empty cache, and
-  two nodes do not share keys.
+- **Snapshots, but no append-only file and no replication.** Snapshots are off by default, so
+  a restarted node starts with an empty cache. The file has its own format: Redis cannot read
+  it, and an RDB file cannot be loaded. A Redis snapshot is one instant for all keys (`fork`).
+  Here each key is from its own moment while the snapshot was written. Two nodes do not share
+  keys.
+- **`FLUSHALL` removes the snapshot**, with or without a timer.
 - **Pub/Sub stays on one node.** A message reaches the subscribers connected to the node
   it was published on. `SPUBLISH` / `SSUBSCRIBE` work, but on RStratix they are plain
   channels kept apart from the others, not tied to a cluster slot.

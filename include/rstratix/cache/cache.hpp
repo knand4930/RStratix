@@ -35,6 +35,7 @@
 #include <functional>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -141,6 +142,17 @@ struct KeyOp {
 // only when the new expiry is later / earlier.
 enum class ExpireCond : std::uint8_t { always, nx, xx, gt, lt };
 
+// One key as Cache::walk hands it out, for a snapshot. Valid while the key's shard is locked.
+struct Item {
+  std::string_view key;
+  std::int64_t expire_at_ms = 0;  // absolute; 0 = none
+  Type type = Type::string;
+  std::uint32_t age = 0;       // LRU: accesses of the shard since the last one to this key; LFU: its counter
+  std::string_view value;      // strings
+  const Obj* obj = nullptr;    // collections
+};
+class Snapshots;  // rstratix/cache/snapshot.hpp
+
 class Cache {
  public:
   // shards: 0 = automatic (a power of two, at least 64).
@@ -243,6 +255,35 @@ class Cache {
   std::uint64_t dbsize() const;
   void flush();
 
+  // ---- snapshots (Snapshots, rstratix/cache/snapshot.hpp, is the only user; one walk at a time).
+  // A walk hands out every key that exists from walk_begin() to the end exactly once, in small
+  // steps between which the shards are free, whatever is written, resized or evicted meanwhile:
+  // it goes through a shard in the order of the bit-reversed hash, in which a slot of any table
+  // size is one contiguous piece. Nothing is recorded per write.
+  void walk_begin();
+  void walk_end();
+  // The next few keys of shard `shard` (advanced when it is done): at most `max_keys`, or as
+  // many until fn has returned `max_bytes` in total. False when every shard is done.
+  bool walk(std::size_t& shard, std::size_t max_keys, std::size_t max_bytes, FnRef<std::size_t(const Item&)> fn);
+  // Keys that were renamed to a place the walk had passed: they have to be read by name.
+  // `missed` counts those beyond what is remembered (16 MiB of names).
+  std::vector<std::string> walk_renamed(std::uint64_t& missed);
+  // One large value in several steps. fn copies the next part and returns true after the last
+  // one. `changed`: somebody wrote to the value between two steps, what was copied is void.
+  enum class Part : std::uint8_t { gone, more, done, changed };
+  Part walk_value(std::string_view key, const void*& pin, FnRef<bool(const Item&)> fn);
+  // Puts a key back, replacing one of that name. `obj`: a collection's value (never empty).
+  // `lfu`: what `age` means. oom: over the memory limit and nothing to evict.
+  Status restore(const Item& it, std::unique_ptr<Obj> obj, bool lfu);
+  bool lfu() const;
+  // Changes with every write, deletion and change of an expiry.
+  std::uint64_t revision() const;
+  // While a snapshot is loaded the front ends answer that the cache is loading.
+  bool loading() const { return loading_.load(std::memory_order_acquire); }
+  void set_loading(bool on) { loading_.store(on, std::memory_order_release); }
+  Snapshots* snapshots() const { return snapshots_; }  // null: this cache has none
+  void set_snapshots(Snapshots* s) { snapshots_ = s; }  // before the cache is shared
+
   Stats stats() const;
   std::uint64_t used_memory() const { return static_cast<std::uint64_t>(std::max<std::int64_t>(0, used_.load(std::memory_order_relaxed))); }
   unsigned shard_count() const { return static_cast<unsigned>(shards_.size()); }
@@ -283,6 +324,14 @@ class Cache {
   std::atomic<std::uint64_t> max_value_{512ull << 20};
   std::atomic<std::uint32_t> samples_{5}, lfu_log_factor_{10}, lfu_decay_min_{1};
   std::atomic<std::uint64_t> oom_rejections_{0};
+  std::atomic<bool> loading_{false};
+  std::atomic<bool> walking_{false};
+  Snapshots* snapshots_ = nullptr;
+  std::mutex renamed_mu_;
+  std::unordered_set<std::string> renamed_;
+  std::size_t renamed_bytes_ = 0;
+  std::uint64_t renamed_missed_ = 0;
+  void note_renamed(std::string_view from, std::string_view to, bool passed);
   void wake(std::string_view key);
   std::atomic<std::uint32_t> waiters_{0};
   std::mutex wait_mu_;
