@@ -6,6 +6,7 @@
 #include <functional>
 #include <sstream>
 
+#include "encrypted.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/net/http_client.hpp"
 #include "rstratix/node/runtime.hpp"
@@ -36,6 +37,7 @@ struct TestNode {
     cfg.dead_after_ms = 1200;
     cfg.retention_check_ms = 200;
     if (auto* m = std::getenv("RSTRATIX_TEST_CACHE")) cfg.cache_threading = m;  // the cache suites run in each mode
+    rtest::maybe_encrypt(cfg);
     if (tweak) tweak(cfg);
     rt = std::make_unique<rstratix::node::Runtime>(cfg);
     rt->start();

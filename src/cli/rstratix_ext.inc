@@ -288,6 +288,20 @@ int cmd_config_file(const Args& a) {
   die("unknown config file command " + sub);
 }
 
+int cmd_new_key(const Args& a) {
+  if (a.pos.size() < 3) die("usage: rstratix encryption new-key FILE");
+  auto file = a.pos[2];
+  try {
+    auto name = storage::Keyring::add_key(file);
+    std::cout << "key " << name << " is the first in " << file << ": new files are encrypted with it.\n"
+              << "The node must be able to read it: it belongs to its user, mode 600. A running node takes it with `rstratix reload`.\n"
+              << "Keep a copy of the file in another place: without it nothing can be read, by nobody.\n";
+  } catch (const std::exception& e) {
+    die(e.what());
+  }
+  return 0;
+}
+
 int cmd_backup(const Args& a) {
   auto sub = a.pos.size() > 1 ? a.pos[1] : std::string();
   if (a.pos.size() < 3 || (sub != "create" && sub != "verify" && sub != "restore"))
@@ -308,7 +322,9 @@ int cmd_backup(const Args& a) {
     finish = [&](const ops::BackupInfo& i) {
       auto id = a.has("replica-id") ? std::strtoull(a.get("replica-id").c_str(), nullptr, 10) : i.replica;
       if (!id) throw std::runtime_error("--replica-id N is needed: the replication_id of the node that this backup is from");
-      ops::make_new_cluster(fs::path(data) / "raft", id, i.elsewhere);
+      storage::Crypt crypt{storage::Keyring::open(c.encryption_key_file), c.encryption_new_files};
+      storage::require_keys(data, crypt.keys.get());
+      ops::make_new_cluster(fs::path(data) / "raft", id, i.elsewhere, crypt);
       std::cout << "replica " << id << " is now a cluster of its own. Start it with replication_id=" << id
                 << " and only itself in\nreplication_peers and replication_clients; then add the others: rstratix replicas add (they start empty)\n";
     };
@@ -317,13 +333,18 @@ int cmd_backup(const Args& a) {
   if (!r) die(r.error().message);
   if (a.get("output") == "json") {
     std::cout << json::serialize(json::object{{"files", r->files}, {"bytes", r->bytes}, {"created_ms", r->created_ms}, {"version", r->version},
-                                              {"clean", r->clean}, {"replicated", r->replicated}}) << "\n";
+                                              {"clean", r->clean}, {"replicated", r->replicated}, {"keys", json::array(r->keys.begin(), r->keys.end())}}) << "\n";
     return 0;
   }
   auto what = std::format("{} files, {} bytes", r->files, r->bytes);
   if (sub == "create") std::cout << "backed up " << data << " to " << a.pos[2] << " (" << what << ")\n";
   if (sub == "verify") std::cout << "backup is intact (" << what << ", written by RStratix " << r->version << ")\n";
   if (sub == "restore") std::cout << "restored " << a.pos[2] << " to " << data << " (" << what << "); the files belong to the user that ran this\n";
+  if (!r->keys.empty()) {
+    std::string names;
+    for (auto& k : r->keys) names += (names.empty() ? "" : ", ") + k;
+    std::cout << "note: it is encrypted and needs the master key " << names << " (encryption_key_file), which is not in the backup\n";
+  }
   if (!r->clean) std::cout << "note: the node had not shut down cleanly; it recovers when it starts\n";
   if (r->replicated && sub != "verify" && !finish)
     std::cout << "note: this node replicates data. Restore the backups of all replicas together; to replace one\n"

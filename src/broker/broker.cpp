@@ -2,6 +2,7 @@
 #include "rstratix/broker/broker.hpp"
 
 #include "rstratix/storage/capture.hpp"
+#include "rstratix/storage/survey.hpp"
 #include <fstream>
 #include <iterator>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <fcntl.h>
 #include <random>
 
+#include <condition_variable>
 #include <format>
 #include <future>
 #include <set>
@@ -20,6 +22,7 @@
 #include "rstratix/common/bytes.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/common/crc32c.hpp"
+#include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
@@ -56,6 +59,8 @@ Broker::Broker(Config cfg) : node_id_(cfg.node_id), cfg_(std::move(cfg)) {
   register_builtin_strategies();
   register_builtin_processors();
   fs::create_directories(cfg_.data_dir);
+  crypt_ = {storage::Keyring::open(cfg_.encryption_key_file), cfg_.encryption_new_files};
+  if (crypt_.key_for_new()) storage::raise_format(cfg_.data_dir, storage::kFormatCoded);
   meta_ = std::make_unique<storage::MetaStore>(fs::path(cfg_.data_dir) / "meta" / "journal");
   schemas_ = std::make_shared<SchemaRegistry>((fs::path(cfg_.data_dir) / "meta" / "schemas.json").string());
   tenants_ = std::make_unique<TenantStore>((fs::path(cfg_.data_dir) / "meta" / "tenants.json").string(),
@@ -125,6 +130,7 @@ storage::LogConfig Broker::log_defaults() const {
   lc.read_chunk_bytes = cfg_.read_chunk_bytes;
   lc.write_ahead_bytes = cfg_.fsync_write_ahead_bytes;
   lc.tier_dir = cfg_.tier_dir;
+  lc.crypt = crypt_;
   return lc;
 }
 
@@ -183,12 +189,18 @@ void Broker::replay_metadata() {
       log::error("skipping stream {}: {}", name, c.error().message);
       continue;
     }
-    if (auto r = open_stream_locked(*c); !r) log::error("stream {} failed to open: {}", name, r.error().message);
+    if (auto r = open_stream_locked(*c); !r) {
+      log::error("stream {} failed to open: {}", name, r.error().message);
+      unopened_[{false, name}] = v;  // its data stays, and so do its settings
+    }
   }
   for (auto& [name, v] : queues) {
     auto c = QueueConfig::from_json(v);
     if (!c) continue;
-    if (auto r = open_queue_locked(*c); !r) log::error("queue {} failed to open: {}", name, r.error().message);
+    if (auto r = open_queue_locked(*c); !r) {
+      log::error("queue {} failed to open: {}", name, r.error().message);
+      unopened_[{true, name}] = v;
+    }
   }
   auto restore = [&](const std::string& name, const json::object& v, const std::vector<json::object>& bs) {
     auto c = ExchangeConfig::from_json(v);
@@ -274,6 +286,8 @@ void Broker::compact_metadata() {
       auto c = q->config();
       if (c.durable) snap.emplace_back("queue.put", c.to_json());
     }
+    for (auto& [what, v] : unopened_)
+      if (!(what.first ? queues_.contains(what.second) : streams_.contains(what.second))) snap.emplace_back(what.first ? "queue.put" : "stream.put", v);
     for (auto* all : {&exchanges_, &set_aside_})
       for (auto& [name, ex] : *all) {
         if (!ex->config().durable) continue;
@@ -390,6 +404,29 @@ void Broker::move_segments(std::int64_t now, std::stop_token st) {
     if (!st.stop_requested()) log::error("deleting expired segments from the object store failed, it is tried again: {}", e.what());
   }
   for (auto& s : streams()) s->move_segments(now, st);
+}
+
+void Broker::rewrite_segments(std::stop_token st) {
+  if (!config().encryption_rewrite) return;
+  auto begun = std::chrono::steady_clock::now();
+  std::uint64_t done = 0;
+  std::mutex m;
+  std::condition_variable_any cv;
+  // Waits as long as the bytes so far should have taken.
+  auto pace = [&](std::size_t n) {
+    if (st.stop_requested()) throw std::runtime_error("the node is stopping");
+    if (storage::copy_progress) storage::copy_progress();
+    done += n;
+    auto limit = config().storage_rewrite_mb_per_s;
+    if (!limit || !n) return;
+    auto due = begun + std::chrono::microseconds(done / limit);
+    auto now = std::chrono::steady_clock::now();
+    if (now - due > std::chrono::seconds(1)) begun = now, done = 0;  // it was idle, or the disk slower: no catching up
+    std::unique_lock lk(m);
+    if (due > now) cv.wait_until(lk, st, due, [] { return false; });
+  };
+  for (auto& s : streams()) s->rewrite_segments(pace, st);
+  for (auto& q : queues()) q->rewrite_segments(pace, st);
 }
 
 void Broker::run_housekeeping(std::int64_t now, bool compact_streams, bool move_segments) {
@@ -651,6 +688,7 @@ Result<void> Broker::open_stream_locked(const StreamConfig& cfg) {
   sp->set_append_hook([this, name](std::uint32_t p, std::uint64_t end) { on_stream_append(name, p, end); });
   if (!sp->replicated()) add_capture_locked("s:" + name, sp->config().subjects);
   streams_[name] = std::move(sp);
+  unopened_.erase({false, name});
   return {};
 }
 
@@ -757,7 +795,15 @@ Result<void> Broker::delete_stream(const std::string& name, bool replicated) {
   {
     std::unique_lock lk(mu_);
     auto it = streams_.find(name);
-    if (it == streams_.end()) return err(Errc::not_found, "unknown stream " + name);
+    if (it == streams_.end()) {
+      if (!unopened_.erase({false, name})) return err(Errc::not_found, "unknown stream " + name);
+      lk.unlock();
+      persist("stream.delete", json::object{{"name", name}});
+      std::error_code ec;
+      fs::remove_all(stream_dir(name), ec);
+      log::info("stream {} deleted; it could not be opened", name);
+      return {};
+    }
     s = it->second;
     if (s->replicated() && !replicated) return std::unexpected(replicated_only(name));
     streams_.erase(it);
@@ -957,6 +1003,7 @@ Result<void> Broker::open_queue_locked(const QueueConfig& cfg) {
   if (cfg.replicas > 1) sp->set_replicated([](std::vector<std::uint64_t>) {});
   if (!cfg.subjects.empty()) add_capture_locked("q:" + cfg.name, cfg.subjects);
   queues_[cfg.name] = std::move(sp);
+  unopened_.erase({true, cfg.name});
   return {};
 }
 
@@ -1019,7 +1066,15 @@ Result<void> Broker::delete_queue(const std::string& name) {
   {
     std::unique_lock lk(mu_);
     auto it = queues_.find(name);
-    if (it == queues_.end()) return err(Errc::not_found, "unknown queue " + name);
+    if (it == queues_.end()) {
+      if (!unopened_.erase({true, name})) return err(Errc::not_found, "unknown queue " + name);
+      lk.unlock();
+      persist("queue.delete", json::object{{"name", name}});
+      std::error_code ec;
+      fs::remove_all(queue_dir(name), ec);
+      log::info("queue {} deleted; it could not be opened", name);
+      return {};
+    }
     q = it->second;
     queues_.erase(it);
     remove_capture_locked("q:" + name);
@@ -1768,21 +1823,41 @@ void Broker::open_txn_log() {
     for (ssize_t r; (r = ::read(fd, buf, sizeof buf)) > 0;) data.append(buf, static_cast<std::size_t>(r));
     ::close(fd);
   }
+  txn_bytes_ = data.size();
+  if (!storage::CodedFile::cut_short(data) && storage::CodedFile::is_coded(std::string_view(data).substr(0, storage::CodedFile::kHeader), path.string())) {
+    auto c = storage::CodedFile::open(data, crypt_.keys.get(), path.string());
+    data = storage::decode_all(data, *c);
+  }
   txn_fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   if (txn_fd_ < 0) throw std::system_error(errno, std::generic_category(), "open " + path.string());
   std::random_device rd;
   txn_next_ = (static_cast<std::uint64_t>(rd()) << 32 | rd()) & 0x7fffffffffff0000ull;
   txn_sync_ = std::make_shared<storage::SyncHandle>(path.string());
   txn_sync_->set_fd(txn_fd_);
-  txn_bytes_ = data.size();
-  if (!data.empty()) recover_txns(data);
+  data.resize(data.empty() ? 0 : recover_txns(data));
   truncate_txn_log();
+  if (!txn_bytes_) return;
+  // It could not be emptied. What comes next must not stand behind a torn record, nor at the end
+  // of a file that is encrypted in another way.
+  std::string file = data;
+  if (auto key = crypt_.key_for_new()) {
+    txn_coded_ = storage::CodedFile::create(key.get(), path.string());
+    file.clear();
+    txn_coded_->commit(txn_coded_->encode(data, file));
+  }
+  write_durable(path, file);
+  int fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+  if (fd < 0) throw std::system_error(errno, std::generic_category(), "open " + path.string());
+  ::close(txn_fd_);
+  txn_fd_ = fd;
+  txn_sync_->set_fd(fd);
+  txn_bytes_ = file.size();
 }
 
 // Record: u32 magic | u32 len | u32 crc32c(body) | body
 // body: u64 id | varint n | n x (u8 queue | str name | varint partition | message)
 //       | varint m | m x (u8 queue | str name | varint partition | varint position)
-void Broker::recover_txns(const std::string& data) {
+std::size_t Broker::recover_txns(const std::string& data) {
   struct Txn {
     std::uint64_t id;
     std::vector<TxnItem> items;
@@ -1889,6 +1964,7 @@ void Broker::recover_txns(const std::string& data) {
   if (!txns.empty())
     log::emit(log::Level::info, "recovery", "transaction log recovered",
               {{"transactions", std::to_string(txns.size())}, {"messages_reapplied", std::to_string(reapplied)}});
+  return pos;
 }
 
 void Broker::truncate_txn_log() {
@@ -1907,7 +1983,7 @@ void Broker::truncate_txn_log() {
     if (txn_offsets_) meta_->sync();
     txn_offsets_ = false;
     txn_touched_.clear();
-    if (::ftruncate(txn_fd_, 0) == 0) txn_bytes_ = 0;
+    if (::ftruncate(txn_fd_, 0) == 0) txn_bytes_ = 0, txn_coded_.reset();  // the next file has a key of its own
     (void)::fdatasync(txn_fd_);
   } catch (const std::exception& e) {  // the log stays: recovery can still re-apply it
     log::error("transaction log kept: flushing its destinations failed: {}", e.what());
@@ -2079,6 +2155,14 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
   std::uint64_t ticket;
   {
     std::lock_guard lk(txn_mu_);
+    std::optional<storage::CodedFile::Pending> coded;
+    if (!txn_bytes_)
+      if (auto key = crypt_.key_for_new()) txn_coded_ = storage::CodedFile::create(key.get(), "meta/txn.wal");
+    if (txn_coded_) {
+      std::string enc;
+      coded = txn_coded_->encode(rec, enc);
+      rec = std::move(enc);
+    }
     auto n = ::write(txn_fd_, rec.data(), rec.size());
     if (n != static_cast<ssize_t>(rec.size())) {
       int e = n < 0 ? errno : ENOSPC;
@@ -2089,6 +2173,7 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
       }
       return err(Errc::internal, std::string("transaction log write failed: ") + std::strerror(e));
     }
+    if (coded) txn_coded_->commit(std::move(*coded));
     txn_bytes_ += rec.size();
     ticket = txn_sync_->note_write();
     for (auto& [isq, name, p] : dests) txn_touched_.emplace(isq, name);

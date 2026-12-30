@@ -662,6 +662,7 @@ StreamConfig Stream::config() const {
 }
 
 Result<void> Stream::update(const StreamConfig& next) {
+  Changing c(changing_);
   std::unique_lock lk(mu_);
   if (next.name != cfg_.name) return err(Errc::invalid_argument, "stream name cannot change");
   if (next.storage != cfg_.storage) return err(Errc::invalid_argument, "storage backend cannot change");
@@ -929,6 +930,32 @@ std::size_t Stream::move_segments(std::int64_t now, std::stop_token st) {
   }
 }
 
+std::size_t Stream::rewrite_segments(const std::function<void(std::size_t)>& pace, std::stop_token st) {
+  struct GiveUp {};
+  std::size_t n = 0;
+  for (std::uint32_t p = 0;; ++p)
+    for (;;) {
+      std::shared_lock lk(mu_);  // given up between segments, and when somebody wants to change the stream
+      if (p >= parts_.size() || st.stop_requested()) return n;
+      try {
+        if (!parts_[p]->rewrite_segment([&](std::size_t bytes) {
+              if (changing_) throw GiveUp{};
+              if (pace) pace(bytes);
+            }))
+          break;
+        ++n;
+      } catch (const GiveUp&) {
+        return n;  // later
+      } catch (const std::exception& e) {
+        if (st.stop_requested()) return n;
+        static auto& errors = metrics::Registry::global().counter("rstratix_storage_rewrite_errors_total", "", "Segments that could not be written again (they stay as they are)");
+        errors.inc();
+        log::error("stream {}: writing a segment again failed, it stays as it is: {}", cfg_.name, e.what());
+        break;
+      }
+    }
+}
+
 Result<void> Stream::purge(std::optional<std::uint64_t> up_to) {
   std::shared_lock lk(mu_);
   if (!cfg_.mirror.empty()) return std::unexpected(read_only_copy(cfg_));
@@ -1005,6 +1032,7 @@ json::object Stream::info() const {
 }
 
 void Stream::destroy() {
+  Changing c(changing_);
   std::unique_lock lk(mu_);
   for (auto& p : parts_) p->destroy();
   parts_.clear();

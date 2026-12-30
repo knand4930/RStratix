@@ -1,3 +1,4 @@
+#include "encrypted.hpp"
 #include "rstratix/broker/dedup.hpp"
 #include "rstratix/broker/stream.hpp"
 #include "rstratix/common/clock.hpp"
@@ -16,6 +17,7 @@ using namespace rstratix;
 namespace {
 storage::LogConfig lc() {
   storage::LogConfig c;
+  c.crypt = rtest::maybe_crypt();
   c.fsync = FsyncPolicy::never;
   c.segment_bytes = 64 * 1024;
   return c;

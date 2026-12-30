@@ -14,6 +14,7 @@
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/exec.hpp"
 #include "rstratix/common/config.hpp"
+#include "rstratix/storage/keyring.hpp"
 
 namespace rstratix {
 
@@ -259,6 +260,17 @@ ConfigReport Config::validate() const {
     }
   } else if (!trim(cluster_seeds).empty()) {
     err("cluster_seeds requires cluster_secret (node-to-node calls are always authenticated)");
+  }
+  if (!encryption_key_file.empty()) {
+    try {
+      storage::Keyring::names_in(encryption_key_file);
+      auto in = std::filesystem::weakly_canonical(encryption_key_file), of = std::filesystem::weakly_canonical(data_dir);
+      if (std::mismatch(of.begin(), of.end(), in.begin(), in.end()).first == of.end()) warn("encryption_key_file is inside data_dir: whoever takes the disk has the key too");
+    } catch (const std::exception& e) {
+      err(e.what());
+    }
+  } else if (encryption_rewrite) {
+    warn("encryption_rewrite has no effect without encryption_key_file");
   }
   if (!backup_dir.empty()) {
     auto in = std::filesystem::weakly_canonical(backup_dir), of = std::filesystem::weakly_canonical(data_dir);

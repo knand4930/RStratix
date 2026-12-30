@@ -18,6 +18,7 @@
 #include "rstratix/common/crc32c.hpp"
 #include "rstratix/common/durable_file.hpp"
 #include "rstratix/common/json_util.hpp"
+#include "rstratix/storage/coded_file.hpp"
 #include "rstratix/storage/object_store.hpp"
 #include "rstratix/storage/segment.hpp"
 
@@ -63,7 +64,36 @@ struct Manifest {
 struct Copied {
   std::uint64_t bytes = 0;
   std::uint32_t crc = 0;
+  std::string head;  // the first bytes: they say which key the file needs
+  void add(const char* p, std::size_t n) {
+    crc = crc32c(crc, p, n);
+    bytes += n;
+    if (head.size() < storage::CodedFile::kHeader) head.append(p, std::min(n, storage::CodedFile::kHeader - head.size()));
+  }
 };
+
+// The files that messages are in; others may begin with any bytes.
+bool may_be_encrypted(const std::string& rel) {
+  auto name = rel.substr(rel.rfind('/') + 1);
+  return ((rel.starts_with("streams/") || rel.starts_with("queues/")) && (name.ends_with(".log") || name.ends_with(".log.lost"))) ||
+         (rel.starts_with("raft/") && (name == "log" || name == "snapshot")) || rel == "meta/txn.wal";
+}
+
+// A line of the manifest.
+std::string file_line(const std::string& rel, unsigned mode, const Copied& c, BackupInfo& info) {
+  json::object o{{"path", rel}, {"mode", mode}, {"type", "file"}, {"size", c.bytes}, {"crc32c", c.crc}};
+  std::string key;
+  try {
+    if (may_be_encrypted(rel) && storage::CodedFile::is_coded(c.head, rel)) key = storage::CodedFile::key_of(c.head);
+  } catch (const storage::Damaged&) {  // copied as it is
+  }
+  if (!key.empty()) {
+    o["key"] = key;
+    if (std::ranges::find(info.keys, key) == info.keys.end()) info.keys.push_back(key);
+  }
+  ++info.files, info.bytes += c.bytes;
+  return json::serialize(o) + "\n";
+}
 
 // Reads `from`, and writes what it read to `to` (durably) unless `to` is empty.
 using Progress = std::function<void(std::uint64_t)>;  // bytes just written
@@ -80,8 +110,7 @@ Copied stream_file(const fs::path& from, const fs::path& to, unsigned mode, std:
     if (n < 0 && errno == EINTR) continue;
     if (n < 0) fail_io("cannot read " + from.string());
     if (n == 0) break;
-    c.crc = crc32c(c.crc, buf.data(), static_cast<std::size_t>(n));
-    c.bytes += static_cast<std::uint64_t>(n);
+    c.add(buf.data(), static_cast<std::size_t>(n));
     for (ssize_t off = 0; out.fd >= 0 && off < n;) {
       auto w = ::write(out.fd, buf.data() + off, static_cast<std::size_t>(n - off));
       if (w < 0 && errno == EINTR) continue;
@@ -100,8 +129,7 @@ Copied download(const fs::path& object, std::uint64_t size, const fs::path& to, 
   Copied c;
   while (c.bytes < size) {
     auto part = storage::ObjectStore::instance().get(object, c.bytes, std::min<std::uint64_t>(storage::ObjectStore::kPart, size - c.bytes));
-    c.crc = crc32c(c.crc, part.data(), part.size());
-    c.bytes += part.size();
+    c.add(part.data(), part.size());
     for (std::size_t off = 0; off < part.size();) {
       auto w = ::write(out.fd, part.data() + off, part.size() - off);
       if (w < 0 && errno == EINTR) continue;
@@ -195,6 +223,7 @@ Manifest read_manifest(const fs::path& backup) {
     if (!safe_relative(e.path) || !seen.insert(e.path).second) fail(Errc::invalid_argument, "the manifest names an unsafe or repeated path: " + e.path);
     if (!e.dir) ++m.info.files, m.info.bytes += e.size;
     if (e.path == "raft") m.info.replicated = true;
+    if (auto key = jsonu::str(o, "key"); !key.empty() && std::ranges::find(m.info.keys, key) == m.info.keys.end()) m.info.keys.push_back(key);
     m.entries.push_back(std::move(e));
   }
   if (!ended) fail(Errc::invalid_argument, "the manifest is cut short");
@@ -265,7 +294,7 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
           auto& o = x.as_object();
           auto file = storage::Segment::file_name(o.at("base").to_number<std::uint64_t>(), ".log");
           auto& from = elsewhere[fs::path(rel).parent_path() / file] = fs::path(std::string(o.at("dir").as_string())) / file;
-          if (storage::ObjectStore::is(from)) sizes[fs::path(rel).parent_path() / file] = o.at("size").to_number<std::uint64_t>();
+          if (storage::ObjectStore::is(from)) sizes[fs::path(rel).parent_path() / file] = o.at(o.contains("disk") ? "disk" : "size").to_number<std::uint64_t>();
         }
         continue;
       }
@@ -287,8 +316,7 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
       auto from = other == elsewhere.end() ? data_dir / rel : other->second, to = dest / "data" / rel;
       if (auto far = sizes.find(rel); far != sizes.end()) {
         auto c = download(from, far->second, to);
-        text += json::serialize(json::object{{"path", rel.generic_string()}, {"mode", 0644}, {"type", "file"}, {"size", c.bytes}, {"crc32c", c.crc}}) + "\n";
-        ++info.files, info.bytes += c.bytes;
+        text += file_line(rel.generic_string(), 0644, c, info);
         continue;
       }
       struct stat st{};
@@ -301,8 +329,8 @@ Result<BackupInfo> create_backup(const fs::path& data_dir, const fs::path& dest)
         if (rel == "raft") info.replicated = true;
       } else if (S_ISREG(st.st_mode)) {
         auto c = stream_file(from, to, st.st_mode);
-        o["type"] = "file", o["size"] = c.bytes, o["crc32c"] = c.crc;
-        ++info.files, info.bytes += c.bytes;
+        text += file_line(rel.generic_string(), st.st_mode & 0777, c, info);
+        continue;
       } else {
         fail(Errc::invalid_argument, from.string() + " is neither a file nor a directory");
       }
@@ -364,15 +392,14 @@ Result<BackupInfo> write_backup(const storage::Capture& c, const fs::path& dest,
         auto there = previous / "data" / rel;
         struct stat st {};
         if (here.crc == old->second.crc && ::stat(there.c_str(), &st) == 0 && static_cast<std::uint64_t>(st.st_size) == it.size && ::link(there.c_str(), to.c_str()) == 0) {
-          lines[rel] = json::serialize(json::object{{"path", rel}, {"mode", mode}, {"type", "file"}, {"size", here.bytes}, {"crc32c", here.crc}}) + "\n";
-          ++info.files, info.bytes += here.bytes, info.shared_bytes += here.bytes;
+          lines[rel] = file_line(rel, mode, here, info);
+          info.shared_bytes += here.bytes;
           return;
         }
       }
       auto got = it.moved && storage::ObjectStore::is(it.from) ? download(it.from, it.size, to, step) : stream_file(it.from, to, mode, it.size, step);
       if (got.bytes != it.size) fail(Errc::internal, std::format("{}: {} bytes instead of {}", rel, got.bytes, it.size));
-      lines[rel] = json::serialize(json::object{{"path", rel}, {"mode", mode}, {"type", "file"}, {"size", got.bytes}, {"crc32c", got.crc}}) + "\n";
-      ++info.files, info.bytes += got.bytes;
+      lines[rel] = file_line(rel, mode, got, info);
     };
     // Segments on the second storage tier are not held by a link. When retention deletes one
     // meanwhile, the stream begins after it, as it does on the node; so does the backup.

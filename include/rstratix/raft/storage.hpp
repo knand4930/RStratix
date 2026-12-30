@@ -12,6 +12,7 @@
 //             compactions, so one fdatasync makes a whole save() durable (entries and
 //             hard state together) and a crash can only leave a torn tail, which load()
 //             truncates. Garbage from overwritten suffixes disappears at the next compact().
+//             Encrypted (storage/coded_file.hpp), these are the contents of the file.
 //   snapshot  [u32 len][u32 crc][index, term, voters, data], replaced atomically
 //             (write tmp, fdatasync, rename, fsync dir).
 //
@@ -69,7 +70,8 @@ class BlockSink {
 class DiskStorage {
  public:
   // Creates the directory if needed. Throws std::system_error on I/O failure.
-  static std::unique_ptr<DiskStorage> open(const std::string& dir, bool fsync, BlockSink* sink = nullptr);
+  // `crypt`: how the files are encrypted. load() writes those again that are not as new files are.
+  static std::unique_ptr<DiskStorage> open(const std::string& dir, bool fsync, BlockSink* sink = nullptr, storage::Crypt crypt = {});
   ~DiskStorage();
   DiskStorage(const DiskStorage&) = delete;
   DiskStorage& operator=(const DiskStorage&) = delete;
@@ -99,18 +101,27 @@ class DiskStorage {
   const std::string& dir() const { return dir_; }
 
  private:
-  DiskStorage(std::string dir, bool fsync, BlockSink* sink);
+  DiskStorage(std::string dir, bool fsync, BlockSink* sink, storage::Crypt crypt);
   bool put_placed(std::string& buf, const Entry& e, const std::vector<BlockSink::Piece>& ps);
   void append_reset(std::string& buf, std::uint64_t index);
   void write_snapshot(const Snapshot& s);
   void zero_ahead(std::uint64_t n);  // before an append of n bytes that will be flushed
+  // The log's contents and its file are not the same bytes when it is encrypted.
+  void put(std::string_view bytes);  // at the end; counts them
+  void cut(std::uint64_t size);      // only so many bytes of the contents stay
+  void replace_log(const std::string& contents);  // with a new file
+  storage::CodedFile::Fetch fetch() const;
 
   std::string dir_;
   bool fsync_;
   int fd_ = -1;
   bool loaded_ = false;
-  std::uint64_t log_size_ = 0;
-  std::uint64_t zeroed_end_ = 0;         // file bytes [log_size_, zeroed_end_) are zeros we wrote
+  std::uint64_t log_size_ = 0;           // of the contents
+  std::uint64_t disk_ = 0;               // of the file
+  std::uint64_t zeroed_end_ = 0;         // file bytes [disk_, zeroed_end_) are zeros we wrote
+  storage::Crypt crypt_;
+  std::unique_ptr<storage::CodedFile> coded_;  // nullptr: the file is its contents
+  std::string enc_;
   std::uint64_t base_ = 0;               // log entries start at base_ + 1
   std::vector<std::uint64_t> offsets_;   // file offset of entry base_ + 1 + i
   HardState hs_;
@@ -121,17 +132,18 @@ class DiskStorage {
   BlockSink* sink_ = nullptr;
   // Without a sink: the records of entries that have payloads elsewhere, as they are.
   std::map<std::uint64_t, std::string> placed_records_;
-  friend void make_single_voter(const std::string&, NodeId, const std::function<void(Entry&)>&, const std::function<std::string(const std::string&)>&, const std::string&);
+  friend void make_single_voter(const std::string&, NodeId, const std::function<void(Entry&)>&, const std::function<std::string(const std::string&)>&, const std::string&, const storage::Crypt&);
 };
 
 // Work on the files of a group that is not running (a backup, or a restored directory).
-// The log of `file` (its first `size` bytes) with every entry passed through `edit`.
-std::string edit_log(const std::string& file, std::uint64_t size, const std::function<void(Entry&)>& edit);
+// The log of `file` (its first `size` bytes) with every entry passed through `edit`: the
+// contents of a new file, encrypted as new files are.
+std::string edit_log(const std::string& file, std::uint64_t size, const std::function<void(Entry&)>& edit, const storage::Crypt& crypt = {});
 // Makes the group in `dir` one whose only voter is `self`: everything in its log counts as
 // committed, `edit` sees every entry and `edit_snapshot` the snapshot's data; then come `last`
 // (unless it is empty) and the change of the members.
 void make_single_voter(const std::string& dir, NodeId self, const std::function<void(Entry&)>& edit,
-                       const std::function<std::string(const std::string&)>& edit_snapshot, const std::string& last);
+                       const std::function<std::string(const std::string&)>& edit_snapshot, const std::string& last, const storage::Crypt& crypt = {});
 
 // What a group stores as its snapshot: the state machine's image and the members' addresses.
 std::string wrap_snapshot(const std::map<NodeId, std::string>& addrs, const std::string& user);

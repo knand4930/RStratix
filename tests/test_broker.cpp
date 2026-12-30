@@ -1,5 +1,6 @@
 #include <atomic>
 
+#include "encrypted.hpp"
 #include "rstratix/broker/admin.hpp"
 #include "rstratix/broker/broker.hpp"
 #include "rstratix/common/clock.hpp"
@@ -11,6 +12,7 @@ namespace json = boost::json;
 namespace {
 Config cfg(const rtest::TempDir& d) {
   Config c;
+  rtest::maybe_encrypt(c);
   c.data_dir = d.str();
   c.fsync = FsyncPolicy::never;
   c.tick_interval_ms = 5;

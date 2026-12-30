@@ -1384,6 +1384,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     g.raft.safe_rejoin = true;  // a replica that lost its disk never votes before catching up
     g.dir = (std::filesystem::path(o.dir) / sub).string();
     g.fsync = o.fsync;
+    g.crypt = o.crypt;
     g.tick_ms = o.tick_ms;
     g.compact_every = o.compact_every;
     g.compact_tail = o.compact_tail;
@@ -3442,7 +3443,7 @@ std::vector<std::string> Replication::capture(storage::Capture& c) {
       if (e.index <= p.settled || e.type != raft::EntryType::normal || e.data.empty()) return;
       auto op = static_cast<std::uint8_t>(e.data[0]);
       if (p.q ? op == kSettle : op == kSCommit || op == kSDropGroup || (p.log && op == kSTruncate)) e.data.clear();
-    }));
+    }, I.o.crypt));
   }
   return elsewhere;
 }

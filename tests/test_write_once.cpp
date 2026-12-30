@@ -4,6 +4,7 @@
 #include <random>
 #include <set>
 
+#include "encrypted.hpp"
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/ops/backup.hpp"
 #include "rstratix/raft/storage.hpp"
@@ -25,6 +26,7 @@ std::string text(std::uint64_t i, std::size_t n) {
 }
 LogConfig config(std::size_t segment) {
   LogConfig c;
+  c.crypt = rtest::maybe_crypt();
   c.segment_bytes = segment;
   c.fsync = FsyncPolicy::never;
   c.index_interval = 256;
@@ -120,8 +122,10 @@ TEST("write once/the log: read from anywhere, reopen, verify; several entries un
 
 TEST("write once/the log: cut off at any byte, damaged at any byte: what is left is right") {
   rtest::TempDir d;
+  auto cfg = config(1 << 20);
+  cfg.crypt = {};  // encrypted: tests/test_encryption.cpp
   {
-    auto log = Log::open(d.path, config(1 << 20));
+    auto log = Log::open(d.path, cfg);
     for (std::uint64_t i = 1; i <= 2; ++i) {
       auto e = write(*log, i, (i - 1) * 5, 5, 100);
       log->append(e.ms, false, e.at);
@@ -137,7 +141,7 @@ TEST("write once/the log: cut off at any byte, damaged at any byte: what is left
   auto put = [&](const std::string& s) { std::ofstream(file, std::ios::binary | std::ios::trunc) << s; };
   for (std::size_t n = 0; n <= whole.size(); ++n) {
     put(whole.substr(0, n));
-    auto log = Log::open(d.path, config(1 << 20));
+    auto log = Log::open(d.path, cfg);
     auto end = log->end_offset();
     CHECK(end >= last && end <= last + 1);
     last = end;
@@ -148,13 +152,13 @@ TEST("write once/the log: cut off at any byte, damaged at any byte: what is left
     auto bad = whole;
     bad[i] = static_cast<char>(bad[i] ^ 0x10);
     put(bad);
-    auto log = Log::open(d.path, config(1 << 20));
+    auto log = Log::open(d.path, cfg);
     CHECK(log->end_offset() < 10);
     read_all(*log, 0, log->end_offset(), 100);
   }
   // Damage that comes later is noticed when it is read, and what precedes it is given.
   put(whole);
-  auto log = Log::open(d.path, config(1 << 20));
+  auto log = Log::open(d.path, cfg);
   auto at = whole.find(text(6, 100));
   {
     std::fstream f(file, std::ios::binary | std::ios::in | std::ios::out);
@@ -248,7 +252,7 @@ TEST("write once/the Raft log: entries come back whole; a block that is not comp
   auto data = d.path / "p", rdir = d.path / "raft";
   auto open = [&](Sink& s) {
     s.log = Log::open(data, config(1 << 20));
-    return raft::DiskStorage::open(rdir.string(), true, &s);
+    return raft::DiskStorage::open(rdir.string(), true, &s, rtest::maybe_crypt());
   };
   auto entry = [](std::uint64_t term, std::uint64_t i) {
     raft::Entry e;
@@ -286,6 +290,7 @@ TEST("write once/the Raft log: entries come back whole; a block that is not comp
       CHECK_EQ(s.where.contains(e.index), e.index % 3 != 0);
       if (e.index % 3)
         for (auto& p : s.where[e.index]) {
+          if (rtest::maybe_crypt().keys) break;
           std::ifstream in(data / Segment::file_name(p.where.segment, ".log"), std::ios::binary);
           in.seekg(static_cast<std::streamoff>(p.where.pos));
           std::string x(20, 0);
@@ -304,7 +309,7 @@ TEST("write once/the Raft log: a write with little in it stays in the log; sever
   rtest::TempDir d;
   Sink s;
   s.log = Log::open(d.path / "p", config(1 << 20));
-  auto st = raft::DiskStorage::open((d.path / "raft").string(), true, &s);
+  auto st = raft::DiskStorage::open((d.path / "raft").string(), true, &s, rtest::maybe_crypt());
   st->load();
   std::uint64_t next = 1;
   auto save = [&](int n, std::size_t size) {
@@ -323,7 +328,7 @@ TEST("write once/the Raft log: a write with little in it stays in the log; sever
   CHECK_EQ(s.where.size(), 3u);
   CHECK(!s.where.contains(1));
   st.reset();
-  st = raft::DiskStorage::open((d.path / "raft").string(), true, &s);
+  st = raft::DiskStorage::open((d.path / "raft").string(), true, &s, rtest::maybe_crypt());
   auto got = st->load();
   CHECK_EQ(got.entries.size(), 4u);
   for (auto& e : got.entries) CHECK(e.data == text(e.index, 60'000));
@@ -461,10 +466,11 @@ TEST("write once/the Raft log holds no large payloads, and a backup of one repli
   CHECK(rtest::eventually([&] { return REQUIRE_OK(d->admin({{"op", "backup.status"}})).as_object()["state"] == "done"; }, 60s));
   auto from = out.path / "b1" / "x", to = out.path / "new";
   REQUIRE_OK(ops::verify_backup(from));
-  REQUIRE_OK(ops::restore_backup(from, to, [&](const ops::BackupInfo& x) { ops::make_new_cluster(to / "raft", x.replica); }));
+  REQUIRE_OK(ops::restore_backup(from, to, [&](const ops::BackupInfo& x) { ops::make_new_cluster(to / "raft", x.replica, {}, rtest::maybe_crypt()); }));
   std::vector<asio::ip::udp::socket> reserved;
   auto ports = free_ports(2, &reserved);
   Config n;
+  rtest::maybe_encrypt(n);
   n.node_id = "new", n.data_dir = to.string();
   n.tcp_host = n.http_host = "127.0.0.1";
   n.tcp_port = static_cast<std::uint16_t>(ports[0]), n.http_port = 0, n.io_threads = 2;

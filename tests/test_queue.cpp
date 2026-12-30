@@ -11,6 +11,7 @@
 #include <set>
 #include <thread>
 
+#include "encrypted.hpp"
 #include "rstratix/broker/queue.hpp"
 #include "rstratix/client/batch_window.hpp"
 #include "rstratix/common/clock.hpp"
@@ -23,6 +24,7 @@ using namespace std::chrono_literals;
 namespace {
 storage::LogConfig lc() {
   storage::LogConfig c;
+  c.crypt = rtest::maybe_crypt();
   c.fsync = FsyncPolicy::never;
   c.segment_bytes = 64 * 1024;
   return c;

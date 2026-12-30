@@ -2,6 +2,7 @@
 // transactions and what a client learns when its connection is lost.
 #include <set>
 
+#include "encrypted.hpp"
 #include "fixture.hpp"
 
 using namespace rstratix;
@@ -10,6 +11,7 @@ using namespace std::chrono_literals;
 namespace {
 storage::LogConfig lc() {
   storage::LogConfig c;
+  c.crypt = rtest::maybe_crypt();
   c.fsync = FsyncPolicy::never;
   c.segment_bytes = 64 * 1024;
   return c;

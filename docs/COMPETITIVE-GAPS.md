@@ -83,7 +83,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | medium (**partly closed**: routing, shared exchanges) | M |
 | 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders; replacement on `main`) | M |
 | 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | **closed** on `main` | M |
-| 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
+| 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | low (**partly closed**: reload and encryption at rest; names and settings stay readable) | L |
 | 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | **closed** on `main` | L |
 | 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | **closed** on `main` | M |
 | 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium (**partly closed**: streams) | L |
@@ -208,18 +208,20 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 8. Certificate reload and encryption at rest
 
-- **Status now:** **Partly closed.** `SIGHUP` or `rstratix config reload` reads the certificate files of the listeners and of the replica connections again. Open connections stay, and unusable files leave the old ones active ([OPERATIONS.md](OPERATIONS.md#security); test `tls/new certificates without a restart…`, with clients connecting all the time). `rstratix_tls_certificate_expiry_seconds` shows the end date. Still open: QUIC needs a restart, files are not watched, there is no encryption of data files, and no key service support in `src/`.
+- **Status now:** **Partly closed.** `SIGHUP` or `rstratix config reload` reads the certificate files of the listeners and of the replica connections again. Open connections stay, and unusable files leave the old ones active ([OPERATIONS.md](OPERATIONS.md#security); test `tls/new certificates without a restart…`, with clients connecting all the time). `rstratix_tls_certificate_expiry_seconds` shows the end date. Still open: QUIC needs a restart, files are not watched, and no key service support in `src/`.
 - **Who does better:** Redpanda watches certificate files and reloads them without a restart ([rotation](https://docs.redpanda.com/streaming/current/manage/kubernetes/security/tls/k-rotate-certificates/)). NATS encrypts JetStream files with ChaCha20-Poly1305 or AES-GCM and rotates keys with `prev_key` ([encryption at rest](https://docs.nats.io/running-a-nats-service/nats_admin/jetstream_admin/encryption_at_rest)). Pulsar clients can encrypt payloads end to end ([encryption](https://pulsar.apache.org/docs/next/security-encryption/)). Dynamic keystores in Kafka: not checked.
-- **Gap:** Functional. Rules that demand encryption by the application itself are not met; disk encryption below the file system is the workaround.
-- **Root cause:** The storage format has no place for a key id.
-- **Improvement:** Encrypt segments, journals and tier objects.
+- **Encryption at rest:** on `main`. AES-256-GCM for segments, Raft logs and snapshots, the transaction log, the second tier and backups, with a key per file, master keys that can be changed while the node runs, and a rewrite of what is already stored ([OPERATIONS.md](OPERATIONS.md#encryption-at-rest), [design](ENGINEERING.md#10-encryption-at-rest)).
+- **Gap:** Names of queues, streams and groups, settings, producer names and schemas are not encrypted. The master key comes from a file, not from Vault or a KMS.
+- **Root cause:** The metadata journal and the small state files have formats of their own.
+- **Improvement:** Encrypt segments and tier objects (done), then the metadata journal.
 - **Architecture change:** One data key per segment, wrapped by a master key, with the key id in the segment header.
 - **Plan:**
   1. Reload certificates on the listeners and between replicas, with an expiry metric (done).
   2. The same for QUIC.
   3. Watch the files.
-  4. Design the encrypted segment format.
-  5. Encrypt streams, then queues, then Raft logs.
+  4. Design the encrypted segment format (done).
+  5. Encrypt streams, then queues, then Raft logs (done).
+  6. The metadata journal and the state files.
 - **Dependencies and risks:** A lost master key means lost data. Encryption costs CPU and rules out direct file-to-socket sends.
 - **Tests:** Search the disk for known plaintext. Rotate keys under load.
 - **Acceptance criteria:** With encryption on, no payload text is found in any data file.

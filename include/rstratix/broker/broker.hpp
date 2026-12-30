@@ -58,6 +58,8 @@ class Broker {
   // retention, compaction, expiry, metadata; stream compaction is skipped under resource pressure
   void run_housekeeping(std::int64_t now_ms, bool compact_streams = true, bool move_segments = true);
   void move_segments(std::int64_t now_ms, std::stop_token st);  // tiered storage; can take long
+  void rewrite_segments(std::stop_token st);  // that are not encrypted as new ones are; can take long
+  const storage::Crypt& crypt() const { return crypt_; }
   bool run_pipelines_once();                   // true if any pipeline made progress
   void wait_pipeline_work(std::chrono::milliseconds max, std::stop_token st = {});
   void wake_pipelines();
@@ -303,6 +305,8 @@ class Broker {
   std::atomic<std::uint64_t> shard_rr_{0};
   mutable std::mutex cfg_mu_;
   Config cfg_;
+  storage::Crypt crypt_;
+  std::map<std::pair<bool, std::string>, boost::json::object> unopened_;  // (is a queue, name): settings of what is on disk and could not be opened
   std::unique_ptr<storage::MetaStore> meta_;
   SubscriptionIndex subs_;
   SubscriptionIndex captures_;  // stream/queue subject capture
@@ -321,6 +325,7 @@ class Broker {
   bool txn_offsets_ = false;  // group offsets were committed since the last truncation
   bool txn_keep_ = false;  // a committed item could not be applied: recovery needs the log
   std::map<std::string, std::shared_ptr<std::mutex>> txn_queue_mu_;
+  std::unique_ptr<storage::CodedFile> txn_coded_;  // when it is encrypted
   std::shared_ptr<storage::SyncHandle> txn_sync_;
   int txn_fd_ = -1;
   std::uint64_t txn_bytes_ = 0, txn_next_ = 0, txn_recovered_ = 0;
@@ -328,7 +333,7 @@ class Broker {
   std::atomic<unsigned> cluster_missing_{0};
   std::set<std::pair<bool, std::string>> txn_touched_;  // destinations since the last truncation
   void open_txn_log();
-  void recover_txns(const std::string& data);
+  std::size_t recover_txns(const std::string& data);  // bytes of whole records
   void truncate_txn_log();
   mutable std::mutex ext_mu_;
   std::map<std::string, AdminExtension> admin_ext_;

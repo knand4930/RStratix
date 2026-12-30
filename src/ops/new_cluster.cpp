@@ -13,7 +13,7 @@ namespace rstratix::ops {
 namespace fs = std::filesystem;
 namespace json = boost::json;
 
-void make_new_cluster(const fs::path& dir, std::uint64_t self, const std::vector<std::string>& without) {
+void make_new_cluster(const fs::path& dir, std::uint64_t self, const std::vector<std::string>& without, const storage::Crypt& crypt) {
   if (!fs::exists(dir / "meta" / "log")) throw std::runtime_error(dir.string() + " holds no replicated data");
   // The old members and their addresses go: this node must never call them.
   std::uint64_t epoch = 0;
@@ -66,7 +66,7 @@ void make_new_cluster(const fs::path& dir, std::uint64_t self, const std::vector
     return json::serialize(o);
   };
   // How often the list was changed is known only after everything was read.
-  auto state = raft::DiskStorage::open((dir / "meta").string(), false)->load();
+  auto state = raft::DiskStorage::open((dir / "meta").string(), false, nullptr, crypt)->load();
   if (!state.snapshot.empty()) (void)raft::snapshot_without_addresses(state.snapshot.data, image);
   for (auto& e : state.entries) members(e);
   json::object list;
@@ -77,7 +77,7 @@ void make_new_cluster(const fs::path& dir, std::uint64_t self, const std::vector
     bool meta = d.path().filename() == "meta";
     raft::make_single_voter(d.path().string(), self, [&](raft::Entry& e) { if (meta) members(e); },
                             [&](const std::string& s) { return raft::snapshot_without_addresses(s, meta ? std::function<std::string(std::string)>(image) : [](std::string x) { return x; }); },
-                            meta ? last : std::string());
+                            meta ? last : std::string(), crypt);
   }
   // The broker's own journal still has their settings: the node removes them when it starts.
   std::string gone;

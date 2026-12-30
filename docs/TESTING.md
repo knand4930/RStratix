@@ -44,6 +44,7 @@ for debug and audit output.
 | kafka | `tests/test_kafka.cpp` | Kafka protocol without Java: batches and codecs, damaged input, groups, idempotence, transactions on one node and on three (every coordinator and leader stopped between any two steps, checkpoints, timeouts), restarts, leader loss, SCRAM; `tools/kafka-interop.sh` runs Kafka's own tools |
 | oidc | `tests/test_oidc.cpp` | JWT logins: forged, altered, expired and foreign tokens, `none` and HMAC with the public key, key rotation, an issuer that is offline or hangs, HTTPS, claims to roles and tenants, sessions that end with their token on each protocol, Kafka OAUTHBEARER, a tenant's call passed on to another node |
 | trace | `tests/test_trace.cpp` | `traceparent` parsing, sampling, OTLP export, a missing collector |
+| encryption | `tests/test_encryption.cpp` | no payload, key or header of a message in any file of the data directory, the second tier or a backup; no nonce twice; cut and changed at every byte; wrong and missing keys change nothing; new keys under load; clusters where only some nodes encrypt. `RSTRATIX_TEST_ENCRYPT=1` runs every other suite with encryption on |
 | backup | `tests/test_backup.cpp` | a restored node serves the same data; tiered segments, changed, missing and extra files, a damaged manifest, an unfinished restore, a running node |
 
 **Process-level tools** (installed with `rstratix-cluster-tools`; each prints one

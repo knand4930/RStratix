@@ -6,6 +6,7 @@
 #include <fstream>
 #include <mutex>
 
+#include "encrypted.hpp"
 #include "fixture.hpp"
 #include "node_fixture.hpp"
 #include "rstratix/common/clock.hpp"
@@ -137,6 +138,7 @@ struct Setup {
 };
 LogConfig config(std::size_t segment) {
   LogConfig c;
+  c.crypt = rtest::maybe_crypt();
   c.segment_bytes = segment;
   c.fsync = FsyncPolicy::never;
   c.index_interval = 256;

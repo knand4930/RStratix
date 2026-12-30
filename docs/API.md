@@ -255,6 +255,7 @@ forwarded over signed internal RPC.
 |---|---|---|---|
 | GET | `/whoami` | `whoami` | any |
 | GET | `/system` | `system.info` (version, storage format, paths, profile) | node.read |
+| GET | `/encryption` | `encryption.status` (stored files per master key, those that are not encrypted) | config.read |
 | GET | `/cluster`, `/cluster/members`, `/cluster/events`, `/cluster/inspect` | `cluster.*` | cluster.read |
 | GET | `/nodes`, `/nodes/health`, `/nodes/{id}` | `node.list/health/inspect` | node.read |
 | POST | `/nodes/{id}/drain`, `/undrain`, `/shutdown` | `node.drain/undrain/shutdown` | node.write |

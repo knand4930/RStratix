@@ -29,6 +29,7 @@
 #include "rstratix/http/http_server.hpp"
 #include "rstratix/net/tcp_server.hpp"
 #include "rstratix/ops/service.hpp"
+#include "rstratix/storage/keyring.hpp"
 
 namespace rstratix::node {
 
@@ -296,7 +297,9 @@ class Runtime {
   // Re-reads config_file + config_dir: applies changed dynamic keys, reports the rest.
   Result<json::object> reload_config(const std::string& actor);
   Result<void> reload_tls(const std::string& actor);  // reads the certificate files again
-  static constexpr int kStorageFormat = 3;  // 2 = 1 with segments on a second volume (tier_dir), 3 = 2 with blocks (replication_write_once)
+  Result<void> reload_keys(const std::string& actor);  // reads encryption_key_file again
+  json::object encryption_status() const;
+  static constexpr int kStorageFormat = 4;  // 2 = 1 with segments on a second volume (tier_dir), 3 = 2 with blocks (replication_write_once), 4 = 3 with coded files (encryption_key_file)
 
  private:
   void build_services();
@@ -315,6 +318,7 @@ class Runtime {
   std::int64_t started_at_;
   bool unclean_ = false;
   std::string bootstrap_path_;
+  std::shared_ptr<storage::Keyring> keys_;
   std::unique_ptr<Broker> broker_;
   std::unique_ptr<ReplicatedTransactions> txns_;  // outlives repl_, which may still answer it
   std::unique_ptr<Replication> repl_;  // Raft-replicated queues (replication_id != 0)
@@ -350,7 +354,14 @@ class Runtime {
   std::condition_variable shutdown_cv_;
   bool shutdown_requested_ = false;
   std::function<void()> shutdown_hook_;
-  int lock_fd_ = -1, tier_lock_fd_ = -1;
+  struct LockFd {  // also given back when the constructor throws
+    int fd = -1;
+    ~LockFd() { release(); }
+    void release();
+    LockFd& operator=(int f) { return fd = f, *this; }
+    operator int() const { return fd; }
+  };
+  LockFd lock_fd_, tier_lock_fd_;
   void lock_data_dir();
   void claim_object_store();
 };

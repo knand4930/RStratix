@@ -263,13 +263,14 @@ TEST("online backup/one replica of a busy cluster restores as a new cluster, whi
     auto plain = ops::restore_backup(from, to);
     CHECK(!plain.has_value());  // as one of the old replicas it would be behind what it once confirmed
     CHECK(!fs::exists(to / "FORMAT"));
-    auto info = REQUIRE_OK(ops::restore_backup(from, to, [&](const ops::BackupInfo& x) { ops::make_new_cluster(to / "raft", x.replica); }));
+    auto info = REQUIRE_OK(ops::restore_backup(from, to, [&](const ops::BackupInfo& x) { ops::make_new_cluster(to / "raft", x.replica, {}, rtest::maybe_crypt()); }));
     CHECK(info.replicated);
     CHECK_EQ(info.replica, static_cast<std::uint64_t>(i + 1));
     std::vector<asio::ip::udp::socket> reserved;
     auto ports = free_ports(6, &reserved);
     auto start = [&](int id, int k, const std::string& dir) {
       Config c;
+      rtest::maybe_encrypt(c);
       c.node_id = std::format("new{}", id);
       c.data_dir = dir;
       c.tcp_host = c.http_host = "127.0.0.1";

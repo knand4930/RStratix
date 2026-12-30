@@ -322,6 +322,46 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
 `rstratix_tier_errors_total`, `rstratix_tier_requests_total`,
 `rstratix_tier_request_errors_total`, `rstratix_tier_read_bytes_total`.
 
+## Encryption at rest
+
+Since 0.19, off by default. RStratix encrypts stored messages with AES-256-GCM. Use it when a rule demands encryption by the
+application, or when backups and buckets are kept by somebody else. Against a stolen disk alone, an encrypted volume (LUKS, EBS) does the same.
+
+```bash
+rstratix encryption new-key /etc/rstratix/keys     # writes the file, mode 600; run it as the node's user
+```
+
+```ini
+encryption_key_file = /etc/rstratix/keys           # read at start and by `rstratix reload`
+encryption_rewrite = true                          # also encrypt what is already stored (can be set at runtime)
+# storage_rewrite_mb_per_s = 50                    # how fast; 0 = no limit
+```
+
+> **Without the key nobody can read the data, RStratix neither.** Keep a copy of the key file in another place, and not with the backups.
+
+- **The key file** has one key per line, 64 hexadecimal digits; `#` starts a comment. The first key is for new files; the others only read
+  older ones. A file that other users can read is refused. Keep it outside `data_dir`.
+- **Turning it on:** new files are encrypted from the next start; older ones stay readable. With `encryption_rewrite`, the service
+  `segment-rewriter` writes closed segments again. Raft logs are written again at the start. The segment that was being written is closed at the start.
+- **What is encrypted:** messages with their keys, headers and subjects, in streams, durable queues, Raft logs, the transaction log, the second storage
+  tier and backups. **Not encrypted:** names of queues, streams and groups, settings, offsets, producer names, schemas, users and logs.
+  The [full list](ENGINEERING.md#what-is-encrypted-and-what-is-not) and [how it works](ENGINEERING.md#10-encryption-at-rest).
+- **How far it is:** `rstratix encryption status` (`GET /api/v1/encryption`) counts files and bytes per key, and those that are not encrypted.
+  Overwritten files leave traces on a disk until their blocks are used again.
+- **Segments that moved to the second tier** before are not written again; they expire by retention.
+- **Change the key:**
+  1. `rstratix encryption new-key /etc/rstratix/keys` puts a new key before the old one.
+  2. `rstratix reload`. New files use the new key; every open segment is closed at its next write. An unusable file changes nothing.
+  3. Set `encryption_rewrite = true` and wait until `rstratix encryption status` shows no files with the old key. Raft logs and snapshots
+     change to the new key when the group takes its next snapshot, or when the node starts.
+  4. Remove the old key from the file and reload. The node refuses that while a file still needs it. Older **backups** still need it: keep it with them.
+- **Turning it off:** `encryption_new_files = false`, keep the keys, set `encryption_rewrite = true`, restart. Remove `encryption_key_file` when no file is encrypted any more.
+- **A key is missing or wrong:** the node does not start, names the key it needs and changes nothing.
+- **In a cluster** each node has its own setting and its own keys. Turn it on node by node; replicas may differ. Traffic between nodes is protected by TLS, not by this.
+- **Going back:** once it was on, versions before 0.19 refuse the data directory.
+
+Metrics: `rstratix_storage_rewrite_errors_total`.
+
 ## Backup and recovery
 
 - **Backup of a running node** (since 0.19). Set `backup_dir`, best on another disk, then:
@@ -355,7 +395,9 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
   - **A node that does not hold every queue and stream** ([fewer copies than nodes](REPLICATION.md#which-nodes-hold-a-copy))
     backs up only what it has. `rstratix backup status` and the manifest name the rest under `elsewhere`, and
     the new cluster starts without it. Back up as many nodes as it takes to have each one once; they restore as separate clusters.
-  - The cache is not in it: it lives in memory. The files are not encrypted.
+  - The cache is not in it: it lives in memory.
+  - **The files are as the node has them:** encrypted if [encryption](#encryption-at-rest) is on, otherwise not. Of an
+    encrypted node, `rstratix backup list -o json`, `verify` and the manifest name the master keys that the backup needs. The keys are not in it.
   - Segments in a `held/` directory of a replicated queue or partition are part of it: the Raft log still needs
     payloads that are in them. The node deletes them itself; do not delete them by hand.
 - **Consistent cold backup.** Stop the node (SIGTERM flushes everything), then

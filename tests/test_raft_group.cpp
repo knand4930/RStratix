@@ -18,6 +18,7 @@
 #include "rstratix/raft/group.hpp"
 #include "rstratix/raft/storage.hpp"
 #include "rstratix/raft/transport.hpp"
+#include "encrypted.hpp"
 #include "test.hpp"
 
 using namespace rstratix::raft;
@@ -333,7 +334,7 @@ TEST("raft/group storage: truncate-append, torn tail, compaction and snapshot in
 TEST("raft/group storage: a crash at any byte of the space written ahead loses nothing that was flushed") {
   rtest::TempDir d;
   auto log = d.path / "log";
-  auto s = DiskStorage::open(d.str(), true);
+  auto s = DiskStorage::open(d.str(), true, nullptr, rtest::maybe_crypt());
   s->load();
   auto image = [&] {
     std::ifstream f(log, std::ios::binary);
@@ -356,8 +357,8 @@ TEST("raft/group storage: a crash at any byte of the space written ahead loses n
   auto load = [&](const std::string& bytes) {
     rtest::TempDir copy;
     std::ofstream(copy.path / "log", std::ios::binary) << bytes;
-    auto st = DiskStorage::open(copy.str(), true)->load();
-    auto again = DiskStorage::open(copy.str(), true)->load();  // what the first one cut stays away
+    auto st = DiskStorage::open(copy.str(), true, nullptr, rtest::maybe_crypt())->load();
+    auto again = DiskStorage::open(copy.str(), true, nullptr, rtest::maybe_crypt())->load();  // what the first one cut stays away
     CHECK_EQ(again.entries.size(), st.entries.size());
     for (std::uint64_t i = 0; i < st.entries.size(); ++i) CHECK(st.entries[i].data == std::string((i + 1) * 97, static_cast<char>('a' + (i + 1) % 26)));
     return st.entries.size();
@@ -376,14 +377,14 @@ TEST("raft/group storage: a crash at any byte of the space written ahead loses n
   auto size = s->bytes();
   s.reset();
   CHECK_EQ(std::filesystem::file_size(log), size);
-  s = DiskStorage::open(d.str(), true);
+  s = DiskStorage::open(d.str(), true, nullptr, rtest::maybe_crypt());
   CHECK_EQ(s->load().entries.size(), 40u);
   s->compact(30, 1, {1}, {}, "snap");
   Ready r;
   r.entries = {ent(2, 41, "z")};
   s->save(r);
   s.reset();
-  CHECK_EQ(DiskStorage::open(d.str(), true)->load().entries.size(), 11u);
+  CHECK_EQ(DiskStorage::open(d.str(), true, nullptr, rtest::maybe_crypt())->load().entries.size(), 11u);
 }
 
 // ------------------------------------------------------------------ replication

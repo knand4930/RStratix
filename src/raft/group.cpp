@@ -134,7 +134,7 @@ struct Group::Impl : std::enable_shared_from_this<Group::Impl> {
 
   // ------------------------------------------------------------------ setup
   void init() {
-    storage = DiskStorage::open(opts.dir, opts.fsync, sm.blocks());
+    storage = DiskStorage::open(opts.dir, opts.fsync, sm.blocks(), opts.crypt);
     auto st0 = storage->load();
     if (!st0.snapshot.empty()) {
       restore_snapshot(st0.snapshot.data);

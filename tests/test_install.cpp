@@ -59,7 +59,7 @@ TEST("install/a FORMAT file left empty by a power failure is written again") {
   int version = 0;
   in >> name >> version;
   CHECK_EQ(name, std::string("rstratix-storage"));
-  CHECK_EQ(version, 1);
+  CHECK_EQ(version, rtest::key_file().empty() ? 1 : 4);
 }
 
 TEST("install/state files are replaced as one step, with their mode from the start") {

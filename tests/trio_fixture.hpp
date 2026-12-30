@@ -6,6 +6,7 @@
 #include <functional>
 #include <random>
 
+#include "encrypted.hpp"
 #include "rstratix/client/cluster_client.hpp"
 #include "rstratix/node/replication.hpp"
 #include "rstratix/node/runtime.hpp"
@@ -90,6 +91,7 @@ struct Trio {
     c.replication_election_ticks = 10;
     c.replication_fsync = false;
     c.replication_snapshot_every = snapshot_every;
+    rtest::maybe_encrypt(c);
     if (tweak) tweak(c, i);
     rt[i] = std::make_unique<node::Runtime>(c);
     rt[i]->start();

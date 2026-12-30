@@ -155,7 +155,8 @@ void OnlineBackup::run(std::stop_token st, fs::path dest, std::string actor) {
   state_["took_ms"] = ms();
   state_["state"] = result ? "done" : "failed";
   if (result) state_["bytes"] = result->bytes, state_["files"] = result->files, state_["bytes_shared"] = result->shared_bytes;
-  else state_["error"] = result.error().message;
+  if (result && !result->keys.empty()) state_["keys"] = json::array(result->keys.begin(), result->keys.end());
+  if (!result) state_["error"] = result.error().message;
   running_ = false;
 }
 
@@ -178,6 +179,7 @@ Result<json::array> OnlineBackup::list() const {
     if (auto i = ops::read_backup_info(p); i) {
       o["created_ms"] = i->created_ms, o["files"] = i->files, o["bytes"] = i->bytes, o["version"] = i->version;
       o["replicated"] = i->replicated, o["online"] = i->online;
+      if (!i->keys.empty()) o["keys"] = json::array(i->keys.begin(), i->keys.end());
       if (!i->elsewhere.empty()) o["elsewhere"] = json::array(i->elsewhere.begin(), i->elsewhere.end());
     } else {
       o["error"] = i.error().message;

@@ -466,3 +466,88 @@ message costs in the `aggregate` processor, so nobody would notice.
 
 **Not done:** no machine with more than one NUMA node was available, and nothing is added
 without a measurement. `cpu_affinity` pins the I/O and cache threads.
+
+## 10. Encryption at rest
+
+Since 0.19, off by default (`encryption_key_file`, [OPERATIONS.md](OPERATIONS.md#encryption-at-rest)). The code is
+in `storage/coded_file.hpp` (format), `storage/keyring.hpp` (keys) and `storage/survey.hpp` (which keys a directory needs).
+
+### What it has to withstand
+
+Somebody gets the files: a stolen or returned disk, a copy of a volume, a backup, a bucket. They must not learn a
+payload, a key or a header of a message, and what they change must be noticed. It does not protect against
+somebody who can read the memory of the running node or its key file.
+
+### Positions stay what they were
+
+Every position in RStratix (index files, the Raft log's references to payloads, `held/`, the distance from a record to
+its payload) counts bytes of a segment. An encrypted file is an envelope around these bytes, and all positions
+keep counting the bytes inside. So a file can be written again, with another key or none, and nothing that points into it changes.
+
+```text
+header   128 bytes: magic, cipher, file id (16 random bytes), id of the master key, the file key wrapped by it, CRC-32C
+frame    [u32 kind and stored length][u32 length][u64 counter] ciphertext [16 bytes tag]    at most 64 KiB of contents
+epoch    a frame whose contents are 32 random bytes, and the position where the contents go on
+```
+
+A write becomes one frame, or several when it is larger than 64 KiB. Reading one message decrypts the frames that it is in.
+The magic can begin neither a segment nor a Raft log without encryption, so both kinds are told apart by their first bytes.
+
+### Keys and nonces
+
+- **Master key:** 32 bytes from the operator's file. It encrypts no data. Its name in file headers is the first 8 bytes of
+  HMAC-SHA-256 over a fixed text, so a wrong key is recognised before anything is decrypted.
+- **File key:** 32 random bytes for every file, encrypted (AES-256-GCM) with a key that HKDF-SHA-256 derives from the master
+  key and the file's id. The rest of the header is authenticated with it.
+- **Epoch key:** derived by HKDF-SHA-256 from the file key and the 32 random bytes of the epoch. It encrypts the frames.
+- **Nonce:** the frame's counter, which starts at 1 in every epoch and only rises.
+
+AES-GCM fails badly when one key meets the same nonce with different contents. A position in the file is
+therefore no nonce, and neither is a counter that is continued from what the file holds: after a crash, the end of the file may be
+gone although it was on the disk, and an observer may have it. The rule instead: **every process that opens a file to append begins an epoch, with a
+new random key.** This covers all of these cases:
+
+| Case | Why no key meets a nonce twice |
+|---|---|
+| A crash cuts off the end, the same positions are written again | the new process writes with a new epoch key |
+| An append fails half-way | counters that were used are not used again; if it was the first frame of an epoch, a new epoch begins |
+| The end is cut off on purpose (a new leader replaces Raft entries) | a new epoch begins |
+| A disk snapshot is restored, or a copy or hard link of a file goes on in two places | each process begins its own epoch |
+| Compaction, rewriting, a new key, a restored backup | a new file has a new file key |
+| Two files have the same contents | their keys are different |
+
+A random epoch key of 256 bits does not repeat. A counter of 64 bits does not run out, and one epoch
+key encrypts at most one file of `segment_bytes`, or one Raft log between two snapshots.
+
+**One case remains:** a snapshot of a virtual machine **with its memory**, resumed twice. Both copies then go on with the same
+epoch key and counter. Do not resume such a snapshot twice; restart the node in the copy.
+
+### What is noticed
+
+The additional data of a frame are its head and its position in the contents. A changed byte, a frame at another place, a missing, repeated or
+foreign frame, and a header of another file all make a read fail, as a wrong CRC does without encryption. The tests change every byte of a file.
+
+**Not noticed**, because nothing outside the file says what it should be: a whole file replaced by an older copy of itself, a file
+removed, and a file cut off exactly at the end of a frame. The last one looks like a crash.
+
+### A missing key is not damage
+
+Recovery cuts off what it cannot read after a crash. With the wrong key it could read nothing. So:
+
+1. At the start, before anything is written, the node looks at the header of every file and compares the names of the keys. If one is missing, it refuses to
+   start, names the key and changes nothing.
+2. `storage::KeyMissing` and `storage::Damaged` are different errors. A file whose key is missing is never cut.
+3. A damaged header makes the whole file unreadable, as its key is there. The file is refused and left as it is; the other replicas have the data.
+4. `data_dir/FORMAT` becomes 4 before the first encrypted file is written, so versions before 0.19 refuse the directory instead of cutting its files.
+
+### What is encrypted and what is not
+
+| Encrypted | Not encrypted |
+|---|---|
+| segments of streams and durable queues, with payloads written once and `held/` | names, settings, exchanges and bindings, group offsets, users' password verifiers, token hashes (`meta/`) |
+| Raft logs and snapshots of all groups, the metadata group included | `state` of a stream: names and sequence numbers of idempotent producers |
+| the transaction log (`meta/txn.wal`) | acknowledgements of a queue (`acks.wal`, numbers) and index files (offsets, times, positions) |
+| segments on a second volume or in an object store | schemas, `tiered.json`, server logs |
+| all of these in a backup | sizes and times of files, and the length of every write |
+
+Subjects, keys and headers of messages are part of the segments, so they are encrypted. If a name must be secret, do not put it into the name of a stream, a queue or a group.

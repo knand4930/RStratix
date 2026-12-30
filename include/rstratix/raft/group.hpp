@@ -30,6 +30,7 @@
 
 #include "rstratix/raft/raft.hpp"
 #include "rstratix/raft/transport.hpp"
+#include "rstratix/storage/keyring.hpp"
 
 namespace rstratix::storage {
 class Capture;
@@ -67,6 +68,7 @@ struct GroupOptions {
   Config raft;                       // raft.id must be the transport's node id
   std::string dir;                   // storage directory of this group
   bool fsync = true;                 // see storage.hpp for fsync=false semantics
+  storage::Crypt crypt;              // whether and with what the files are encrypted
   int tick_ms = 100;                 // heartbeat every tick; election timeout = raft.election_ticks ticks
   std::uint64_t compact_every = 10000;
   std::uint64_t compact_tail = 1000;

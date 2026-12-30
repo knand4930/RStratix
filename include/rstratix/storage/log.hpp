@@ -1,6 +1,8 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -41,6 +43,7 @@ struct LogConfig {
   std::filesystem::path tier_dir;
   std::int64_t tier_after_ms = 0;
   std::uint64_t tier_after_bytes = 0;
+  Crypt crypt;  // the master keys, and whether new files are encrypted
 };
 
 // Payloads that a replicated queue or stream has written before their messages (Log::write_block).
@@ -50,6 +53,12 @@ struct Block {
 };
 struct PayloadAt {
   std::uint64_t segment = 0, pos = 0;  // pos 0: not in a block
+};
+
+// The files a log has here, held/ and the second tier left out.
+struct CodingInfo {
+  std::uint64_t encrypted = 0, plain = 0;  // segments
+  std::uint64_t old_key = 0;               // of the encrypted ones: not with the current key
 };
 
 struct TierInfo {
@@ -103,7 +112,7 @@ class Log {
 
   std::uint64_t start_offset() const;
   std::uint64_t end_offset() const;  // next offset to be assigned
-  std::uint64_t size_bytes() const;
+  std::uint64_t size_bytes() const;  // on disk
   std::size_t segment_count() const;
 
   void flush();
@@ -125,6 +134,12 @@ class Log {
   // Readers and writers go on meanwhile.
   bool move_segment(std::int64_t now_ms);
   void set_tiering(std::int64_t after_ms, std::uint64_t after_bytes);
+  // Writes one closed segment again that is not encrypted as new files are (encryption turned
+  // on, or off, or another current key); true if there was one. Positions in it stay the same.
+  // Its file is replaced in one step after the new one was forced to disk and compared.
+  // `pace` is told the bytes just read; it may wait, or throw to give up.
+  bool rewrite_segment(const std::function<void(std::size_t)>& pace = nullptr);
+  CodingInfo coding_info() const;
   TierInfo tier_info() const;
   // A read from this offset asks the object store: not for an event loop.
   bool slow(std::uint64_t from) const;
@@ -137,6 +152,10 @@ class Log {
  private:
   Log() = default;
   Segment& roll_if_needed(std::size_t incoming);
+  std::unique_ptr<Segment> open_segment(std::uint64_t base, bool recover = true) const {
+    return Segment::open(dir_, base, recover, cfg_.index_interval, cfg_.max_record_bytes, cfg_.crypt);
+  }
+  bool replace_file(const std::shared_ptr<Segment>& seg, const std::function<void(std::size_t)>& pace);
   // A full segment whose data and index are still on their way to disk while appends go on
   // in the next one. A marker file says so, for recovery after a power failure.
   struct Roll;
@@ -146,6 +165,7 @@ class Log {
   std::filesystem::path held_file(std::uint64_t base) const { return dir_ / "held" / Segment::file_name(base, ".log"); }
   std::map<std::uint64_t, std::uint64_t> pinned_;    // file -> newest entry that needs a block of it
   std::set<std::uint64_t> held_;                     // files in held/
+  std::shared_ptr<Segment> held_open_;               // the one read last
   std::vector<std::shared_ptr<Segment>> unflushed_;  // blocks were written to them since flush_blocks()
   std::set<std::uint64_t> block_dirs_;               // files whose name is on disk (flush_blocks() only)
   void finish_rolls_locked(std::size_t keep);  // seals those that are on disk; waits while more than `keep` are not
@@ -157,7 +177,8 @@ class Log {
   // Shared with readers: a sealed segment is read without the lock, and may be removed or
   // moved meanwhile.
   std::map<std::uint64_t, std::shared_ptr<Segment>> segs_;
-  std::mutex move_mu_;     // one move at a time
+  std::mutex move_mu_;     // one move or rewrite at a time
+  std::atomic<bool> going_{false};  // destroy() waits for it
   std::mutex tiered_mu_;   // tiered_ and its file; taken after mu_ or alone
   std::map<std::uint64_t, Segment::Moved> tiered_;
   void save_tiered_locked() const;

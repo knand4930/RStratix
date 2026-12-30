@@ -1,6 +1,7 @@
 #include <random>
 #include <cstdio>
 #include "rstratix/storage/object_store.hpp"
+#include "rstratix/storage/survey.hpp"
 #include "rstratix/node/resources.hpp"
 #include "rstratix/compute/engine.hpp"
 #include "rstratix/common/crc32c.hpp"
@@ -237,8 +238,11 @@ Runtime::Runtime(Config cfg) : cfg_(std::move(cfg)), node_id_(cfg_.node_id), sta
 
 Runtime::~Runtime() {
   stop();
-  if (lock_fd_ >= 0) ::close(lock_fd_);  // releases the flock
-  if (tier_lock_fd_ >= 0) ::close(tier_lock_fd_);
+}
+
+void Runtime::LockFd::release() {
+  if (fd >= 0) ::close(fd);  // releases the flock
+  fd = -1;
 }
 
 // One node per data directory (prevents duplicate instances corrupting the logs), and a
@@ -257,7 +261,6 @@ void Runtime::lock_data_dir() {
   }
   if (fs::exists(fs::path(cfg_.data_dir) / ops::kRestoreMarker))
     throw std::runtime_error("data_dir " + cfg_.data_dir + " holds a restore that did not finish: remove it and run `rstratix backup restore` again");
-  OnlineBackup::clean(cfg_.data_dir);
   auto fmt = fs::path(cfg_.data_dir) / "FORMAT";
   // Up to 0.15 this file was not forced to disk: a power failure in the first seconds of
   // a new node left it empty. Those versions knew one format only, so it is known.
@@ -277,6 +280,12 @@ void Runtime::lock_data_dir() {
       throw std::runtime_error(std::format("data_dir {} uses storage format {} but this binary supports up to {}: upgrade RStratix "
                                            "or restore the pre-upgrade backup", cfg_.data_dir, version, kStorageFormat));
   }
+  // Before anything is changed: with the wrong keys nothing here could be read, and what
+  // recovery cannot read it cuts off.
+  keys_ = storage::Keyring::open(cfg_.encryption_key_file);
+  if (version >= storage::kFormatCoded) storage::require_keys(cfg_.data_dir, keys_.get());
+  if (keys_ && cfg_.encryption_new_files) wanted = storage::kFormatCoded;
+  OnlineBackup::clean(cfg_.data_dir);
   if (version < wanted) write_durable(fmt, std::format("rstratix-storage {}\n", wanted));
   if (cfg_.tier_dir.empty()) return;
   if (storage::ObjectStore::is(cfg_.tier_dir)) return claim_object_store();
@@ -524,6 +533,7 @@ void Runtime::build_listeners() {
     ro.zone = cfg_.replication_zone;
     ro.fsync = cfg_.replication_fsync;
     ro.write_once = cfg_.replication_write_once;
+    ro.crypt = broker_->crypt();
     ro.tls_cert = cfg_.replication_tls_cert;
     ro.tls_key = cfg_.replication_tls_key;
     ro.tls_ca = cfg_.replication_tls_ca;
@@ -726,8 +736,47 @@ Result<void> Runtime::reload_tls(const std::string& actor) {
   return {};
 }
 
+Result<void> Runtime::reload_keys(const std::string& actor) {
+  if (!keys_) return {};
+  try {
+    // A key that is missing from the file would be missed at the next start only: said now.
+    auto next = storage::Keyring::names_in(keys_->file());
+    std::string gone;
+    for (auto& [name, f] : storage::survey(config().data_dir).keys)
+      if (std::ranges::find(next, name) == next.end()) gone += (gone.empty() ? "" : ", ") + name;
+    if (!gone.empty()) throw std::runtime_error("the file no longer has a key that stored data needs: " + gone);
+    keys_->reload();
+  } catch (const std::exception& e) {
+    log::emit(log::Level::error, "security", "encryption keys not reloaded, the previous ones stay in use", {{"error", e.what()}});
+    log::audit(actor, "encryption.reload", {}, false);
+    return err(Errc::invalid_argument, std::string("encryption keys not reloaded, the previous ones stay in use: ") + e.what());
+  }
+  log::audit(actor, "encryption.reload", keys_->names().front(), true);
+  return {};
+}
+
+json::object Runtime::encryption_status() const {
+  auto cfg = config();
+  auto s = storage::survey(cfg.data_dir);
+  json::object o{{"enabled", keys_ != nullptr && cfg.encryption_new_files}, {"rewrite", cfg.encryption_rewrite}};
+  auto listed = keys_ ? keys_->names() : std::vector<std::string>{};
+  if (!listed.empty()) o["current_key"] = listed.front();
+  json::array keys;
+  for (auto& n : listed) {
+    auto f = s.keys[n];
+    keys.push_back(json::object{{"key", n}, {"current", n == listed.front()}, {"files", f.files}, {"bytes", f.bytes}});
+  }
+  for (auto& [n, f] : s.keys)
+    if (std::ranges::find(listed, n) == listed.end()) keys.push_back(json::object{{"key", n}, {"current", false}, {"files", f.files}, {"bytes", f.bytes}, {"missing", true}});
+  o["keys"] = std::move(keys);
+  o["not_encrypted"] = json::object{{"files", s.plain.files}, {"bytes", s.plain.bytes}};
+  if (!s.damaged.empty()) o["damaged"] = json::array(s.damaged.begin(), s.damaged.end());
+  return o;
+}
+
 Result<json::object> Runtime::reload_config(const std::string& actor) {
   auto cur = config();
+  if (auto r = reload_keys(actor); !r) return std::unexpected(r.error());
   if (!cur.tls_cert.empty() || !cur.replication_tls_cert.empty()) {
     if (auto r = reload_tls(actor); !r) return std::unexpected(r.error());
     if (cur.config_file.empty() && cur.config_dir.empty()) {
@@ -736,6 +785,7 @@ Result<json::object> Runtime::reload_config(const std::string& actor) {
       return json::object{{"applied", json::array{"TLS certificates"}}, {"restart_required", json::array{}}};
     }
   }
+  if (cur.config_file.empty() && cur.config_dir.empty() && keys_) return json::object{{"applied", json::array{"encryption keys"}}, {"restart_required", json::array{}}};
   if (cur.config_file.empty() && cur.config_dir.empty())
     return err(Errc::conflict, "this node was not started with --config: nothing to reload (use config.set for runtime changes)");
   std::vector<std::string> argv_s{"rstratixd"};
@@ -921,6 +971,21 @@ void Runtime::build_services() {
         /*grace_ms=*/120'000);
     *mover = tiering;
     services_.add(tiering);
+  }
+  {
+    auto self = std::make_shared<std::weak_ptr<LoopService>>();
+    auto rewriter = std::make_shared<LoopService>(
+        "segment-rewriter", "worker", "Writes closed segments again that are not stored as the settings say (encryption_rewrite)",
+        std::vector<std::string>{"broker"}, [cfgv] { return static_cast<std::int64_t>(std::max<std::uint32_t>(100, cfgv().retention_check_ms)); },
+        [this, self](std::stop_token st) {
+          storage::copy_progress = [self] {
+            if (auto s = self->lock()) s->beat();
+          };
+          broker_->rewrite_segments(st);
+        },
+        /*grace_ms=*/120'000);
+    *self = rewriter;
+    services_.add(rewriter);
   }
   services_.add(std::make_shared<LoopService>(
       "resource-manager", "worker", "Resource detection, effective limits, pressure control loop, admission gates, consumer-scaling advice",

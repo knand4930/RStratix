@@ -1736,9 +1736,31 @@ void Queue::capture_messages(storage::Capture& c) const {
   if (store_) store_->capture(c);
 }
 
-void Queue::destroy() {
+std::size_t Queue::rewrite_segments(const std::function<void(std::size_t)>& pace, std::stop_token st) {
   std::unique_lock lk(mu_);
-  pub_cv_.wait(lk, [&] { return publishing_ == 0; });  // no append may outlive the store
+  if (!store_ || destroying_) return 0;
+  rewriting_ = true;
+  lk.unlock();
+  std::size_t n = 0;
+  try {
+    while (!st.stop_requested() && store_->rewrite_segment([&](std::size_t bytes) {
+      if (destroying_) throw std::runtime_error("the queue is being deleted");
+      if (pace) pace(bytes);
+    })) ++n;
+  } catch (const std::exception& e) {
+    if (!st.stop_requested() && !destroying_) log::error("queue {}: writing a segment again failed, it stays as it is: {}", name_, e.what());
+  }
+  lk.lock();
+  rewriting_ = false;
+  lk.unlock();
+  pub_cv_.notify_all();
+  return n;
+}
+
+void Queue::destroy() {
+  destroying_ = true;
+  std::unique_lock lk(mu_);
+  pub_cv_.wait(lk, [&] { return publishing_ == 0 && !rewriting_; });  // no append may outlive the store
   if (ack_sync_) ack_sync_->set_fd(-1);
   if (ack_fd_ >= 0) ::close(ack_fd_), ack_fd_ = -1;
   if (store_) store_->destroy(), store_.reset();

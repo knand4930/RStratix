@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -175,6 +176,7 @@ class Queue {
   void flush();
   // For a backup: first which jobs are done, later (not under the same lock) the jobs.
   void capture_settled(storage::Capture& c) const;
+  std::size_t rewrite_segments(const std::function<void(std::size_t)>& pace, std::stop_token st = {});  // as Stream::rewrite_segments
   void capture_messages(storage::Capture& c) const;
   void destroy();
 
@@ -418,6 +420,8 @@ class Queue {
   std::deque<std::pair<std::int64_t, std::uint64_t>> leases_;
   // Publishes appending to the store outside the queue lock (plain durable queues): the
   // queue lock is released during the disk write, so consumers keep running.
+  bool rewriting_ = false;                // rewrite_segments() uses store_ without the lock
+  std::atomic<bool> destroying_{false};
   std::uint64_t publishing_ = 0, pending_pub_n_ = 0, pending_pub_bytes_ = 0;
   std::condition_variable_any pub_cv_;
   void arm_lease_locked(Entry& e, std::int64_t deadline);

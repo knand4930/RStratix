@@ -70,22 +70,36 @@ void load_payloads(const Segment& seg, const std::vector<Placed>& ps, std::size_
     }
   }
 }
-// One whole record, as scan() found it.
-Message load_record(const Segment& seg, const RecordInfo& ri, std::string& buf, bool* placed = nullptr) {
-  buf.clear();
-  seg.read_at(ri.position, ri.size, buf);
-  Reader h(buf);
-  bool elsewhere = h.fixed<std::uint32_t>() & kPlacedBit;
-  if (placed) *placed = elsewhere;
-  Reader r(std::string_view(buf).substr(kRecordHeader));
-  if (!elsewhere) return decode_message(r, true);
-  std::size_t len = 0;
-  auto m = decode_message(r, true, &len);
-  auto p = placed_tail(r, ri.position, len);
-  seg.read_at(p.pos, p.len, m.payload);
-  check_payload(seg, p, m.payload);
-  return m;
-}
+// Whole records, as scan() found them, one after the other.
+class Records {
+ public:
+  explicit Records(const Segment& seg) : seg_(seg), records_(seg), blocks_(seg) {}
+  // `raw`: the record as it is; valid until the next call. `placed`: its payload is in a block.
+  Message load(const RecordInfo& ri, std::string_view* raw = nullptr, bool* placed = nullptr) {
+    auto whole = need(records_, ri.position, ri.size);
+    if (raw) *raw = whole;
+    bool elsewhere = Reader(whole).fixed<std::uint32_t>() & kPlacedBit;
+    if (placed) *placed = elsewhere;
+    Reader r(whole.substr(kRecordHeader));
+    if (!elsewhere) return decode_message(r, true);
+    std::size_t len = 0;
+    auto m = decode_message(r, true, &len);
+    auto p = placed_tail(r, ri.position, len);
+    auto payload = need(blocks_, p.pos, p.len);
+    check_payload(seg_, p, payload);
+    m.payload = payload;
+    return m;
+  }
+
+ private:
+  std::string_view need(SegmentWindow& w, std::uint64_t pos, std::size_t len) {
+    auto v = w.at(pos, len);
+    if (v.size() != len) throw Damaged(std::format("{}: invalid data at byte {}", seg_.path().string(), pos + v.size()));
+    return v;
+  }
+  const Segment& seg_;
+  SegmentWindow records_, blocks_;
+};
 }  // namespace
 
 struct Log::Roll {
@@ -146,7 +160,9 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
       if (!cfg.tier_dir.empty() && !ObjectStore::is(cfg.tier_dir) && !ObjectStore::is(m.dir) && !fs::exists(m.dir / Segment::file_name(m.base, ".log"), fe) &&
           fs::exists(cfg.tier_dir / Segment::file_name(m.base, ".log"), fe))
         m.dir = cfg.tier_dir;  // the volume is mounted somewhere else now
-      auto seg = Segment::open_moved(m, cfg.max_record_bytes, dir);
+      if (auto* x = o.if_contains("disk")) m.disk = x->to_number<std::uint64_t>();
+      if (auto* x = o.if_contains("key")) m.key = x->as_string();
+      auto seg = Segment::open_moved(m, cfg.max_record_bytes, dir, cfg.crypt);
       bool local = std::ranges::find(bases, m.base) != bases.end();
       if (!seg->reachable()) {
         if (local) continue;  // still complete here: it is moved again later
@@ -166,7 +182,7 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
   for (std::size_t i = 0; i < bases.size(); ++i) {
     bool last = i + 1 == bases.size();
     bool rolled = std::ranges::find(rolling, bases[i]) != rolling.end();
-    auto seg = Segment::open(dir, bases[i], /*recover=*/last || rolled, cfg.index_interval, cfg.max_record_bytes);
+    auto seg = l->open_segment(bases[i], /*recover=*/last || rolled);
     if (rolled && !last && seg->next_offset() < bases[i + 1]) {
       // A power failure while this segment was still being flushed took its end, but not
       // everything after it. Nothing behind the gap was ever reported durable (syncs go in
@@ -193,7 +209,20 @@ std::unique_ptr<Log> Log::open(const fs::path& dir, LogConfig cfg) {
   // The last segment takes the appends: it is always a local one.
   if (l->segs_.empty() || l->segs_.rbegin()->second->moved()) {
     auto base = l->segs_.empty() ? 0 : l->segs_.rbegin()->second->next_offset();
-    l->segs_.emplace(base, Segment::open(dir, base, true, cfg.index_interval, cfg.max_record_bytes));
+    l->segs_.emplace(base, l->open_segment(base));
+  }
+  // What is appended from now on is encrypted: not at the end of a file that is not. The same
+  // when the current key is another one, so that the older key can be given up some day.
+  if (auto active = l->segs_.rbegin()->second; !active->as_new(cfg.crypt)) {
+    if (active->record_count()) {
+      auto base = active->next_offset();
+      active->seal();
+      l->segs_.emplace(base, l->open_segment(base));
+    } else if (active->size_bytes()) {  // blocks only: the next file would have the same name
+      active->seal();
+      l->replace_file(active, nullptr);
+      l->segs_[active->base_offset()] = l->open_segment(active->base_offset());
+    }
   }
   l->start_offset_ = l->segs_.begin()->first;
   l->last_flush_ms_ = now_ms();
@@ -215,7 +244,7 @@ Log::~Log() {
 Segment& Log::roll_if_needed(std::size_t incoming) {
   auto& active = *segs_.rbegin()->second;
   // Without a record it has only blocks: the next segment would have the same name.
-  if (!active.record_count() || active.size_bytes() + incoming <= cfg_.segment_bytes) return active;
+  if (!active.record_count() || (active.disk_bytes() + incoming <= cfg_.segment_bytes && active.as_new(cfg_.crypt))) return active;
   finish_rolls_locked(kMaxRolls - 1);
   // The full segment is flushed by a sync thread: appends do not wait for up to
   // segment_bytes to reach the disk. The marker is created before the next segment, so
@@ -226,11 +255,11 @@ Segment& Log::roll_if_needed(std::size_t incoming) {
   roll->mark = dir_ / Segment::file_name(active.base_offset(), kRollMark);
   if (int fd = ::open(roll->mark.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644); fd >= 0) ::close(fd);
   else throw std::system_error(errno, std::generic_category(), "open " + roll->mark.string());
-  std::shared_ptr<Segment> next = Segment::open(dir_, base, true, cfg_.index_interval, cfg_.max_record_bytes);
+  std::shared_ptr<Segment> next = open_segment(base);
   // A handle of its own: the full file does not wait for a flush of the next one.
   auto own = std::make_shared<SyncHandle>(active.path().string());
   own->set_fd(active.fd());
-  own->note_bytes(std::min(sync_->unsynced_bytes(), active.size_bytes()));
+  own->note_bytes(std::min(sync_->unsynced_bytes(), active.disk_bytes()));
   sync_->rotate(next->fd());
   active.close_appends();
   auto seq = own->note_write();
@@ -294,16 +323,14 @@ void Log::read_block(const Block& b, std::uint64_t index, std::string& out) {
     auto& pin = pinned_[b.segment];
     pin = std::max(pin, index);
     if (held_.contains(b.segment)) {
-      Segment::Moved m;
-      m.base = b.segment;
-      m.dir = dir_ / "held";
-      m.size = fs::file_size(held_file(b.segment));
-      seg = Segment::open_moved(m, cfg_.max_record_bytes);
+      if (!held_open_ || held_open_->base_offset() != b.segment) held_open_ = Segment::open_held(dir_ / "held", b.segment, cfg_.crypt);
+      seg = held_open_;
     } else if (auto it = segs_.find(b.segment); it != segs_.end()) {
       seg = it->second;
     }
   }
   auto from = out.size();
+  std::shared_lock lk(mu_);  // it may be the file that is written to
   if (!seg || seg->read_at(b.pos, b.len, out) != b.len || crc32c(std::string_view(out).substr(from)) != b.crc)
     throw std::runtime_error(std::format("{}: the block at {} of file {} is not complete", dir_.string(), b.pos, b.segment));
 }
@@ -334,6 +361,7 @@ void Log::flush_blocks() {
 void Log::release_blocks(std::uint64_t upto) {
   std::unique_lock lk(mu_);
   std::erase_if(pinned_, [&](auto& x) { return x.second <= upto; });
+  held_open_.reset();
   for (auto it = held_.begin(); it != held_.end();) {
     if (pinned_.contains(*it)) {
       ++it;
@@ -434,7 +462,7 @@ std::uint64_t Log::append(std::span<Message> msgs, bool keep_offsets, std::span<
   auto& seg = at.empty() ? roll_if_needed(total) : *segs_.rbegin()->second;
   seg.write_in_pieces(cfg_.fsync == FsyncPolicy::always);
   if (cfg_.fsync == FsyncPolicy::always && cfg_.write_ahead_bytes && sync_->zeros_pay())
-    seg.zero_ahead(seg.size_bytes() + total, std::min<std::uint64_t>(cfg_.write_ahead_bytes, cfg_.segment_bytes));
+    seg.zero_ahead(total, std::min<std::uint64_t>(cfg_.write_ahead_bytes, cfg_.segment_bytes));
   auto base_pos = seg.size_bytes();
   for (auto& ri : infos) ri.position += base_pos;
   if (pieces.empty()) {
@@ -451,7 +479,7 @@ std::uint64_t Log::append(std::span<Message> msgs, bool keep_offsets, std::span<
   }
   dirty_ = true;
   sync_->note_bytes(total);
-  auto seq = cfg_.fsync == FsyncPolicy::always ? sync_->note_write(seg.size_bytes()) : sync_->note_write();
+  auto seq = cfg_.fsync == FsyncPolicy::always ? sync_->note_write(seg.disk_bytes()) : sync_->note_write();
   if (scratch_.capacity() > (8u << 20)) std::string().swap(scratch_);
   if (cfg_.fsync == FsyncPolicy::always) {
     // Group commit, never under the log lock: a network caller (DeferScope) completes
@@ -472,7 +500,7 @@ void Log::advance_to(std::uint64_t offset) {
   auto& active = *segs_.rbegin()->second;
   if (offset <= active.next_offset()) return;
   finish_rolls_locked(0);
-  auto fresh = Segment::open(dir_, offset, true, cfg_.index_interval, cfg_.max_record_bytes);
+  auto fresh = open_segment(offset);
   bool empty = active.record_count() == 0;
   if (!empty) active.seal();
   sync_->set_fd(fresh->fd());
@@ -539,10 +567,14 @@ bool Log::read_segment(const Segment& seg, std::uint64_t from, std::size_t max_m
     load_payloads(seg, elsewhere, loaded, out);
     return more;
   };
-  std::size_t want = std::max<std::size_t>(cfg_.read_chunk_bytes, 4096);
+  const std::size_t chunk = std::max<std::size_t>(cfg_.read_chunk_bytes, 4096);
+  // Reading a few messages of a coded file does not decode a whole chunk for them.
+  std::size_t want = seg.coded() && max_msgs <= 8 ? std::min<std::size_t>(chunk, 8 << 10) : chunk;
   while (pos < seg.size_bytes() && out.size() < max_msgs) {
     buf.clear();
-    seg.read_at(pos, want, buf);
+    bool damaged = false;  // after what was read
+    seg.read_some(pos, want, buf, &damaged);
+    auto bad = [&] { return Damaged(std::format("{}: damaged after byte {}", seg.path().string(), pos + buf.size())); };
     std::size_t p = 0;
     bool progressed = false;
     while (p + kRecordHeader <= buf.size() && out.size() < max_msgs) {
@@ -559,9 +591,12 @@ bool Log::read_segment(const Segment& seg, std::uint64_t from, std::size_t max_m
       if (p + kRecordHeader + len > buf.size()) {
         if (!progressed) {  // single record larger than the chunk
           buf.clear();
-          seg.read_at(pos, kRecordHeader + len, buf);
+          seg.read_some(pos, kRecordHeader + len, buf, &damaged);
           p = 0;
-          if (buf.size() < kRecordHeader + len) return done(false);
+          if (buf.size() < kRecordHeader + len) {
+            if (damaged) throw bad();
+            return done(false);
+          }
           continue;
         }
         break;
@@ -586,8 +621,12 @@ bool Log::read_segment(const Segment& seg, std::uint64_t from, std::size_t max_m
       }
       out.push_back(std::move(m));
     }
-    if (!progressed) break;
+    if (!progressed) {
+      if (damaged) throw bad();
+      break;
+    }
     pos += p;
+    if (want < chunk && seg.coded()) want = std::min(want * 4, chunk);
   }
   return done(out.size() < max_msgs);
 }
@@ -626,7 +665,7 @@ std::uint64_t Log::end_offset() const {
 std::uint64_t Log::size_bytes() const {
   std::shared_lock lk(mu_);
   std::uint64_t n = 0;
-  for (auto& [_, s] : segs_) n += s->size_bytes();
+  for (auto& [_, s] : segs_) n += s->disk_bytes();
   return n;
 }
 std::size_t Log::segment_count() const {
@@ -672,14 +711,14 @@ std::size_t Log::enforce_retention(std::int64_t now) {
   std::vector<std::shared_ptr<Segment>> moved;
   std::unique_lock lk(mu_);
   std::uint64_t total = 0;
-  for (auto& [_, s] : segs_) total += s->size_bytes();
+  for (auto& [_, s] : segs_) total += s->disk_bytes();
   std::size_t removed = 0;
   while (segs_.size() > 1) {
     auto& oldest = *segs_.begin()->second;
     bool by_size = cfg_.retention_bytes && total > cfg_.retention_bytes;
     bool by_age = cfg_.retention_ms && oldest.max_timestamp() < now - cfg_.retention_ms;
     if ((!by_size && !by_age) || rolling_locked(oldest)) break;
-    total -= oldest.size_bytes();
+    total -= oldest.disk_bytes();
     if (oldest.moved()) moved.push_back(segs_.begin()->second);
     else hold_locked(oldest), oldest.remove();
     segs_.erase(segs_.begin());
@@ -710,7 +749,7 @@ std::size_t Log::truncate_prefix(std::uint64_t offset) {
     auto base = active.next_offset();
     std::unique_ptr<Segment> fresh;
     try {
-      fresh = Segment::open(dir_, base, true, cfg_.index_interval, cfg_.max_record_bytes);
+      fresh = open_segment(base);
     } catch (const std::exception&) {
       fresh.reset();
     }
@@ -752,14 +791,18 @@ TierInfo Log::tier_info() const {
       if (s->moved()) moved.push_back(s);
   }
   TierInfo t;
-  for (auto& s : moved) ++t.segments, t.bytes += s->size_bytes(), t.unreachable += !s->reachable();
+  for (auto& s : moved) ++t.segments, t.bytes += s->disk_bytes(), t.unreachable += !s->reachable();
   return t;
 }
 
 void Log::save_tiered_locked() const {
   json::array a;
-  for (auto& [_, m] : tiered_)
-    a.push_back(json::object{{"base", m.base}, {"size", m.size}, {"next", m.next}, {"count", m.count}, {"max_ts", m.max_ts}, {"dir", m.dir.string()}});
+  for (auto& [_, m] : tiered_) {
+    json::object o{{"base", m.base}, {"size", m.size}, {"next", m.next}, {"count", m.count}, {"max_ts", m.max_ts}, {"dir", m.dir.string()}};
+    if (m.disk) o["disk"] = m.disk;
+    if (!m.key.empty()) o["key"] = m.key;
+    a.push_back(std::move(o));
+  }
   write_durable(dir_ / kTieredFile, json::serialize(json::object{{"segments", std::move(a)}}));
 }
 
@@ -788,7 +831,7 @@ bool Log::move_segment(std::int64_t now) {
     std::uint64_t local = 0;
     for (auto& [_, s] : segs_)
       if (!s->moved()) {
-        local += s->size_bytes();
+        local += s->disk_bytes();
         if (!seg && s->sealed() && s->size_bytes()) seg = s;  // the oldest one here
       }
     if (!seg) return false;
@@ -811,7 +854,7 @@ bool Log::move_segment(std::int64_t now) {
       throw;
     }
   }
-  std::shared_ptr<Segment> there = Segment::open_moved(m, cfg_.max_record_bytes, dir_);
+  std::shared_ptr<Segment> there = Segment::open_moved(m, cfg_.max_record_bytes, dir_, cfg_.crypt);
   bool swapped = false;
   {
     std::unique_lock lk(mu_);
@@ -825,11 +868,102 @@ bool Log::move_segment(std::int64_t now) {
   static auto& n = metrics::Registry::global().counter("rstratix_tier_moved_segments_total", "", "Log segments moved to the second storage tier");
   static auto& b = metrics::Registry::global().counter("rstratix_tier_moved_bytes_total", "", "Bytes moved to the second storage tier");
   n.inc();
-  b.inc(m.size);
+  b.inc(m.disk ? m.disk : m.size);
+  return true;
+}
+
+CodingInfo Log::coding_info() const {
+  std::shared_lock lk(mu_);
+  CodingInfo c;
+  auto key = cfg_.crypt.keys ? cfg_.crypt.keys->current() : nullptr;
+  for (auto& [_, s] : segs_) {
+    if (s->moved() || !s->disk_bytes()) continue;
+    auto k = s->key();
+    if (k.empty()) ++c.plain;
+    else ++c.encrypted, c.old_key += !key || k != key->name();
+  }
+  return c;
+}
+
+bool Log::rewrite_segment(const std::function<void(std::size_t)>& pace) {
+  std::lock_guard one(move_mu_);
+  std::shared_ptr<Segment> seg;
+  {
+    std::shared_lock lk(mu_);
+    for (auto& [_, s] : segs_)
+      if (s->sealed() && !s->moved() && !s->as_new(cfg_.crypt)) {
+        seg = s;
+        break;
+      }
+  }
+  if (!seg) return false;
+  replace_file(seg, pace);
+  return true;
+}
+
+// The same contents in another file; false: the segment was removed meanwhile. Holds move_mu_,
+// or the log is not used by anybody else yet.
+bool Log::replace_file(const std::shared_ptr<Segment>& seg, const std::function<void(std::size_t)>& pace) {
+  auto base = seg->base_offset();
+  auto tmp = dir_ / Segment::file_name(base, ".log.tmp");  // removed by open() after a crash
+  struct Remove {
+    const fs::path& p;
+    ~Remove() {
+      std::error_code ec;
+      fs::remove(p, ec);
+    }
+  } remove{tmp};
+  auto step = [&](std::size_t n) {
+    if (going_) throw std::runtime_error("the log is being deleted");
+    if (pace) pace(n);
+  };
+  std::string buf;
+  std::uint64_t at = 0;
+  std::uint32_t crc = 0;
+  Segment::write_file(tmp, cfg_.crypt, [&](std::size_t len) {
+    buf.clear();
+    seg->read_at(at, len, buf);
+    if (buf.empty() && at != seg->size_bytes()) throw std::runtime_error("short read of " + seg->path().string());
+    crc = crc32c(crc, buf.data(), buf.size());
+    at += buf.size();
+    step(buf.size());
+    return std::string_view(buf);
+  });
+  std::shared_ptr<Segment> copy;
+  {
+    // Read back before the original goes.
+    copy = Segment::open_copy(tmp, *seg, cfg_.crypt);
+    std::uint32_t back = 0;
+    for (at = 0; at < copy->size_bytes(); at += buf.size()) {
+      buf.clear();
+      if (!copy->read_at(at, 1 << 20, buf)) break;
+      back = crc32c(back, buf.data(), buf.size());
+      step(0);
+    }
+    if (copy->size_bytes() != seg->size_bytes() || at != seg->size_bytes() || back != crc) throw std::runtime_error("the new file " + tmp.string() + " differs from " + seg->path().string());
+    std::unique_lock lk(mu_);
+    auto it = segs_.find(base);
+    if (it == segs_.end() || it->second != seg) return false;
+    // Blocks that the Raft log needs are at the same places in the new file. Its old index
+    // says nothing about it: without one the file is read once at the next start.
+    std::error_code ec;
+    fs::remove(dir_ / Segment::file_name(base, ".idx"), ec);
+    fs::rename(tmp, seg->path());
+    copy->renamed(seg->path());
+    it->second = copy;
+  }
+  sync_directory(dir_);
+  copy->save_index();
+  std::shared_lock lk(mu_);
+  if (auto it = segs_.find(base); it == segs_.end()) {  // removed meanwhile
+    std::error_code ec;
+    fs::remove(dir_ / Segment::file_name(base, ".idx"), ec);
+  }
   return true;
 }
 
 void Log::destroy() {
+  going_ = true;
   std::lock_guard one(move_mu_);
   std::unique_lock lk(mu_);
   std::vector<std::shared_ptr<Segment>> moved;
@@ -849,12 +983,12 @@ std::size_t Log::compact() {
   finish_rolls_locked(0);
   // Pass 1: newest offset per key across the whole log.
   std::unordered_map<std::string, std::uint64_t> latest;
-  std::string buf;
   for (auto& [_, seg] : segs_) {
     std::vector<RecordInfo> infos;
     seg->scan(&infos);
+    Records in(*seg);
     for (auto& ri : infos) {
-      auto m = load_record(*seg, ri, buf);
+      auto m = in.load(ri);
       if (!m.key.empty()) latest[m.key] = m.offset;
     }
   }
@@ -867,9 +1001,11 @@ std::size_t Log::compact() {
     seg->scan(&infos);
     std::string out;
     std::size_t seg_dropped = 0;
+    Records in(*seg);
     for (auto& ri : infos) {
       bool placed = false;
-      auto m = load_record(*seg, ri, buf, &placed);
+      std::string_view raw;
+      auto m = in.load(ri, &raw, &placed);
       if (!m.key.empty() && latest[m.key] != m.offset) {
         ++seg_dropped;
         continue;
@@ -881,24 +1017,27 @@ std::size_t Log::compact() {
         b.raw(m.payload);
         h.fixed<std::uint32_t>(static_cast<std::uint32_t>(body.size()));
         h.fixed<std::uint32_t>(crc32c(body));
-        buf = head + body;
+        out += head;
+        out += body;
+      } else {
+        out += raw;
       }
-      out += buf;
     }
     if (seg_dropped == 0) continue;
     auto base = it->first;
     auto tmp = dir_ / Segment::file_name(base, ".log.cleaned");
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open " + tmp.string());
-    bool ok = ::write(fd, out.data(), out.size()) == static_cast<ssize_t>(out.size()) && ::fdatasync(fd) == 0;
-    ::close(fd);
-    if (!ok) throw std::runtime_error("compaction write failed for " + tmp.string());
+    std::string_view left = out;
+    Segment::write_file(tmp, cfg_.crypt, [&](std::size_t len) {
+      auto part = left.substr(0, len);
+      left.remove_prefix(part.size());
+      return part;
+    });
     auto final_path = seg->path();
     hold_locked(*seg);
     seg.reset();
     fs::remove(dir_ / Segment::file_name(base, ".idx"));
     fs::rename(tmp, final_path);
-    seg = Segment::open(dir_, base, true, cfg_.index_interval, cfg_.max_record_bytes);
+    seg = open_segment(base);
     seg->seal();
     dropped += seg_dropped;
   }
@@ -911,10 +1050,10 @@ void Log::capture(Capture& c) const {
   for (auto& [base, s] : segs_) {
     auto file = dir_ / Segment::file_name(base, ".log");
     if (s->moved()) {
-      c.moved(file, s->path(), s->size_bytes());
+      c.moved(file, s->path(), s->disk_bytes());
       continue;
     }
-    c.file(file, s->size_bytes());
+    c.file(file, s->disk_bytes());
     if (s->sealed()) c.file_if_exists(dir_ / Segment::file_name(base, ".idx"));  // otherwise it is built again
     else c.file_if_exists(dir_ / Segment::file_name(base, kRollMark));
   }

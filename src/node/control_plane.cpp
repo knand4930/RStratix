@@ -974,6 +974,10 @@ Result<json::value> Runtime::call_local(const Principal& who, const json::object
     if (!r) return std::unexpected(r.error());
     return json::value(*r);
   }
+  if (op == "encryption.status") {
+    if (auto r = need(who, cap::config_read); !r) return std::unexpected(r.error());
+    return json::value(encryption_status());
+  }
   if (op == "system.info") {
     if (auto r = need(who, cap::node_read); !r) return std::unexpected(r.error());
     std::error_code ec;
@@ -1177,6 +1181,7 @@ std::optional<http::ApiReply> Runtime::handle_api(const http::ApiRequest& req, c
   else if (is("GET", 2, {"config", "overrides"})) op = {{"op", "config.overrides"}};
   else if (is("DELETE", 3, {"config", "overrides", nullptr})) op = {{"op", "config.reset"}, {"key", R[2]}};
   else if (is("POST", 1, {"backups"})) op = {{"op", "backup.create"}, {"name", jsonu::str(body, "name")}};
+  else if (is("GET", 1, {"encryption"})) op = {{"op", "encryption.status"}};
   else if (is("GET", 1, {"backups"})) op = {{"op", "backup.list"}};
   else if (is("GET", 2, {"backups", "status"})) op = {{"op", "backup.status"}};
   else if (is("POST", 2, {"config", "backup"})) op = {{"op", "config.backup"}};

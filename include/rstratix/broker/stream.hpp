@@ -9,6 +9,7 @@
 #include <set>
 #include <shared_mutex>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -131,6 +132,8 @@ class Stream {
   void enforce_retention(std::int64_t now, const std::function<std::optional<std::uint64_t>(std::uint32_t)>& interest_floor);
   // Moves segments that are due to the second storage tier; returns how many.
   std::size_t move_segments(std::int64_t now, std::stop_token st = {});
+  // Closed segments that are not encrypted as new files are (storage::Log::rewrite_segment).
+  std::size_t rewrite_segments(const std::function<void(std::size_t)>& pace, std::stop_token st = {});
   Result<void> purge(std::optional<std::uint64_t> up_to = std::nullopt);
   std::size_t compact();
   storage::VerifyReport verify() const;
@@ -219,6 +222,14 @@ class Stream {
       std::erase(ids, nullptr);
       if (!ids.empty()) w.release(ids);
     }
+  };
+
+  // Somebody waits to change the stream: rewrite_segments() gives up its lock.
+  std::atomic<int> changing_{0};
+  struct Changing {
+    std::atomic<int>& n;
+    explicit Changing(std::atomic<int>& x) : n(x) { ++n; }
+    ~Changing() { --n; }
   };
 
   StreamConfig cfg_;

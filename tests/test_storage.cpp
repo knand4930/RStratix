@@ -7,6 +7,7 @@
 #include <iostream>
 #include <thread>
 
+#include "encrypted.hpp"
 #include "rstratix/common/clock.hpp"
 #include "rstratix/storage/log.hpp"
 #include "rstratix/storage/meta_store.hpp"
@@ -28,6 +29,7 @@ Message msg(std::string payload, std::string key = {}) {
 }
 LogConfig small() {
   LogConfig c;
+  c.crypt = rtest::maybe_crypt();
   c.segment_bytes = 4096;
   c.fsync = FsyncPolicy::never;
   c.index_interval = 256;
@@ -739,7 +741,7 @@ TEST("storage/tier: a volume that is missing or damaged gives errors, never a ga
   auto victim = cfg.tier_dir / Segment::file_name(0, ".log");
   {
     std::fstream f(victim, std::ios::in | std::ios::out | std::ios::binary);
-    f.seekp(40);
+    f.seekp(cfg.crypt.keys ? 200 : 40);  // encrypted: behind the header, which was read already
     f.put('#');
   }
   CHECK(throws(0));

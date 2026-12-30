@@ -1,4 +1,6 @@
 // rstratix_tests [filter] [--shard=i/n]   (i = 0..n-1; the shards can run at the same time)
+#include <sys/resource.h>
+
 #include <cstdio>
 #include <cstring>
 
@@ -6,6 +8,8 @@
 #include "test.hpp"
 
 int main(int argc, char** argv) {
+  // As rstratixd does. A test with several nodes and small segments came close to 1,024 files.
+  if (rlimit l{}; ::getrlimit(RLIMIT_NOFILE, &l) == 0) l.rlim_cur = l.rlim_max, (void)::setrlimit(RLIMIT_NOFILE, &l);
   bool verbose = std::getenv("RSTRATIX_TEST_LOG");
   rstratix::log::set_level(verbose ? rstratix::log::Level::debug : rstratix::log::Level::error);
   rstratix::log::set_audit(verbose);

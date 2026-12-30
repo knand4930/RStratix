@@ -4,6 +4,7 @@
 #include <functional>
 #include <thread>
 
+#include "encrypted.hpp"
 #include "rstratix/auth/auth.hpp"
 #include "rstratix/broker/broker.hpp"
 #include "rstratix/client/client.hpp"
@@ -32,6 +33,7 @@ struct TestServer {
     cfg.fsync = rstratix::FsyncPolicy::never;
     cfg.tick_interval_ms = 5;
     if (auto* m = std::getenv("RSTRATIX_TEST_CACHE")) cfg.cache_threading = m;
+    rtest::maybe_encrypt(cfg);
     if (tweak) tweak(cfg);
     rstratix::auth::register_builtin_auth_providers();
     auth = rstratix::auth::AuthProviders::instance().create(cfg.auth_file.empty() ? "none" : "file",

@@ -27,7 +27,9 @@
 #include <thread>
 
 #include "rstratix/ops/backup.hpp"
+#include "rstratix/storage/keyring.hpp"
 #include "rstratix/storage/object_store.hpp"
+#include "rstratix/storage/survey.hpp"
 #include "rstratix/common/ids.hpp"
 #include "rstratix/common/config.hpp"
 #include "rstratix/auth/token_store.hpp"
@@ -454,6 +456,10 @@ Data backup (every file is checksummed)
   backup restore DIR [--data-dir D | --file CONF]     into an empty data directory
                  [--new-cluster [--replica-id N]]     one replica's backup becomes a new cluster of one
 
+Encryption of stored data (docs/OPERATIONS.md)
+  encryption new-key FILE         put a new master key into the file, before those it has
+  encryption status               which keys the stored files need, and what is not encrypted
+
 Lifecycle
   start [SERVICE...] [--file F]   start the local node (or start services on a running node)
   stop                            graceful shutdown of the node      dashboard open | url
@@ -586,6 +592,7 @@ int main(int argc, char** argv) {
   if (cmd == "uninstall") return cmd_uninstall(a);
   if (cmd == "component") return cmd_component(a);
   if (cmd == "backup" && sub != "start" && sub != "status" && sub != "list") return cmd_backup(a);
+  if (cmd == "encryption" && sub == "new-key") return cmd_new_key(a);
   if (cmd == "update" || cmd == "upgrade") return cmd_update(a);
   if (cmd == "config" && sub == "show") {
     Args b = a;
@@ -696,6 +703,15 @@ int main(int argc, char** argv) {
     if (sub == "history") return table(v, {{"TIME", "ts_ms", time_col}, {"ACTION", "action"}, {"KEY", "key"}, {"VALUE", "value"}, {"OLD", "old"}, {"BY", "by"}}, a), 0;
     if (sub == "backups") return table(v, {{"BACKUP", "name"}, {"BYTES", "bytes"}}, a, "(no backups)"), 0;
     return print_json(v), 0;
+  }
+  if (cmd == "encryption" && sub == "status") {
+    auto v = api.call("GET", "/api/v1/encryption");
+    if (a.get("output") == "json") return print_json(v), 0;
+    auto& o = v.as_object();
+    auto plain = jsonu::obj(o, "not_encrypted");
+    std::cout << "new files are " << (o["enabled"] == true ? "encrypted" : "not encrypted") << "; files written before are " << (o["rewrite"] == true ? "written again (encryption_rewrite)" : "left as they are") << "\n"
+              << "not encrypted: " << jsonu::num<std::uint64_t>(plain, "files") << " files, " << jsonu::num<std::uint64_t>(plain, "bytes") << " bytes\n";
+    return table(o["keys"], {{"KEY", "key"}, {"CURRENT", "current"}, {"FILES", "files"}, {"BYTES", "bytes"}, {"MISSING", "missing"}}, a, "(no keys)"), 0;
   }
   if (cmd == "backup") {
     if (sub == "list")

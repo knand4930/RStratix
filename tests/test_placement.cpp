@@ -462,11 +462,12 @@ TEST("placement/what is refused, and the backup of a node that does not hold eve
   CHECK(missing == (std::set<std::string>{"q:there", "s:far"}));
   auto to = fs::path(out.str()) / "new";
   auto info = REQUIRE_OK(ops::restore_backup(fs::path(out.str()) / "b0" / "x", to,
-                                             [&](const ops::BackupInfo& x) { ops::make_new_cluster(to / "raft", x.replica, x.elsewhere); }));
+                                             [&](const ops::BackupInfo& x) { ops::make_new_cluster(to / "raft", x.replica, x.elsewhere, rtest::maybe_crypt()); }));
   CHECK_EQ(info.elsewhere.size(), 2u);
   std::vector<asio::ip::udp::socket> reserved;
   auto ports = free_ports(2, &reserved);
   Config n;
+  rtest::maybe_encrypt(n);
   n.node_id = "new";
   n.data_dir = to.string();
   n.tcp_host = n.http_host = "127.0.0.1";

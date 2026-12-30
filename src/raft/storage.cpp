@@ -136,7 +136,7 @@ bool may_write_zeros(std::uint64_t n) {
 
 }  // namespace
 
-DiskStorage::DiskStorage(std::string dir, bool fsync, BlockSink* sink) : dir_(std::move(dir)), fsync_(fsync), sink_(sink) {}
+DiskStorage::DiskStorage(std::string dir, bool fsync, BlockSink* sink, storage::Crypt crypt) : dir_(std::move(dir)), fsync_(fsync), crypt_(std::move(crypt)), sink_(sink) {}
 
 // [kind][term][index][type] n*([part][segment][pos][len][crc]) m*([bytes before it][block][len]) [the other bytes]
 bool DiskStorage::put_placed(std::string& buf, const Entry& e, const std::vector<BlockSink::Piece>& ps) {
@@ -222,7 +222,7 @@ std::string assemble(Reader& r, BlockSink& sink, std::uint64_t index) {
 
 DiskStorage::~DiskStorage() {
   if (fd_ < 0) return;
-  if (zeroed_end_ > log_size_ && ::ftruncate(fd_, static_cast<off_t>(log_size_)) != 0)
+  if (zeroed_end_ > disk_ && ::ftruncate(fd_, static_cast<off_t>(disk_)) != 0)
     log::warn("raft storage {}: ftruncate failed", dir_);  // load() removes the zeros then
   ::close(fd_);
 }
@@ -234,11 +234,12 @@ DiskStorage::~DiskStorage() {
 // Large writes gain nothing, and would be written twice.
 void DiskStorage::zero_ahead(std::uint64_t n) {
   constexpr std::uint64_t kMin = 64u << 10, kMax = 1u << 20, kLarge = 256u << 10;
-  if (!fsync_ || n >= kLarge || log_size_ + n <= zeroed_end_) return;
+  if (coded_ || crypt_.write) n += (n / storage::CodedFile::kBlock + 2) * storage::CodedFile::kOverhead + storage::CodedFile::kHeader;
+  if (!fsync_ || n >= kLarge || disk_ + n <= zeroed_end_) return;
   static const std::string zeros(kMax, '\0');
-  const auto from = std::max(log_size_, zeroed_end_);
-  const auto chunk = std::clamp(log_size_, kMin, kMax);  // little for a group that is hardly used
-  const auto to = log_size_ + n + chunk;
+  const auto from = std::max(disk_, zeroed_end_);
+  const auto chunk = std::clamp(disk_, kMin, kMax);  // little for a group that is hardly used
+  const auto to = disk_ + n + chunk;
   if (!may_write_zeros(to - from)) return;
   for (auto at = from; at < to;) {
     auto k = std::min<std::uint64_t>(zeros.size(), to - at);
@@ -248,11 +249,79 @@ void DiskStorage::zero_ahead(std::uint64_t n) {
   zeroed_end_ = to;
 }
 
-std::unique_ptr<DiskStorage> DiskStorage::open(const std::string& dir, bool fsync, BlockSink* sink) {
+storage::CodedFile::Fetch DiskStorage::fetch() const {
+  return [this](std::uint64_t pos, std::size_t len, std::string& buf) -> std::string_view {
+    buf.resize(len);
+    std::size_t got = 0;
+    while (got < len) {
+      auto n = ::pread(fd_, buf.data() + got, len - got, static_cast<off_t>(pos + got));
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) fail("pread " + dir_ + "/log");
+      if (n == 0) break;
+      got += static_cast<std::size_t>(n);
+    }
+    return std::string_view(buf).substr(0, got);
+  };
+}
+
+void DiskStorage::put(std::string_view bytes) {
+  if (!coded_ && !disk_)
+    if (auto key = crypt_.key_for_new()) coded_ = storage::CodedFile::create(key.get(), dir_ + "/log");
+  if (coded_) {
+    enc_.clear();
+    auto p = coded_->encode(bytes, enc_);
+    write_all(fd_, enc_.data(), enc_.size(), disk_, dir_ + "/log");
+    coded_->commit(std::move(p));
+    disk_ = coded_->physical();
+    if (enc_.capacity() > (8u << 20)) std::string().swap(enc_);
+  } else {
+    write_all(fd_, bytes.data(), bytes.size(), disk_, dir_ + "/log");
+    disk_ += bytes.size();
+  }
+  log_size_ += bytes.size();
+}
+
+void DiskStorage::cut(std::uint64_t size) {
+  disk_ = coded_ ? coded_->truncate(size, fetch()) : size;
+  if (!disk_) coded_.reset();
+  if (::ftruncate(fd_, static_cast<off_t>(disk_)) != 0) fail("ftruncate " + dir_ + "/log");
+  if (fsync_ && ::fdatasync(fd_) != 0) fail("fdatasync " + dir_ + "/log");
+  log_size_ = size;
+}
+
+void DiskStorage::replace_log(const std::string& contents) {
+  auto path = dir_ + "/log", tmp = path + ".tmp";
+  std::unique_ptr<storage::CodedFile> coded;
+  std::string enc;
+  if (auto key = crypt_.key_for_new()) {
+    coded = storage::CodedFile::create(key.get(), path);
+    coded->commit(coded->encode(contents, enc));
+  }
+  auto& bytes = coded ? enc : contents;
+  int nfd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (nfd < 0) fail("open " + tmp);
+  try {
+    write_all(nfd, bytes.data(), bytes.size(), 0, tmp);
+    if (fsync_ && ::fdatasync(nfd) != 0) fail("fdatasync " + tmp);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) fail("rename " + tmp);
+    if (fsync_) sync_directory(dir_);
+  } catch (...) {
+    ::close(nfd);
+    throw;
+  }
+  ::close(fd_);
+  fd_ = nfd;
+  zeroed_end_ = 0;
+  coded_ = std::move(coded);
+  disk_ = bytes.size();
+  log_size_ = contents.size();
+}
+
+std::unique_ptr<DiskStorage> DiskStorage::open(const std::string& dir, bool fsync, BlockSink* sink, storage::Crypt crypt) {
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) throw std::system_error(ec, "create " + dir);
-  std::unique_ptr<DiskStorage> s(new DiskStorage(dir, fsync, sink));
+  std::unique_ptr<DiskStorage> s(new DiskStorage(dir, fsync, sink, std::move(crypt)));
   auto path = dir + "/log";
   s->fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   if (s->fd_ < 0) fail("open " + path);
@@ -261,6 +330,7 @@ std::unique_ptr<DiskStorage> DiskStorage::open(const std::string& dir, bool fsyn
 }
 
 InitialState DiskStorage::load() {
+  bool snapshot_again = false;  // it is not encrypted as new files are
   // ---- snapshot
   {
     auto path = dir_ + "/snapshot";
@@ -274,6 +344,12 @@ InitialState DiskStorage::load() {
         throw;
       }
       ::close(fd);
+      snap_file_bytes_ = file.size();
+      auto key = crypt_.key_for_new();
+      snapshot_again = storage::CodedFile::is_coded(std::string_view(file).substr(0, storage::CodedFile::kHeader), path)
+                           ? !storage::CodedFile::open(file, crypt_.keys.get(), path)->written_with(key.get())
+                           : key != nullptr;
+      file = storage::unseal(file, crypt_, path);
       Parsed p;
       if (!parse_record(file, 0, p)) throw std::runtime_error("raft storage: corrupt snapshot file " + path);
       Reader r(p.payload);
@@ -287,17 +363,25 @@ InitialState DiskStorage::load() {
       snap_.learners.clear();
       if (r.remaining())
         for (auto k = r.varint(); k > 0; --k) snap_.learners.push_back(r.varint());
-      snap_file_bytes_ = file.size();
     }
   }
   // ---- log replay
   auto path = dir_ + "/log";
   auto file = read_all(fd_, path);
+  const auto had = disk_ = file.size();
+  auto end = storage::CodedFile::End::clean;
+  if (storage::CodedFile::cut_short(file)) {  // the process ended while it created the file
+    file.clear();
+    end = storage::CodedFile::End::torn;
+  } else if (storage::CodedFile::is_coded(std::string_view(file).substr(0, storage::CodedFile::kHeader), path)) {
+    coded_ = storage::CodedFile::open(file, crypt_.keys.get(), path);  // a missing key ends it here, before anything is cut
+    file = storage::decode_all(file, *coded_, &end);
+  }
   std::vector<Entry> ents;
   base_ = 0;
   offsets_.clear();
   std::size_t pos = 0;
-  bool corrupt = false;
+  bool corrupt = end != storage::CodedFile::End::clean;
   while (pos < file.size()) {
     Parsed p;
     if (!parse_record(file, pos, p)) {
@@ -347,10 +431,9 @@ InitialState DiskStorage::load() {
   }
   if (corrupt) {
     // Zeros to the end are space written ahead that a crash left: nothing is lost.
-    if (file.find_first_not_of('\0', pos) != std::string::npos)
-      log::warn("raft storage {}: torn/corrupt log tail at offset {} of {}; truncating", dir_, pos, file.size());
-    if (::ftruncate(fd_, static_cast<off_t>(pos)) != 0) fail("ftruncate " + path);
-    if (fsync_ && ::fdatasync(fd_) != 0) fail("fdatasync " + path);
+    if (file.find_first_not_of('\0', pos) != std::string::npos || (end != storage::CodedFile::End::clean && end != storage::CodedFile::End::zeros))
+      log::warn("raft storage {}: torn/corrupt log tail at offset {} of {}; truncating", dir_, pos, coded_ ? had : file.size());
+    cut(pos);
   }
   log_size_ = pos;
   loaded_ = true;
@@ -367,10 +450,8 @@ InitialState DiskStorage::load() {
         log::warn("raft storage {}: entry {}: {}; the log ends before it", dir_, index, ex.what());
         std::string buf;
         put_hard_state(buf, hs_);
-        log_size_ = offsets_[k];
-        if (::ftruncate(fd_, static_cast<off_t>(log_size_)) != 0) fail("ftruncate " + path);
-        write_all(fd_, buf.data(), buf.size(), log_size_, path);
-        log_size_ += buf.size();
+        cut(offsets_[k]);
+        put(buf);
         if (fsync_ && ::fdatasync(fd_) != 0) fail("fdatasync " + path);
         offsets_.resize(k);
         ents.resize(k);
@@ -390,10 +471,19 @@ InitialState DiskStorage::load() {
     log::warn("raft storage {}: log starts at {} beyond snapshot {}; discarding log", dir_, base_ + 1, snap_.index);
     std::string buf;
     append_reset(buf, snap_.index);
-    write_all(fd_, buf.data(), buf.size(), log_size_, path);
-    log_size_ += buf.size();
+    put(buf);
     ents.clear();
   }
+  // Encryption was turned on or off, or has another current key: these files are small enough
+  // to write them again now, so that they are never the reason to keep a key.
+  if (auto key = crypt_.key_for_new(); disk_ && (coded_ ? !coded_->written_with(key.get()) : key != nullptr)) {
+    std::string all;
+    if (coded_) coded_->read(0, log_size_, all, fetch());
+    else all = read_all(fd_, path);
+    if (all.size() != log_size_) throw std::runtime_error("raft storage: short read of " + path);
+    replace_log(all);
+  }
+  if (snapshot_again) write_snapshot(Snapshot(snap_));
   for (auto& e : ents)
     if (e.index > snap_.index) st.entries.push_back(std::move(e));
   return st;
@@ -422,6 +512,7 @@ void DiskStorage::write_snapshot(const Snapshot& s) {
       for (auto v : s.learners) w.varint(v);
     }
   });
+  out = storage::seal(out, crypt_, dir_ + "/snapshot");
   write_durable(dir_ + "/snapshot", out, 0644, fsync_);
   snap_file_bytes_ = out.size();
   snap_ = s;
@@ -473,8 +564,7 @@ void DiskStorage::save(const Ready& r) {
   }
   if (buf.empty()) return;
   if (need_sync) zero_ahead(buf.size());
-  write_all(fd_, buf.data(), buf.size(), log_size_, dir_ + "/log");
-  log_size_ += buf.size();
+  put(buf);
   if (fsync_ && need_sync) {
     if (placed) sink_->start_flush();  // both at once
     if (::fdatasync(fd_) != 0) fail("fdatasync " + dir_ + "/log");
@@ -503,14 +593,10 @@ void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<N
   std::vector<std::uint64_t> new_offsets;
   if (from <= last) {
     auto span_start = offsets_[static_cast<std::size_t>(from - base_ - 1)];
-    std::string span(static_cast<std::size_t>(log_size_ - span_start), '\0');
-    std::size_t got = 0;
-    while (got < span.size()) {
-      auto n = ::pread(fd_, span.data() + got, span.size() - got, static_cast<off_t>(span_start + got));
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) fail("pread " + path);
-      got += static_cast<std::size_t>(n);
-    }
+    const auto n = static_cast<std::size_t>(log_size_ - span_start);
+    std::string span;
+    if (coded_) coded_->read(span_start, n, span, fetch());
+    else fetch()(span_start, n, span), span.resize(n);
     for (auto i = from; i <= last; ++i) {
       auto off = static_cast<std::size_t>(offsets_[static_cast<std::size_t>(i - base_ - 1)] - span_start);
       Parsed p;
@@ -520,29 +606,14 @@ void DiskStorage::compact(std::uint64_t index, std::uint64_t term, std::vector<N
     }
   }
 
-  auto tmp = path + ".tmp";
-  int nfd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (nfd < 0) fail("open " + tmp);
-  try {
-    write_all(nfd, out.data(), out.size(), 0, tmp);
-    if (fsync_ && ::fdatasync(nfd) != 0) fail("fdatasync " + tmp);
-    if (::rename(tmp.c_str(), path.c_str()) != 0) fail("rename " + tmp);
-    if (fsync_) sync_directory(dir_);
-  } catch (...) {
-    ::close(nfd);
-    throw;
-  }
-  ::close(fd_);
-  fd_ = nfd;
-  zeroed_end_ = 0;
-  log_size_ = out.size();
+  replace_log(out);
   base_ = new_base;
   offsets_ = std::move(new_offsets);
   if (sink_) sink_->release(new_base);
 }
 
 void DiskStorage::capture(storage::Capture& c) const {
-  c.file(dir_ + "/log", log_size_);
+  c.file(dir_ + "/log", disk_);
   c.file_if_exists(dir_ + "/snapshot");
 }
 
@@ -580,9 +651,13 @@ std::string read_file(const std::string& path) {
 }
 }  // namespace
 
-std::string edit_log(const std::string& file, std::uint64_t size, const std::function<void(Entry&)>& edit) {
+std::string edit_log(const std::string& file, std::uint64_t size, const std::function<void(Entry&)>& edit, const storage::Crypt& crypt) {
   auto in = read_file(file);
   if (in.size() > size) in.resize(size);
+  if (storage::CodedFile::is_coded(std::string_view(in).substr(0, storage::CodedFile::kHeader), file)) {
+    auto c = storage::CodedFile::open(in, crypt.keys.get(), file);
+    in = storage::decode_all(in, *c);
+  }
   std::string out;
   out.reserve(in.size());
   each_record(in, [&](std::string_view whole, std::string_view payload) {
@@ -596,12 +671,12 @@ std::string edit_log(const std::string& file, std::uint64_t size, const std::fun
     if (e.data == before.data && e.type == before.type) out += whole;
     else put_entry(out, e);
   });
-  return out;
+  return storage::seal(out, crypt, file);
 }
 
 void make_single_voter(const std::string& dir, NodeId self, const std::function<void(Entry&)>& edit,
-                       const std::function<std::string(const std::string&)>& edit_snapshot, const std::string& last) {
-  auto store = DiskStorage::open(dir, false);
+                       const std::function<std::string(const std::string&)>& edit_snapshot, const std::string& last, const storage::Crypt& crypt) {
+  auto store = DiskStorage::open(dir, false, nullptr, crypt);
   auto st = store->load();
   if (!st.snapshot.empty()) {
     auto& s = st.snapshot;
@@ -618,7 +693,7 @@ void make_single_voter(const std::string& dir, NodeId self, const std::function<
         for (auto v : s.learners) w.varint(v);
       }
     });
-    write_durable(dir + "/snapshot", out, 0644, true);
+    write_durable(dir + "/snapshot", storage::seal(out, crypt, dir + "/snapshot"), 0644, true);
   }
   std::string out;
   put_record(out, [&](Writer& w) {
@@ -648,10 +723,10 @@ void make_single_voter(const std::string& dir, NodeId self, const std::function<
   add(EntryType::conf_change, ConfChange{ConfChange::Op::remove_voter, 0, {}, {self}, {}}.encode());
   hs.commit = index;
   put_hard_state(out, hs);
-  write_durable(dir + "/log", out, 0644, true);
+  write_durable(dir + "/log", storage::seal(out, crypt, dir + "/log"), 0644, true);
 }
 
-std::uint64_t DiskStorage::bytes() const { return log_size_ + snap_file_bytes_; }
+std::uint64_t DiskStorage::bytes() const { return disk_ + snap_file_bytes_; }
 std::uint64_t DiskStorage::last_index() const {
   auto l = base_ + offsets_.size();
   return offsets_.empty() ? std::max(l, snap_.index) : l;

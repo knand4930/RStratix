@@ -18,6 +18,7 @@
 
 #include "rstratix/broker/errors.hpp"
 #include "rstratix/storage/capture.hpp"
+#include "rstratix/storage/keyring.hpp"
 
 namespace rstratix::ops {
 
@@ -34,6 +35,7 @@ struct BackupInfo {
   std::uint64_t shared_bytes = 0;  // of `bytes`, linked to an earlier backup (known when it is made)
   std::uint64_t replica = 0;  // the replica it was taken from (online backups)
   std::vector<std::string> elsewhere;  // replicated "q:<queue>" and "s:<stream>" that this replica had no copy of
+  std::vector<std::string> keys;  // names of the master keys that its files are encrypted with: they are not in the backup
 };
 
 // `dest` must not exist or be empty. Logs, crash reports and lock files are left out.
@@ -56,7 +58,7 @@ Result<BackupInfo> read_backup_info(const std::filesystem::path& backup);  // th
 // data. The other replicas are added to it as to any cluster (docs/REPLICATION.md). For the
 // `finish` of restore_backup(). Throws.
 // `without`: resources that the backup does not hold (BackupInfo::elsewhere); the new cluster
-// does not know them.
-void make_new_cluster(const std::filesystem::path& raft_dir, std::uint64_t self, const std::vector<std::string>& without = {});
+// does not know them. `crypt`: the keys, when the backup is of an encrypted node.
+void make_new_cluster(const std::filesystem::path& raft_dir, std::uint64_t self, const std::vector<std::string>& without = {}, const storage::Crypt& crypt = {});
 
 }  // namespace rstratix::ops
