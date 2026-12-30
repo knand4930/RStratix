@@ -92,7 +92,7 @@ Each area of the platform checked against the code. "Planned" names the mileston
 | Cluster networking | **Partial** | Raft links with keepalive, `TCP_USER_TIMEOUT`, coalesced writes, mutual TLS | no traffic classes or prioritisation between replication and client traffic |
 | Security and governance | **Partial** | TLS / mTLS with certificate reload, RBAC, tenants, audit log, token rotation (`rotated_from`), HttpOnly dashboard sessions | no encryption at rest, no external secret store (Vault, KMS) |
 | Observability | **Partial** | Prometheus metrics with latency histogram buckets, p99 in the API, consumer-group lag in the dashboard, W3C `traceparent`, OTLP span export for requests and publishes, p99.9 and p99.99 (0.17), alerts, dashboard | no spans for delivery and replication |
-| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | 24 h soaks with queues passed on 0.17.0 ([report](benchmarks/reliability.md#passed-0170)), none yet with streams or Kafka; 0.18.0 passed the fault tests on four machines ([report](benchmarks/multi-node-aws.md#the-code-for-018-on-four-machines-2026-12-29)); no multi-node benchmarks with 16-32 producers on streams |
+| Benchmarking and validation | **Partial** | benchmark suite with published scripts and raw results, crash, scale, replication and chaos tools, AWS three-zone test | 24 h soaks with queues passed on 0.17.0 and 0.18.0 ([report](benchmarks/reliability.md#passed-0180)), none yet with streams or Kafka; 0.18.0 passed the fault tests on four machines ([report](benchmarks/multi-node-aws.md#the-code-for-018-on-four-machines-2026-12-29)); no multi-node benchmarks with 16-32 producers on streams |
 | Stream processing and connectors | **Partial** | pipelines, compute kernels (C++ / Fortran), `rstratix-connect` (0.17): file source, HTTP sink, windows, joins and look-ups with exactly-once state ([CONNECTORS.md](CONNECTORS.md)) | other connectors; state larger than memory |
 | Hardware acceleration | **Partial** | hand-written SSE4.2 CRC-32C; compute kernels auto-vectorized for baseline x86-64 | AVX2 and AVX-512 variants of the compute kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 
@@ -104,7 +104,7 @@ performance matters, and documentation.
 
 | # | Milestone | Depends on | Contents |
 |---|---|---|---|
-| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **passed** on 0.17.0 on 2026-12-29 ([report](benchmarks/reliability.md#passed-0170)) |
+| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **passed** on 0.17.0 on 2026-12-29 and on 0.18.0 on 2026-12-30 ([report](benchmarks/reliability.md#passed-0180)) |
 | M1 | Client failover — **done in 0.17 (C++)** | — | `ClusterClient`: endpoint list, reconnect with bounded backoff and jitter, follows `not_leader`, restores subscriptions and consumers, no silent duplicates of non-idempotent requests |
 | M2 | Dynamic membership — **done in 0.17** | M1 | `replicas.add` / `replicas.remove` through the metadata group; every group moves by itself: copy without a vote, vote, then the old replica leaves |
 | M3 | Replicated streams — **done in 0.17** | M2 | one Raft group per stream or up to 64 (`leaders`), replicated consumer-group offsets, resync of log segments; open: subject capture, choice of replicas |

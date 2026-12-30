@@ -19,7 +19,7 @@ or **partly closed**, with the tests that show it.
 - **Behind on operations:** an upgrade gate for only some changes, no backup of a running node, no automatic replacement of a dead replica.
 - **Behind on scale-out:** every replicated queue or stream has a copy on every voter, so more nodes do not add storage.
 - **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
-- **Shown for queues only:** 24 hours without a loss ([report](benchmarks/reliability.md#passed-0170)). Streams, Kafka transactions and tiering have no long run.
+- **Shown for queues only:** 24 hours without a loss, on 0.17.0 and 0.18.0 ([report](benchmarks/reliability.md#passed-0180)). Streams, Kafka transactions and tiering have no long run.
 
 ## Measured performance
 
@@ -120,7 +120,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 3. A passed endurance run
 
-- **Status now:** **Closed for queues** on 0.17.0 (2026-12-29): one node, and three nodes with a SIGKILL every 5 minutes, 0 lost, memory within 2 % ([report](benchmarks/reliability.md#passed-0170)). Step 2 of the plan is open.
+- **Status now:** **Closed for queues** on 0.17.0 and again on 0.18.0 (2026-12-30): one node, and three nodes with a SIGKILL every 5 minutes, 0 lost, memory within 2 % ([report](benchmarks/reliability.md#passed-0180)). Step 2 of the plan is open.
 - **Who does better:** Not checked. No comparable published run was looked up for the other products.
 - **Gap:** Evidence, not a feature. Slow leaks, file growth and timer drift would not show in the short tests.
 - **Root cause:** The first runs stopped on an admission rule, and much code was added after them.

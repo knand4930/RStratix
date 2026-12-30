@@ -7,15 +7,16 @@ has the feature-by-feature evidence.
 ## Verdict
 
 **Not ready to be the only copy of data you cannot lose.** The 24-hour runs with queues passed on
-0.17.0 on 2026-12-29: one node, and three nodes with 288 kills, nothing lost
-([reliability.md](benchmarks/reliability.md#passed-0170)). What stands in the way:
+0.17.0 and again on 0.18.0 (2026-12-30): one node, and three nodes with 288 kills, nothing lost
+([reliability.md](benchmarks/reliability.md#passed-0180)). What stands in the way:
 
 - **Known faults in 0.17.0**, corrected in 0.18: over HTTP and WebSocket, jobs
   of replicated queues can come back after they were acknowledged, or go to several workers
   ([details](REPLICATION.md#replicated-queues-over-http-and-websocket)). Other fixes are in the
   [roadmap](ROADMAP.md).
-- **0.18** passed the fault tests on four machines on 2026-12-29
-  ([report](benchmarks/multi-node-aws.md#the-code-for-018-on-four-machines-2026-12-29)), but has had no 24-hour run.
+- **Known faults in 0.18.0**, corrected on the way to the next version: a node with one surface set to `required`, but neither
+  `auth_required` nor `auth_file`, lets everyone in as administrator (set `auth_required = true`); on a cluster, a
+  tenant's user with a strong role can leave the tenant; reading much stored data can slow or refuse producers ([roadmap](ROADMAP.md)).
 - **No long run** of replicated streams, Kafka transactions, tiered storage or connectors.
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
@@ -24,7 +25,7 @@ be produced again or is backed up.
 | Use | Assessment |
 |---|---|
 | Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. 24 hours passed with a queue; streams have no long run |
-| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). 24 hours with 288 kills passed (0.17). Up to 0.17, use TCP for the workers. 0.18 has had no 24-hour run |
+| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). 24 hours with 288 kills passed (0.17 and 0.18). Up to 0.17, use TCP for the workers |
 | Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). No long run |
 | Kafka clients | Tested with Kafka 4.4's tools, Java client and Kafka Streams, and with librdkafka, kafka-python, franz-go, sarama, kafka-go and KafkaJS ([KAFKA.md](KAFKA.md#tested-with)). Kafka Connect is untested |
 | Kafka transactions | Tested on three separate machines with kills, cut-off nodes and power loss. No long run |
@@ -68,7 +69,7 @@ be produced again or is backed up.
 | Runtime CPU selection | Partial | CRC-32C only; AVX2 and AVX-512 versions of the other kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 | `io_uring`, `O_DIRECT` | Rejected | measured: no gain over the present log, which writes zeros ahead |
 | NUMA placement | Missing | no machine with several memory nodes to measure on |
-| Endurance | Lightly tested | 24 hours passed for queues, on one node and on three with 288 kills ([report](benchmarks/reliability.md#passed-0170)); no long run of streams, Kafka, tiering or connectors |
+| Endurance | Lightly tested | 24 hours passed for queues, on one node and on three with 288 kills, for 0.17.0 and 0.18.0 ([report](benchmarks/reliability.md#passed-0180)); no long run of streams, Kafka, tiering or connectors |
 
 ## Gap report
 
@@ -81,7 +82,7 @@ Ordered by risk to a user's data and service, highest first.
   broker then refused publishes. That rule has changed; nobody has repeated the runs.
 - **State: met on 2026-12-29** for queues on 0.17.0: 172.8 million messages on one node; 42.5
   million on three nodes with a kill every 5 minutes; nothing lost, memory within 2 %
-  ([report](benchmarks/reliability.md#passed-0170)).
+  ([report](benchmarks/reliability.md#passed-0170)). The same again on 0.18.0 on 2026-12-30 ([report](benchmarks/reliability.md#passed-0180)).
 - **Found on the way:** a node that came back could slow all producers for 10 to 20 s; corrected in 0.18.
 - **Open:** the same with replicated streams, Kafka transactions, tiering and the cache.
 - **Tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest --scenario soak`.

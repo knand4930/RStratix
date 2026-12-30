@@ -186,7 +186,7 @@ Done (v0.5):
 Next:
 
 - 24-hour runs with replicated streams, Kafka transactions and tiering (those with queues
-  [passed](benchmarks/reliability.md#passed-0170)), and compare with
+  [passed](benchmarks/reliability.md#passed-0180)), and compare with
   other brokers with copies on several machines.
 - Fewer, larger flushes for queues with many shards, `fsync=always` and large messages ([why](benchmarks/comparison.md#more-shards)).
 - A stream partition that is read from the Raft log, so that a message is written once per node
