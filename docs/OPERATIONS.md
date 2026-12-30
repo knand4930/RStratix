@@ -355,7 +355,7 @@ Metrics: `rstratix_tier_moved_segments_total`, `rstratix_tier_moved_bytes_total`
   - **A node that does not hold every queue and stream** ([fewer copies than nodes](REPLICATION.md#which-nodes-hold-a-copy))
     backs up only what it has. `rstratix backup status` and the manifest name the rest under `elsewhere`, and
     the new cluster starts without it. Back up as many nodes as it takes to have each one once; they restore as separate clusters.
-  - The cache is not in it: it lives in memory. The files are not encrypted.
+  - The cache is not in it, nor its snapshot (`cache/` in the data directory). The files are not encrypted.
   - Segments in a `held/` directory of a replicated queue or partition are part of it: the Raft log still needs
     payloads that are in them. The node deletes them itself; do not delete them by hand.
 - **Consistent cold backup.** Stop the node (SIGTERM flushes everything), then

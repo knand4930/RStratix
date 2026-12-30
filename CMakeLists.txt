@@ -116,6 +116,7 @@ add_library(rstratix_core
   src/cache/cache.cpp
   src/cache/pubsub.cpp
   src/cache/resp.cpp
+  src/cache/snapshot.cpp
   src/cache/types.cpp
   src/auth/auth.cpp
   src/auth/token_store.cpp
@@ -228,6 +229,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_common.cpp
     tests/test_cache.cpp
     tests/test_cache_resp.cpp
+    tests/test_cache_snapshot.cpp
     tests/test_storage.cpp
     tests/test_subject.cpp
     tests/test_queue.cpp

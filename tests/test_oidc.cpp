@@ -209,6 +209,7 @@ auth::Credentials bearer(std::string token) {
 std::string why(auth::OidcAuth& a, const std::string& token) {
   auto r = a.check(bearer(token));
   auto shown = a.authenticate(bearer(token));  // what the caller gets says nothing
+  if (shown.has_value() != r.has_value()) r = a.check(bearer(token));  // new keys were read in between
   CHECK_EQ(shown.has_value(), r.has_value());
   if (!shown) CHECK_EQ(shown.error().message, "invalid credentials");
   return r ? "" : r.error().message;

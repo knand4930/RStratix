@@ -220,7 +220,8 @@ Next:
   `SPUBLISH` / `SSUBSCRIBE`, `PUBSUB`; RESP3 pushes), HyperLogLog (`PFADD` / `PFCOUNT` /
   `PFMERGE`, Redis's value format), geospatial (`GEOADD`, `GEOSEARCH`, `GEORADIUS` and
   the rest), `BITOP`, `BITFIELD` / `BITFIELD_RO`, `SORT` / `SORT_RO`, `LCS`.
-- Next: optional snapshots for warm restarts; cache Pub/Sub bridged to subjects and
+- On the development branch for 0.19: snapshots for warm restarts, off by default
+  ([CACHE.md](CACHE.md#snapshots)). Next: a warm standby copy; cache Pub/Sub bridged to subjects and
   forwarded between cluster members; sparse HyperLogLogs for small sets.
 - Done (v0.12): cache connections on their own event loops (one per core,
   `cache_io_threads`), with no coroutine switch per request and per-thread counters; a

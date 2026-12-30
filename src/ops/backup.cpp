@@ -119,10 +119,11 @@ void sync_dir(const fs::path& d) {
   if (f.fd < 0 || ::fsync(f.fd) != 0) fail_io("cannot sync " + d.string());
 }
 
-// What a node recreates or what only describes the machine it ran on.
+// What a node recreates or what only describes the machine it ran on. The snapshot of the cache
+// too: next to a database that went on, values from the day of the backup would be wrong.
 bool excluded(const std::string& rel) {
   auto top = rel.substr(0, rel.find('/'));
-  return top == ".lock" || top == ".running" || top == ".write-probe" || top == "TIER-OWNER" || top == "crash" || top == "logs" || top == kRestoreMarker || top == kStageDir;
+  return top == ".lock" || top == ".running" || top == ".write-probe" || top == "TIER-OWNER" || top == "crash" || top == "logs" || top == "cache" || top == kRestoreMarker || top == kStageDir;
 }
 
 bool safe_relative(const std::string& p) {

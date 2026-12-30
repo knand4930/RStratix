@@ -1137,4 +1137,124 @@ Obj* ZSetObj::clone() const {
   return o;
 }
 
+// ---------------------------------------------------------------- snapshots
+// Elements are written one by one and not as the packed buffers or tables they live in, so a
+// snapshot does not depend on the encodings, their limits or the machine.
+Obj* new_obj(Type t) {
+  switch (t) {
+    case Type::hash: return new HashObj;
+    case Type::list: return new ListObj;
+    case Type::set: return new SetObj;
+    case Type::zset: return new ZSetObj;
+    case Type::string: break;
+  }
+  return nullptr;
+}
+
+void put_varint(std::string& out, std::uint64_t n) { put_len(out, n); }
+bool get_varint(std::string_view& in, std::uint64_t& n) {
+  n = 0;
+  for (int sh = 0; sh < 64; sh += 7) {
+    if (in.empty()) return false;
+    auto c = static_cast<unsigned char>(in.front());
+    in.remove_prefix(1);
+    if (sh == 63 && c > 1) return false;
+    n |= static_cast<std::uint64_t>(c & 0x7F) << sh;
+    if (!(c & 0x80)) return true;
+  }
+  return false;
+}
+bool get_bytes(std::string_view& in, std::string_view& v) {
+  std::uint64_t n = 0;
+  if (!get_varint(in, n) || n > in.size()) return false;
+  v = in.substr(0, n);
+  in.remove_prefix(n);
+  return true;
+}
+namespace {
+void put_bytes(std::string& out, std::string_view v) {
+  put_len(out, v.size());
+  out.append(v);
+}
+}  // namespace
+
+bool FieldMap::dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const {
+  auto one = [&](std::string_view k, std::string_view v) {
+    put_bytes(out, k);
+    if (values_) put_bytes(out, v);
+    ++n;
+  };
+  if (compact()) return for_each(one), true;
+  auto start = out.size();
+  for (; at <= mask() && out.size() - start < max_bytes; ++at)
+    if (t_.slots[at]) one(entry_key(eptr(t_.slots[at])), entry_val(eptr(t_.slots[at])));
+  return at > mask();
+}
+
+bool HashObj::dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const { return m_.dump(out, at, n, max_bytes); }
+bool HashObj::load(std::string_view& in, std::uint32_t n) {
+  for (std::string_view k, v; n; --n) {
+    if (!get_bytes(in, k) || !get_bytes(in, v)) return false;
+    m_.put(k, v);
+  }
+  return true;
+}
+
+bool SetObj::dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const { return m_.dump(out, at, n, max_bytes); }
+bool SetObj::load(std::string_view& in, std::uint32_t n) {
+  for (std::string_view k; n; --n) {
+    if (!get_bytes(in, k)) return false;
+    m_.put(k, {});
+  }
+  return true;
+}
+
+bool ListObj::dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const {
+  auto start = out.size();
+  for (; at < chunks_.size() && out.size() - start < max_bytes; ++at) {
+    auto& c = chunks_[at];
+    const char* p = c.buf.data() + c.head;
+    for (std::uint32_t j = 0; j < c.n; ++j) {
+      std::size_t l = get_len(p);
+      put_bytes(out, {p, l});
+      p += l + len_size(l);
+    }
+    n += c.n;
+  }
+  return at == chunks_.size();
+}
+bool ListObj::load(std::string_view& in, std::uint32_t n) {
+  for (std::string_view v; n; --n) {
+    if (!get_bytes(in, v)) return false;
+    push_back(v);
+  }
+  return true;
+}
+
+// In order, so that loading only ever appends to the index.
+bool ZSetObj::dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const {
+  auto one = [&](std::string_view m, double s) {
+    put_bytes(out, m);
+    out.append(score_bytes(s));
+    ++n;
+  };
+  if (m_.compact()) {
+    for (auto& it : citems()) one(it.m, it.s);
+    return true;
+  }
+  auto start = out.size();
+  for (; at < idx_->chunks.size() && out.size() - start < max_bytes; ++at)
+    for (auto& x : idx_->chunks[at]) one(mem_of(x.e), x.score);
+  return at == idx_->chunks.size();
+}
+bool ZSetObj::load(std::string_view& in, std::uint32_t n) {
+  for (std::string_view m; n; --n) {
+    if (!get_bytes(in, m) || in.size() < 8) return false;
+    double s = rd_score(in.substr(0, 8));
+    in.remove_prefix(8);
+    if (add(m, s, {}) == AddResult::nan) return false;
+  }
+  return true;
+}
+
 }  // namespace rstratix::cache

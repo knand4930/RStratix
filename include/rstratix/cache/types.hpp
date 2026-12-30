@@ -38,10 +38,21 @@ class Obj {
   virtual std::size_t mem() const = 0;   // heap bytes held (approximately the allocator's)
   virtual Obj* clone() const = 0;
   virtual std::string_view encoding() const = 0;
+  // For snapshots: appends the elements from position `at` (0 = the first; an opaque number)
+  // until at least `max_bytes` were written, and counts them in `n`. True when all are written.
+  // Positions stay valid while the object is unchanged.
+  virtual bool dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const = 0;
+  // Adds `n` elements written by dump(), taking them off the front of `in`. False: not valid.
+  virtual bool load(std::string_view& in, std::uint32_t n) = 0;
 
  private:
   Type type_;
 };
+Obj* new_obj(Type t);  // an empty collection
+// Lengths in snapshots: 7 bits per byte, low ones first.
+void put_varint(std::string& out, std::uint64_t n);
+bool get_varint(std::string_view& in, std::uint64_t& n);
+bool get_bytes(std::string_view& in, std::string_view& v);  // a length, then as many bytes
 
 // Field -> value map (values may be absent: sets). Views returned stay valid until the
 // next mutation.
@@ -71,6 +82,7 @@ class FieldMap {
   static std::string_view entry_key(const char* e);
   static std::string_view entry_val(const char* e);
   void to_table();  // switch to the table encoding
+  bool dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const;
 
  private:
   // 24 bytes, because a cache can hold millions of small collections: what only one of the two
@@ -108,6 +120,8 @@ class HashObj final : public Obj {
   std::size_t size() const override { return m_.size(); }
   std::size_t mem() const override { return sizeof(*this) + m_.mem(); }
   Obj* clone() const override;
+  bool dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const override;
+  bool load(std::string_view& in, std::uint32_t n) override;
   std::string_view encoding() const override { return m_.compact() ? "listpack" : "hashtable"; }
   FieldMap& map() { return m_; }
   const FieldMap& map() const { return m_; }
@@ -122,6 +136,8 @@ class SetObj final : public Obj {
   std::size_t size() const override { return m_.size(); }
   std::size_t mem() const override { return sizeof(*this) + m_.mem(); }
   Obj* clone() const override;
+  bool dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const override;
+  bool load(std::string_view& in, std::uint32_t n) override;
   std::string_view encoding() const override { return m_.compact() ? "listpack" : "hashtable"; }
   FieldMap& map() { return m_; }
   const FieldMap& map() const { return m_; }
@@ -138,6 +154,8 @@ class ListObj final : public Obj {
   std::size_t size() const override { return n_; }
   std::size_t mem() const override { return sizeof(*this) + bytes_; }
   Obj* clone() const override;
+  bool dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const override;
+  bool load(std::string_view& in, std::uint32_t n) override;
   std::string_view encoding() const override { return chunks_.size() <= 1 ? "listpack" : "quicklist"; }
 
   void push_back(std::string_view v);
@@ -184,6 +202,8 @@ class ZSetObj final : public Obj {
   std::size_t size() const override { return m_.size(); }
   std::size_t mem() const override;
   Obj* clone() const override;
+  bool dump(std::string& out, std::uint64_t& at, std::uint32_t& n, std::size_t max_bytes) const override;
+  bool load(std::string_view& in, std::uint32_t n) override;
   std::string_view encoding() const override { return m_.compact() ? "listpack" : "skiplist"; }
 
   struct AddFlags {

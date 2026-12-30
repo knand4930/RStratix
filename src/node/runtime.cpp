@@ -1063,6 +1063,9 @@ void Runtime::stop() {
   tokens_->persist_usage();
   std::error_code ec;
   fs::remove(fs::path(config().data_dir) / ".running", ec);
+  // Last: no client is left, everything the broker owns is on disk, and if the system loses
+  // patience with a large cache, the node has still stopped cleanly.
+  broker_->cache_snapshots().save_last();
   log::emit(log::Level::info, "node", "node stopped cleanly");
   log::flush();
 }
