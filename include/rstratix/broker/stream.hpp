@@ -64,6 +64,12 @@ struct StreamConfig {
   bool deny_purge = false;
   bool sealed = false;                // read-only (JetStream sealed streams)
   std::string schema_subject;         // validate every message against this registry subject
+  // A copy of a stream of another cluster (node/mirror.hpp): the federation link that writes
+  // it, and nobody else may. Empty = an ordinary stream. The epoch counts the promotions this
+  // stream and its sources went through; it never falls, so two sides that were both active
+  // since they parted are recognised.
+  std::string mirror;
+  std::uint64_t epoch = 0;
 
   bool tiered() const { return tier_after_ms > 0 || tier_after_bytes; }
   boost::json::object to_json() const;
@@ -89,6 +95,7 @@ class Stream {
     // Leads the stream: its configuration and consumer groups.
     virtual bool leading() const = 0;
     virtual bool leading(std::uint32_t partition) const = 0;  // takes the writes of this partition
+    virtual bool held() const = 0;  // this node has a copy: with fewer copies than nodes, some have none
     // Why this replica cannot serve reads now (nullopt = it can). The node that leads the
     // stream also reads partitions that others lead, for its consumer groups.
     virtual std::optional<Error> read_refusal(std::optional<std::uint32_t> partition) const = 0;
@@ -142,6 +149,15 @@ class Stream {
     std::int64_t ts = 0;
   };
   std::vector<ProducerState> producers(const std::string& only = {}) const;
+
+  // -------- a copy of another cluster's stream (StreamConfig::mirror)
+  // Why this stream takes no messages from clients (nullopt = it does).
+  std::optional<Error> write_refusal() const;
+  // The link `link` continues its copy: messages with their offsets, ascending, inside
+  // [from, to). What is not among them does not exist at the source either. `from` must be the
+  // present end, and the copy of that epoch: otherwise nothing is stored (conflict).
+  Result<void> mirror_append(const std::string& link, std::uint64_t epoch, std::uint32_t partition, std::uint64_t from, std::uint64_t to,
+                             std::vector<Message> ms);
   // Where a message id is stored, if it is still in the deduplication window.
   std::optional<PublishAck> lookup(const std::string& msg_id) const;
   // "<producer>:<number>" -> both parts (nullopt when the id has another form).
@@ -171,6 +187,8 @@ class Stream {
   void apply_truncate(std::uint32_t partition, std::uint64_t upto);
   // Resynchronisation from another replica: records keep their offsets.
   void import_messages(std::uint32_t partition, std::vector<Message> ms);
+  // The same for a copy of another cluster's stream: messages with their offsets, up to `to`.
+  void apply_mirror(std::uint32_t partition, std::vector<Message> ms, std::uint64_t to);
   // The next offset becomes `offset`; drop_older: nothing below it is kept.
   void advance_to(std::uint32_t partition, std::uint64_t offset, bool drop_older);
   void import_producers(const std::vector<ProducerState>& ps, std::uint64_t duplicates);
@@ -213,6 +231,7 @@ class Stream {
   std::uint32_t select_locked(const Message& m) const;
   // Appends one partition's messages under that partition's lock (max_msgs applied).
   std::uint64_t append_partition(std::uint32_t p, std::span<Message> msgs);
+  void import_locked(std::uint32_t p, std::vector<Message>& ms);    // under the partition's append lock
   void trim_locked(std::uint32_t p);  // max_msgs; under the partition's append lock
 
   // Highest number stored per producer in one partition; under that partition's append lock.

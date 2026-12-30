@@ -232,6 +232,10 @@ Administration
   replicas place queue|stream NAME --replicas N | --nodes 1,2,4 | --all
                                              which nodes hold a copy; the data moves while in use
   replicas rebalance                         share the leaderships of queues and streams between the nodes
+  federation [status]                        links to other clusters and how far they are behind
+  federation create --json '{...}' | rm <name>
+  federation promote <stream> | --all | --link NAME
+                                             end the copying and open the copies for writing
   admin '<json request>'                    raw management call
   hash-password <secret>                     produce a hash for the auth file (offline)
 )";
@@ -462,6 +466,34 @@ int main(int argc, char** argv) {
     print(must(must(client::ClusterClient::connect(co))->admin(req)));
     return 0;
   };
+  if (cmd == "federation") {
+    auto sub = a.pos.size() > 1 ? a.pos[1] : std::string("status");
+    if (sub == "status" || sub == "ls") return print(must(c->admin({{"op", "federation.status"}}))), 0;
+    if (sub == "create") {
+      auto cfg = parse_json_flag(a);
+      if (cfg.empty()) die("usage: rsxctl federation create --json '{\"name\":...,\"mode\":\"mirror\",\"host\":...,\"source\":\"*\"}'");
+      return change({{"op", "federation.create"}, {"config", cfg}});
+    }
+    if (sub == "rm") return change({{"op", "federation.delete"}, {"name", P(2, "name")}});
+    if (sub == "promote") {
+      json::object req{{"op", "federation.promote"}};
+      if (a.pos.size() > 2) req["stream"] = a.pos[2];
+      else if (a.has("link")) req["link"] = a.get("link");
+      else if (a.has("all")) req["all"] = true;
+      else die("usage: rsxctl federation promote <stream> | --all | --link NAME");
+      client::ClusterOptions co;
+      co.client = client_options(a);
+      co.client.request_timeout = std::chrono::minutes(5);  // many streams, and leaders that may be changing
+      co.retry_timeout = std::chrono::minutes(5);
+      co.retry_ambiguous = true;  // promoted streams stay as they are when it is asked again
+      co.endpoints = {a.get("server", std::getenv("RSTRATIX_SERVER") ? std::getenv("RSTRATIX_SERVER") : "127.0.0.1:7420")};
+      auto r = must(must(client::ClusterClient::connect(co))->admin(req));
+      print(r);
+      auto* failed = r.as_object().if_contains("failed");
+      return failed && failed->is_array() && !failed->get_array().empty() ? 1 : 0;
+    }
+    die("usage: rsxctl federation [status] | create --json '{...}' | rm NAME | promote <stream> | --all | --link NAME");
+  }
   if (cmd == "definitions") {
     auto sub = a.pos.size() > 1 ? a.pos[1] : std::string("info");
     if (sub == "info") return print(must(c->admin({{"op", "definitions.info"}}))), 0;

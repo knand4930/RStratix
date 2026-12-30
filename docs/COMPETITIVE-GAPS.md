@@ -85,9 +85,8 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | **closed** on `main` | M |
 | 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
 | 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | **closed** on `main` | L |
-| 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | medium | M |
 | 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | **closed** on `main` | M |
-| 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium | L |
+| 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium (**partly closed**: streams) | L |
 | 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium | L |
 | 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium | M, replication L |
 | 14 | [Client libraries](#14-client-libraries) | others: not checked | medium | L |
@@ -264,7 +263,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 11. Disaster recovery to a second cluster
 
-- **Status now:** Federation pulls streams from another cluster, with one source per link (`src/node/federation.cpp`, [FEDERATION.md](FEDERATION.md)). It does not copy consumer group positions and has no failover command. Since 0.18 it writes into replicated queues.
+- **Status now:** **Closed for streams** in 0.19. A link with `"mode":"mirror"` keeps read-only copies of many streams with equal offsets, their settings and the positions of native and Kafka groups, on one node or on a cluster (`src/node/mirror.cpp`, [FEDERATION.md](FEDERATION.md#a-standby-cluster-mirror-mode)). `federation promote` opens one stream or all; an epoch keeps two active sides apart. The lag is shown in messages and seconds; messages stored after the last look at the source are covered only by the seconds. **Still open:** queues, exchanges, schemas, tenants and access rules are not copied. A returning old source is refused by the links, but it still takes messages from producers that reach it. The tests run on one machine, not between regions. The rest of this section describes 0.18.
 - **Who does better:** Kafka's MirrorMaker 2 copies topics, settings, group offsets and access rules ([geo-replication](https://kafka.apache.org/42/operations/geo-replication-cross-cluster-data-mirroring/)). Pulsar has geo-replication with replicated subscriptions ([geo-replication](https://pulsar.apache.org/docs/next/administration-geo/)). Redpanda Shadowing keeps offsets and can fail over one topic or all; it needs an enterprise licence ([failover](https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/failover/)).
 - **Gap:** Functional. After a switch, consumers do not know where to continue.
 - **Root cause:** Federation was built to move messages, not to keep a standby cluster.

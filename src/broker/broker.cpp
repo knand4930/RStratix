@@ -403,13 +403,15 @@ void Broker::run_housekeeping(std::int64_t now, bool compact_streams, bool move_
   for (auto& s : streams()) {
     auto name = s->config().name;
     if (!s->replicated()) {
-      s->enforce_retention(now, [&](std::uint32_t p) { return groups_->min_committed(name, p); });
+      // A copy of another cluster's stream follows the source, which knows all the groups.
+      if (!s->config().mirror.empty()) s->enforce_retention(now, nullptr);
+      else s->enforce_retention(now, [&](std::uint32_t p) { return groups_->min_committed(name, p); });
     } else {
       // Age and size limits apply to each copy by itself. Interest depends on the group
       // members, which only the leader knows: it decides, through the stream's Raft group.
       s->enforce_retention(now, nullptr);
       auto rep = s->replicator();
-      if (rep && rep->leading() && s->config().retention == StreamRetention::interest) {
+      if (rep && rep->leading() && s->config().retention == StreamRetention::interest && s->config().mirror.empty()) {
         std::vector<std::pair<std::uint32_t, std::uint64_t>> upto;
         for (std::uint32_t p = 0; p < s->partition_count(); ++p)
           if (auto floor = groups_->min_committed(name, p); floor && *floor > s->start_offset(p)) upto.emplace_back(p, *floor);
@@ -666,6 +668,7 @@ Result<void> Broker::create_stream(const StreamConfig& cfg) {
       auto cur = it->second->config();
       auto want = cfg;
       if (want.subjects.empty()) want.subjects = {want.name};
+      want.mirror = cur.mirror, want.epoch = cur.epoch;  // not a setting: programs create their streams again at each start
       if (cur.to_json() == want.to_json()) return {};  // idempotent create
       return err(Errc::already_exists, "stream " + cfg.name + " already exists with a different configuration");
     }
@@ -692,7 +695,51 @@ Result<void> Broker::update_stream(const StreamConfig& cfg, bool replicated) {
   auto s = stream(cfg.name);
   if (!s) return err(Errc::not_found, "unknown stream " + cfg.name);
   if (s->replicated() && !replicated) return std::unexpected(replicated_only(cfg.name));
-  if (!replicated)
+  if (!replicated) {
+    auto cur = s->config();
+    if (!cur.mirror.empty())
+      return err(Errc::rejected, "stream " + cfg.name + " is a copy kept by the federation link " + cur.mirror + ": its settings follow the source until it is promoted");
+    auto next = cfg;
+    next.mirror.clear(), next.epoch = cur.epoch;
+    return change_stream(s, next, false);
+  }
+  return change_stream(s, cfg, true);
+}
+
+Result<void> Broker::update_mirror(const StreamConfig& cfg) {
+  auto s = stream(cfg.name);
+  if (!s) return err(Errc::not_found, "unknown stream " + cfg.name);
+  if (s->replicated()) return std::unexpected(replicated_only(cfg.name));
+  if (auto cur = s->config(); cur.mirror != cfg.mirror || cur.epoch != cfg.epoch) return err(Errc::conflict, "stream " + cfg.name + " is no longer a copy kept by the link " + cfg.mirror);
+  return change_stream(s, cfg, false);
+}
+
+Result<std::uint64_t> Broker::promote_stream(const std::string& name) {
+  auto s = stream(name);
+  if (!s) return err(Errc::not_found, "unknown stream " + name);
+  if (s->replicated()) return std::unexpected(replicated_only(name));
+  auto cfg = s->config();
+  if (cfg.mirror.empty()) return cfg.epoch;
+  cfg.mirror.clear();
+  ++cfg.epoch;
+  if (auto r = change_stream(s, cfg, true); !r) return std::unexpected(r.error());
+  // The link is out now, and the end is final. After a power cut the copy can be shorter than
+  // when the positions of the groups were copied: none may wait beyond what comes next.
+  for (auto& o : groups_->offsets_of(name))
+    if (auto end = s->end_offset(o.partition); o.offset > end)
+      if (auto r = groups_->commit(o.group, name, o.partition, end); !r) return std::unexpected(r.error());
+  try {
+    s->flush();
+    meta_->sync();
+  } catch (const std::exception& e) {
+    return err(Errc::internal, std::string("the promotion is not safe on disk: ") + e.what());
+  }
+  return cfg.epoch;
+}
+
+// `checked`: the change was accepted elsewhere, or does not touch storage tiers.
+Result<void> Broker::change_stream(const std::shared_ptr<Stream>& s, const StreamConfig& cfg, bool checked) {
+  if (!checked)
     if (auto r = check_tier(cfg); !r) return r;
   if (auto r = s->update(cfg); !r) return r;
   {
@@ -1955,6 +2002,7 @@ Result<std::vector<Broker::TxnAck>> Broker::publish_txn(std::vector<TxnItem> ite
       if (s->replicated())
         return err(Errc::invalid_argument, std::format("item {}: stream {} is replicated, and replication is not running here", i, it.name));
       auto c = s->config();
+      if (auto no = s->write_refusal()) return err(no->code, std::format("item {}: {}", i, no->message));
       if (c.sealed) return err(Errc::rejected, std::format("item {}: stream {} is sealed", i, it.name));
       if (c.max_msg_size && it.msg.payload.size() > c.max_msg_size)
         return err(Errc::limit_exceeded, std::format("item {}: message exceeds stream {} max_msg_size", i, it.name));

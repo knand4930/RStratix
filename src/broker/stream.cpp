@@ -55,6 +55,8 @@ json::object StreamConfig::to_json() const {
   o["deny_purge"] = deny_purge;
   o["sealed"] = sealed;
   o["schema_subject"] = schema_subject;
+  if (!mirror.empty()) o["mirror"] = mirror;
+  if (epoch) o["epoch"] = epoch;
   return o;
 }
 
@@ -115,6 +117,8 @@ Result<StreamConfig> StreamConfig::from_json(const json::object& o) {
   c.deny_purge = jsonu::boolean(o, "deny_purge", false);
   c.sealed = jsonu::boolean(o, "sealed", false);
   c.schema_subject = jsonu::str(o, "schema_subject");
+  c.mirror = jsonu::str(o, "mirror");
+  c.epoch = jsonu::num<std::uint64_t>(o, "epoch", 0);
   return c;
 }
 
@@ -393,8 +397,19 @@ std::optional<PublishAck> Stream::lookup(const std::string& id) const {
   return PublishAck{cfg_.name, h->partition, h->offset, true};
 }
 
+static Error read_only_copy(const StreamConfig& c) {
+  return {Errc::rejected, std::format("stream {} is a read-only copy kept by the federation link {}: only federation.promote opens it for writing", c.name, c.mirror)};
+}
+
+std::optional<Error> Stream::write_refusal() const {
+  std::shared_lock lk(mu_);
+  if (cfg_.mirror.empty()) return std::nullopt;
+  return read_only_copy(cfg_);
+}
+
 // Called with mu_ shared.
 Result<PublishAck> Stream::publish_locked(Message& m, std::optional<std::uint32_t> partition) {
+  if (!cfg_.mirror.empty()) return std::unexpected(read_only_copy(cfg_));
   if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
   if (cfg_.max_msg_size && m.payload.size() > cfg_.max_msg_size)
     return err(Errc::limit_exceeded, "message exceeds stream max_msg_size");
@@ -482,6 +497,7 @@ Result<std::vector<PublishAck>> Stream::publish_batch(std::vector<Message> msgs,
   std::function<void(std::uint32_t, std::uint64_t)> hook;
   {
     std::shared_lock lk(mu_);
+    if (!cfg_.mirror.empty()) return std::unexpected(read_only_copy(cfg_));
     if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
     if (partition && *partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
     auto now = now_ms();
@@ -651,6 +667,7 @@ Result<void> Stream::update(const StreamConfig& next) {
   if (next.storage != cfg_.storage) return err(Errc::invalid_argument, "storage backend cannot change");
   if ((next.replicas > 1) != (cfg_.replicas > 1)) return err(Errc::invalid_argument, "a stream cannot become replicated or stop being so; create a new stream");
   if (next.leaders != cfg_.leaders) return err(Errc::invalid_argument, "leaders cannot change; create a new stream");
+  if (next.epoch < cfg_.epoch) return err(Errc::conflict, "stream " + cfg_.name + " was promoted meanwhile, nothing was changed");
   if (next.partitions < cfg_.partitions)
     return err(Errc::invalid_argument, "partition count can only increase (key ordering would break)");
   if (next.partitioner != cfg_.partitioner || next.partitioner_params != cfg_.partitioner_params) {
@@ -744,6 +761,7 @@ Result<std::vector<std::uint32_t>> Stream::prepare_replicated(std::vector<Messag
   for (std::size_t i = 0; i < ms.size(); ++i)
     if (auto v = validate(ms[i]); !v) return err(v.error().code, std::format("message {}: {}", i, v.error().message));
   std::shared_lock lk(mu_);
+  if (!cfg_.mirror.empty()) return std::unexpected(read_only_copy(cfg_));
   if (cfg_.sealed) return err(Errc::rejected, "stream is sealed");
   if (partition && *partition >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
   auto now = now_ms();
@@ -812,9 +830,14 @@ void Stream::apply_truncate(std::uint32_t p, std::uint64_t upto) {
 
 void Stream::import_messages(std::uint32_t p, std::vector<Message> ms) {
   if (ms.empty()) return;
-  auto now = now_ms();
   std::shared_lock lk(mu_);
   std::lock_guard pl(*part_mu_.at(p));
+  import_locked(p, ms);
+}
+
+void Stream::import_locked(std::uint32_t p, std::vector<Message>& ms) {
+  if (ms.empty()) return;
+  auto now = now_ms();
   parts_[p]->append_at(ms);
   record_producers(p, ms, ms.back().timestamp_ms);
   if (auto w = cfg_.dedup_window_ms; dedup_.enabled())
@@ -827,6 +850,40 @@ void Stream::advance_to(std::uint32_t p, std::uint64_t offset, bool drop_older) 
   std::lock_guard pl(*part_mu_.at(p));
   parts_[p]->advance_to(offset);
   if (drop_older) parts_[p]->truncate_prefix(offset);
+}
+
+void Stream::apply_mirror(std::uint32_t p, std::vector<Message> ms, std::uint64_t to) {
+  std::function<void(std::uint32_t, std::uint64_t)> hook;
+  {
+    std::shared_lock lk(mu_);
+    std::lock_guard pl(*part_mu_.at(p));
+    import_locked(p, ms);
+    parts_[p]->advance_to(to);  // what follows the last message was compacted away at the source
+    trim_locked(p);
+    hook = hook_;
+  }
+  if (hook) hook(p, to);
+}
+
+Result<void> Stream::mirror_append(const std::string& link, std::uint64_t epoch, std::uint32_t p, std::uint64_t from, std::uint64_t to,
+                                   std::vector<Message> ms) {
+  std::function<void(std::uint32_t, std::uint64_t)> hook;
+  try {
+    std::shared_lock lk(mu_);  // a promotion waits for this append, or comes first
+    if (replicated_) return err(Errc::internal, "stream " + cfg_.name + " is replicated: its copy is written through its leader");
+    if (cfg_.mirror != link || cfg_.epoch != epoch) return err(Errc::conflict, "stream " + cfg_.name + " is no longer a copy kept by the link " + link);
+    if (p >= parts_.size()) return err(Errc::invalid_argument, "partition out of range");
+    std::lock_guard pl(*part_mu_[p]);
+    if (auto end = parts_[p]->end_offset(); end != from) return err(Errc::conflict, std::format("the copy ends at offset {}, not {}", end, from));
+    import_locked(p, ms);
+    parts_[p]->advance_to(to);
+    trim_locked(p);
+    hook = hook_;
+  } catch (const std::exception& e) {
+    return err(Errc::internal, std::string("append failed: ") + e.what());
+  }
+  if (hook) hook(p, to);
+  return {};
 }
 
 void Stream::import_producers(const std::vector<ProducerState>& ps, std::uint64_t dups) {
@@ -874,6 +931,7 @@ std::size_t Stream::move_segments(std::int64_t now, std::stop_token st) {
 
 Result<void> Stream::purge(std::optional<std::uint64_t> up_to) {
   std::shared_lock lk(mu_);
+  if (!cfg_.mirror.empty()) return std::unexpected(read_only_copy(cfg_));
   if (cfg_.deny_purge) return err(Errc::forbidden, "stream has deny_purge set");
   for (auto& p : parts_) p->truncate_prefix(up_to ? *up_to : p->end_offset());
   return {};

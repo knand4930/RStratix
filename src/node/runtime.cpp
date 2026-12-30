@@ -1034,6 +1034,7 @@ void Runtime::start() {
     for (int i = 0; i < 3000 && !broker_->cluster_ready(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     if (!broker_->cluster_ready()) log::emit(log::Level::error, "node", "the cluster's metadata cannot be read: this node refuses changes and replicated work", {});
   }
+  if (repl_) federation_->set_replication(repl_.get());
   federation_->start();
   services_.start_supervisor(1000);
   log::emit(log::Level::info, "node", "node started",
@@ -1047,13 +1048,13 @@ void Runtime::stop() {
     log::emit(log::Level::info, "node", "graceful shutdown started");
     set_draining(true);
     if (backup_) backup_->stop();
+    federation_->stop();  // its threads write through what is stopped next
     if (repl_) broker_->cluster_part(Broker::kRunning, false);
     if (tcp_) tcp_->set_replication(nullptr);
     for (auto& h : http_servers_) h->set_replication(nullptr);
     broker_->set_txn_extension(nullptr);
     if (txns_) txns_->stop();
     if (repl_) repl_->stop();
-    federation_->stop();
     services_.stop_all();
   } else {
     broker_->stop();

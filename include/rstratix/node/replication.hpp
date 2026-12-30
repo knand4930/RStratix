@@ -149,9 +149,9 @@ class Replication {
   // All or nothing, across the partitions of one leader. Any replica takes it: with several
   // leaders, each gets its part of the batch, and `admit` is not asked. `admit`: see raft::Group::propose; with it, a
   // message whose id is still in flight is refused instead of waiting for the outcome
-  // (waiting would let later messages overtake it).
+  // (waiting would let later messages overtake it). `forward`: sent to the leader when this node is not it.
   void publish_stream(const std::string& stream, std::vector<Message> ms, std::optional<std::uint32_t> partition, StreamDone done,
-                      std::function<bool()> admit = {});
+                      std::function<bool()> admit = {}, bool forward = false);
   void commit_offset(const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset,
                      std::uint64_t generation, const std::string& member, Done done);
   // Removes everything below `upto`, on every replica.
@@ -187,6 +187,28 @@ class Replication {
   };
   void apply_transactions(const TxnTarget& to, std::uint64_t log, std::uint64_t upto, std::vector<TxnPiece> pieces, StreamDone done);
   std::uint64_t stream_group(const std::string& stream) const;
+
+  // -------- copies of another cluster's streams (node/mirror.hpp, StreamConfig::mirror).
+  // Every group of the stream remembers the last promotion: what a link still had on its way
+  // then is skipped by all copies alike.
+  struct MirrorBatch {
+    std::uint32_t partition = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t from = 0, to = 0;  // where the copy must end now, and where it ends afterwards
+    std::vector<Message> ms;         // with their offsets, ascending, in [from, to)
+  };
+  // On the node that leads the stream; the leader of the partition gets it from there.
+  // conflict: nothing was stored, the copy ends elsewhere or was promoted.
+  void mirror_append(const std::string& stream, MirrorBatch b, Done done);
+  // The position of a group, copied from the source; refused once the stream is not the copy of
+  // `link` any more, so that it never replaces what a group commits after a promotion.
+  void mirror_offset(const std::string& link, const std::string& group, const std::string& stream, std::uint32_t partition, std::uint64_t offset, Done done);
+  Result<void> mirror_config(const StreamConfig& cfg);  // on the node that leads it; blocks
+  Result<void> promote_stream(const std::string& stream);  // on any node; blocks; may be repeated
+  // Links that the cluster runs, on every node: a null configuration removes one. On the
+  // metadata leader; blocks.
+  Result<void> put_link(const std::string& name, const boost::json::value& link);
+  std::map<std::string, boost::json::object> links() const;
   // Streams that only the server writes.
   static constexpr std::string_view kTransactionsStream = "__transactions";
   static bool internal(std::string_view stream) {

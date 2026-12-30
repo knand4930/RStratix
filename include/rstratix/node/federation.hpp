@@ -22,6 +22,10 @@
 // Every forwarded message carries x-fed-link, x-fed-src (remote node/source/partition/
 // offset) and x-fed-path (node ids it has passed through). A message whose path already
 // contains this node is dropped: links in both directions cannot loop.
+//
+// mode = mirror: a standby copy of streams for the loss of the source (node/mirror.hpp). On a
+// cluster such a link belongs to the cluster: every node knows it, and the node that leads a
+// copy continues it.
 #include <boost/json.hpp>
 #include <filesystem>
 #include <map>
@@ -34,6 +38,8 @@
 #include "rstratix/broker/broker.hpp"
 
 namespace rstratix {
+
+class Replication;
 
 struct FederationLink {
   std::string name;
@@ -52,6 +58,12 @@ struct FederationLink {
   std::string start = "earliest";     // remote streams: earliest | latest
   std::vector<std::string> subjects;  // remote streams: forward only matching subjects
   std::uint32_t batch = 500;
+  // mode = mirror (`source`: a name, or a pattern with '*'; `destination` only for one name)
+  bool mirror = false;
+  std::vector<std::string> hosts;  // more nodes of the source, "host:port"; the others are learned
+  std::uint32_t replicas = 0;      // of the copies: 0 = every node of this cluster, 1 = this node only
+  std::uint32_t poll_ms = 200;     // how often the source is asked what it has
+  bool promoted = false;           // stopped for good by a promotion of all its streams
 
   boost::json::object to_json(bool secrets) const;
   static Result<FederationLink> from_json(const boost::json::object& o);
@@ -67,6 +79,11 @@ class Federation {
 
   void start();  // loads saved links, starts them, registers the admin operations
   void stop();
+  void set_replication(Replication* r);  // before start(); outlives this object
+
+  // Ends the copying of one stream, or of all (`stream` empty; `link`: of that link only), and
+  // opens the copies for writing. What was promoted, with the lag it had. May be repeated.
+  Result<boost::json::object> promote(const std::string& stream, const std::string& link = {});
 
   Result<void> create(FederationLink link);
   Result<void> remove(const std::string& name);

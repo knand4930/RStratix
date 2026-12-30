@@ -20,6 +20,8 @@
 #include "rstratix/common/json_util.hpp"
 #include "rstratix/common/log.hpp"
 #include "rstratix/common/metrics.hpp"
+#include "rstratix/node/mirror.hpp"
+#include "rstratix/node/replication.hpp"
 
 namespace rstratix {
 
@@ -49,6 +51,13 @@ json::object FederationLink::to_json(bool secrets) const {
     o["token"] = token.empty() ? "" : "********";
     o["password"] = password.empty() ? "" : "********";
   }
+  if (mirror) {
+    o["mode"] = "mirror";
+    o["hosts"] = jsonu::to_array(hosts);
+    o["replicas"] = replicas;
+    o["poll_ms"] = poll_ms;
+    if (promoted) o["promoted"] = true;
+  }
   return o;
 }
 
@@ -72,6 +81,24 @@ Result<FederationLink> FederationLink::from_json(const json::object& o) {
   l.dest_queue = dk == "queue";
   l.source = jsonu::str(o, "source");
   l.destination = jsonu::str(o, "destination");
+  auto mode = jsonu::str(o, "mode");
+  if (!mode.empty() && mode != "mirror") return err(Errc::invalid_argument, "mode is mirror, or left out");
+  l.mirror = mode == "mirror";
+  if (l.mirror) {
+    bool one = l.source.find('*') == std::string::npos;
+    if (l.destination.empty()) l.destination = l.source;
+    if (l.source_queue || l.dest_queue) return err(Errc::invalid_argument, "a mirror link copies streams, not queues");
+    if (o.contains("start") || !jsonu::strs(o, "subjects").empty())
+      if (jsonu::str(o, "start", "earliest") != "earliest" || !jsonu::strs(o, "subjects").empty())
+        return err(Errc::invalid_argument, "a mirror link copies whole streams: start and subjects do not apply");
+    if (!one && l.destination != l.source) return err(Errc::invalid_argument, "a mirror link of several streams keeps their names: leave destination out");
+    if (l.source.starts_with("__")) return err(Errc::invalid_argument, "streams that the server keeps for itself are not mirrored");
+    if (l.name.find_first_of("\"\n") != std::string::npos) return err(Errc::invalid_argument, "the name of a mirror link must not contain quotes");
+    l.hosts = jsonu::strs(o, "hosts");
+    l.replicas = jsonu::num<std::uint32_t>(o, "replicas", 0);
+    l.poll_ms = std::clamp<std::uint32_t>(jsonu::num<std::uint32_t>(o, "poll_ms", 200), 20, 60'000);
+    l.promoted = jsonu::boolean(o, "promoted", false);
+  }
   if (l.source.empty() || l.destination.empty()) return err(Errc::invalid_argument, "source and destination are required");
   l.start = jsonu::str(o, "start", "earliest");
   if (l.start != "earliest" && l.start != "latest") return err(Errc::invalid_argument, "start is earliest or latest");
@@ -80,7 +107,7 @@ Result<FederationLink> FederationLink::from_json(const json::object& o) {
     if (!valid_filter(f)) return err(Errc::invalid_argument, "invalid subject filter: " + f);
   if (l.source_queue && !l.subjects.empty())
     return err(Errc::invalid_argument, "subject filters apply to stream sources (a queue link forwards every job)");
-  l.batch = std::clamp<std::uint32_t>(jsonu::num<std::uint32_t>(o, "batch", 500), 1, 10'000);
+  l.batch = std::clamp<std::uint32_t>(jsonu::num<std::uint32_t>(o, "batch", l.mirror ? 5000 : 500), 1, 10'000);
   return l;
 }
 
@@ -89,6 +116,8 @@ namespace {
 
 struct LinkState {
   FederationLink cfg;
+  std::unique_ptr<Mirror> mirror;  // cfg.mirror
+  bool shared = false;             // of the cluster: not in this node's file
   std::mutex mu;  // positions, state, last_error, remote_node
   std::map<std::uint32_t, std::uint64_t> positions;
   std::string state = "starting", last_error, remote_node, remote_region;
@@ -132,19 +161,27 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
   std::uint64_t collector = 0;
   std::mutex save_mu;
   std::int64_t last_save = 0;
+  Replication* repl = nullptr;
+  KafkaPositions kafka;  // read for links of other clusters
+  std::map<std::string, Mirror::SeenMap> seen;  // mu: from the file, for mirror links that did not start yet
+  std::mutex change_mu;  // one change of the links at a time
+  std::jthread syncer;   // on a cluster: starts and stops the links that the cluster has
 
   Impl(Broker& b, std::filesystem::path f, std::string l) : broker(b), file(std::move(f)), local(std::move(l)) {}
 
   // ---------------------------------------------------------------- persistence
-  void save(bool force) {
+  bool save(bool force) {
     std::lock_guard sl(save_mu);
     auto now = now_ms();
-    if (!force && now - last_save < 500) return;
+    if (!force && now - last_save < 500) return true;
     last_save = now;
     json::array arr;
+    json::object mirrors;
     {
       std::lock_guard lk(mu);
-      for (auto& [_, l] : links) {
+      for (auto& [n, l] : links) {
+        if (l->mirror) seen[n] = l->mirror->seen();
+        if (l->shared) continue;
         json::object pos;
         {
           std::lock_guard ll(l->mu);
@@ -152,14 +189,23 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
         }
         arr.push_back(json::object{{"link", l->cfg.to_json(true)}, {"positions", std::move(pos)}});
       }
+      for (auto& [n, m] : seen) {
+        json::object o;
+        for (auto& [s, x] : m) o[s] = json::array{x.synced_at_ms, x.seen_at_ms, x.lag};
+        mirrors[n] = std::move(o);
+      }
     }
-    auto body = json::serialize(json::object{{"links", std::move(arr)}});
+    json::object root{{"links", std::move(arr)}};
+    if (!mirrors.empty()) root["mirrors"] = std::move(mirrors);
+    auto body = json::serialize(root);
     std::filesystem::create_directories(file.parent_path());
     try {
       write_durable(file, body, 0600);  // holds credentials
     } catch (const std::exception& e) {
       log::error("federation links not saved: {}", e.what());
+      return false;
     }
+    return true;
   }
   void load() {
     std::error_code ec;
@@ -174,6 +220,11 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
       return;
     }
     auto root = v.is_object() ? v.as_object() : json::object{};
+    for (auto& [n, m] : jsonu::obj(root, "mirrors"))
+      if (m.is_object())
+        for (auto& [s, x] : m.get_object())
+          if (x.is_array() && x.get_array().size() == 3)
+            seen[std::string(n)][std::string(s)] = {x.get_array()[0].to_number<std::int64_t>(), x.get_array()[1].to_number<std::int64_t>(), x.get_array()[2].to_number<std::uint64_t>()};
     auto lit = root.find("links");
     if (lit == root.end() || !lit->value().is_array()) return;
     for (auto& x : lit->value().as_array()) {
@@ -192,6 +243,23 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
   // ---------------------------------------------------------------- link runner
   void launch(const std::shared_ptr<LinkState>& st) {
     std::weak_ptr<Impl> weak = shared_from_this();
+    if (st->cfg.mirror) {
+      Mirror::SeenMap known;
+      {
+        std::lock_guard lk(mu);
+        known = seen[st->cfg.name];
+      }
+      auto m = std::make_unique<Mirror>(broker, repl, st->cfg, std::move(known), [weak] {
+        if (auto self = weak.lock()) self->save(false);
+      });
+      auto* p = m.get();
+      {
+        std::lock_guard lk(mu);
+        st->mirror = std::move(m);
+      }
+      if (!st->cfg.promoted) p->start();
+      return;
+    }
     st->thread = std::jthread([weak, st](std::stop_token stop) {
       auto backoff = 100ms;
       std::mt19937_64 rng(std::random_device{}());
@@ -518,6 +586,7 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
     if (op == "federation.create") {
       auto cfg = FederationLink::from_json(jsonu::obj(req, "config"));
       if (!cfg) return Result<json::value>(std::unexpected(cfg.error()));
+      cfg->promoted = false;
       if (!who.can_manage(cfg->destination)) return Result<json::value>(err(Errc::forbidden, "not permitted: manage " + cfg->destination));
       if (auto r = create(*cfg); !r) return Result<json::value>(std::unexpected(r.error()));
       return Result<json::value>(json::value(json::object{{"ok", true}}));
@@ -533,6 +602,35 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
       if (auto r = remove(name); !r) return Result<json::value>(std::unexpected(r.error()));
       return Result<json::value>(json::value(json::object{{"ok", true}}));
     }
+    if (op == "federation.source") {
+      try {
+        return Mirror::source(broker, repl, kafka, who, req);
+      } catch (const std::exception& e) {
+        return Result<json::value>(err(Errc::internal, e.what()));
+      }
+    }
+    if (op == "federation.promote") {
+      auto stream = jsonu::str(req, "stream");
+      auto link = jsonu::str(req, "link");
+      if (stream.empty() && link.empty() && !jsonu::boolean(req, "all"))
+        return Result<json::value>(err(Errc::invalid_argument, "say what to promote: a stream, all streams of a link, or all (\"all\": true)"));
+      if (!stream.empty() && (jsonu::boolean(req, "all") || !link.empty())) return Result<json::value>(err(Errc::invalid_argument, "promote one stream, or all of them"));
+      std::vector<std::string> names{stream};
+      if (stream.empty()) {
+        names = copies(link);
+        std::lock_guard lk(mu);
+        for (auto& [n, l] : links)
+          if (l->cfg.mirror && (link.empty() || n == link)) names.push_back(l->cfg.destination);
+      }
+      for (auto& n : names) {
+        bool may = who.can_manage(n);
+        log::audit(who.name, op, n, may);
+        if (!may) return Result<json::value>(err(Errc::forbidden, "not permitted: manage " + n));
+      }
+      auto r = promote(stream, link);
+      if (!r) return Result<json::value>(std::unexpected(r.error()));
+      return Result<json::value>(json::value(std::move(*r)));
+    }
     if (op == "federation.list" || op == "federation.status") {
       if (!who.has(auth::cap::messaging_read) && !who.can_manage("*"))
         return Result<json::value>(err(Errc::forbidden, "not permitted"));
@@ -541,7 +639,180 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
     return Result<json::value>(err(Errc::invalid_argument, "unknown federation op " + op));
   }
 
+  // ---------------------------------------------------------------- mirror links
+  bool shares(const FederationLink& l) const { return repl && l.mirror && l.replicas != 1; }
+
+  std::vector<std::string> copies(const std::string& link) const {  // that are not promoted yet
+    std::vector<std::string> out;
+    for (auto& s : broker.streams())
+      if (auto c = s->config(); !c.mirror.empty() && (link.empty() || c.mirror == link)) out.push_back(c.name);
+    return out;
+  }
+
+  static void end(const std::shared_ptr<LinkState>& st) {
+    if (st->mirror) st->mirror->stop();
+    st->thread.request_stop();
+    st->cv.notify_all();
+    if (st->thread.joinable()) st->thread.join();
+  }
+
+  // What the cluster decided, on this node.
+  void sync_links() {
+    std::lock_guard cl(change_mu);
+    if (!started) return;
+    auto want = repl->links();
+    std::vector<std::shared_ptr<LinkState>> stop, run;
+    {
+      std::lock_guard lk(mu);
+      for (auto it = links.begin(); it != links.end();) {
+        auto w = want.find(it->first);
+        if (it->second->shared && (w == want.end() || w->second != it->second->cfg.to_json(true))) {
+          if (w == want.end()) seen.erase(it->first);
+          else if (it->second->mirror) seen[it->first] = it->second->mirror->seen();
+          stop.push_back(it->second);
+          it = links.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto& [n, o] : want) {
+        if (links.contains(n)) continue;
+        auto cfg = FederationLink::from_json(o);
+        if (!cfg) continue;
+        auto st = std::make_shared<LinkState>();
+        st->cfg = std::move(*cfg);
+        st->shared = true;
+        links[n] = st;
+        run.push_back(st);
+      }
+    }
+    for (auto& s : stop) end(s);
+    for (auto& s : run) launch(s);
+  }
+
+  using Lags = std::map<std::string, Mirror::Seen>;
+  Result<json::object> promote(const std::string& stream, const std::string& link) {
+    std::vector<std::string> names;
+    std::vector<std::unique_ptr<Mirror::Hold>> holds;
+    std::vector<std::shared_ptr<LinkState>> kept;  // as long as their holds
+    if (!stream.empty()) {
+      auto s = broker.stream(stream);
+      if (!s) return err(Errc::not_found, "unknown stream " + stream);
+      auto c = s->config();
+      if (c.mirror.empty() && !c.epoch) return err(Errc::invalid_argument, "stream " + stream + " is not a copy kept by a mirror link");
+      if (c.mirror.empty()) return json::object{{"promoted", json::array{}}, {"failed", json::array{}}, {"already", json::array{json::object{{"stream", stream}, {"epoch", c.epoch}}}}};
+      names.push_back(stream);
+      {
+        std::lock_guard lk(mu);
+        if (auto it = links.find(c.mirror); it != links.end()) kept.push_back(it->second);
+      }
+      for (auto& l : kept)
+        if (l->mirror) holds.push_back(std::make_unique<Mirror::Hold>(*l->mirror));
+    } else {
+      // The links end first, for good: nothing new is copied, and the old source coming back
+      // changes nothing here.
+      std::lock_guard cl(change_mu);
+      std::vector<std::shared_ptr<LinkState>> ls;
+      {
+        std::lock_guard lk(mu);
+        for (auto& [n, l] : links)
+          if (l->cfg.mirror && (link.empty() || n == link)) ls.push_back(l);
+      }
+      if (!link.empty() && ls.empty() && copies(link).empty()) return err(Errc::not_found, "unknown mirror link " + link);
+      for (auto& l : ls) {
+        if (l->cfg.promoted) continue;
+        auto cfg = l->cfg;
+        cfg.promoted = true;
+        if (l->shared)
+          if (auto r = repl->put_link(cfg.name, json::value(cfg.to_json(true))); !r) return std::unexpected(r.error());
+        {
+          std::lock_guard lk(mu);
+          l->cfg.promoted = true;
+        }
+      }
+      if (!save(true)) return err(Errc::internal, "the promotion cannot be stored on this node, nothing was opened for writing; see its log");
+      for (auto& l : ls) end(l);
+      names = copies(link);
+      kept = std::move(ls);
+    }
+    Lags lags;
+    for (auto& l : kept)
+      if (l->mirror)
+        for (auto& [n, x] : l->mirror->seen()) lags[n] = x;
+    auto began = now_ms();
+    std::mutex out_mu;
+    std::map<std::string, Result<std::uint64_t>> done;
+    std::atomic<std::size_t> next{0};
+    auto work = [&] {
+      for (std::size_t i; (i = next++) < names.size();) {
+        Result<std::uint64_t> r = std::uint64_t{0};
+        auto s = broker.stream(names[i]);
+        if (!s) continue;
+        auto epoch = s->config().epoch + 1;
+        try {
+          if (s->replicated() && !repl) r = err(Errc::unavailable, "replication is not running on this node");
+          else if (!s->replicated()) r = broker.promote_stream(names[i]);
+          else if (auto p = promote_replicated(names[i]); p) r = epoch;
+          else r = std::unexpected(p.error());
+        } catch (const std::exception& e) {
+          r = err(Errc::internal, e.what());
+        }
+        std::lock_guard lk(out_mu);
+        done.emplace(names[i], std::move(r));
+      }
+    };
+    {
+      std::vector<std::jthread> threads;
+      for (std::size_t i = 1; i < std::min<std::size_t>(16, names.size()); ++i) threads.emplace_back(work);
+      work();
+    }
+    json::array ok, failed;
+    for (auto& [n, r] : done) {
+      json::object o{{"stream", n}};
+      if (!r) {
+        o["error"] = r.error().message;
+        failed.push_back(std::move(o));
+        log::emit(log::Level::error, "federation", "a stream was not promoted; repeat the call", {{"stream", n}, {"error", r.error().message}});
+        continue;
+      }
+      o["epoch"] = *r;
+      if (auto it = lags.find(n); it != lags.end()) {
+        auto& x = it->second;
+        o["lag"] = x.lag;
+        o["seen_at_ms"] = x.seen_at_ms;
+        o["synced_at_ms"] = x.synced_at_ms;
+        if (x.synced_at_ms) o["lag_ms"] = std::max<std::int64_t>(0, began - x.synced_at_ms);
+        else o["lag_ms"] = nullptr;
+      }
+      ok.push_back(std::move(o));
+      log::emit(log::Level::warn, "federation", "a stream was promoted and takes messages now", {{"stream", n}, {"epoch", std::to_string(*r)}});
+    }
+    return json::object{{"promoted", std::move(ok)}, {"failed", std::move(failed)}, {"ms", now_ms() - began}};
+  }
+
+  // The leader of a stream may be changing at this very moment.
+  Result<void> promote_replicated(const std::string& name) {
+    Result<void> r;
+    for (int i = 0; i < 40; ++i) {
+      r = repl->promote_stream(name);
+      if (r || r.error().code != Errc::unavailable) break;
+      std::this_thread::sleep_for(250ms);
+    }
+    return r;
+  }
+
   Result<void> create(FederationLink cfg) {
+    if (cfg.mirror && cfg.destination.empty()) cfg.destination = cfg.source;
+    if (shares(cfg)) {
+      {
+        std::lock_guard lk(mu);
+        if (links.contains(cfg.name)) return err(Errc::already_exists, "federation link " + cfg.name + " exists");
+      }
+      if (repl->links().contains(cfg.name)) return err(Errc::already_exists, "federation link " + cfg.name + " exists");
+      if (auto r = repl->put_link(cfg.name, json::value(cfg.to_json(true))); !r) return r;
+      sync_links();
+      return {};
+    }
     auto st = std::make_shared<LinkState>();
     st->cfg = std::move(cfg);
     {
@@ -561,11 +832,14 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
       auto it = links.find(name);
       if (it == links.end()) return err(Errc::not_found, "unknown federation link " + name);
       st = it->second;
-      links.erase(it);
+      if (!st->shared) links.erase(it), seen.erase(name);
     }
-    st->thread.request_stop();
-    st->cv.notify_all();
-    if (st->thread.joinable()) st->thread.join();
+    if (st->shared) {
+      if (auto r = repl->put_link(name, nullptr); !r) return r;
+      sync_links();
+      return {};
+    }
+    end(st);
     save(true);
     return {};
   }
@@ -573,6 +847,17 @@ struct Federation::Impl : std::enable_shared_from_this<Federation::Impl> {
     json::array a;
     std::lock_guard lk(mu);
     for (auto& [_, l] : links) {
+      if (l->cfg.mirror) {
+        json::object o{{"name", l->cfg.name}, {"config", l->cfg.to_json(false)}, {"mode", "mirror"}, {"cluster", l->shared}, {"local_region", broker.config().region}};
+        if (l->mirror)
+          for (auto& [k, v] : l->mirror->status()) o[k] = v;
+        if (l->cfg.promoted) {
+          o["state"] = "promoted";
+          for (auto* k : {"lag", "lag_ms", "streams", "nodes", "last_error"}) o.erase(k);
+        }
+        a.push_back(std::move(o));
+        continue;
+      }
       json::object pos;
       json::object o;
       {
@@ -615,6 +900,15 @@ void Federation::start() {
     for (auto& [_, l] : I.links) ls.push_back(l);
   }
   for (auto& l : ls) I.launch(l);
+  if (I.repl) {
+    I.sync_links();
+    I.syncer = std::jthread([p = impl_.get()](std::stop_token st) {
+      while (!st.stop_requested()) {
+        std::this_thread::sleep_for(100ms);
+        p->sync_links();
+      }
+    });
+  }
   std::weak_ptr<Impl> weak = impl_;
   I.broker.set_admin_extension("federation", [weak](const void* who, const json::object& req) -> std::optional<Result<json::value>> {
     auto self = weak.lock();
@@ -628,7 +922,14 @@ void Federation::start() {
            "# TYPE rstratix_federation_lag gauge\n# TYPE rstratix_federation_reconnects_total counter\n"
            "# TYPE rstratix_federation_loops_prevented_total counter\n";
     std::lock_guard lk(self->mu);
+    bool head = false;
     for (auto& [name, l] : self->links) {
+      if (l->cfg.mirror) {
+        if (!l->mirror || l->cfg.promoted) continue;
+        if (!std::exchange(head, true)) Mirror::metrics_head(out);
+        l->mirror->metrics(out);
+        continue;
+      }
       bool up;
       {
         std::lock_guard ll(l->mu);
@@ -646,6 +947,8 @@ void Federation::start() {
 void Federation::stop() {
   auto& I = *impl_;
   std::vector<std::shared_ptr<LinkState>> ls;
+  I.syncer.request_stop();
+  if (I.syncer.joinable()) I.syncer.join();
   {
     std::lock_guard lk(I.mu);
     if (!I.started) return;
@@ -658,13 +961,14 @@ void Federation::stop() {
     l->thread.request_stop();
     l->cv.notify_all();
   }
-  for (auto& l : ls)
-    if (l->thread.joinable()) l->thread.join();
+  for (auto& l : ls) Impl::end(l);
   I.save(true);
 }
 
 Result<void> Federation::create(FederationLink link) { return impl_->create(std::move(link)); }
 Result<void> Federation::remove(const std::string& name) { return impl_->remove(name); }
 json::array Federation::status() const { return impl_->status(); }
+Result<json::object> Federation::promote(const std::string& stream, const std::string& link) { return impl_->promote(stream, link); }
+void Federation::set_replication(Replication* r) { impl_->repl = r; }
 
 }  // namespace rstratix
