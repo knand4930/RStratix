@@ -189,6 +189,55 @@ TEST("auth-policies/separate listeners with independent policies") {
   CHECK_EQ(overrides.as_object().at("auth_monitoring").as_string(), "required");
 }
 
+// Without auth_required and auth_file, `required` on one surface once let everybody in as administrator.
+TEST("auth-policies/one required surface on an open node refuses unknown credentials and none") {
+  auto status = [](TestNode& n, const std::string& path, const std::string& token = {}, const std::string& basic = {}) {
+    return get(n.url() + path, token, basic).first;
+  };
+  {
+    TestNode n([](Config& c) { c.set("auth_management", "required"); });
+    auto boot = n.bootstrap_token();
+    CHECK(!boot.empty());
+    CHECK_EQ(status(n, "/api/v1/services"), 401u);
+    CHECK_EQ(status(n, "/api/v1/services", "whatever"), 401u);
+    CHECK_EQ(status(n, "/api/v1/services", {}, b64("root:guess")), 401u);
+    CHECK_EQ(status(n, "/api/v1/services", boot), 200u);
+    CHECK_EQ(status(n, "/metrics"), 200u);  // still open
+    // Through the broker port: messages, as configured, but no management.
+    for (std::string user : {"", "root"}) {
+      client::Options o;
+      o.port = n.rt->tcp_port();
+      o.user = user, o.password = user;
+      auto c = REQUIRE_OK(client::Client::connect(o));
+      CHECK(!c->admin({{"op", "stream.create"}, {"config", {{"name", "bad" + user}}}}).has_value());
+      CHECK(!c->admin({{"op", "config.get"}}).has_value());
+    }
+  }
+  {
+    TestNode n([](Config& c) { c.set("auth_consumer", "required"); });
+    auto boot = n.bootstrap_token();
+    CHECK_EQ(n.api("POST", "/api/v1/streams", boot, {{"name", "ev"}}).first, 200u);
+    client::Options o;
+    o.port = n.rt->tcp_port();
+    auto anon = REQUIRE_OK(client::Client::connect(o));
+    Message m;
+    m.payload = "x";
+    REQUIRE_OK(anon->publish_stream("ev", m));
+    CHECK(!anon->fetch("ev", 0, 0).has_value());
+    o.user = o.password = "root";
+    if (auto c = client::Client::connect(o)) CHECK(!(*c)->fetch("ev", 0, 0).has_value());
+    o.user = o.password = "", o.token = boot;
+    CHECK_EQ(REQUIRE_OK(REQUIRE_OK(client::Client::connect(o))->fetch("ev", 0, 0)).size(), 1u);
+  }
+  {  // The policy is set while the node runs: it holds at once.
+    TestNode n;
+    CHECK_EQ(status(n, "/api/v1/services", {}, b64("root:guess")), 200u);
+    CHECK(n.api("PUT", "/api/v1/auth/policies/management", "", {{"mode", "required"}}).first == 200u);
+    CHECK_EQ(status(n, "/api/v1/services", {}, b64("root:guess")), 401u);
+    CHECK_EQ(status(n, "/api/v1/services"), 401u);
+  }
+}
+
 TEST("auth-policies/dedicated listeners on separate ports") {
   rtest::TempDir d;
   // pick free ports

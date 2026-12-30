@@ -103,6 +103,11 @@ rstratix auth configure              # interactive
 rstratix auth methods
 ```
 
+`required` on one surface is enough: it holds without `auth_required` and without a users file, and
+only tokens and accounts of this node (or of an OIDC issuer) open that surface. *Up to 0.18.0 this
+was broken:* without both of these settings such a surface let every caller in as an administrator. Use
+`auth_required = true` there.
+
 Policies change live, are validated as a whole first, and are persisted. **Exposure
 rule:** a surface with `none` or `optional` must be on loopback, have an IP allowlist,
 or use mutual TLS. Otherwise the node refuses the configuration, unless

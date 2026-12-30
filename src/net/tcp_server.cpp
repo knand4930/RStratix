@@ -2297,12 +2297,16 @@ class Session final : public SessionBase {
     // every operation is then checked against its own class policy.
     bool any_anonymous = pol.mode != "required";
     for (auto* cls : {"producer", "consumer", "task"}) any_anonymous |= pols().policy(cls).mode != "required";
-    if (pol.mode == "none" || (!has_creds && any_anonymous)) {
+    auto anonymous = [&] {
       reply_json(corr, server_info());
       b_.connections().identify(conn_, "anonymous", client_id_, "", "");
       return true;
-    }
-    if (has_creds && !pol.allows(method)) {
+    };
+    // An open broker port asks for nothing, but one class of operations, or management, may:
+    // a login that is valid counts there, any other is ignored.
+    const bool open = pol.mode == "none";
+    if ((open && c.user.empty() && c.token.empty()) || (!has_creds && any_anonymous)) return anonymous();
+    if (has_creds && !open && !pol.allows(method)) {
       b_.connections().reject("authentication method not allowed");
       close_reason_ = "method " + method + " not allowed";
       reply_err(corr, {Errc::unauthenticated, std::format("authentication method '{}' is not allowed on the broker (allowed: {})", method,
@@ -2310,6 +2314,7 @@ class Session final : public SessionBase {
       return false;
     }
     auto res = srv_.auth().authenticate(c);
+    if (!res && open) return anonymous();
     if (!res) {
       b_.connections().reject("authentication failed");
       log::audit(c.user.empty() ? peer_ : c.user, "connect", peer_, false);

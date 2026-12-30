@@ -981,3 +981,23 @@ TEST("oidc/cluster: a tenant stays confined when a node passes its call on to an
   CHECK_EQ(n1.api("POST", "/api/v1/nodes/node-2/drain", acme).first, 403u);
   CHECK(!n2.rt->draining());
 }
+
+TEST("auth-policies/WebSocket connect obeys the methods and the policy of its surface") {
+  TestNode n([](Config& c) {
+    c.set("auth_websocket", "required");
+    c.set("auth_methods_websocket", "token");
+  });
+  auto boot = n.bootstrap_token();
+  CHECK_EQ(n.api("POST", "/api/v1/users", boot, {{"username", "ops"}, {"password", "Ops-Passw0rd-1"}, {"roles", {"operations"}}}).first, 200u);
+  Ws ws(n.rt->http_port(), "/ws?token=" + boot);
+  auto type = [&](json::object o) {
+    o["op"] = "connect";
+    return std::string(ws.call(std::move(o))["type"].as_string());
+  };
+  CHECK_EQ(type({{"user", "root"}, {"password", "guess"}}), "error");
+  CHECK_EQ(type({{"token", "guess"}}), "error");
+  CHECK_EQ(type({{"user", "ops"}, {"password", "Ops-Passw0rd-1"}}), "error");  // tokens only
+  CHECK_EQ(type({{"token", boot}}), "ok");
+  CHECK_EQ(n.api("PUT", "/api/v1/auth/policies/websocket", boot, {{"methods", {"token", "password"}}}).first, 200u);
+  CHECK_EQ(type({{"user", "ops"}, {"password", "Ops-Passw0rd-1"}}), "ok");
+}

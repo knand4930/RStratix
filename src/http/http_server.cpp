@@ -521,8 +521,11 @@ class WsSession : public std::enable_shared_from_this<WsSession<WsStream>> {
     auto& o = v.as_object();
     auto op = jsonu::str(o, "op");
     if (op == "connect") {
-      auth::Credentials c{jsonu::str(o, "user"), jsonu::str(o, "password"), jsonu::str(o, "token"), {}, peer_, "ws"};
-      auto r = srv_.auth().authenticate(c);
+      auth::Credentials c{jsonu::str(o, "user"), jsonu::str(o, "password"), jsonu::str(o, "token"), {}, peer_, "ws", "websocket"};
+      auto pol = srv_.policy("websocket");
+      std::string method = c.token.empty() ? "password" : "token";
+      Result<auth::Principal> r = err(Errc::unauthenticated, "authentication method '" + method + "' is not allowed");
+      if (pol.mode == "none" || pol.allows(method)) r = srv_.auth().authenticate(c);
       if (r) {
         if (auto confined = b_.tenants().confines(r->tenant)) r->confined = *confined;
         else r = std::unexpected(confined.error());
