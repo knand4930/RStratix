@@ -88,7 +88,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | **closed** on `main` | M |
 | 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium (**partly closed**: streams) | L |
 | 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium | L |
-| 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium | M, replication L |
+| 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium (**partly closed**: snapshots, on the development branch for 0.19) | replication L |
 | 14 | [Client libraries](#14-client-libraries) | others: not checked | medium | L |
 | 15 | [Avro and Protobuf schemas](#15-avro-and-protobuf-schemas) | Redpanda, Pulsar | low | M |
 
@@ -299,16 +299,16 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 13. Cache that survives a restart
 
-- **Status now:** The cache is in memory on one node. `SAVE`, `BGSAVE` and `BGREWRITEAOF` return an error (`src/cache/resp.cpp:3185-3187`). There is no replication, no `REPLICAOF`, `WAIT` or `CLUSTER`.
+- **Status now:** Partly closed, on the development branch for 0.19: steps 1 to 3 of the plan. `SAVE`, `BGSAVE`, `LASTSAVE`, a timer and a snapshot at a clean stop write all keys with their expiry to one file with checksums; a node loads it at start ([CACHE.md](CACHE.md#snapshots)). It is off by default. It is not durability: after a crash, what changed since the last snapshot began is lost, and what was deleted since is back. Tested: all data types, SIGKILL during a snapshot, damage at every byte of a small file, heavy writes during a snapshot, expiry while the node is down. The median p99 during snapshots was 1.2 to 1.7 times the normal value with small values; single runs at a moderate load varied more. **Open:** step 4. The cache is still on one node: there is no standby copy, no `REPLICAOF`, `WAIT` or `CLUSTER`, and no append-only file (`BGREWRITEAOF` returns an error).
 - **Who does better:** Redis has snapshots and an append-only file ([persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)), and asynchronous replicas ([replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/)). Redis and Valkey clusters split keys over 16,384 slots. Acknowledged writes can be lost there ([cluster spec](https://valkey.io/topics/cluster-spec/)).
-- **Gap:** Functional. A restart empties the cache, and the database behind it takes the full load. The cache is not suitable for data that exists nowhere else.
+- **Gap:** Functional. Without snapshots a restart empties the cache, and the database behind it takes the full load. When the node is down, so is its cache. The cache is not suitable for data that exists nowhere else.
 - **Root cause:** It was designed as a cache only.
 - **Improvement:** Snapshots first. Then a warm standby copy.
 - **Architecture change:** Snapshots: a per-shard writer that does not stop the shard. Replication: a change feed per shard. The broker's own streams could carry it.
 - **Plan:**
-  1. Write a snapshot file per shard with checksums.
-  2. Load at start; skip expired keys.
-  3. Support `SAVE`, `BGSAVE`, `LASTSAVE` and a timer.
+  1. Write a snapshot file per shard with checksums. (Done, as one file for all shards, so their number may change.)
+  2. Load at start; skip expired keys. (Done.)
+  3. Support `SAVE`, `BGSAVE`, `LASTSAVE` and a timer. (Done.)
   4. Add a change feed and a read-only standby.
 - **Dependencies and risks:** Memory use grows while a snapshot is written. Without `fork`, each shard needs its own consistent copy method. Users may take snapshots for durability; the docs must state the loss window.
 - **Tests:** All data types, SIGKILL during a snapshot, damaged file, a snapshot during heavy writes, expiry across a restart.
