@@ -93,13 +93,13 @@ Prometheus Operator) creates:
 
 **Keep `replicas: 1` with this manifest.** It does not set the replication settings, so
 extra pods would be independent brokers. With one pod, availability comes from fast,
-crash-safe restarts on durable storage. For replicated queues, configure three nodes as
+crash-safe restarts on durable storage. For replicated queues and streams, configure three nodes as
 in [Three-node cluster](#three-node-cluster). `terminationGracePeriodSeconds: 60` gives the broker time to flush and compact
 its metadata on SIGTERM.
 
 ### Three-node cluster
 
-Replicated queues need three machines. See [REPLICATION.md](REPLICATION.md#configure-three-nodes)
+Replicated queues and streams need three machines. See [REPLICATION.md](REPLICATION.md#configure-three-nodes)
 for the settings, including `http_host = 0.0.0.0`: the packaged config binds HTTP to
 loopback, and the nodes cannot form a cluster with that default. The settings were tested
 on three AWS machines in separate zones ([benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)).

@@ -205,23 +205,28 @@ format; see the roadmap).
   explicit delay and to ack-wait expiry. Once `max_deliveries` is reached the message is
   dead-lettered with `x-death-*` headers.
 
-## 6. Distributed clustering and replication (queues implemented, streams planned)
+## 6. Distributed clustering and replication
 
-Status in 0.14:
+Status in 0.18:
 
-- **Implemented:** cluster membership and the control plane; a Raft metadata group for
-  replicated queues; one Raft group per replicated queue (publishes, acks, retries,
-  expiry), with mutual TLS, chunked resynchronization and leadership transfer. See
-  [REPLICATION.md](REPLICATION.md).
-- **Link health (0.14):** Raft links use keepalive and `TCP_USER_TIMEOUT`, so a peer whose
+- **Implemented:** cluster membership and the control plane; a Raft metadata group;
+  one Raft group per replicated queue (publishes, acks, retries, expiry), and one or up to 64
+  per replicated stream, with mutual TLS, chunked resynchronization and leadership transfer.
+  See [REPLICATION.md](REPLICATION.md).
+- **Link health:** Raft links use keepalive and `TCP_USER_TIMEOUT`, so a peer whose
   machine vanished is detected in about 2 s. Reconnects back off to at most 500 ms. A
   leader checks quorum on every tick and steps down within one election timeout of
   losing its majority.
 - **Tested on separate machines:** [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md).
-- **Since then:** replicated streams, the cluster-aware client, and replicas that are added
-  and removed at runtime ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)).
-- **Not implemented yet:** placement and rebalancing. The rest of this section is the target
-  design for those.
+- **Since 0.17:** replicated streams, transactions across them and replicated queues, the
+  cluster-aware client, and replicas that are added and removed at runtime
+  ([REPLICATION.md](REPLICATION.md#add-remove-and-replace-replicas)).
+- **Since 0.18:** [exchanges](REPLICATION.md#shared-exchanges), [tenants and
+  schemas](REPLICATION.md#shared-tenants-and-schemas) kept once for the whole cluster in the
+  metadata group, and [leaderships shared between the
+  nodes](REPLICATION.md#share-the-leaderships-between-the-nodes).
+- **Not implemented yet:** placement. Every replica holds every replicated queue and stream.
+  Pipelines are kept per node. The rest of this section is the target design.
 
 ### 6.1 Topology
 - Nodes form a cluster with a **Raft metadata group** (3 or 5 voters) that owns

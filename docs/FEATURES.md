@@ -1,6 +1,6 @@
 # Feature comparison and feature-to-module map
 
-Legend for **RStratix v0.1**: ✅ implemented and tested · 🟡 partial (limits stated) ·
+State of **version 0.18.0** (2026-12-30). Legend for the RStratix column: ✅ implemented and tested · 🟡 partial (limits stated) ·
 ⏳ planned (see [ROADMAP.md](ROADMAP.md)).
 Reference columns show where each capability comes from (● native, ○ via plugin,
 companion product or protocol extension, – not offered). They reflect the platforms'
@@ -11,7 +11,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Module(s) |
 |---|---|---|---|---|---|---|---|---|
 | 1 | Publish / subscribe | ● | ● | ● | ● | ● | ✅ | `broker/broker`, `subscription_index` |
-| 2 | Distributed task queues | ● | ○ | ○ | ● | ● | ✅ single node | `broker/queue` |
+| 2 | Distributed task queues | ● | ○ | ○ | ● | ● | ✅ one node, or [replicated](REPLICATION.md) on several | `broker/queue`, `node/replication` |
 | 3 | Work queues / competing consumers | ● | ● | ● | ● | ● | ✅ queues + core queue groups | `queue`, `subscription_index` |
 | 4 | Pub/Sub fan-out | ● | ● | ● | ● | ● | ✅ | `subscription_index`, fanout exchange |
 | 5 | Request/reply (+ no-responders) | ● | – | – | – | ○ | ✅ | `net/tcp_server`, `client` |
@@ -20,7 +20,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 8 | Partitioned topics | ● | ● | ● | ● | ○ | ✅ grow-only partition count | `broker/stream` |
 | 9 | Consumer groups | ● | ● | ● | ● | – | ✅ server-side, cooperative | `consumer_group` |
 | 10 | Ordering / sequencing | ● | ● | ● | ● | ● | ✅ per partition / per key / FIFO queue | `log`, partitioners |
-| 50 | Exchange routing (direct/topic/fanout/headers) | – | – | – | – | ● | ✅ + consistent-hash, alternate, e2e | `broker/exchange` |
+| 50 | Exchange routing (direct/topic/fanout/headers) | – | – | – | – | ● | ✅ + consistent-hash, alternate, e2e; since 0.18 also to replicated queues and streams, and [shared by the whole cluster](REPLICATION.md#shared-exchanges) | `broker/exchange` |
 | 51 | Wildcard subscriptions | ● | ○ regex | ○ | ● regex | ● | ✅ `*`, `>`, `#` | `subject` |
 | 52 | Fanout | ● | ● | ● | ● | ● | ✅ | |
 | 53 | Header-based routing | ● | – | – | – | ● | ✅ headers exchange, pipeline filter | `exchange`, `pipeline` |
@@ -41,7 +41,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Consumer pause / resume / drain | ○ | ● | ● | ● | ○ | ✅ `Q_PAUSE`, `drain_consumer`, `consumer_timeout_ms` | `queue`, `client` |
 | 13 | Redelivery (ack timeout) | ● | – | – | ● | ● | ✅ `ack_wait_ms` | `queue` |
 | 14 | Retry with backoff | ● | ○ | ○ | ● | ○ | ✅ fixed / linear / exponential + jitter / schedule; pluggable. Delivery count and next attempt survive broker restarts, so `max_deliveries` still stops a poison job | `strategies`, `queue` |
-| 15 | Dead-letter queues | ○ | ○ | ○ | ● | ● | ✅ DLQ or DLX + routing key, `x-death-*` headers | `queue`, `broker` |
+| 15 | Dead-letter queues | ○ | ○ | ○ | ● | ● | ✅ DLQ or DLX + routing key, `x-death-*` headers; from replicated queues too ([REPLICATION.md](REPLICATION.md#dead-letters)) | `queue`, `broker` |
 | 16 | Delayed / scheduled messages | ● | – | – | ● | ○ | ✅ per-message `deliver_at` | `queue` |
 | 17 | Priorities | – | – | – | – | ● | ✅ 0..255 | `queue` |
 | 18 | Deduplication | ● | ● idempotent producer | ● | ● | – | ✅ msg-id window; survives a restart for streams, and in queues for jobs that are not finished yet; producer sequences without a time limit | `dedup`, `stream`, `queue` |
@@ -78,17 +78,17 @@ documented feature sets in general terms, not a version-by-version audit.
 
 | # | Capability | NATS JS | Kafka | Redpanda | Pulsar | RabbitMQ | RStratix | Notes |
 |---|---|---|---|---|---|---|---|---|
-| 27 | Stream processing | ○ | ● Streams | ● transforms | ● Functions | – | 🟡 stateless pipelines (filter / map / route / mirror), plugins | `pipeline` |
-| 28 | Stream replication | ● mirrors | ● | ● | ● | ● | 🟡 queues: ✅ replicated on three nodes with Raft (`"replicas": 3`, [REPLICATION.md](REPLICATION.md)); streams: local mirrors via pipelines, replication ⏳ | `raft`, `node/replication` |
+| 27 | Stream processing | ○ | ● Streams | ● transforms | ● Functions | – | 🟡 stateless pipelines (filter / map / route / mirror), plugins; windows, joins and look-ups in `rstratix-connect` ([CONNECTORS.md](CONNECTORS.md)). Pipelines are kept per node | `pipeline`, `connect` |
+| 28 | Stream replication | ● mirrors | ● | ● | ● | ● | ✅ streams (since 0.17) and queues, replicated with Raft (`"replicas": 3`, [REPLICATION.md](REPLICATION.md)); up to 64 leaders per stream. No subject capture on replicated streams | `raft`, `node/replication` |
 | 29 | Cross-cluster replication | ● | ○ MirrorMaker | ● | ● | ○ shovel/federation | ✅ federation links: stream mirror/source, queue shovel, TLS, loop prevention, exact resume ([FEDERATION.md](FEDERATION.md)) | `node/federation` |
-| 30 | Geo-replication | ● | ○ | ● | ● | ○ | ⏳ | |
-| 31 | High availability | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ survive the loss of a whole machine (tested on three AWS VMs in three zones: power loss, partitions, wiped disk; [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)); node failure detection + systemd restart ✅; streams ⏳ | `raft`, `node/cluster` |
+| 30 | Geo-replication | ● | ○ | ● | ● | ○ | 🟡 through federation links; no push mode, no automatic switch to another region | `node/federation` |
+| 31 | High availability | ● | ● | ● | ● | ● | ✅ replicated queues and streams survive the loss of a whole machine (tested on three AWS machines in three zones: kills, partitions, power loss; [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)); node failure detection and systemd restart. For how far this has been tested, see [PRODUCTION-READINESS.md](PRODUCTION-READINESS.md) | `raft`, `node/cluster` |
 | 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and stream and the cluster metadata | `raft`, `node/replication` |
-| 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer rebalancing ✅; replica placement ⏳ | |
-| 34 | Automatic failover | ● | ● | ● | ● | ● | 🟡 replicated queues: ✅ (one host: about 0.8 s after SIGKILL of the leader; three machines: 1.1–1.7 s after SIGKILL, 1.6 s after a network partition, 2.5 s write pause when the leader's machine loses power; nothing acknowledged lost; wiped replicas resynchronize in chunks); replicated streams ✅ (one host; not yet measured on separate machines); C++ `ClusterClient` reconnects and follows the leader | `raft`, `node/replication` |
-| 35 | Horizontal scaling | ● | ● | ● | ● | ● | ⏳ (vertical: multi-core I/O pool) | |
-| 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ⏳ | |
-| 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs | `node/cluster`, `control_plane` |
+| 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer groups ✅; leaderships shared between the nodes on request or all the time ([0.18](REPLICATION.md#share-the-leaderships-between-the-nodes)); choice of which nodes hold a replica ⏳ | `consumer_group`, `node/replication` |
+| 34 | Automatic failover | ● | ● | ● | ● | ● | ✅ replicated queues: about 0.8 s after a kill of the leader on one host; 1.1–1.7 s on three machines, 1.6 s after a network partition, 2.5 s when the leader's machine loses power. Replicated streams on three machines, median: 1.3 s, 1.1 s and 2.5 s. Nothing acknowledged was lost; wiped replicas resynchronize in chunks. The C++ `ClusterClient` reconnects and follows the leader | `raft`, `node/replication` |
+| 35 | Horizontal scaling | ● | ● | ● | ● | ● | 🟡 leaders of a stream's partitions and of the queues can be on different nodes; every replica holds every replicated queue and stream, so more nodes do not add storage | `node/replication` |
+| 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ✅ replicated queues (Raft); change and empty them while in use, over TCP and HTTP (0.18) | `node/replication` |
+| 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs; replicas added and removed while in use (0.17); exchanges, tenants and schemas shared by the cluster (0.18) | `node/cluster`, `control_plane` |
 
 ## 5. Flow control and performance
 
@@ -109,13 +109,12 @@ documented feature sets in general terms, not a version-by-version audit.
 
 | # | Capability | RStratix | Module |
 |---|---|---|---|
-| 40 | Multi-tenancy | 🟡 RBAC namespaces, tenant on tokens/users, per-tenant connection counts; quotas ⏳ | `auth` |
-| – | Multi-tenancy | ● vhosts | ○ quotas | ● accounts | ● tenants | ● vhosts | ✅ registered tenants confine credentials to `<tenant>.`; soft/hard quotas; per-tenant publish rate ([TENANTS.md](TENANTS.md)) | `broker/tenants`, `auth` |
+| 40 | Multi-tenancy | ✅ registered tenants confine credentials to `<tenant>.`; soft and hard quotas; publish and delivery rate and memory per tenant; tenants [shared by the cluster](REPLICATION.md#shared-tenants-and-schemas) (0.18). Limits hold per node ([TENANTS.md](TENANTS.md)) | `broker/tenants`, `auth` |
 | 41 | Authentication | ✅ tokens (hashed, scoped, expiring, revocable, rotatable), Argon2id users with lockout, mTLS, per-service policies | `auth`, `token_store` |
 | 42 | RBAC | ✅ roles, allow / deny on subjects and resources | `auth`, `admin` |
 | 43 | TLS / mutual TLS | ✅ binary protocol, HTTP, and replication between nodes (mutual TLS with per-node certificate identity) | `tcp_server`, `http_server`, `raft/transport` |
-| 45 | Schema registry | ⏳ | |
-| 46 | Schema evolution | ⏳ | |
+| 45 | Schema registry | 🟡 JSON Schema: versions, ids, validation in broker and client; [shared by the cluster](REPLICATION.md#shared-tenants-and-schemas) (0.18). Avro and Protocol Buffers ⏳ ([SCHEMAS.md](SCHEMAS.md)) | `broker/schema` |
+| 46 | Schema evolution | ✅ for JSON Schema: backward, forward, full, transitive and none | `broker/schema` |
 | 66 | WebSocket | ✅ JSON gateway | `http_server` |
 | 67 | HTTP management API | ✅ | `http_server`, `admin` |
 | 69 | Metrics | ✅ Prometheus exposition | `metrics` |
@@ -126,7 +125,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | 74 | Plugin architecture | ✅ dlopen plugins, 7 registries | `plugin.hpp` |
 | 75 | Dashboard | ✅ nine views: overview, cluster, services, messaging, logs, alerts, diagnostics, access, config; sign-in with an HttpOnly session cookie (idle and absolute expiry, ended on token revocation, listed and ended by administrators) | `dashboard` |
 | 76 | CLI | ✅ `rsxctl` | `cli` |
-| 77 | Client SDKs | 🟡 C++ SDK; any language via HTTP / WebSocket; others ⏳ | `client` |
+| 77 | Client SDKs | 🟡 C++ SDK; Kafka clients through the [Kafka listener](KAFKA.md); any language via HTTP / WebSocket; others ⏳ | `client` |
 | 78 | Kubernetes | ✅ optional package: manifests + Helm chart (single replica) | `deploy/k8s`, `deploy/helm` |
 | 79 | Docker | ✅ optional package: image + Compose stack | `deploy/docker` |
 | 80 | Prometheus + Grafana | ✅ metrics + provisioned dashboard | `deploy/` |
