@@ -43,7 +43,7 @@ struct Args {
 
 const std::set<std::string> kBoolFlags = {"tls", "quic", "producer-sequences", "insecure", "compact", "follow", "no-ack", "nack", "durable", "transient",
                                           "lazy", "auto-delete", "exclusive", "internal", "multiple", "help", "raw",
-                                          "deny-purge", "sealed"};
+                                          "deny-purge", "sealed", "all"};
 
 Args parse(int argc, char** argv) {
   Args a;
@@ -188,7 +188,7 @@ Streams (Kafka / Redpanda / Pulsar / JetStream style logs)
   stream create <name> [--subjects a.>,b] [--partitions N] [--storage file|memory]
                 [--retention-ms MS] [--retention-bytes B] [--max-msgs N] [--retention limits|interest]
                 [--compact] [--dedup-window-ms MS] [--partitioner hash|round_robin|random|header]
-                [--replicas N (all nodes of the replica set)] [--producer-sequences]
+                [--replicas N (2 up to the number of nodes)] [--producer-sequences]
                 [--json '{...full config...}']
   stream update <name> --json '{...}'      stream ls | info <name> | rm <name> | purge <name>
   stream pub <name> <data> [--key K --partition P --msg-id ID --count N]
@@ -229,6 +229,8 @@ Administration
   replicas [list]                            replicas of the cluster and a change in progress
   replicas add ID --raft H:P --client H:P    add a node started with replication_join=true
   replicas remove ID                         take a replica (dead or alive) out of the cluster
+  replicas place queue|stream NAME --replicas N | --nodes 1,2,4 | --all
+                                             which nodes hold a copy; the data moves while in use
   replicas rebalance                         share the leaderships of queues and streams between the nodes
   admin '<json request>'                    raw management call
   hash-password <secret>                     produce a hash for the auth file (offline)
@@ -558,8 +560,22 @@ int main(int argc, char** argv) {
         req["raft"] = a.get("raft");
         req["client"] = a.get("client");
       }
+    } else if (sub == "place") {
+      req["kind"] = P(2, "queue or stream"), req["name"] = P(3, "name");
+      if (a.has("all")) {
+        req["all"] = true;
+      } else if (a.has("nodes")) {
+        json::array ids;
+        std::stringstream in(a.get("nodes"));
+        for (std::string x; std::getline(in, x, ',');) ids.push_back(std::strtoull(x.c_str(), nullptr, 10));
+        req["nodes"] = std::move(ids);
+      } else if (a.has("replicas")) {
+        req["replicas"] = a.num("replicas", 0);
+      } else {
+        die("usage: rsxctl replicas place queue|stream NAME --replicas N | --nodes 1,2,4 | --all");
+      }
     } else if (sub != "list" && sub != "rebalance") {
-      die("usage: rsxctl replicas [list] | rebalance | add ID --raft HOST:PORT --client HOST:PORT | remove ID");
+      die("usage: rsxctl replicas [list] | rebalance | place queue|stream NAME --replicas N | add ID --raft HOST:PORT --client HOST:PORT | remove ID");
     }
     // changes go to the replica that leads the metadata, whichever was asked
     client::ClusterOptions co;

@@ -184,6 +184,9 @@ Manifest read_manifest(const fs::path& backup) {
       m.info.clean = o.contains("clean") && o.at("clean") == true;
       m.info.online = o.contains("online") && o.at("online") == true;
       m.info.replica = jsonu::num<std::uint64_t>(o, "replica", 0);
+      if (auto* a = o.if_contains("elsewhere"); a && a->is_array())
+        for (auto& x : a->get_array())
+          if (x.is_string()) m.info.elsewhere.emplace_back(x.get_string());
       first = false;
       continue;
     }
@@ -405,6 +408,7 @@ Result<BackupInfo> write_backup(const storage::Capture& c, const fs::path& dest,
     info.online = true;
     json::object head{{"backup", "rstratix"}, {"format", 1}, {"version", info.version}, {"created_ms", info.created_ms}, {"clean", info.clean}, {"online", true}};
     if (info.replica) head["replica"] = info.replica;
+    if (!info.elsewhere.empty()) head["elsewhere"] = json::array(info.elsewhere.begin(), info.elsewhere.end());
     auto text = json::serialize(head) + "\n";
     for (auto& [_, line] : lines) text += line;
     finish_backup(dest, std::move(text), lines.size(), dirs);

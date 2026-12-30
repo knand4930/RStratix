@@ -1,6 +1,6 @@
 #pragma once
 // Three complete nodes in one process that replicate streams and queues; tests of the
-// membership add up to two more (numbers 3 and 4).
+// membership and of placement add up to three more (numbers 3 to 5).
 #include <array>
 #include <boost/asio.hpp>
 #include <functional>
@@ -44,7 +44,7 @@ inline std::vector<int> free_ports(int n, std::vector<asio::ip::udp::socket>* re
 }
 
 struct Trio {
-  static constexpr int kMax = 5;
+  static constexpr int kMax = 6;
   std::array<rtest::TempDir, kMax> dirs;
   std::array<std::unique_ptr<node::Runtime>, kMax> rt;
   std::vector<asio::ip::udp::socket> reserved;  // given back with the cluster: a process may have only 1,024 open files

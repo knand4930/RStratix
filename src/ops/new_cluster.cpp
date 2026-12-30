@@ -13,17 +13,30 @@ namespace rstratix::ops {
 namespace fs = std::filesystem;
 namespace json = boost::json;
 
-void make_new_cluster(const fs::path& dir, std::uint64_t self) {
+void make_new_cluster(const fs::path& dir, std::uint64_t self, const std::vector<std::string>& without) {
   if (!fs::exists(dir / "meta" / "log")) throw std::runtime_error(dir.string() + " holds no replicated data");
   // The old members and their addresses go: this node must never call them.
   std::uint64_t epoch = 0;
+  auto missing = [&](bool stream, const std::string& name) { return std::ranges::find(without, (stream ? "s:" : "q:") + name) != without.end(); };
   auto members = [&](raft::Entry& e) {
     if (e.type != raft::EntryType::normal || e.data.empty()) return;
     boost::system::error_code ec;
     auto v = json::parse(e.data, ec);
-    if (ec || !v.is_object() || jsonu::str(v.as_object(), "op") != "replicas") return;
-    epoch = std::max(epoch, jsonu::num<std::uint64_t>(v.as_object(), "epoch", 0));
-    e.data.clear();
+    if (ec || !v.is_object()) return;
+    auto& o = v.as_object();
+    auto op = jsonu::str(o, "op");
+    if (op == "replicas") {
+      epoch = std::max(epoch, jsonu::num<std::uint64_t>(o, "epoch", 0));
+      e.data.clear();
+    } else if (op == "place") {  // everything is on this node now, and on those that join
+      e.data.clear();
+    } else if (op == "create" || op == "stream.create") {
+      if (missing(op != "create", jsonu::str(jsonu::obj(o, "config"), "name"))) e.data.clear();
+      else if (o.erase("members")) e.data = json::serialize(o);
+    } else if (op == "exchange.bind") {
+      auto b = jsonu::obj(o, "binding");
+      if (missing(jsonu::str(b, "kind") == "stream", jsonu::str(b, "destination"))) e.data.clear();
+    }
   };
   auto image = [&](std::string text) {
     boost::system::error_code ec;
@@ -33,6 +46,23 @@ void make_new_cluster(const fs::path& dir, std::uint64_t self) {
     epoch = std::max(epoch, jsonu::num<std::uint64_t>(o, "epoch", 0));
     o.erase("epoch");
     o.erase("replicas");
+    if (auto* a = o.if_contains("resources"); a && a->is_array()) {
+      json::array kept;
+      for (auto& x : a->get_array()) {
+        auto& r = x.as_object();
+        if (missing(jsonu::str(r, "kind") == "stream", jsonu::str(jsonu::obj(r, "config"), "name"))) continue;
+        r.erase("members"), r.erase("moved");
+        kept.push_back(r);
+      }
+      *a = std::move(kept);
+    }
+    if (auto* a = o.if_contains("exchanges"); a && a->is_array())
+      for (auto& x : a->get_array()) {
+        json::array kept;
+        for (auto& b : x.as_object()["bindings"].as_array())
+          if (!missing(jsonu::str(b.as_object(), "kind") == "stream", jsonu::str(b.as_object(), "destination"))) kept.push_back(b);
+        x.as_object()["bindings"] = std::move(kept);
+      }
     return json::serialize(o);
   };
   // How often the list was changed is known only after everything was read.
@@ -49,6 +79,10 @@ void make_new_cluster(const fs::path& dir, std::uint64_t self) {
                             [&](const std::string& s) { return raft::snapshot_without_addresses(s, meta ? std::function<std::string(std::string)>(image) : [](std::string x) { return x; }); },
                             meta ? last : std::string());
   }
+  // The broker's own journal still has their settings: the node removes them when it starts.
+  std::string gone;
+  for (auto& x : without) gone += x + "\n";
+  if (!gone.empty()) write_durable((dir / "without").string(), gone);
   write_durable((dir / "first-members").string(), std::format("{}\n", self));
 }
 

@@ -14,6 +14,11 @@
 //                       offsets, truncations and configuration changes. One batch is one
 //                       entry, so it is stored completely or not at all, on every partition.
 //
+//   Every node opens every resource, but may be told to hold no copy of it (`replicas` below
+//                       the number of nodes; the metadata says which nodes hold what). Its
+//                       group is silent there; the leader tells these nodes once a second
+//                       that it leads, and requests are answered as by any other follower.
+//
 //   a stream with `leaders` > 1 has that many groups. The first is the one above, for
 //                       the partitions p with p % leaders == 0; the others replicate only
 //                       the publishes and truncations of theirs. Leadership of the others
@@ -74,6 +79,7 @@ struct ReplicationOptions {
   bool join = false;  // first start of a replica being added to a running cluster
   bool spare = false;  // with join: offers itself as the replacement of a dead replica
   std::uint64_t replace_after_ms = 0;  // a replica down for so long gives its place to a spare (0: never)
+  std::string zone;  // where this node is (rack, building): copies are spread over zones
   std::string dir;
   int tick_ms = 100;
   int election_ticks = 10;
@@ -102,7 +108,8 @@ class Replication {
   // (Broker::capture_settled says in which order, and why). Everything that was confirmed
   // before the call is in it: this copy first catches up with the leaders. Throws when it
   // cannot, or is too far behind.
-  void capture(storage::Capture& c);
+  // Returns what is not in it because other nodes hold it: "q:<queue>", "s:<stream>".
+  std::vector<std::string> capture(storage::Capture& c);
 
   using Done = std::function<void(Result<void>)>;
   using PublishDone = std::function<void(std::vector<Result<std::uint64_t>>)>;
@@ -122,6 +129,7 @@ class Replication {
   std::uint32_t stream_leaders(const std::string& stream) const;  // the stream's `leaders`; 0: not replicated
   Leader metadata_leader() const;              // creates and deletes replicated resources
   std::uint64_t id() const;                    // this node
+  std::vector<std::uint64_t> members(const std::string& stream) const;  // the nodes that are to hold a copy
   // Still joining, or removed: it does not know which queues and streams exist now.
   bool outside() const;
   std::map<std::uint64_t, std::string> clients() const;  // every replica -> its client address

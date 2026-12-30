@@ -189,6 +189,9 @@ class Broker {
   Result<void> update_queue(const QueueConfig& cfg);
   Result<void> delete_queue(const std::string& name);
   Result<std::size_t> purge_queue(const std::string& name);
+  // A replicated queue or stream that goes on on other nodes: this node's copy is removed and an
+  // empty one takes its place. Settings and bindings stay.
+  Result<void> empty_copy(bool stream, const std::string& name);
   std::shared_ptr<Queue> queue(const std::string& name) const;
   // Every shard of a queue (just the queue when unsharded); empty when unknown.
   std::vector<std::shared_ptr<Queue>> shards(const std::string& name) const;

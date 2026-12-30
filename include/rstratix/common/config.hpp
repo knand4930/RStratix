@@ -61,6 +61,7 @@ struct Config {
   std::uint16_t kafka_port = 0;  // TCP port for Kafka clients (0 = off)
   std::string kafka_advertised;  // address told to Kafka clients: host:port, or 1=host:port,2=...
   std::uint32_t kafka_auto_create_partitions = 0;  // topics created on first use get this many (0 = never)
+  std::uint32_t kafka_topic_replicas = 0;          // copies of topics created by Kafka clients (0: on every node)
   std::uint32_t kafka_topic_leaders = 1;           // `leaders` of replicated topics created by Kafka clients
   std::size_t kafka_max_txn_bytes = 64 << 20;      // largest open Kafka transaction (held in memory)
   std::string http_host = "127.0.0.1";
@@ -253,6 +254,7 @@ struct Config {
   std::uint64_t replication_replace_after_ms = 0;
   std::uint32_t replication_tick_ms = 100;
   std::uint32_t replication_election_ticks = 10;
+  std::string replication_zone;              // where this node is; copies are spread over zones
   bool replication_balance_leaders = false;  // move leaderships by itself until every node leads about as many
   bool replication_fsync = true;           // fdatasync the Raft log before acknowledging
   bool replication_write_once = true;      // large payloads are written once per node, not also into the Raft log

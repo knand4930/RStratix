@@ -186,7 +186,10 @@ Done (v0.5):
   - backup of a running node, incremental, also as the start of a new cluster: `rstratix backup start`
     ([OPERATIONS.md](OPERATIONS.md#backup-and-recovery));
   - replicated messages from 1 KiB are written once per node instead of twice: about twice the speed for batches of
-    4 KiB messages where the disk is the limit ([ENGINEERING.md](ENGINEERING.md#large-messages-are-written-once)).
+    4 KiB messages where the disk is the limit ([ENGINEERING.md](ENGINEERING.md#large-messages-are-written-once));
+  - queues, streams and Kafka topics with fewer copies than the cluster has nodes, spread over zones and moved while in
+    use: `rsxctl replicas place`, `replication_zone`, `kafka_topic_replicas`
+    ([REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy)).
 
 Next:
 
@@ -196,8 +199,7 @@ Next:
 - Fewer, larger flushes for queues with many shards, `fsync=always` and large messages ([why](benchmarks/comparison.md#more-shards)).
 - Queues that remember the ids of finished jobs across a restart ([API.md](API.md#configuration-objects)).
 - Subject capture on replicated streams.
-- A choice of replicas per queue and stream (now: all of them);
-  ack levels `leader` and `quorum`.
+- Ack levels `leader` and `quorum`.
 - The full ordered roadmap is in [FEATURE-AUDIT.md](FEATURE-AUDIT.md).
 - Dashboard view of groups and lag.
 - More fault injection: network partitions between processes, disk failure.

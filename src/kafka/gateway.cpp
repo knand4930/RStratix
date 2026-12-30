@@ -796,8 +796,9 @@ class Conn final : public net::SessionBase {
       return srv->admin(p, req, ctx);
     });
   }
-  json::object new_topic(const std::string& name, std::int32_t partitions) const {
-    json::object o{{"name", name}, {"partitions", partitions}, {"replicas", replica_count()}, {"producer_sequences", true}, {"dedup_window_ms", 0}};
+  json::object new_topic(const std::string& name, std::int32_t partitions, std::int32_t replicas = -1) const {
+    if (replicas < 0) replicas = c_->o.topic_replicas ? std::min(replica_count(), static_cast<std::int32_t>(c_->o.topic_replicas)) : replica_count();
+    json::object o{{"name", name}, {"partitions", partitions}, {"replicas", replicas}, {"producer_sequences", true}, {"dedup_window_ms", 0}};
     if (auto n = std::min<std::int64_t>(c_->o.topic_leaders, partitions); n > 1 && replica_count() > 1 && !name.starts_with("__")) o["leaders"] = n;
     return o;
   }
@@ -848,6 +849,7 @@ class Conn final : public net::SessionBase {
       if (v >= 1) out_.boolean(internal(nm));
       std::uint32_t parts = code ? 0 : s->partition_count();
       out_.count(parts);
+      auto holders = R && parts ? R->members(nm) : std::vector<std::uint64_t>{};
       for (std::uint32_t p = 0; p < parts; ++p) {
         auto leader = R ? static_cast<std::int32_t>(R->partition_leader(nm, p).id) : c_->self_id();
         out_.i16(leader > 0 ? ec::none : ec::leader_not_available);
@@ -855,9 +857,9 @@ class Conn final : public net::SessionBase {
         out_.i32(leader > 0 ? leader : -1);
         if (v >= 7) out_.i32(-1);  // leader epochs are not tracked
         for (int k = 0; k < 2; ++k) {  // replicas, in-sync replicas
-          out_.count(static_cast<std::size_t>(R ? brokers.size() : 1));
+          out_.count(R ? holders.size() : 1);
           if (!R) out_.i32(leader);
-          else for (auto& [id, _] : brokers) out_.i32(id);
+          else for (auto id : holders) out_.i32(static_cast<std::int32_t>(id));
         }
         if (v >= 5) out_.count(0);
       }
@@ -911,7 +913,7 @@ class Conn final : public net::SessionBase {
     bool validate = v >= 1 && in.boolean();
     for (auto& t : ts) {
       auto fail = [&](std::int16_t c, std::string w) { t.code = c, t.why = std::move(w); };
-      auto cfg = new_topic(t.name, t.partitions < 0 ? std::max<std::int32_t>(1, static_cast<std::int32_t>(c_->o.auto_create_partitions)) : t.partitions);
+      auto cfg = new_topic(t.name, t.partitions < 0 ? std::max<std::int32_t>(1, static_cast<std::int32_t>(c_->o.auto_create_partitions)) : t.partitions, t.rf);
       std::optional<std::string> bad;
       for (auto& [k, val] : t.cfg)
         if (!bad) bad = set_topic_config(cfg, k, val);
@@ -919,8 +921,8 @@ class Conn final : public net::SessionBase {
       else if (!who("management").can_manage(t.name)) fail(ec::topic_authorization_failed, "not permitted");
       else if (t.assigned) fail(ec::invalid_request, "replicas are placed by the server");
       else if (t.partitions == 0 || t.partitions > 10'000) fail(ec::invalid_partitions, "partitions must be 1 to 10000");
-      else if (t.rf != -1 && t.rf != replica_count())
-        fail(ec::invalid_replication_factor, std::format("the replication factor here is {} (every node holds a copy)", replica_count()));
+      else if (t.rf != -1 && t.rf != replica_count() && (t.rf < 2 || t.rf > replica_count()))
+        fail(ec::invalid_replication_factor, std::format("the replication factor here can be {}", replica_count() > 2 ? std::format("2 to {}", replica_count()) : std::to_string(replica_count())));
       else if (bad) fail(ec::invalid_config, *bad);
       else if (b_.stream(t.name)) fail(ec::topic_already_exists, "topic " + t.name + " already exists");
       else if (!validate)
@@ -1030,7 +1032,7 @@ class Conn final : public net::SessionBase {
                 {"compression.type", "uncompressed", false},
                 {"max.message.bytes", std::to_string(c.max_msg_size ? c.max_msg_size : srv_.limits().max_payload.load()), c.max_msg_size != 0},
                 {"message.timestamp.type", "CreateTime", false},
-                {"min.insync.replicas", std::to_string(replica_count() / 2 + 1), false},
+                {"min.insync.replicas", std::to_string((srv_.replication() ? srv_.replication()->members(r.name).size() : 1) / 2 + 1), false},
                 {"retention.bytes", lim(c.retention_bytes), c.retention_bytes != 0},
                 {"retention.ms", lim(c.retention_ms), c.retention_ms != 0},
                 {"rstratix.leaders", std::to_string(c.leaders), c.leaders != 1},
@@ -1039,7 +1041,7 @@ class Conn final : public net::SessionBase {
       } else if (r.type == 4) {
         cs = {{"auto.create.topics.enable", c_->o.auto_create_partitions ? "true" : "false", false},
               {"num.partitions", std::to_string(std::max(1u, c_->o.auto_create_partitions)), false},
-              {"default.replication.factor", std::to_string(replica_count()), false}};
+              {"default.replication.factor", std::to_string(c_->o.topic_replicas ? std::min(replica_count(), static_cast<std::int32_t>(c_->o.topic_replicas)) : replica_count()), false}};
       } else {
         code = ec::invalid_request;
       }

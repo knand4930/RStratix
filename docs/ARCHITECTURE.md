@@ -225,8 +225,10 @@ Status in 0.18:
   schemas](REPLICATION.md#shared-tenants-and-schemas) kept once for the whole cluster in the
   metadata group, and [leaderships shared between the
   nodes](REPLICATION.md#share-the-leaderships-between-the-nodes).
-- **Not implemented yet:** placement. Every replica holds every replicated queue and stream.
-  Pipelines are kept per node. The rest of this section is the target design.
+- **Since 0.19:** [fewer copies than nodes](REPLICATION.md#which-nodes-hold-a-copy), spread over zones.
+  The metadata group keeps the list of nodes per queue and stream. A node outside it opens the same objects, but empty and with
+  a silent Raft group; the leaders tell it once a second who leads and who holds what.
+- **Not implemented yet:** copies that move by themselves to even out load. Pipelines are kept per node. The rest of this section is the target design.
 
 ### 6.1 Topology
 - Nodes form a cluster with a **Raft metadata group** (3 or 5 voters) that owns

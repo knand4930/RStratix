@@ -208,6 +208,7 @@ is checked against the caller's permissions and audit-logged.
 | `queue.info` / `queue.list` | | consume or manage |
 | `replication.status` | | messaging read or manage. Returns the metadata group and every queue group: role, leader, term, commit, applied, peers and lag, resyncs, transport (TLS, failures) and chunk transfer counters |
 | `replication.transfer` | `name`, `to` (replica id) | manage(name); sent to the queue's leader |
+| `replicas.place` | `kind` (`queue` or `stream`), `name`, and one of `replicas` (a number), `nodes` (ids), `all` (true) | cluster.write. Moves the copies while in use, answers with the nodes. `queue.create` and `stream.create` take `nodes` too. See [REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy) |
 | `federation.create` / `federation.delete` | `config` / `name` | manage(destination). See [FEDERATION.md](FEDERATION.md) |
 | `federation.status` / `federation.list` | | messaging read |
 | `tenant.create` / `tenant.update` / `tenant.delete` | `name`, `quotas`, `description`, `purge` | admin. See [TENANTS.md](TENANTS.md) |

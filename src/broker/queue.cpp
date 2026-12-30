@@ -1779,7 +1779,7 @@ Result<void> Queue::check_update(const QueueConfig& next) const {
 }
 
 Result<void> Queue::check_update_locked(const QueueConfig& next) const {
-  if (next.name != cfg_.name || next.durable != cfg_.durable || next.lazy != cfg_.lazy || next.replicas != cfg_.replicas)
+  if (next.name != cfg_.name || next.durable != cfg_.durable || next.lazy != cfg_.lazy || (next.replicas > 1) != (cfg_.replicas > 1))
     return err(Errc::invalid_argument, "name, durable, lazy and replicas cannot change");
   if (next.max_priority != cfg_.max_priority) return err(Errc::invalid_argument, "max_priority cannot change");
   if (next.shards != cfg_.shards || next.shard_of != cfg_.shard_of) return err(Errc::invalid_argument, "shards cannot change");

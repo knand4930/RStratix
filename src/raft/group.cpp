@@ -594,6 +594,14 @@ bool Group::capture(storage::Capture& c, std::function<void()> more, std::chrono
   }, wait);
 }
 
+bool Group::run(std::function<void()> f, std::chrono::milliseconds wait) {
+  return run_on(impl_->strand, [i = impl_, f = std::move(f)] {
+    if (i->stopped) return false;
+    f();
+    return true;
+  }, wait);
+}
+
 void Group::release() {
   impl_->post_op([](Impl& s) { s.held = false; });
 }

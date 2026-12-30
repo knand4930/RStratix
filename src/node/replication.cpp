@@ -81,13 +81,13 @@ enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3, kTxn = 4, kPurge = 
 enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5, kSTxn = 6 };  // stream groups
 constexpr std::uint8_t kStreamManifest = 1;
 constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
-constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11, kDefsReq = 12, kSpare = 13;  // transport side channels
+constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11, kDefsReq = 12, kSpare = 13, kNews = 14;  // transport side channels
 // What the entries of the logs may contain. The metadata group keeps the level that every
 // replica confirmed; it only rises, and an entry is written once it has at least the entry's
 // level. A replica that finds an entry it does not know stops that group instead of skipping
 // it, and applies it once a newer version runs. Versions before 0.19 skip.
 // 2: changing and emptying queues, shared exchanges and definitions (0.18).
-// 3: the level itself (0.19).
+// 3: the level itself, queues and streams on some of the nodes (0.19).
 constexpr std::uint64_t kEntryLevel = 3;
 [[noreturn]] void unknown_entry(const std::string& what, const std::string& kind) {
   throw std::runtime_error(std::format("{} has an entry of a kind this version does not know ({}): install the version of the other nodes. Nothing is skipped or lost", what, kind));
@@ -234,8 +234,36 @@ struct Blocks final : raft::BlockSink {
   }
 };
 
+// ------------------------------------------------------------------ groups that not every node belongs to
+// A node that holds no copy of a queue or stream has it open all the same, empty: its group is
+// silent there, as on a node that waits to be added. Requests are answered as by any other
+// replica that does not lead. Who leads comes from the leader itself, once a second (kNews).
+struct Outside {
+  static constexpr std::int64_t kFreshMs = 5'000;
+  std::atomic<bool> shell{false};         // open without a copy, and no leader has written to it
+  std::atomic<std::int64_t> told_ms{0};   // when a leader last said that this node is not in the group (monotonic)
+  std::atomic<std::int64_t> since_ms{0};  // since when it has been saying so
+  std::atomic<std::uint64_t> told_term{0};
+  std::function<void()> on_lead;          // this node leads now and has applied everything
+  std::filesystem::path mark;             // a file that says "shell" across a restart
+  std::mutex mu;
+  std::vector<std::uint64_t> voters, learners;  // as told (mu)
+  bool told() const {
+    auto t = told_ms.load();
+    return t && mono_us() / 1000 - t < kFreshMs;
+  }
+  bool outside() const { return shell || told(); }
+  void contact() {  // a leader writes to this node: it is a replica
+    told_ms = 0;
+    if (!shell.exchange(false)) return;
+    std::error_code ec;
+    std::filesystem::remove(mark, ec);
+  }
+};
+
 // ------------------------------------------------------------------ one replicated queue
 struct QueueSM final : raft::StateMachine {
+  Outside out;
   std::string name;
   std::shared_ptr<Queue> q;
   std::unique_ptr<Blocks> once = std::make_unique<Blocks>();
@@ -435,6 +463,7 @@ struct QueueSM final : raft::StateMachine {
     term = t;
     is_leader = role == raft::Role::leader;
     leader = l;
+    if (l) out.contact();
     *serves = serving();
     // Consumers attached here would go on receiving jobs they cannot settle any more, and
     // if this node leads again later, their jobs would be stuck until ack_wait.
@@ -445,6 +474,7 @@ struct QueueSM final : raft::StateMachine {
     ensure_synced();
     if (leading) ready_term = t;
     *serves = serving();
+    if (leading && out.on_lead) out.on_lead();
   }
   // Leader with every earlier write applied. Before that a repeated message id could go
   // unnoticed, and jobs already settled could be delivered again.
@@ -467,6 +497,7 @@ struct QueueReplica {
 
 // ------------------------------------------------------------------ one replicated stream
 struct StreamSM final : raft::StateMachine {
+  Outside out;
   std::string name;
   Broker* broker = nullptr;
   std::shared_ptr<Stream> s;
@@ -737,7 +768,7 @@ struct StreamSM final : raft::StateMachine {
     bool was = is_leader;
     term = t;
     leader = l;
-    if (l) led = true;
+    if (l) led = true, out.contact();
     is_leader = role == raft::Role::leader;
     if (was && !is_leader) {
       results.clear();
@@ -748,6 +779,7 @@ struct StreamSM final : raft::StateMachine {
   void on_term_start(std::uint64_t t, bool leading) override {
     ensure_synced();
     if (leading) ready_term = t;
+    if (leading && out.on_lead) out.on_lead();
   }
 };
 
@@ -814,6 +846,9 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     bool stream = false;
     std::string name;
     std::vector<std::uint64_t> voters;  // first members of its group (empty: created before 0.17)
+    std::vector<std::uint64_t> members;  // the nodes that are to hold it (empty: all)
+    bool moved = false;                  // `members` changed: whoever has nothing of the group is added by its leader
+    bool on(std::uint64_t id) const { return members.empty() || std::ranges::find(members, id) != members.end(); }
   };
   // "q:<queue>" / "s:<stream>" -> what the metadata group says exists
   std::map<std::string, Resource> meta_state;
@@ -917,8 +952,26 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   json::object members_json() const;
   void catch_up(const raft::Group& g, const std::string& what, const std::function<bool()>& complete);
   void set_members(std::uint64_t e, const json::object& list);
-  bool move_group(raft::Group& g, const std::string& what);
+  bool move_group(raft::Group& g, const std::string& what, const std::vector<std::uint64_t>& members);
   void keep_members();
+  // ---- which nodes hold what (Resource::members)
+  std::map<std::uint64_t, std::string> zones;  // as each node says (mem_mu)
+  std::unique_ptr<asio::steady_timer> news_timer;
+  std::vector<std::uint64_t> members_of(bool stream, const std::string& name) const {
+    {
+      std::lock_guard lk(mu);
+      if (auto it = meta_state.find(key(stream, name)); it != meta_state.end() && !it->second.members.empty()) return it->second.members;
+    }
+    return voters();
+  }
+  void tell_news(std::uint64_t only, bool hello);
+  void on_news(std::uint64_t from, std::string_view bytes);
+  void news_loop(bool first);
+  Result<std::vector<std::uint64_t>> pick(std::size_t n, const std::vector<std::uint64_t>& keep, const std::string& skip, bool all_of_keep = false) const;
+  Result<std::vector<std::uint64_t>> place_new(const json::object& req, std::size_t n) const;
+  void fix_places();
+  void leave_groups();
+  std::optional<Result<json::value>> place_admin(const auth::Principal& who, const std::string& op, const json::object& req);
   std::optional<std::uint64_t> applied_on(std::uint64_t peer, std::uint64_t gid);
   std::optional<Result<json::value>> member_admin(const auth::Principal& who, const std::string& op, const json::object& req);
   json::object members_info() const;
@@ -1066,7 +1119,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
           if (auto rep = group_of(home, k); rep->group_id == gid) s = rep;
     }
     raft::Group* g = gid == kMetaGroup ? (meta_up ? meta.get() : nullptr) : q ? q->group.get() : s ? s->group.get() : nullptr;
-    if (!g || (s && !s->sm->synced) || (q && !q->sm->synced)) return w.u8(1);
+    if (!g || (s && (!s->sm->synced || s->sm->out.outside())) || (q && (!q->sm->synced || q->sm->out.outside()))) return w.u8(1);
     // A new leader has first to apply what its predecessor confirmed.
     if (gid == kMetaGroup ? meta_sm.is_leader && !meta_sm.serving() : q ? q->sm->is_leader && !q->sm->serving() : s->sm->is_leader && !s->sm->serving()) return w.u8(1);
     auto st = g->status();
@@ -1078,7 +1131,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     auto rep = find_stream(r.str());
     auto p = static_cast<std::uint32_t>(r.varint());
     auto from = r.varint(), until = r.varint();
-    if (!rep || p >= rep->sm->s->partition_count()) return w.u8(1);
+    if (!rep || p >= rep->sm->s->partition_count() || group_of(rep, p)->sm->out.outside()) return w.u8(1);
     auto& s = *rep->sm->s;
     // `end` is read before the records: with none below `until` left, everything up to
     // min(end, until) was removed by compaction or retention.
@@ -1175,6 +1228,13 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     }
     if (channel == kAddress) return learn_address(from, bytes);
     if (channel == kSpare) return on_spare(from, bytes);
+    if (channel == kNews) {
+      if (serve)
+        asio::post(serve->io, [weak = weak_from_this(), from, text = std::string(bytes)] {
+          if (auto self = weak.lock(); self && self->running) self->on_news(from, text);
+        });
+      return;
+    }
     if (channel == kRebalance) {
       rebalance_until = now_ms() + kRebalanceMs;
       keeper_cv.notify_all();
@@ -1226,7 +1286,7 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
           self->serve_state(r.varint(), w);
         } else if (channel == kStreamFetchReq) {
           self->serve_stream_chunk(r, w);
-        } else if (auto rep = self->find(r.str()); !rep || !rep->sm->synced) {  // an unfinished copy may hold jobs that are settled
+        } else if (auto rep = self->find(r.str()); !rep || !rep->sm->synced || rep->sm->out.outside()) {  // an unfinished copy may hold jobs that are settled
           w.u8(1);
         } else {
           auto f = r.varint(), until = r.varint(), have = r.varint();
@@ -1275,12 +1335,13 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   }
   // `first`: the group's first members. A node that is not one of them starts with none
   // and learns them from the leader.
-  raft::GroupOptions group_opts(std::uint64_t gid, const std::string& sub, const std::vector<std::uint64_t>& first) const {
+  // `waits`: it has nothing of the group yet, and is to be added by the leader if at all.
+  raft::GroupOptions group_opts(std::uint64_t gid, const std::string& sub, const std::vector<std::uint64_t>& first, bool waits = false) const {
     raft::GroupOptions g;
     g.group_id = gid;
     g.raft.id = o.id;
     g.raft.voters = first.empty() ? base_voters : first;
-    if (std::ranges::find(g.raft.voters, o.id) == g.raft.voters.end()) g.raft.voters.clear();
+    if (waits || std::ranges::find(g.raft.voters, o.id) == g.raft.voters.end()) g.raft.voters.clear();
     g.manage_peers = false;  // one transport for all groups: keep_members() looks after it
     g.raft.election_ticks = o.election_ticks;
     g.raft.safe_rejoin = true;  // a replica that lost its disk never votes before catching up
@@ -1344,9 +1405,29 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     else close_queue(name);
   }
 
+  // Whether the group has nothing here and waits for its leader; notes it for the next start.
+  bool prepare_group(Outside& out, const Resource& res, const std::string& sub) {
+    auto dir = std::filesystem::path(o.dir) / sub;
+    out.mark = dir / "shell";
+    out.on_lead = [weak = weak_from_this(), placed = !res.members.empty()] {
+      auto self = weak.lock();
+      if (placed && self && self->serve)
+        asio::post(self->serve->io, [weak] {
+          if (auto me = weak.lock(); me && me->running) me->tell_news(0, false);
+        });
+    };
+    bool waits = std::filesystem::exists(out.mark);
+    if (!waits && !std::filesystem::exists(dir) && (res.moved || !res.on(o.id))) {
+      std::filesystem::create_directories(dir);
+      write_durable(out.mark.string(), "\n");
+      waits = true;
+    }
+    out.shell = waits;
+    return waits;
+  }
   static std::string stream_dir(std::uint64_t gid, std::uint32_t k) { return k ? std::format("s-{}.{}", gid, k) : std::format("s-{}", gid); }
   void open_stream(const Resource& res);
-  void close_stream(const std::string& name);
+  void close_stream(const std::string& name, bool moved = false);
   void publish_stream(const std::shared_ptr<StreamReplica>& rep, std::vector<Message> ms, std::optional<std::uint32_t> partition,
                       Replication::StreamDone done, std::function<bool()> admit);
   // Messages of one group, partitions chosen; on its leader.
@@ -1415,9 +1496,9 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     rep->sm->once->store = [q](std::uint32_t p) { return p ? nullptr : q->store(); };
     rep->sm->marker = std::filesystem::path(o.dir) / std::format("q-{}", gid) / "copied";
     std::weak_ptr<Impl> wself = weak_from_this();
-    rep->sm->peers = [wself] {
+    rep->sm->peers = [wself, name] {
       auto self = wself.lock();
-      return self ? self->voters() : std::vector<std::uint64_t>{};
+      return self ? self->members_of(false, name) : std::vector<std::uint64_t>{};
     };
     rep->sm->fetch = [wself, name](std::uint64_t peer, std::uint64_t from, std::uint64_t until, std::uint64_t have) -> std::optional<Queue::Chunk> {
       auto self = wself.lock();
@@ -1451,16 +1532,19 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
           rp->group->propose(std::move(d), [](const raft::Result&) {});
         },
         [serves = rep->sm->serves] { return serves->load(); });
-    rep->group = std::make_unique<raft::Group>(raftp->io.get_executor(), *transport, group_opts(gid, std::format("q-{}", gid), res.voters), *rep->sm);
+    auto dir = std::format("q-{}", gid);
+    bool waits = prepare_group(rep->sm->out, res, dir);
+    rep->group = std::make_unique<raft::Group>(raftp->io.get_executor(), *transport, group_opts(gid, dir, res.voters, waits), *rep->sm);
     rep->sm->started = true;
     {
       std::lock_guard lk(mu);
       queues[name] = rep;
     }
     log::emit(log::Level::info, "replication", "replicated queue open", {{"queue", name}, {"group", std::to_string(gid)},
-                                                                         {"replicas", std::to_string(voters().size())}});
+                                                                         {"replicas", std::to_string(res.members.empty() ? voters().size() : res.members.size())}});
   }
-  void close_queue(const std::string& name) {
+  // `moved`: the queue goes on elsewhere, only the copy here goes away.
+  void close_queue(const std::string& name, bool moved = false) {
     std::shared_ptr<QueueReplica> rep;
     {
       std::lock_guard lk(mu);
@@ -1473,7 +1557,8 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
     rep->group->stop();
     std::error_code ec;
     std::filesystem::remove_all(std::filesystem::path(o.dir) / std::format("q-{}", rep->group_id), ec);
-    (void)broker.delete_queue(name);
+    if (!moved) return (void)broker.delete_queue(name);
+    if (auto r = broker.empty_copy(false, name); !r) throw std::runtime_error("queue " + name + ": " + r.error().message);
   }
 
   static std::string encode_settle(const std::vector<std::uint64_t>& seqs) {
@@ -1552,7 +1637,7 @@ void MetaSM::apply(const raft::Entry& e) {
   bool stream = op.starts_with("stream.");
   if (op == "create" || op == "stream.create") {
     auto cfg = jsonu::obj(v, "config");
-    Replication::Impl::Resource res{cfg, e.index + kQueueGroupBase, stream, jsonu::str(cfg, "name"), ids_of(v, "voters")};
+    Replication::Impl::Resource res{cfg, e.index + kQueueGroupBase, stream, jsonu::str(cfg, "name"), ids_of(v, "voters"), ids_of(v, "members")};
     {
       std::lock_guard lk(r->mu);
       if (!r->meta_state.try_emplace(Replication::Impl::key(stream, res.name), res).second) return;
@@ -1579,6 +1664,19 @@ void MetaSM::apply(const raft::Entry& e) {
       res = it->second;
     }
     if (live) r->open(res);
+  } else if (op == "place") {  // other nodes are to hold it; its leader makes it so
+    Replication::Impl::Resource res;
+    {
+      std::lock_guard lk(r->mu);
+      auto it = r->meta_state.find(Replication::Impl::key(jsonu::str(v, "kind") == "stream", jsonu::str(v, "name")));
+      if (it == r->meta_state.end() || it->second.group != jsonu::num<std::uint64_t>(v, "group", 0)) return;
+      it->second.members = ids_of(v, "members");
+      it->second.moved = true;
+      it->second.config["replicas"] = jsonu::num<std::uint32_t>(v, "replicas", 0);
+      res = it->second;
+    }
+    if (live) r->open(res);
+    r->keeper_cv.notify_all();
   } else if (op == "exchange.put") {
     auto cfg = jsonu::obj(v, "config");
     {
@@ -1652,12 +1750,25 @@ void MetaSM::on_replay_done() {
   }
   for (auto& res : all) {
     dropped.erase({res.stream, res.name});
-    if (r->stale(res)) r->discard(res.stream, res.name);
+    if (r->stale(res)) {
+      if (res.moved || !res.members.empty()) (void)r->broker.empty_copy(res.stream, res.name);  // stopped while it gave its copy away
+      else r->discard(res.stream, res.name);
+    }
     r->open(res);
+  }
+  // What the backup that this node was made from did not hold (ops::make_new_cluster).
+  auto without = std::filesystem::path(r->o.dir) / "without";
+  if (std::ifstream in(without); in) {
+    for (std::string x; std::getline(in, x);) {
+      std::lock_guard lk(r->mu);
+      if (x.size() > 2 && !r->meta_state.contains(x)) dropped.emplace(x[0] == 's', x.substr(2));
+    }
   }
   // A crash between applying a deletion and removing the files leaves them behind.
   for (auto& [stream, name] : dropped) r->discard(stream, name);
   dropped.clear();
+  std::error_code ec;
+  std::filesystem::remove(without, ec);
   r->show_exchanges();
   r->show_definitions();
   r->broker.cluster_part(Broker::kMetadata, true);
@@ -1670,6 +1781,8 @@ std::string MetaSM::snapshot() {
     json::object o{{"config", res.config}, {"group", res.group}};
     if (res.stream) o["kind"] = "stream";
     if (!res.voters.empty()) o["voters"] = json::array(res.voters.begin(), res.voters.end());
+    if (!res.members.empty()) o["members"] = json::array(res.members.begin(), res.members.end());
+    if (res.moved) o["moved"] = true;
     a.push_back(std::move(o));
   }
   // The plain list, which older versions read, for as long as nothing else was ever used.
@@ -1715,7 +1828,8 @@ void MetaSM::restore(const std::string& data) {
   for (auto& x : a) {
     auto& o = x.as_object();
     auto cfg = jsonu::obj(o, "config");
-    Replication::Impl::Resource res{cfg, jsonu::num<std::uint64_t>(o, "group", 0), jsonu::str(o, "kind") == "stream", jsonu::str(cfg, "name"), ids_of(o, "voters")};
+    Replication::Impl::Resource res{cfg, jsonu::num<std::uint64_t>(o, "group", 0), jsonu::str(o, "kind") == "stream", jsonu::str(cfg, "name"), ids_of(o, "voters"),
+                                          ids_of(o, "members"), jsonu::boolean(o, "moved", false)};
     next[Replication::Impl::key(res.stream, res.name)] = std::move(res);
   }
   std::map<std::string, Replication::Impl::SharedExchange> exchanges;
@@ -2024,6 +2138,7 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       gs["leader_client"] = client_addr(rep->sm->leader.load());
       gs["resyncs"] = rep->sm->resyncs.load();
       gs["resync_items"] = rep->sm->resync_items.load();
+      gs["held"] = !rep->sm->out.outside();
       qs[n] = std::move(gs);
     }
     st["queues"] = std::move(qs);
@@ -2034,6 +2149,7 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       gs["serving"] = rep->sm->serving();
       gs["resyncs"] = rep->sm->resyncs.load();
       gs["resync_items"] = rep->sm->resync_items.load();
+      gs["held"] = !rep->sm->out.outside();
       if (!rep->more.empty()) {
         json::array gl;
         for (auto& x : rep->more) {
@@ -2055,6 +2171,7 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
     st["chunk_bytes_served"] = bytes_served.load();
     return Result<json::value>(json::value(std::move(st)));
   }
+  if (op == "replicas.place") return place_admin(who, op, req);
   if (op.starts_with("replicas.")) return member_admin(who, op, req);
   if (auto r = definitions_admin(who, op, req)) return r;
   if (auto r = exchange_admin(who, op, name, cfg, req)) return r;
@@ -2070,12 +2187,15 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       return Result<json::value>(err(Errc::already_exists, "queue " + name + " already exists with a different configuration"));
     }
     if (broker.queue(name)) return Result<json::value>(err(Errc::already_exists, "queue " + name + " already exists (not replicated)"));
-    if (c->replicas != voters().size())
-      return Result<json::value>(err(Errc::invalid_argument, std::format("replicas must equal the cluster's replica count ({})", voters().size())));
-    auto conf = c->to_json();
+    json::object entry{{"op", "create"}, {"config", c->to_json()}, {"voters", first_voters()}};
+    if (c->replicas != voters().size() || req.contains("nodes")) {
+      auto on = place_new(req, c->replicas);
+      if (!on) return Result<json::value>(std::unexpected(on.error()));
+      entry["voters"] = entry["members"] = json::array(on->begin(), on->end());
+    }
     auto r = wait([&](Replication::Done d) {
       if (!meta_sm.is_leader) return d(std::unexpected(not_leader_error("the cluster metadata", meta_sm.leader, client_addr(meta_sm.leader))));
-      meta->propose(json::serialize(json::object{{"op", "create"}, {"config", conf}, {"voters", first_voters()}}), [d](const raft::Result& res) {
+      meta->propose(json::serialize(entry), [d](const raft::Result& res) {
         if (res.ok()) d({});
         else d(err(Errc::unavailable, std::string("replication: ") + raft::to_string(res.status)));
       });
@@ -2100,8 +2220,8 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       if (!who.can_manage(name)) return Result<json::value>(err(Errc::forbidden, "not permitted: replication.transfer " + name));
       auto rep = find(name);
       auto to = jsonu::num<std::uint64_t>(req, "to", 0);
-      auto v = voters();
-      if (!to || std::find(v.begin(), v.end(), to) == v.end()) return Result<json::value>(err(Errc::invalid_argument, "to must be a replica id"));
+      auto v = members_of(false, name);
+      if (!to || std::find(v.begin(), v.end(), to) == v.end()) return Result<json::value>(err(Errc::invalid_argument, "to must be the id of a replica that holds it"));
       if (!rep->sm->is_leader) return Result<json::value>(std::unexpected(not_leader_error("queue " + name, rep->sm->leader, client_addr(rep->sm->leader))));
       rep->group->transfer_leadership(to);
       return ok();
@@ -2115,6 +2235,7 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       if (!cfg.contains("replicas")) cfg["replicas"] = q->config().replicas;
       auto c = QueueConfig::from_json(cfg);
       if (!c) return Result<json::value>(std::unexpected(c.error()));
+      if (c->replicas != q->config().replicas) return Result<json::value>(err(Errc::invalid_argument, "replicas is changed with `rsxctl replicas place`"));
       if (auto r = q->check_update(*c); !r) return Result<json::value>(std::unexpected(r.error()));
       if (!meta_sm.is_leader)
         return Result<json::value>(std::unexpected(not_leader_error("the cluster metadata", meta_sm.leader, client_addr(meta_sm.leader))));
@@ -2168,12 +2289,15 @@ std::optional<Result<json::value>> Replication::Impl::admin(const void* whop, co
       if (!q || !rep) return std::nullopt;
       auto info = q->info();
       auto l = rep->sm->leader.load();
+      auto on = members_of(false, name);
       info["next_seq"] = q->next_seq();
       info["replication"] = json::object{{"group", rep->group_id},
                                          {"role", rep->sm->is_leader ? "leader" : "follower"},
                                          {"leader", l},
                                          {"leader_client", client_addr(l)},
-                                         {"replicas", voters().size()}};
+                                         {"held", !rep->sm->out.outside()},
+                                         {"replicas", on.size()},
+                                         {"members", json::array(on.begin(), on.end())}};
       return Result<json::value>(json::value(std::move(info)));
     }
   }
@@ -2250,11 +2374,13 @@ std::optional<std::uint64_t> Replication::Impl::applied_on(std::uint64_t peer, s
 
 // One step of one group towards the wanted members; true when it is there (or when it is
 // for another node, the group's leader, to move it).
-bool Replication::Impl::move_group(raft::Group& g, const std::string& what) {
+bool Replication::Impl::move_group(raft::Group& g, const std::string& what, const std::vector<std::uint64_t>& members) {
   auto st = g.status();
   auto list = member_list();
+  for (auto id : members)
+    if (!list.contains(id)) return false;  // it left the cluster: fix_places() finds another one first
   std::set<std::uint64_t> have(st.voters.begin(), st.voters.end()), learn(st.learners.begin(), st.learners.end()), want;
-  for (auto& [id, _] : list) want.insert(id);
+  want.insert(members.begin(), members.end());
   if (have == want && learn.empty()) return true;
   if (st.stopped || st.role != raft::Role::leader) return false;
 
@@ -2323,12 +2449,28 @@ void Replication::Impl::keep_members() {
       std::lock_guard lk(mem_mu);
       changed = epoch > 0;
     }
+    try {
+      fix_places();
+      leave_groups();
+    } catch (const std::exception& e) {
+      log::emit(log::Level::error, "replication", "placement step failed", {{"error", e.what()}});
+    }
+    if (!changed) {
+      std::lock_guard lk(mu);
+      changed = std::ranges::any_of(meta_state, [](auto& x) { return x.second.moved; });
+    }
     if (changed) {
       std::set<std::uint64_t> used;
-      auto visit = [&](raft::Group& g, const std::string& what) {
+      auto visit = [&](raft::Group& g, const std::string& what, const std::vector<std::uint64_t>& members, Outside* out) {
         if (!running) return;
+        if (out && out->outside() && std::ranges::find(members, o.id) == members.end()) {  // nothing to do here
+          std::lock_guard lk(out->mu);
+          used.insert(out->voters.begin(), out->voters.end());
+          used.insert(out->learners.begin(), out->learners.end());
+          return;
+        }
         try {
-          settled &= move_group(g, what);
+          settled &= move_group(g, what, members);
         } catch (const std::exception& e) {
           settled = false;
           log::emit(log::Level::error, "replication", "membership step failed", {{"group", what}, {"error", e.what()}});
@@ -2337,15 +2479,15 @@ void Replication::Impl::keep_members() {
         used.insert(st.voters.begin(), st.voters.end());
         used.insert(st.learners.begin(), st.learners.end());
       };
-      visit(*meta, "metadata");
+      visit(*meta, "metadata", voters(), nullptr);
       std::vector<std::shared_ptr<QueueReplica>> qs;
       auto ss = stream_groups();
       {
         std::lock_guard lk(mu);
         for (auto& [_, rep] : queues) qs.push_back(rep);
       }
-      for (auto& rep : qs) visit(*rep->group, "queue " + rep->sm->name);
-      for (auto& rep : ss) visit(*rep->group, "stream " + label(*rep));
+      for (auto& rep : qs) visit(*rep->group, "queue " + rep->sm->name, members_of(false, rep->sm->name), &rep->sm->out);
+      for (auto& rep : ss) visit(*rep->group, "stream " + label(*rep), members_of(true, rep->sm->name), &rep->sm->out);
       auto list = member_list();
       if (auto a = own_address(); !a.empty())
         for (auto& [id, _] : transport->peers())
@@ -2398,7 +2540,8 @@ std::uint64_t Replication::Impl::known_level(std::uint64_t id) {
   if (id == o.id) return own_level;
   if (!transport) return 0;
   if (!transport->connected(id)) told_level.erase(id);
-  else if (auto it = told_level.find(id); it != told_level.end()) return it->second;
+  // A lower one is asked again: the node may have been started again between two looks at the connection.
+  else if (auto it = told_level.find(id); it != told_level.end() && it->second >= std::max<std::uint64_t>(1, cluster_level)) return it->second;
   auto level = level_of(id, 5);  // also opens the connection
   if (level) told_level[id] = level;
   return level;
@@ -2515,11 +2658,18 @@ json::object Replication::Impl::members_info() const {
   std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> in;  // votes in, still copying
   std::size_t groups = 0;
   json::array pending;
-  std::set<std::uint64_t> want;
-  for (auto& [id, _] : list) want.insert(id);
+  std::set<std::uint64_t> all;
+  for (auto& [id, _] : list) all.insert(id);
+  std::map<std::uint64_t, std::size_t> wanted;  // groups it is to be in
   std::size_t open = 0;
-  auto count = [&](const raft::GroupStatus& st, const std::string& what) {
+  auto count = [&](raft::GroupStatus st, const std::string& what, const std::vector<std::uint64_t>& members, Outside* out) {
     ++groups;
+    if (out && out->outside()) {  // the leader's word
+      std::lock_guard lk(out->mu);
+      st.voters = out->voters, st.learners = out->learners;
+    }
+    auto want = members.empty() ? all : std::set<std::uint64_t>(members.begin(), members.end());
+    for (auto v : want) ++wanted[v];
     for (auto v : st.voters) ++in[v].first;
     for (auto v : st.learners) ++in[v].second;
     if (std::set<std::uint64_t>(st.voters.begin(), st.voters.end()) == want && st.learners.empty()) return;
@@ -2527,13 +2677,20 @@ json::object Replication::Impl::members_info() const {
     if (pending.size() < 20) pending.push_back(json::string(what));
   };
   auto ms = meta->status();
-  count(ms, "metadata");
+  count(ms, "metadata", {}, nullptr);
   std::size_t resources;
   {
     std::lock_guard lk(mu);
-    for (auto& [n, rep] : queues) count(rep->group->status(), "queue " + n);
-    for (auto& [_, home] : streams)
-      for (std::uint32_t k = 0; k < home->leaders(); ++k) count(group_of(home, k)->group->status(), "stream " + label(*group_of(home, k)));
+    auto on = [&](bool stream, const std::string& n) {
+      auto it = meta_state.find(key(stream, n));
+      return it == meta_state.end() ? std::vector<std::uint64_t>{} : it->second.members;
+    };
+    for (auto& [n, rep] : queues) count(rep->group->status(), "queue " + n, on(false, n), &rep->sm->out);
+    for (auto& [n, home] : streams)
+      for (std::uint32_t k = 0; k < home->leaders(); ++k) {
+        auto rep = group_of(home, k);
+        count(rep->group->status(), "stream " + label(*rep), on(true, n), &rep->sm->out);
+      }
     resources = 0;
     for (auto& [_, res] : meta_state) resources += res.stream ? std::max<std::size_t>(1, jsonu::num<std::uint32_t>(res.config, "leaders", 1)) : 1;
   }
@@ -2546,13 +2703,15 @@ json::object Replication::Impl::members_info() const {
     for (auto& p : ms.peers) up = up || (p.id == id && p.active);
     rs.back().as_object()["up"] = up;
   };
-  for (auto& [id, m] : list) add(id, m, in[id].first == groups ? "member" : "joining");
+  for (auto& [id, m] : list) add(id, m, in[id].first >= wanted[id] ? "member" : "joining");
   for (auto& [id, n] : std::map(in))
     if (!list.contains(id)) add(id, Member{}, "leaving");
   json::array free;
   {
     auto now = mono_us() / 1000;
     std::lock_guard lk(mem_mu);
+    for (auto& r : rs)
+      if (auto it = zones.find(r.as_object()["id"].to_number<std::uint64_t>()); it != zones.end() && !it->second.empty()) r.as_object()["zone"] = it->second;
     for (auto& r : rs)
       if (auto it = down_since.find(r.as_object()["id"].to_number<std::uint64_t>()); it != down_since.end()) r.as_object()["down_ms"] = now - it->second;
     for (auto& [id, s] : spares)
@@ -2645,6 +2804,343 @@ std::optional<Result<json::value>> Replication::Impl::member_admin(const auth::P
   return Out(json::value(members_info()));
 }
 
+// ------------------------------------------------------------------ which nodes hold what
+// To every node (or one): this node's zone, and for the groups it leads that are not on all
+// nodes, who is in them, to those that are not. [flags][zone] n*([group][term] voters learners [configuration])
+void Replication::Impl::tell_news(std::uint64_t only, bool hello) {
+  if (!transport) return;
+  struct Led {
+    std::uint64_t gid, term;
+    std::vector<std::uint64_t> voters, learners;
+    std::string config;
+  };
+  std::vector<Led> led;
+  auto look = [&](auto& rep, std::string config) {
+    if (!rep.sm->serving()) return;
+    auto st = rep.group->status();
+    if (st.leader == o.id && !st.stopped) led.push_back({rep.group_id, st.term, st.voters, st.learners, std::move(config)});
+  };
+  {
+    std::vector<std::shared_ptr<QueueReplica>> qs;
+    std::vector<std::shared_ptr<StreamReplica>> ss;
+    {
+      std::lock_guard lk(mu);
+      for (auto& [k, res] : meta_state) {
+        if (res.members.empty()) continue;
+        if (res.stream) {
+          if (auto it = streams.find(res.name); it != streams.end()) ss.push_back(it->second);
+        } else if (auto it = queues.find(res.name); it != queues.end()) {
+          qs.push_back(it->second);
+        }
+      }
+    }
+    for (auto& rep : qs) look(*rep, "");
+    // Settings of a stream are entries of its own group, which the others do not get.
+    for (auto& home : ss)
+      for (std::uint32_t k = 0; k < home->leaders(); ++k) look(*group_of(home, k), k ? std::string() : json::serialize(home->sm->s->config().to_json()));
+  }
+  for (auto& [id, _] : member_list()) {
+    if (id == o.id || (only && id != only)) continue;
+    std::string s;
+    Writer w(s);
+    w.u8(hello ? 1 : 0);
+    w.str(o.zone);
+    std::vector<const Led*> for_it;
+    for (auto& x : led)
+      if (std::ranges::find(x.voters, id) == x.voters.end() && std::ranges::find(x.learners, id) == x.learners.end()) for_it.push_back(&x);
+    w.varint(for_it.size());
+    for (auto* x : for_it) {
+      w.varint(x->gid);
+      w.varint(x->term);
+      for (auto* ids : {&x->voters, &x->learners}) {
+        w.varint(ids->size());
+        for (auto v : *ids) w.varint(v);
+      }
+      w.str(x->config);
+    }
+    transport->send_raw(id, kNews, s);
+  }
+}
+
+void Replication::Impl::on_news(std::uint64_t from, std::string_view bytes) {
+  bool hello = false;
+  try {
+    Reader r(bytes);
+    hello = r.u8() & 1;
+    auto zone = r.str();
+    {
+      std::lock_guard lk(mem_mu);
+      if (members.contains(from) || spares.contains(from)) zones[from] = zone.substr(0, 256);
+    }
+    std::map<std::uint64_t, std::shared_ptr<QueueReplica>> qs;
+    std::map<std::uint64_t, std::shared_ptr<StreamReplica>> ss;
+    auto n = r.varint();
+    if (n) {
+      std::lock_guard lk(mu);
+      for (auto& [_, rep] : queues) qs[rep->group_id] = rep;
+      for (auto& [_, home] : streams)
+        for (std::uint32_t k = 0; k < home->leaders(); ++k) ss[group_of(home, k)->group_id] = group_of(home, k);
+    }
+    auto now = mono_us() / 1000;
+    auto take = [&](auto& sm, std::uint64_t term, std::vector<std::uint64_t> voters, std::vector<std::uint64_t> learners) {
+      // An older leader that has not noticed yet, or news from before this node was added.
+      if (sm.stopping || term < sm.out.told_term || term < sm.term) return false;
+      if (!sm.out.told()) sm.out.since_ms = now;
+      {
+        std::lock_guard lk(sm.out.mu);
+        sm.out.voters = std::move(voters), sm.out.learners = std::move(learners);
+      }
+      sm.out.told_term = term;
+      sm.out.told_ms = now;
+      sm.leader = from;
+      return true;
+    };
+    for (; n; --n) {
+      auto gid = r.varint(), term = r.varint();
+      std::vector<std::uint64_t> lists[2];
+      for (auto& ids : lists)
+        for (auto k = r.varint(); k; --k) ids.push_back(r.varint());
+      auto config = r.str();
+      if (std::ranges::find(lists[0], o.id) != lists[0].end() || std::ranges::find(lists[1], o.id) != lists[1].end()) continue;
+      if (auto q = qs.find(gid); q != qs.end()) {
+        take(*q->second->sm, term, lists[0], lists[1]);
+      } else if (auto s = ss.find(gid); s != ss.end()) {
+        auto& sm = *s->second->sm;
+        if (!take(sm, term, lists[0], lists[1])) continue;
+        sm.led = true;
+        if (!config.empty() && sm.out.shell) sm.apply_config(config);
+      }
+    }
+  } catch (const DecodeError&) {
+  }
+  if (hello) tell_news(from, false);
+}
+
+void Replication::Impl::news_loop(bool first) {
+  news_timer->expires_after(std::chrono::milliseconds(first ? 100 : 1000));
+  news_timer->async_wait([weak = weak_from_this(), first](boost::system::error_code ec) {
+    auto self = weak.lock();
+    if (ec || !self || !self->running) return;
+    self->tell_news(0, first);
+    // A leader that is not heard of any more is not named any more.
+    auto expire = [](auto& rep) {
+      auto& sm = *rep.sm;
+      if (!sm.out.told_ms || sm.out.told()) return;
+      sm.out.told_ms = 0;
+      if (!sm.is_leader) sm.leader = rep.group->status().leader;
+    };
+    std::vector<std::shared_ptr<QueueReplica>> qs;
+    {
+      std::lock_guard lk(self->mu);
+      for (auto& [_, rep] : self->queues) qs.push_back(rep);
+    }
+    for (auto& rep : qs) expire(*rep);
+    for (auto& rep : self->stream_groups()) expire(*rep);
+    self->news_loop(false);
+  });
+}
+
+// n nodes, those of `keep` first if they are of use: nodes that answer before others, then
+// zones that have no copy yet, then nodes that hold less. `skip`: the resource itself.
+Result<std::vector<std::uint64_t>> Replication::Impl::pick(std::size_t n, const std::vector<std::uint64_t>& keep, const std::string& skip,
+                                                                bool all_of_keep) const {
+  std::map<std::uint64_t, std::size_t> holds;
+  auto st = meta->status();
+  for (auto& [id, _] : member_list())
+    if (std::ranges::find(st.voters, id) != st.voters.end()) holds[id] = 0;  // the others do not have the metadata yet
+  if (n > holds.size()) return err(Errc::invalid_argument, std::format("replicas can be 2 to {}, the number of nodes in the cluster", holds.size()));
+  {
+    std::lock_guard lk(mu);
+    for (auto& [k, res] : meta_state) {
+      if (k == skip) continue;
+      auto groups = res.stream ? std::max<std::size_t>(1, jsonu::num<std::uint32_t>(res.config, "leaders", 1)) : 1;
+      for (auto& [id, count] : holds)
+        if (res.on(id)) count += groups;
+    }
+  }
+  std::map<std::uint64_t, std::string> where;
+  {
+    std::lock_guard lk(mem_mu);
+    where = zones;
+  }
+  std::vector<std::uint64_t> out;
+  std::map<std::string, int> used;
+  if (all_of_keep)
+    for (auto id : keep) {
+      out.push_back(id);
+      if (auto it = where.find(id); it != where.end() && !it->second.empty()) ++used[it->second];
+    }
+  while (out.size() < n) {
+    std::optional<std::tuple<bool, int, bool, std::size_t, std::uint64_t>> best;
+    for (auto& [id, count] : holds) {
+      if (std::ranges::find(out, id) != out.end()) continue;
+      bool down = id != o.id && !(transport && transport->connected(id));
+      auto z = where.contains(id) ? where[id] : std::string();
+      std::tuple rank{down, z.empty() ? 0 : used[z], std::ranges::find(keep, id) == keep.end(), count, id};
+      if (!best || rank < *best) best = rank;
+    }
+    auto id = std::get<4>(*best);
+    out.push_back(id);
+    if (auto it = where.find(id); it != where.end() && !it->second.empty()) ++used[it->second];
+  }
+  std::ranges::sort(out);
+  return out;
+}
+
+// For a new queue or stream: the nodes the request names, or the best ones.
+Result<std::vector<std::uint64_t>> Replication::Impl::place_new(const json::object& req, std::size_t n) const {
+  if (!meta_sm.is_leader) return std::unexpected(not_leader_error("the cluster metadata", meta_sm.leader, client_addr(meta_sm.leader)));
+  if (cluster_level < 3) return err(Errc::conflict, "fewer replicas than nodes need version 0.19 on every node, and each to be up once (`rsxctl replicas` shows the feature level)");
+  if (n < 2) return err(Errc::invalid_argument, "a replicated queue or stream needs at least 2 replicas");
+  if (!req.contains("nodes")) return pick(n, {}, "");
+  auto ids = ids_of(req, "nodes");
+  std::ranges::sort(ids);
+  ids.erase(std::ranges::unique(ids).begin(), ids.end());
+  if (ids.size() != n) return err(Errc::invalid_argument, std::format("nodes must name as many different nodes as there are replicas ({})", n));
+  auto st = meta->status();
+  auto list = member_list();
+  for (auto id : ids)
+    if (!list.contains(id) || std::ranges::find(st.voters, id) == st.voters.end()) return err(Errc::invalid_argument, std::format("node {} is not a replica of this cluster", id));
+  return ids;
+}
+
+std::optional<Result<json::value>> Replication::Impl::place_admin(const auth::Principal& who, const std::string& op, const json::object& req) {
+  using Out = Result<json::value>;
+  auto name = jsonu::str(req, "name"), kind = jsonu::str(req, "kind");
+  bool allowed = who.has(auth::cap::cluster_write);
+  log::audit(who.name, op, name, allowed);
+  if (!allowed) return Out(err(Errc::forbidden, "not permitted: " + op));
+  if (kind != "queue" && kind != "stream") return Out(err(Errc::invalid_argument, "kind must be queue or stream"));
+  if (Replication::internal(name)) return Out(err(Errc::invalid_argument, "every node holds " + name));
+  if (!meta_sm.is_leader) return Out(std::unexpected(not_leader_error("the cluster metadata", meta_sm.leader, client_addr(meta_sm.leader))));
+  Resource res;
+  {
+    std::lock_guard lk(mu);
+    auto it = meta_state.find(key(kind == "stream", name));
+    if (it == meta_state.end()) return Out(err(Errc::not_found, "no replicated " + kind + " " + name));
+    res = it->second;
+  }
+  std::vector<std::uint64_t> on;
+  auto n = jsonu::num<std::size_t>(req, "replicas", 0);
+  if (jsonu::boolean(req, "all", false)) {
+    n = voters().size();
+  } else if (req.contains("nodes")) {
+    auto r = place_new(req, ids_of(req, "nodes").size());
+    if (!r) return Out(std::unexpected(r.error()));
+    on = *r, n = on.size();
+  } else {
+    if (cluster_level < 3 || n < 2) {
+      auto r = place_new({}, n);
+      return Out(r ? err(Errc::invalid_argument, "replicas is missing") : std::unexpected(r.error()));
+    }
+    auto r = pick(n, res.members.empty() ? voters() : res.members, key(res.stream, name));
+    if (!r) return Out(std::unexpected(r.error()));
+    on = *r;
+  }
+  json::object entry{{"op", "place"}, {"kind", kind}, {"name", name}, {"group", res.group}, {"members", json::array(on.begin(), on.end())}, {"replicas", n}};
+  auto r = wait([&](Replication::Done d) {
+    meta->propose(json::serialize(entry), [d, self = shared_from_this()](const raft::Result& x) {
+      if (x.ok()) d({});
+      else d(std::unexpected(write_error("the cluster metadata", x, self->client_addr(x.leader))));
+    });
+  });
+  if (!r) return Out(std::unexpected(r.error()));
+  auto now = members_of(res.stream, name);
+  return Out(json::value(json::object{{"ok", true}, {"nodes", json::array(now.begin(), now.end())}}));
+}
+
+// Keeper thread. On the metadata leader: what a removed node held gets another place. On the
+// leader of a stream: its settings say how many copies there are now.
+void Replication::Impl::fix_places() {
+  auto list = member_list();
+  std::vector<Resource> placed;
+  {
+    std::lock_guard lk(mu);
+    for (auto& [_, res] : meta_state)
+      if (res.moved || !res.members.empty()) placed.push_back(res);
+  }
+  auto ms = meta->status();
+  bool decide = meta_sm.serving() && ms.applied >= ms.commit;
+  for (auto& res : placed) {
+    if (!running) return;
+    std::vector<std::uint64_t> left;
+    for (auto id : res.members)
+      if (list.contains(id)) left.push_back(id);
+    if (decide && left.size() < res.members.size()) {
+      auto want = std::min(res.members.size(), list.size());
+      auto on = pick(want, left, key(res.stream, res.name), true);
+      if (!on) continue;  // a new node is not ready yet
+      if (!commit_meta({{"op", "place"}, {"kind", res.stream ? "stream" : "queue"}, {"name", res.name}, {"group", res.group},
+                        {"members", json::array(on->begin(), on->end())}, {"replicas", on->size()}}))
+        return;
+      std::string ids;
+      for (auto id : *on) ids += (ids.empty() ? "" : ",") + std::to_string(id);
+      log::emit(log::Level::info, "replication", "a node left: another one takes over its copy", {{"resource", key(res.stream, res.name)}, {"nodes", ids}});
+      continue;
+    }
+    if (!res.stream || !res.moved) continue;
+    auto rep = find_stream(res.name);
+    if (!rep || !rep->sm->serving()) continue;
+    auto cfg = rep->sm->s->config();
+    auto n = jsonu::num<std::uint32_t>(res.config, "replicas", cfg.replicas);
+    if (cfg.replicas == n) continue;
+    cfg.replicas = n;
+    std::string d;
+    Writer w(d);
+    w.u8(kSConfig);
+    w.str(json::serialize(cfg.to_json()));
+    (void)wait([&](Replication::Done done) { propose_stream(rep, std::move(d), std::move(done)); }, std::chrono::seconds(5));
+  }
+}
+
+// Keeper thread: a copy that is not to be here any more, and that the group has let go of.
+// Its leader has been saying so for a while, which it does only after the removal is committed.
+void Replication::Impl::leave_groups() {
+  std::vector<Resource> gone;
+  auto left = [&](auto& rep) {
+    auto& out = rep.sm->out;
+    if (rep.sm->is_leader || !out.told() || mono_us() / 1000 - out.since_ms < 2'000) return false;
+    return out.told_term >= rep.sm->term;
+  };
+  auto all_left = [&](const Resource& res) {  // with mu
+    if (res.stream) {
+      auto it = streams.find(res.name);
+      if (it == streams.end()) return false;
+      bool all = true, any = false;
+      for (std::uint32_t k = 0; k < it->second->leaders(); ++k) {
+        auto rep = group_of(it->second, k);
+        all = all && (rep->sm->out.shell || left(*rep));
+        any = any || !rep->sm->out.shell;
+      }
+      return all && any;
+    }
+    auto it = queues.find(res.name);
+    return it != queues.end() && !it->second->sm->out.shell && left(*it->second);
+  };
+  {
+    std::lock_guard lk(mu);
+    for (auto& [_, res] : meta_state)
+      if (!res.on(o.id) && all_left(res)) gone.push_back(res);
+  }
+  for (auto& x : gone) {
+    if (!running) return;
+    // Where queues and streams are opened and closed.
+    meta->run([&, k = key(x.stream, x.name)] {
+      Resource res;
+      {
+        std::lock_guard lk(mu);
+        auto it = meta_state.find(k);
+        if (it == meta_state.end() || it->second.group != x.group || it->second.on(o.id) || !all_left(it->second)) return;
+        res = it->second;
+      }
+      log::emit(log::Level::info, "replication", "this node no longer holds a copy", {{"resource", k}});
+      if (res.stream) close_stream(res.name, true);
+      else close_queue(res.name, true);
+      open(res);
+    }, std::chrono::seconds(30));
+  }
+}
+
 // ------------------------------------------------------------------ public API
 Replication::Replication(Broker& broker, ReplicationOptions opts) : impl_(std::make_shared<Impl>(broker, std::move(opts))) {}
 Replication::~Replication() { stop(); }
@@ -2685,6 +3181,9 @@ void Replication::start() {
     return self->admin(who, req);
   });
   I.meta_up = true;
+  I.zones[I.o.id] = I.o.zone;
+  I.news_timer = std::make_unique<asio::steady_timer>(I.serve->io);
+  I.news_loop(true);
   I.keeper = std::thread([self = impl_] { self->keep_members(); });
   log::emit(log::Level::info, "replication", "replication started",
             {{"id", std::to_string(I.o.id)}, {"listen", I.transport->address()}, {"replicas", std::to_string(I.voters().size())}});
@@ -2772,7 +3271,7 @@ void Replication::Impl::catch_up(const raft::Group& g, const std::string& what, 
   throw std::runtime_error("backup: the node is stopping");
 }
 
-void Replication::capture(storage::Capture& c) {
+std::vector<std::string> Replication::capture(storage::Capture& c) {
   using namespace std::chrono_literals;
   auto& I = *impl_;
   if (!I.running || !I.meta) throw std::runtime_error("backup: replication is not running");
@@ -2786,6 +3285,7 @@ void Replication::capture(storage::Capture& c) {
     raft::Group& group() const { return q ? *q->group : *s->group; }
   };
   std::vector<Part> parts;
+  std::vector<std::string> elsewhere;  // this node has no copy of these
   std::optional<Broker::Captured> own;
   struct Release {
     Impl& I;
@@ -2813,10 +3313,18 @@ void Replication::capture(storage::Capture& c) {
   bool ok = I.meta->hold([&](std::uint64_t) {
     own = I.broker.capture_settled(c);
     std::lock_guard lk(I.mu);
-    for (auto& [name, rep] : I.queues) parts.push_back({rep, nullptr, "queue " + name, std::format("q-{}", rep->group_id), 0, 0, false});
+    for (auto& [name, rep] : I.queues)
+      if (rep->sm->out.outside()) elsewhere.push_back(Impl::key(false, name));
+      else parts.push_back({rep, nullptr, "queue " + name, std::format("q-{}", rep->group_id), 0, 0, false});
     for (auto& [name, home] : I.streams) {
       auto res = I.meta_state.find(Impl::key(true, name));
       if (res == I.meta_state.end()) continue;
+      bool here = true;
+      for (std::uint32_t k = 0; k < home->leaders(); ++k) here = here && !group_of(home, k)->sm->out.outside();
+      if (!here) {
+        elsewhere.push_back(Impl::key(true, name));
+        continue;
+      }
       for (std::uint32_t k = 0; k < home->leaders(); ++k) {
         auto rep = group_of(home, k);
         parts.push_back({nullptr, rep, "stream " + label(*rep), Impl::stream_dir(res->second.group, k), 0, home->sm->s->partition_count(), name == kTransactionsStream});
@@ -2861,6 +3369,7 @@ void Replication::capture(storage::Capture& c) {
       if (p.q ? op == kSettle : op == kSCommit || op == kSDropGroup || (p.log && op == kSTruncate)) e.data.clear();
     }));
   }
+  return elsewhere;
 }
 
 bool Replication::is_replicated(const std::string& queue) const {
@@ -2924,6 +3433,7 @@ bool Replication::outside() const {
   return std::ranges::find(st.voters, I.o.id) == st.voters.end();
 }
 
+std::vector<std::uint64_t> Replication::members(const std::string& stream) const { return impl_->members_of(true, stream); }
 std::uint64_t Replication::id() const { return impl_->o.id; }
 std::map<std::uint64_t, std::string> Replication::clients() const { return [&] {
   std::map<std::uint64_t, std::string> out;
@@ -3068,6 +3578,7 @@ struct StreamWriter final : Stream::Replicator {
     if (!self || !rp) return Error{Errc::unavailable, "replication is stopping on this node"};
     auto g = p ? group_of(rp, *p) : rp;
     if (g->sm->serving()) return std::nullopt;
+    if (g->sm->out.outside()) return self->stream_not_leader(rp->sm->name, *g);  // no copy here
     // The stream's leader has consumer groups to serve, whoever leads the partition.
     if (!rp->sm->serving() && !rp->sm->s->config().follower_reads) return self->stream_not_leader(rp->sm->name, *g);
     if (g->sm->synced) return std::nullopt;
@@ -3080,11 +3591,12 @@ struct StreamWriter final : Stream::Replicator {
     auto st = rp->group->status();
     auto l = rp->sm->leader.load();
     json::array replicas, in_sync;
-    for (auto v : self->voters()) replicas.push_back(v);
+    for (auto v : self->members_of(true, rp->sm->name)) replicas.push_back(v);
     json::object o{{"group", rp->group_id},
                    {"role", rp->sm->is_leader ? "leader" : "follower"},
                    {"serving", rp->sm->serving()},
-                   {"synced", rp->sm->synced.load()},
+                   {"synced", rp->sm->synced && !rp->sm->out.outside()},
+                   {"held", !rp->sm->out.outside()},
                    {"leader", l},
                    {"leader_client", self->client_addr(l)},
                    {"replicas", std::move(replicas)}};
@@ -3146,16 +3658,17 @@ void Replication::Impl::open_stream(const Resource& res) {
     sm.once->mine = [k, count](std::uint32_t p) { return p % count == k; };
     sm.cfg_mu = cfg_mu;
     sm.next.assign(s->partition_count(), 0);
-    sm.peers = [weak] {
+    sm.peers = [weak, name] {
       auto self = weak.lock();
-      return self ? self->voters() : std::vector<std::uint64_t>{};
+      return self ? self->members_of(true, name) : std::vector<std::uint64_t>{};
     };
     sm.fetch = [weak, name](std::uint64_t peer, std::uint32_t p, std::uint64_t from, std::uint64_t until) -> std::optional<StreamSM::Chunk> {
       auto self = weak.lock();
       if (!self) return std::nullopt;
       return self->fetch_stream_chunk(peer, name, p, from, until);
     };
-    rep->group = std::make_unique<raft::Group>(raftp->io.get_executor(), *transport, group_opts(rep->group_id, stream_dir(gid, k), res.voters), sm);
+    bool waits = prepare_group(sm.out, res, stream_dir(gid, k));
+    rep->group = std::make_unique<raft::Group>(raftp->io.get_executor(), *transport, group_opts(rep->group_id, stream_dir(gid, k), res.voters, waits), sm);
     sm.started = true;
     return rep;
   };
@@ -3170,10 +3683,10 @@ void Replication::Impl::open_stream(const Resource& res) {
   }
   s->set_replicator(std::move(writer));
   log::emit(log::Level::info, "replication", "replicated stream open",
-            {{"stream", name}, {"group", std::to_string(gid)}, {"leaders", std::to_string(count)}, {"replicas", std::to_string(voters().size())}});
+            {{"stream", name}, {"group", std::to_string(gid)}, {"leaders", std::to_string(count)}, {"replicas", std::to_string(res.members.empty() ? voters().size() : res.members.size())}});
 }
 
-void Replication::Impl::close_stream(const std::string& name) {
+void Replication::Impl::close_stream(const std::string& name, bool moved) {
   std::shared_ptr<StreamReplica> rep;
   {
     std::lock_guard lk(mu);
@@ -3190,7 +3703,9 @@ void Replication::Impl::close_stream(const std::string& name) {
   for (std::uint32_t k = 0; k < rep->leaders(); ++k) group_of(rep, k)->group->stop();
   for (auto k = rep->leaders(); k-- > 0;) std::filesystem::remove_all(std::filesystem::path(o.dir) / stream_dir(rep->group_id, k), ec);
   broker.groups().drop_members(name);
-  (void)broker.delete_stream(name, true);
+  if (!moved) return (void)broker.delete_stream(name, true);
+  broker.groups().replace_offsets(name, {});
+  if (auto r = broker.empty_copy(true, name); !r) throw std::runtime_error("stream " + name + ": " + r.error().message);
 }
 
 Result<std::vector<PublishAck>> StreamWriter::publish(std::vector<Message> ms, std::optional<std::uint32_t> partition) {
@@ -3743,8 +4258,12 @@ std::optional<Result<json::value>> Replication::Impl::stream_admin(const auth::P
       if (s->config().to_json() == c->to_json()) return ok();
       return Out(err(Errc::already_exists, "stream " + name + " already exists with a different configuration"));
     }
-    if (c->replicas != voters().size())
-      return Out(err(Errc::invalid_argument, std::format("replicas must equal the cluster's replica count ({})", voters().size())));
+    json::object entry{{"op", "stream.create"}, {"config", c->to_json()}, {"voters", first_voters()}};
+    if (c->replicas != voters().size() || req.contains("nodes")) {
+      auto on = place_new(req, c->replicas);
+      if (!on) return Out(std::unexpected(on.error()));
+      entry["voters"] = entry["members"] = json::array(on->begin(), on->end());
+    }
     auto count = broker.streams().size();
     if (auto max = broker.config().max_streams; max && count >= max) return Out(err(Errc::limit_exceeded, "max_streams reached"));
     if (auto t = broker.tenants().owner_of(name); !t.empty()) {
@@ -3752,7 +4271,7 @@ std::optional<Result<json::value>> Replication::Impl::stream_admin(const auth::P
       for (auto& x : broker.streams()) n += x->config().name.starts_with(t + ".");
       if (auto q = broker.tenants().check(t, "streams", n); !q) return Out(std::unexpected(q.error()));
     }
-    if (auto r = meta_op(json::object{{"op", "stream.create"}, {"config", c->to_json()}, {"voters", first_voters()}}); !r) return Out(std::unexpected(r.error()));
+    if (auto r = meta_op(std::move(entry)); !r) return Out(std::unexpected(r.error()));
     // The stream's own group still has to elect its first leader; wait for it, so that a
     // publish right after the create finds one.
     for (int i = 0; i < 100; ++i) {
@@ -3847,7 +4366,7 @@ std::optional<Result<json::value>> Replication::Impl::stream_admin(const auth::P
     if (!cfg.contains("replicas")) c->replicas = cur.replicas;
     if (!cfg.contains("leaders")) c->leaders = cur.leaders;
     if (c->leaders != cur.leaders) return Out(err(Errc::invalid_argument, "leaders cannot change; create a new stream"));
-    if (c->replicas != cur.replicas) return Out(err(Errc::invalid_argument, "replicas cannot change; create a new stream"));
+    if (c->replicas != cur.replicas) return Out(err(Errc::invalid_argument, "replicas is changed with `rsxctl replicas place`"));
     if (c->storage != cur.storage) return Out(err(Errc::invalid_argument, "storage backend cannot change"));
     if (c->partitions < cur.partitions) return Out(err(Errc::invalid_argument, "partition count can only increase (key ordering would break)"));
     if (!Partitioners::instance().contains(c->partitioner)) return Out(err(Errc::invalid_argument, "unknown partitioner: " + c->partitioner));
@@ -3861,8 +4380,8 @@ std::optional<Result<json::value>> Replication::Impl::stream_admin(const auth::P
   if (op == "replication.transfer" && (jsonu::str(req, "kind") == "stream" || !find(name))) {
     if (auto no = manage(name)) return no;
     auto to = jsonu::num<std::uint64_t>(req, "to", 0);
-    auto v = voters();
-    if (!to || std::find(v.begin(), v.end(), to) == v.end()) return Out(err(Errc::invalid_argument, "to must be a replica id"));
+    auto v = members_of(true, name);
+    if (!to || std::find(v.begin(), v.end(), to) == v.end()) return Out(err(Errc::invalid_argument, "to must be the id of a replica that holds it"));
     if (!rep->sm->is_leader) return Out(std::unexpected(stream_not_leader(name, *rep)));
     rep->group->transfer_leadership(to);
     return ok();

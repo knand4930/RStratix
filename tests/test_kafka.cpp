@@ -6,6 +6,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <future>
+#include <set>
 
 #include "fixture.hpp"
 #include "rstratix/auth/scram.hpp"
@@ -785,6 +786,97 @@ TEST("kafka/cluster: producers, groups and offsets survive the loss of a leader"
   t.start(l);
   CHECK(t.converged("t"));
   CHECK(t.converged("__kafka_offsets"));
+}
+
+TEST("kafka/cluster: a topic with fewer copies than nodes; brokers without one send clients on") {
+  trio::Trio t(10'000, [](Config& c, int) { c.kafka_topic_replicas = 2; });
+  t.start(3);
+  REQUIRE_OK(t.client()->admin({{"op", "replicas.add"}, {"id", 4}, {"raft", t.raft_addr(3)}, {"client", t.client_addr(3)}}));
+  CHECK(rtest::eventually([&] {
+    for (int i = 0; i < 4; ++i) {
+      auto l = REQUIRE_OK(t.direct(i)->admin({{"op", "replicas.list"}})).as_object();
+      if (!l["finished"].as_bool() || l["replicas"].as_array().size() != 4) return false;
+    }
+    return true;
+  }, 40s));
+  auto conn = [&](int i) { return std::make_unique<Kc>(static_cast<std::uint16_t>(t.port(i, 2))); };
+  auto create = [&](const std::string& name, int rf) {
+    std::int16_t e = -1;
+    rtest::eventually([&] {
+      for (int i = 0; i < 4; ++i)
+        if (e = conn(i)->create(name, 2, rf); e != ec::not_controller) return true;
+      return false;
+    }, 20s);
+    return e;
+  };
+  CHECK_EQ(create("five", 5), ec::invalid_replication_factor);
+  CHECK_EQ(create("one", 1), ec::invalid_replication_factor);
+  CHECK_EQ(create("three", 3), 0);
+  CHECK_EQ(create("two", -1), 0);  // the setting
+  struct Part {
+    int leader = -1;
+    std::set<int> replicas, in_sync;
+  };
+  auto parts = [&](int i, const std::string& name) {  // as node i tells it
+    Out o;
+    o.count(1), o.str(name), o.boolean(false);
+    auto r = conn(i)->call(Api::metadata, 4, o);
+    In in(r);
+    in.i32();
+    for (auto n = in.count(); n > 0; --n) in.i32(), in.str(), in.i32(), in.nstr();
+    in.str(), in.i32();
+    CHECK_EQ(in.count(), 1);
+    CHECK_EQ(in.i16(), 0);
+    in.str(), in.boolean();
+    std::vector<Part> out(static_cast<std::size_t>(in.count()));
+    for (auto& p : out) {
+      in.i16(), in.i32();
+      p.leader = in.i32();
+      for (auto n = in.count(); n > 0; --n) p.replicas.insert(in.i32());
+      for (auto n = in.count(); n > 0; --n) p.in_sync.insert(in.i32());
+    }
+    return out;
+  };
+  auto agree = [&](const std::string& name, std::size_t copies) {
+    CHECK(rtest::eventually([&] {
+      std::optional<Part> first;
+      for (int i = 0; i < 4; ++i) {
+        if (!t.rt[i]) continue;
+        for (auto& p : parts(i, name)) {
+          if (p.leader < 1 || p.replicas.size() != copies || p.in_sync != p.replicas || !p.replicas.contains(p.leader)) return false;
+          if (first && (first->leader != p.leader || first->replicas != p.replicas)) return false;
+          first = p;
+        }
+      }
+      return true;
+    }, 20s));
+  };
+  agree("three", 3), agree("two", 2);
+  int without = 0, l = -1;
+  auto p = parts(0, "three")[0];
+  while (p.replicas.contains(without + 1)) ++without;
+  l = p.leader - 1;
+  CHECK_EQ(conn(l)->produce("three", 0, batch(recs("a", 3), {5, 0, 0})).base, 0);
+  // A client that asks a broker without a copy is told so, and finds the leader in its metadata.
+  CHECK_EQ(conn(without)->produce("three", 0, batch(recs("x", 1))).code, ec::not_leader);
+  CHECK_EQ(conn(without)->fetch("three", 0, 0).code, ec::not_leader);
+  CHECK_EQ(t.stream(without, "three")->end_offset(0), 0u);
+  t.stop(l);
+  CHECK(rtest::eventually([&] {
+    auto now = parts(without, "three")[0];
+    return now.leader > 0 && now.leader != l + 1;
+  }, 20s));
+  int n = parts(without, "three")[0].leader - 1;
+  CHECK(p.replicas.contains(n + 1));
+  CHECK(rtest::eventually([&] { return conn(n)->produce("three", 0, batch(recs("b", 2), {5, 0, 3})).base == 3; }, 20s));
+  CHECK_EQ(conn(n)->fetch("three", 0, 0).values(), "a0,a1,a2,b0,b1");
+  // Offsets of groups are on every node, whatever is set for topics.
+  CHECK(rtest::eventually([&] {
+    for (int i = 0; i < 4; ++i)
+      if (t.rt[i] && conn(i)->commit("g", -1, "", "three", 4) == 0) return true;
+    return false;
+  }, 20s));
+  CHECK_EQ(parts(without, "__kafka_offsets")[0].replicas.size(), 4u);
 }
 
 namespace {

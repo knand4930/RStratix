@@ -23,6 +23,7 @@ kafka_port = 9092
 | `kafka_advertised` | automatic | the address clients are told to use: `host:port`, or in a cluster `1=host:port,2=host:port,3=host:port` by `replication_id` |
 | `kafka_auto_create_partitions` | 0 (never) | topics created on first use get this many partitions |
 | `kafka_topic_leaders` | 1 | in a cluster: leaders of a new topic, see [below](#several-leaders-for-one-topic) |
+| `kafka_topic_replicas` | 0 (every node) | in a cluster: copies of a new topic whose creator names no replication factor (-1), and of topics created on first use (since 0.19) |
 | `kafka_max_txn_bytes` | 64 MiB | largest open transaction; its records are held in memory until the commit |
 | `auth_scram_iterations` | 0 (off) | SCRAM logins, see [below](#authentication) |
 
@@ -108,9 +109,12 @@ recognised only within its deduplication window.
 
 ## In a cluster
 
-- Topics are replicated streams, with a copy on every replica. The replication factor is
-  the cluster's replica count (or -1); any other is refused. Replicas that are added later
-  get a copy too, and clients see them as brokers.
+- Topics are replicated streams. The replication factor can be 2 up to the number of nodes
+  (before 0.19: only that number). A topic with as many copies as nodes also gets one on nodes that are
+  added later; with fewer, the cluster [chooses the nodes](REPLICATION.md#which-nodes-hold-a-copy).
+- Clients see every node as a broker, and in a topic's metadata only the nodes that hold it. The list
+  of in-sync replicas is that same list: it does not show a follower that is behind or down.
+- `kafka-reassign-partitions.sh` is not supported; use `rsxctl replicas place stream TOPIC`.
 - Streams that exist on one node only are not shown to Kafka clients.
 - All partitions of a topic have the same leader, unless it was created with
   [several](#several-leaders-for-one-topic).

@@ -129,7 +129,7 @@ int cmd_config_interactive(const Args& a) {
       {"Dashboard", {"dashboard_enabled", "dashboard_host", "dashboard_port", "dashboard_allow", "dashboard_tls", "auth_dashboard", "dashboard_enabled"}},
       {"Monitoring Server", surface_keys("monitoring")},
       {"Logging Server", [&] { auto v = surface_keys("logging"); v.insert(v.end(), {"log_level", "log_dir", "log_retention_ms", "log_max_files", "log_file_max_bytes", "log_json"}); return v; }()},
-      {"Broker Configuration", {"tcp_enabled", "tcp_host", "tcp_port", "quic_port", "udp_port", "kafka_port", "kafka_advertised", "kafka_auto_create_partitions", "kafka_topic_leaders", "kafka_max_txn_bytes", "broker_allow", "broker_tls", "auth_broker", "auth_producer", "auth_consumer",
+      {"Broker Configuration", {"tcp_enabled", "tcp_host", "tcp_port", "quic_port", "udp_port", "kafka_port", "kafka_advertised", "kafka_auto_create_partitions", "kafka_topic_leaders", "kafka_topic_replicas", "kafka_max_txn_bytes", "broker_allow", "broker_tls", "auth_broker", "auth_producer", "auth_consumer",
                                 "auth_methods_broker", "max_connections", "max_payload", "publish_rate", "max_pending_bytes", "fsync", "data_dir"}},
       {"Task Distribution Configuration", {"task_enabled", "task_host", "task_port", "task_allow", "task_tls", "auth_task", "auth_methods_task"}},
       {"Replication / Cluster Configuration", {"node_id", "cluster_name", "cluster_secret", "cluster_seeds", "advertise_url", "internal_enabled",
@@ -308,7 +308,7 @@ int cmd_backup(const Args& a) {
     finish = [&](const ops::BackupInfo& i) {
       auto id = a.has("replica-id") ? std::strtoull(a.get("replica-id").c_str(), nullptr, 10) : i.replica;
       if (!id) throw std::runtime_error("--replica-id N is needed: the replication_id of the node that this backup is from");
-      ops::make_new_cluster(fs::path(data) / "raft", id);
+      ops::make_new_cluster(fs::path(data) / "raft", id, i.elsewhere);
       std::cout << "replica " << id << " is now a cluster of its own. Start it with replication_id=" << id
                 << " and only itself in\nreplication_peers and replication_clients; then add the others: rstratix replicas add (they start empty)\n";
     };

@@ -33,6 +33,7 @@ struct BackupInfo {
   bool online = false;      // taken while the node ran: of a cluster, it restores as a new one only
   std::uint64_t shared_bytes = 0;  // of `bytes`, linked to an earlier backup (known when it is made)
   std::uint64_t replica = 0;  // the replica it was taken from (online backups)
+  std::vector<std::string> elsewhere;  // replicated "q:<queue>" and "s:<stream>" that this replica had no copy of
 };
 
 // `dest` must not exist or be empty. Logs, crash reports and lock files are left out.
@@ -54,6 +55,8 @@ Result<BackupInfo> read_backup_info(const std::filesystem::path& backup);  // th
 // Turns the restored replication directory of replica `self` into a cluster of one, with all
 // data. The other replicas are added to it as to any cluster (docs/REPLICATION.md). For the
 // `finish` of restore_backup(). Throws.
-void make_new_cluster(const std::filesystem::path& raft_dir, std::uint64_t self);
+// `without`: resources that the backup does not hold (BackupInfo::elsewhere); the new cluster
+// does not know them.
+void make_new_cluster(const std::filesystem::path& raft_dir, std::uint64_t self, const std::vector<std::string>& without = {});
 
 }  // namespace rstratix::ops

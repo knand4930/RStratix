@@ -649,7 +649,7 @@ Result<void> Stream::update(const StreamConfig& next) {
   std::unique_lock lk(mu_);
   if (next.name != cfg_.name) return err(Errc::invalid_argument, "stream name cannot change");
   if (next.storage != cfg_.storage) return err(Errc::invalid_argument, "storage backend cannot change");
-  if (next.replicas != cfg_.replicas) return err(Errc::invalid_argument, "replicas cannot change; create a new stream");
+  if ((next.replicas > 1) != (cfg_.replicas > 1)) return err(Errc::invalid_argument, "a stream cannot become replicated or stop being so; create a new stream");
   if (next.leaders != cfg_.leaders) return err(Errc::invalid_argument, "leaders cannot change; create a new stream");
   if (next.partitions < cfg_.partitions)
     return err(Errc::invalid_argument, "partition count can only increase (key ordering would break)");
@@ -939,7 +939,10 @@ json::object Stream::info() const {
   o["published"] = published;
   o["duplicates"] = duplicates_.load();
   o["persistent"] = parts_.empty() ? false : parts_[0]->persistent();
-  if (replicator_) o["replication"] = replicator_->describe();
+  // It asks the replication, which looks at streams with its own lock held.
+  auto rep = replicator_;
+  lk.unlock();
+  if (rep) o["replication"] = rep->describe();
   return o;
 }
 

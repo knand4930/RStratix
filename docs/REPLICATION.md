@@ -3,11 +3,11 @@
 Audience: operators running RStratix on three nodes who need queues and streams to survive
 the loss of a node.
 
-A queue or stream created with `"replicas": 3` is kept on every replica of the cluster. Raft decides
-which node leads it:
+A queue or stream created with `"replicas": 3` is kept on three nodes. In a cluster of three these are
+all nodes; a larger one [chooses three](#which-nodes-hold-a-copy). Raft decides which of them leads it:
 
 - The leader serves the queue: publishes, consumers and acks go to it.
-- A publish is acknowledged once a majority of nodes has written it.
+- A publish is acknowledged once a majority of the nodes that hold it has written it.
 - An ack is confirmed once a majority has recorded it.
 
 When the leader fails, another replica takes over within about a second. It redelivers
@@ -37,6 +37,7 @@ tcp_host             = 0.0.0.0
 | `cluster_secret` | authenticates the Raft connections (HMAC). Required |
 | `replication_tick_ms`, `replication_election_ticks` | heartbeat period (default 100 ms) and election timeout in ticks (default 10) |
 | `replication_balance_leaders` | keep the leaderships of queues and streams shared between the nodes (default false, [more](#share-the-leaderships-between-the-nodes)) |
+| `replication_zone` | where this node is: a rack, a building or an availability zone, any name (since 0.19). [Copies are spread over the zones](#which-nodes-hold-a-copy) |
 | `replication_fsync` | `true` (default): the Raft log is fdatasync'ed before a write is acknowledged |
 | `replication_write_once` | `true` (default, since 0.19): large payloads are written once per node, not also into the Raft log ([how](ENGINEERING.md#large-messages-are-written-once)). `false` writes new ones twice, as before; what is on the disk stays readable |
 | `replication_spare` | `true` on an empty node that waits to take the place of a dead replica ([below](#let-a-spare-node-replace-a-dead-one)). Implies `replication_join` |
@@ -368,9 +369,8 @@ rsxctl admin '{"op":"replication.transfer","kind":"stream","name":"orders","to":
 
 Limits of replicated streams:
 
-- `replicas` must equal the cluster's number of replicas when the stream is created. Later
-  the stream follows the cluster: it gets a copy on every replica that is added, and
-  creating it again with the old number is still accepted. An unreplicated stream cannot be converted: create a new one and copy.
+- `replicas` is 2 up to the number of nodes. With exactly that number the stream
+  [follows the cluster](#which-nodes-hold-a-copy). An unreplicated stream cannot be converted: create a new one and copy.
 - `storage` must be `file`.
 - They take direct publishes only: no subject capture. Pipelines, federation links,
   [transactions](#transactions) and, since 0.18, [exchanges](#exchanges-that-lead-to-replicated-queues-and-streams)
@@ -431,6 +431,43 @@ them or none.
 > **Upgrade every node first.** Older versions do not understand the entries.
 
 Kafka clients have transactions of their own ([KAFKA.md](KAFKA.md#transactions-in-a-cluster)).
+
+## Which nodes hold a copy
+
+Since 0.19 a queue or stream can have fewer copies than the cluster has nodes. More nodes then
+store and carry more, instead of all storing the same.
+
+```bash
+rsxctl stream create orders --partitions 3 --replicas 3        # in a cluster of six: the cluster chooses three
+rsxctl admin '{"op":"queue.create","config":{"name":"jobs","replicas":3},"nodes":[1,3,5]}'   # you choose
+rsxctl replicas place stream orders --nodes 2,4,6              # move it; also: --replicas 5, --all
+rsxctl admin '{"op":"stream.info","name":"orders"}'            # "replication": who holds it, "held": this node does
+```
+
+- **How the cluster chooses:** nodes that are up; then zones (`replication_zone`) without a copy yet; then the
+  nodes that hold the fewest replicated queues and stream leaders. It does not look at how much
+  data or traffic each one has.
+- **Set `replication_zone` on every node** if a whole zone may fail. With three copies in three zones a majority
+  stays when one zone stops. With two zones, one of them holds two of three copies, and its loss stops the queue
+  until it is back: use three zones.
+- **As many copies as nodes means "all nodes".** Such a queue or stream follows the cluster: it gets a
+  copy on every node that is added. This is what every version before 0.19 did, and what existing ones keep doing after
+  the upgrade. `replicas place NAME --replicas N` changes it, `--all` brings it back.
+- **Every node takes every request.** A node without a copy knows who leads and sends clients there,
+  as a follower does. It holds the settings, but no messages.
+- **A move happens while in use.** The new nodes copy first, then get their votes; only then the others lose theirs
+  and delete their copy, about two seconds later. `rsxctl replicas` says `"finished": true` when every group is where it is to be.
+  Consumers are interrupted once if the leader moves.
+- **When a node is removed** from the cluster, or [replaced by a spare](#let-a-spare-node-replace-a-dead-one), another node
+  takes over the copies that it held. The other copies stay where they are.
+- **A node that is added** gets new queues and streams, and those that follow the cluster. Others are not moved to it by
+  themselves: use `replicas place`.
+- **A backup of one node holds only what that node has**
+  ([OPERATIONS.md](OPERATIONS.md#backup-and-recovery)).
+- **Two copies** do not survive the loss of one for writing: both are needed for a majority. Use three.
+- The streams that RStratix keeps for itself (names beginning with `__`) are always on every node.
+- `replicas place` needs the `cluster.write` capability. All of this needs 0.19 on every node
+  ([mixed versions](#mixed-versions)).
 
 ## Add, remove and replace replicas
 

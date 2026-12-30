@@ -158,6 +158,7 @@ class Group {
   bool hold(std::function<void(std::uint64_t applied)> now, std::chrono::milliseconds wait);
   bool capture(storage::Capture& c, std::function<void()> more, std::chrono::milliseconds wait);
   void release();
+  bool run(std::function<void()> f, std::chrono::milliseconds wait);  // on the strand; false: stopped or busy
   void stop();
 
   GroupStatus status() const;

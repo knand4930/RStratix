@@ -84,7 +84,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders; replacement on `main`) | M |
 | 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | **closed** on `main` | M |
 | 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | medium (**partly closed**: reload) | L |
-| 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | medium | L |
+| 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | **closed** on `main` | L |
 | 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | medium | M |
 | 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium | L |
 | 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium | L |
@@ -226,7 +226,8 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 9. Replicas per queue and stream, with racks
 
-- **Status now:** `replicas` must equal the number of cluster voters (`src/node/replication.cpp:1387-1388`, `2679-2680`), with a maximum of 9. The number cannot change later (`src/broker/stream.cpp:650`). A search of `src/` finds no rack or zone setting for placement.
+- **Status now:** **Closed** on `main`. A queue or stream has 2 up to as many copies as the cluster has nodes. The cluster chooses nodes in different zones (`replication_zone`), or you name them; `rsxctl replicas place` moves copies while in use ([REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy)). Kafka clients see only the nodes that hold a topic. With three copies of everything, six nodes stored half as much each as three did (25.6 against 51.2 MB, `placement/twice as many nodes…`). Tests: `placement/…` with six nodes in three zones, which also stop a whole zone at a time under load, `kafka/cluster: a topic with fewer copies…`. Still open: copies do not move by themselves to a new node or away from a busy one.
+- **What it was:** `replicas` had to equal the number of nodes, and could not change later.
 - **Who does better:** RabbitMQ sets a group size per queue, 3 by default ([quorum queues](https://www.rabbitmq.com/docs/quorum-queues)). NATS sets replicas per [stream](https://docs.nats.io/nats-concepts/jetstream/streams) and places them by tag ([placement](https://docs.nats.io/learn/clustering/placement)). Kafka spreads replicas with `broker.rack` ([operations](https://kafka.apache.org/42/operations/basic-kafka-operations/)).
 - **Gap:** Functional. Five nodes store five copies of everything. Adding nodes adds write cost and no capacity.
 - **Root cause:** Each group takes its members from the cluster voter list, and every node is assumed to hold every resource.

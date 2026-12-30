@@ -983,6 +983,26 @@ Result<void> Broker::delete_queue(const std::string& name) {
   return {};
 }
 
+Result<void> Broker::empty_copy(bool stream, const std::string& name) {
+  std::unique_lock lk(mu_);
+  if (stream) {
+    auto it = streams_.find(name);
+    if (it == streams_.end()) return err(Errc::not_found, "unknown stream " + name);
+    auto s = it->second;
+    auto cfg = s->config();
+    streams_.erase(it);
+    s->destroy();
+    return open_stream_locked(cfg);
+  }
+  auto it = queues_.find(name);
+  if (it == queues_.end()) return err(Errc::not_found, "unknown queue " + name);
+  auto q = it->second;
+  auto cfg = q->config();
+  queues_.erase(it);
+  q->destroy();
+  return open_queue_locked(cfg);
+}
+
 Result<std::size_t> Broker::purge_queue(const std::string& name) {
   auto all = shards(name);
   if (all.empty()) return err(Errc::not_found, "unknown queue " + name);

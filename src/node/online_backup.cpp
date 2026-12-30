@@ -112,7 +112,8 @@ void OnlineBackup::run(std::stop_token st, fs::path dest, std::string actor) {
     storage::Capture c(data, data / ops::kStageDir);
     if (repl_) {
       info.replica = repl_->id();
-      repl_->capture(c);
+      info.elsewhere = repl_->capture(c);
+      if (!info.elsewhere.empty()) set({{"elsewhere", json::array(info.elsewhere.begin(), info.elsewhere.end())}});
     } else {
       struct Release {
         Broker& b;
@@ -177,6 +178,7 @@ Result<json::array> OnlineBackup::list() const {
     if (auto i = ops::read_backup_info(p); i) {
       o["created_ms"] = i->created_ms, o["files"] = i->files, o["bytes"] = i->bytes, o["version"] = i->version;
       o["replicated"] = i->replicated, o["online"] = i->online;
+      if (!i->elsewhere.empty()) o["elsewhere"] = json::array(i->elsewhere.begin(), i->elsewhere.end());
     } else {
       o["error"] = i.error().message;
     }

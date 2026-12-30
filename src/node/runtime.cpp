@@ -471,7 +471,7 @@ void Runtime::build_listeners() {
   if (cfg_.udp_port) tcp_->set_udp(cfg_.udp_port);
   if (cfg_.kafka_port)
     tcp_->set_kafka({.port = cfg_.kafka_port, .advertised = cfg_.kafka_advertised,
-                     .auto_create_partitions = cfg_.kafka_auto_create_partitions, .max_txn_bytes = cfg_.kafka_max_txn_bytes, .topic_leaders = cfg_.kafka_topic_leaders});
+                     .auto_create_partitions = cfg_.kafka_auto_create_partitions, .max_txn_bytes = cfg_.kafka_max_txn_bytes, .topic_leaders = cfg_.kafka_topic_leaders, .topic_replicas = cfg_.kafka_topic_replicas});
   federation_ = std::make_unique<Federation>(*broker_, fs::path(cfg_.data_dir) / "meta" / "federation.json", node_id_);
   if (cfg_.replication_id) {
     if (cfg_.cluster_secret.empty()) throw std::runtime_error("replication needs cluster_secret (authenticates the Raft transport)");
@@ -494,6 +494,7 @@ void Runtime::build_listeners() {
     ro.tick_ms = static_cast<int>(cfg_.replication_tick_ms);
     ro.election_ticks = static_cast<int>(cfg_.replication_election_ticks);
     ro.balance_leaders = cfg_.replication_balance_leaders;
+    ro.zone = cfg_.replication_zone;
     ro.fsync = cfg_.replication_fsync;
     ro.write_once = cfg_.replication_write_once;
     ro.tls_cert = cfg_.replication_tls_cert;

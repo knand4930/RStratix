@@ -313,6 +313,8 @@ Check the installed version with `rstratix version`.
   understand that record.
 - **A cluster node also refuses to go back by itself:** its storage format becomes 3 at the first start. To keep the
   way back open while you try 0.19, set `replication_write_once = false` before that start.
+- **Replicated queues and streams stay on every node**, as before. To give them fewer copies:
+  [REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy).
 - A node that finds an entry it does not know now stops the group concerned and logs it. Before, it skipped it.
 
 ### Upgrading to 0.18

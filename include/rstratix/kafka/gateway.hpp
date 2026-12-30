@@ -24,6 +24,7 @@ struct GatewayOptions {
   std::uint32_t auto_create_partitions = 0;  // 0 = topics are not created on first use
   std::size_t max_txn_bytes = 64 << 20;
   std::uint32_t topic_leaders = 1;           // `leaders` of topics created here
+  std::uint32_t topic_replicas = 0;          // their `replicas` when the client names none (0: every node)
 };
 
 class Gateway {
