@@ -134,6 +134,17 @@ All need `cache.admin`, except `INFO`.
 
 **How it is written.** One thread walks through the shards, at most 64 keys or about 64 KiB at a time (more only if a single value is larger), and pauses 50 µs in between. The shard is locked only for such a step. There is no `fork`, so memory does not double. The extra memory is one or two buffers of about 1 MiB, and up to 16 MiB for the names of keys that are renamed meanwhile. A value above 64 KiB is copied in parts. If it is changed between two parts, the copy starts again. After three failed attempts it is copied in one go under the shard's lock, which costs memory for that one value and about as much time as reading it whole once. A large collection that is written to all the time therefore holds up its shard once per snapshot (with `single`, the whole cache).
 
+**What it costs.** Measured with `rstratix-cachebench` on a shared virtual machine with 4 processors, 2 of them for the server: 1 million keys of 64 bytes, 10 reads per write, 50 connections, and one snapshot after another without a break. Medians of 4 runs or more of 10 seconds; runs disturbed by other work on the machine were left out.
+
+| Load | p99 without | p99 during snapshots | Requests per second |
+|---|---|---|---|
+| as fast as possible, `multi` | 0.21 ms | 0.28 ms | 268,000, then 240,000 |
+| as fast as possible, `single` | 0.40 ms | 0.46 ms | 133,000, then 121,000 |
+| 60,000 per second, `multi` | 0.029 ms | 0.043 ms | the same |
+| 60,000 per second, `single` | 0.026 ms | 0.043 ms | the same |
+
+At 60,000 per second the p99 varies: from 0.025 to 0.09 ms without a snapshot and from 0.04 to 0.14 ms with one. Large values and collections were not measured to the same standard. A snapshot of these keys has 82 MB. It took 2 seconds in the background and 0.2 seconds at shutdown; loading it took 0.2 seconds, with the file still in the memory of the operating system. While no snapshot is written, the speed is that of the version without this feature.
+
 **On disk.** The file is `cache/snapshot.rsc` in the data directory, readable only by the node's user and not encrypted. It is written as `snapshot.rsc.tmp`, flushed and renamed, so a crash at any moment leaves the snapshot before. While both exist they need space for two. A snapshot is not begun when the disk has less free space than the cache uses in memory plus 64 MiB. Writing in the background is limited to `cache_snapshot_max_mb_per_s`.
 
 **At start.** Loading begins after streams and queues are recovered, in the background, and they are served meanwhile. Until it is done, cache commands answer `LOADING`, `PING` too, as in Redis. Client libraries know this error, and `PING` is a good readiness probe for the cache. The HTTP API answers 503. Expired keys are skipped. The memory limit applies: keys are evicted by `cache_eviction_policy` as they would be by writes, and how recently or how often they were used is part of the snapshot. With `noeviction` loading stops at the limit and a warning says how many keys were left out. Encodings are chosen again by the current limits. The number of shards and `cache_threading` may differ from the node that wrote it.
