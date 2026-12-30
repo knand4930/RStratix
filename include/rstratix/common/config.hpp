@@ -154,6 +154,10 @@ struct Config {
   std::uint32_t cache_compact_max_entries = 128;      // collections this small stay packed
   std::uint32_t cache_compact_max_value_bytes = 64;   // ...while every element is this short
   std::uint32_t cache_expiry_interval_ms = 100;      // active expiry cycle
+  std::uint32_t cache_snapshot_interval_s = 0;       // seconds between snapshots of the cache in data_dir; 0 = none
+  bool cache_snapshot_on_shutdown = false;           // one more when the node stops cleanly
+  bool cache_snapshot_load = true;                   // fill the cache from the snapshot at start, if there is one
+  std::uint64_t cache_snapshot_max_mb_per_s = 200;   // how fast it is written; 0 = no limit
   std::uint64_t publish_rate = 0;                    // msgs/sec per connection
   std::uint64_t publish_burst = 0;                   // token bucket burst; 0 = publish_rate
   std::uint64_t max_streams = 0, max_queues = 0, max_exchanges = 0, max_subscriptions = 0;

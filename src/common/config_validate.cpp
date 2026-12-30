@@ -184,6 +184,10 @@ ConfigReport Config::validate() const {
   }
   if (cache_threading == "single" && cache_io_threads > 1)
     err("cache_threading=single serves the cache with one thread: leave cache_io_threads at 0 (or 1), or use multi");
+  if (!cache_snapshot_load && (cache_snapshot_interval_s || cache_snapshot_on_shutdown))
+    warn("snapshots of the cache are written but not loaded: cache_snapshot_load=false");
+  if (cache_snapshot_interval_s && cache_snapshot_interval_s < 10)
+    warn("cache_snapshot_interval_s is under 10: every snapshot writes the whole cache");
   if (quic_port || udp_port) {
     auto b = listener("broker");
     if (!b.enabled) err("quic_port and udp_port belong to the broker listener: they need tcp_enabled=true");

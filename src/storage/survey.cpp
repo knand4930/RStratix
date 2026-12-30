@@ -71,6 +71,7 @@ Survey survey(const fs::path& data_dir) {
     }
   }
   look(data_dir / "meta" / "txn.wal", s);
+  look(data_dir / "cache" / "snapshot.rsc", s);
   return s;
 }
 

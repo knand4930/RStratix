@@ -10,6 +10,7 @@
 #include <unordered_set>
 
 #include "rstratix/cache/algo.hpp"
+#include "rstratix/cache/snapshot.hpp"
 #include "rstratix/cache/types.hpp"
 #include "rstratix/common/clock.hpp"
 
@@ -459,6 +460,7 @@ struct RespImpl {
 #endif
            "\r\n\r\n";
     }
+    if (all || sec == "persistence") r += info_persistence(s);
     if (all || sec == "stats") {
       r += "# Stats\r\nkeyspace_hits:" + std::to_string(st.hits) + "\r\nkeyspace_misses:" + std::to_string(st.misses) +
            "\r\nexpired_keys:" + std::to_string(st.expired) + "\r\nevicted_keys:" + std::to_string(st.evicted) +
@@ -480,6 +482,10 @@ struct RespImpl {
     s.c_.flush();
     reply::simple(o, "OK");
   }
+  static std::string save_points(S& s) {
+    auto every = s.c_.snapshots() ? s.c_.snapshots()->settings().interval_s : 0;
+    return every ? std::to_string(every) + " 1" : "";
+  }
   static void config(S& s, Args a, std::string& o) {
     if (a.size() < 2) return wrong_args(o, a[0]);
     if (ieq(a[1], "get")) {
@@ -489,7 +495,7 @@ struct RespImpl {
                                                              {"maxmemory-policy", std::string(policy_name(st.policy))},
                                                              {"maxmemory-samples", std::to_string(s.c_.settings().samples)},
                                                              {"databases", "1"},
-                                                             {"save", ""},
+                                                             {"save", save_points(s)},
                                                              {"appendonly", "no"}};
       std::vector<std::pair<std::string, std::string>> out;
       for (std::size_t i = 2; i < a.size(); ++i)
@@ -521,8 +527,71 @@ struct RespImpl {
     }
     reply::error(o, "ERR unknown subcommand '" + std::string(a.size() > 1 ? a[1] : "") + "'. Try MEMORY HELP.");
   }
-  static void persistence(S&, Args, std::string& o) {
-    reply::error(o, "ERR the RStratix cache keeps data in memory only (use a stream for durable data)");
+  static void bgrewriteaof(S&, Args, std::string& o) {
+    reply::error(o, "ERR the RStratix cache has no append-only file (BGSAVE writes a snapshot; use a stream for durable data)");
+  }
+  static Snapshots* snapshots(S& s, std::string& o) {
+    if (!s.c_.snapshots()) reply::error(o, "ERR this cache has no snapshots");
+    return s.c_.snapshots();
+  }
+  // On this connection's thread, as in Redis: the other clients it serves wait.
+  static void save(S& s, Args, std::string& o) {
+    auto* p = snapshots(s, o);
+    if (!p) return;
+    auto e = p->save();
+    e.empty() ? reply::simple(o, "OK") : reply::error(o, "ERR " + e);
+  }
+  static void bgsave(S& s, Args a, std::string& o) {
+    if (a.size() > 2 || (a.size() == 2 && !ieq(a[1], "schedule"))) return syntax(o);
+    auto* p = snapshots(s, o);
+    if (!p) return;
+    auto e = p->save_in_background();
+    e.empty() ? reply::simple(o, "Background saving started") : reply::error(o, "ERR " + e);
+  }
+  static void lastsave(S& s, Args, std::string& o) {
+    if (auto* p = snapshots(s, o)) reply::integer(o, p->info().last_save_ms / 1000);
+  }
+  // The fields of Redis that monitoring tools read; the names are its own (rdb = snapshot).
+  static std::string info_persistence(S& s) {
+    std::string r = "# Persistence\r\n";
+    auto add = [&](const char* k, auto v) {
+      r += k;
+      r += ':';
+      if constexpr (std::is_integral_v<decltype(v)>) r += std::to_string(v);
+      else r += v;
+      r += "\r\n";
+    };
+    SnapshotInfo i;
+    auto now = now_ms();
+    if (auto* p = s.c_.snapshots()) i = p->info();
+    add("loading", i.loading ? 1 : 0);
+    add("async_loading", 0);
+    add("rdb_changes_since_last_save", s.c_.snapshots() ? s.c_.snapshots()->changes() : 0);
+    add("rdb_bgsave_in_progress", i.saving ? 1 : 0);
+    add("rdb_last_save_time", i.last_save_ms / 1000);
+    add("rdb_last_bgsave_status", i.last_ok ? "ok" : "err");
+    add("rdb_last_bgsave_time_sec", i.last_took_ms < 0 ? -1 : i.last_took_ms / 1000);
+    add("rdb_current_bgsave_time_sec", i.saving ? std::max<std::int64_t>(0, now - i.saving_since_ms) / 1000 : -1);
+    add("rdb_saves", i.saves);
+    add("rdb_last_load_keys_expired", i.load_expired);
+    add("rdb_last_load_keys_loaded", i.loaded_keys);
+    add("aof_enabled", 0);
+    add("aof_rewrite_in_progress", 0);
+    add("aof_rewrite_scheduled", 0);
+    add("aof_last_rewrite_time_sec", -1);
+    add("aof_current_rewrite_time_sec", -1);
+    add("aof_last_bgrewrite_status", "ok");
+    add("aof_last_write_status", "ok");
+    if (i.loading) {
+      auto total = std::max<std::uint64_t>(1, i.load_total_bytes);
+      add("loading_start_time", i.load_started_ms / 1000);
+      add("loading_total_bytes", i.load_total_bytes);
+      add("loading_loaded_bytes", i.load_bytes);
+      add("loading_loaded_perc", std::to_string(i.load_bytes * 100 / total) + ".00");
+      auto spent = std::max<std::int64_t>(0, now - i.load_started_ms);
+      add("loading_eta_seconds", i.load_bytes ? static_cast<std::int64_t>(static_cast<double>(spent) * static_cast<double>(i.load_total_bytes - i.load_bytes) / static_cast<double>(i.load_bytes) / 1000) : 1);
+    }
+    return r + "\r\n";
   }
 
   // ---- strings
@@ -3129,6 +3198,13 @@ struct RespImpl {
     return (cmd.flags & (F_READ | F_WRITE | F_ADMIN)) || name == "info" || name == "config" || name == "memory" || name == "object";
   }
 
+  // Not answered while a snapshot is loaded. PING neither, as in Redis: it is how clients and
+  // probes ask whether the cache is ready.
+  static bool needs_data(const RespSession::Command& cmd, std::string_view name) {
+    if (name == "ping") return true;
+    return (cmd.flags & (F_READ | F_WRITE | F_ADMIN)) && name != "lastsave" && !name.ends_with("subscribe") && !name.ends_with("publish") && name != "pubsub";
+  }
+
   // ---- table
   static const std::unordered_map<std::string_view, RespSession::Command>& table() {
     using C = RespSession::Command;
@@ -3182,9 +3258,10 @@ struct RespImpl {
         {"flushdb", {-1, F_ADMIN | F_KEYLESS, 0, 0, 0, &flushall}},
         {"config", {-2, F_KEYLESS, 0, 0, 0, &config}},
         {"memory", {-2, F_READ, 2, 2, 1, &memory}},
-        {"save", {-1, F_ADMIN | F_KEYLESS, 0, 0, 0, &persistence}},
-        {"bgsave", {-1, F_ADMIN | F_KEYLESS, 0, 0, 0, &persistence}},
-        {"bgrewriteaof", {1, F_ADMIN | F_KEYLESS, 0, 0, 0, &persistence}},
+        {"save", {1, F_ADMIN | F_KEYLESS, 0, 0, 0, &save}},
+        {"bgsave", {-1, F_ADMIN | F_KEYLESS, 0, 0, 0, &bgsave}},
+        {"lastsave", {1, F_ADMIN | F_KEYLESS, 0, 0, 0, &lastsave}},
+        {"bgrewriteaof", {1, F_ADMIN | F_KEYLESS, 0, 0, 0, &bgrewriteaof}},
         {"get", {2, F_READ, 1, 1, 1, &get}},
         {"set", {-3, F_WRITE, 1, 1, 1, &set}},
         {"setnx", {3, F_WRITE, 1, 1, 1, &setnx}},
@@ -3451,13 +3528,17 @@ bool RespSession::dispatch(std::span<const std::string_view> argv, std::string& 
       }
     }
   }
+  if (c_.loading() && RespImpl::needs_data(cmd, name)) {
+    reply::error(out, "LOADING the cache is loading its snapshot");  // clients know the code, and try again
+    return true;
+  }
   // RESP2 subscribers may only manage subscriptions (RESP3 can run any command)
   if (proto_ < 3 && sink_ && (subscriptions(false) || subscriptions(true)) && !RespImpl::allowed_subscribed(name)) {
     reply::error(out, "ERR Can't execute '" + std::string(name) +
                           "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context");
     return true;
   }
-  if (in_multi_ && (name == "subscribe" || name == "psubscribe" || name == "ssubscribe")) {
+  if (in_multi_ && (name == "save" || name == "subscribe" || name == "psubscribe" || name == "ssubscribe")) {
     reply::error(out, "ERR Command not allowed inside a transaction");  // aborts it, as in Redis
     return true;
   }

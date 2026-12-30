@@ -16,8 +16,8 @@ or **partly closed**, with the tests that show it.
 - **Level:** Raft replication, dynamic membership, several leaders per stream, Kafka transactions on a cluster, S3 tiering, tenant quotas, priorities, delays, retry backoff and deduplication all exist in the code.
 - **Closed while this report was written:** batches that wait (`linger`), a crash of the Kafka transaction coordinator (below), dead letters for a replicated queue were lost (gap 1), a tenant's token was not confined on a node that did not know the tenant (first part of gap 2), and new certificates needed a restart (first part of gap 8).
 - **Behind on cluster-wide state:** tenants, schemas, exchanges and bindings can be shared since 0.18; pipelines stay per node.
-- **Operations:** the upgrade gate, the backup of a running node and the automatic replacement of a dead replica are done on `main` for 0.19 (gaps 4, 6, 7).
-- **Behind on scale-out:** every replicated queue or stream has a copy on every voter, so more nodes do not add storage.
+- **Operations:** the upgrade gate, the backup of a running node and the automatic replacement of a dead replica are done in 0.19 (gaps 4, 6, 7).
+- **Scale-out:** since 0.19 a queue or stream can have fewer copies than the cluster has nodes (gap 9). Copies do not move to a new node by themselves.
 - **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
 - **Shown for queues only:** 24 hours without a loss ([report](benchmarks/reliability.md#passed-0170)). Streams, Kafka transactions and tiering have no long run.
 
@@ -58,7 +58,7 @@ reworked, with Kafka really flushing, which it did not in earlier runs
 - **Memory of small collections.** What is left is the broker in the same process, about 15 MiB.
 - **Several leaders per stream** do not raise the throughput where the disk is the limit
   ([measured](benchmarks/multi-node-aws.md#write-throughput-with-several-leaders)): each message was
-  written twice per node. Done on `main` for 0.19 for payloads from 1 KiB: 4 KiB messages in batches put 1.1 to 1.2 bytes
+  written twice per node. Done in 0.19 for payloads from 1 KiB: 4 KiB messages in batches put 1.1 to 1.2 bytes
   on the disk for each byte sent, before 2.1 to 2.2
   ([how](ENGINEERING.md#large-messages-are-written-once)). Smaller messages are still written twice.
 
@@ -79,16 +79,16 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 | 1 | [Safe dead-lettering with replicated queues](#1-safe-dead-lettering-with-replicated-queues) | RabbitMQ | **closed** | – |
 | 2 | [Tenants and schemas shared by the cluster](#2-tenants-and-schemas-shared-by-the-cluster) | Redpanda, Pulsar (schemas); RabbitMQ (definitions) | **closed** in 0.18 | M |
 | 3 | [A passed endurance run](#3-a-passed-endurance-run) | others: not checked | high | S code, days of running |
-| 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | **closed** on `main` (from 0.19 on) | M |
+| 4 | [Feature gate for rolling upgrades](#4-feature-gate-for-rolling-upgrades) | Kafka, RabbitMQ | **closed** in 0.19 (not released yet) | M |
 | 5 | [Exchanges that reach replicated queues](#5-exchanges-that-reach-replicated-queues) | RabbitMQ | medium (**partly closed**: routing, shared exchanges) | M |
-| 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders; replacement on `main`) | M |
-| 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | **closed** on `main` | M |
-| 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | low (**partly closed**: reload and encryption at rest; names and settings stay readable) | L |
-| 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | **closed** on `main` | L |
-| 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | **closed** on `main` | M |
+| 6 | [Automatic leader balancing and replica replacement](#6-automatic-leader-balancing-and-replica-replacement) | Redpanda, RabbitMQ, Kafka | medium (**partly closed**: leaders; replacement in 0.19) | M |
+| 7 | [Backup of a running node](#7-backup-of-a-running-node) | NATS, Redis | **closed** in 0.19 | M |
+| 8 | [Certificate reload and encryption at rest](#8-certificate-reload-and-encryption-at-rest) | Redpanda (reload), NATS (at rest) | low (**partly closed**: reload; encryption at rest in 0.19; names and settings stay readable) | L |
+| 9 | [Replicas per queue and stream, with racks](#9-replicas-per-queue-and-stream-with-racks) | Kafka, NATS, RabbitMQ | **closed** in 0.19 | L |
+| 10 | [Login through OIDC or OAuth](#10-login-through-oidc-or-oauth) | Kafka, RabbitMQ, Pulsar, Redpanda | **closed** in 0.19 | M |
 | 11 | [Disaster recovery to a second cluster](#11-disaster-recovery-to-a-second-cluster) | Kafka, Pulsar, Redpanda | medium (**partly closed**: streams) | L |
-| 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium (**partly closed**: closed segments) | L |
-| 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium | M, replication L |
+| 12 | [Compression kept on disk and on the wire](#12-compression-kept-on-disk-and-on-the-wire) | Kafka, NATS | medium (**partly closed**: closed segments, in 0.19) | L |
+| 13 | [Cache that survives a restart](#13-cache-that-survives-a-restart) | Redis, Valkey | medium (**partly closed**: snapshots, in 0.19) | replication L |
 | 14 | [Client libraries](#14-client-libraries) | others: not checked | medium | L |
 | 15 | [Avro and Protobuf schemas](#15-avro-and-protobuf-schemas) | Redpanda, Pulsar | low | M |
 
@@ -137,7 +137,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 4. Feature gate for rolling upgrades
 
-- **Status now:** **Closed** on `main` for version 0.19, for upgrades from 0.19 on. The replicas agree on a feature level, kept in the metadata group; it rises when every replica has confirmed it. Changes that need more are refused, a replica that has not confirmed the level gets no data, and an entry that a node does not know stops the group instead of being skipped ([REPLICATION.md](REPLICATION.md#mixed-versions); test `membership/the feature level…`). Limit: versions up to 0.18 have none of this, so the step from 0.18 still needs the manual rule "upgrade every node first". Not yet tested with two released versions that both have it, because there is only one.
+- **Status now:** **Closed** in version 0.19 (not released yet), for upgrades from 0.19 on. The replicas agree on a feature level, kept in the metadata group; it rises when every replica has confirmed it. Changes that need more are refused, a replica that has not confirmed the level gets no data, and an entry that a node does not know stops the group instead of being skipped ([REPLICATION.md](REPLICATION.md#mixed-versions); test `membership/the feature level…`). Limit: versions up to 0.18 have none of this, so the step from 0.18 still needs the manual rule "upgrade every node first". Not yet tested with two released versions that both have it, because there is only one.
 - **Who does better:** RabbitMQ has [feature flags](https://www.rabbitmq.com/docs/feature-flags). Kafka finishes an upgrade with `kafka-features.sh upgrade` ([upgrade guide](https://kafka.apache.org/42/getting-started/upgrade/)).
 - **Gap:** Functional. If a new feature is used too early, an old replica skips the entry and its data differs from then on, without an error.
 - **Root cause:** Entry types were added one release at a time, with a rule in the docs in place of a check.
@@ -190,7 +190,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 7. Backup of a running node
 
-- **Status now:** **Closed** on `main` for version 0.19, except for single streams. `rstratix backup start` backs up the running node: local and replicated data at one consistent state, incremental in space, restored as a node or as a new cluster ([OPERATIONS.md](OPERATIONS.md#backup-and-recovery); tests `online backup/…`, under load). Still open: a backup of one stream or queue alone, and a schedule.
+- **Status now:** **Closed** in version 0.19 (not released yet), except for single streams. `rstratix backup start` backs up the running node: local and replicated data at one consistent state, incremental in space, restored as a node or as a new cluster ([OPERATIONS.md](OPERATIONS.md#backup-and-recovery); tests `online backup/…`, under load). Still open: a backup of one stream or queue alone, and a schedule.
 - **Who does better:** NATS takes a snapshot of a live stream with its consumers ([backup](https://docs.nats.io/learn/backup-recovery/stream-backup-restore)). Redis saves in the background ([persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)). RabbitMQ exports definitions from a running node, without messages ([definitions](https://www.rabbitmq.com/docs/definitions)).
 - **Gap:** Functional. A consistent backup means downtime of the node, and of all nodes for a replicated cluster.
 - **Root cause:** The tool copies files and knows nothing about open segments, journals and Raft state.
@@ -228,7 +228,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 9. Replicas per queue and stream, with racks
 
-- **Status now:** **Closed** on `main`. A queue or stream has 2 up to as many copies as the cluster has nodes. The cluster chooses nodes in different zones (`replication_zone`), or you name them; `rsxctl replicas place` moves copies while in use ([REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy)). Kafka clients see only the nodes that hold a topic. With three copies of everything, six nodes stored half as much each as three did (25.6 against 51.2 MB, `placement/twice as many nodes…`). Tests: `placement/…` with six nodes in three zones, which also stop a whole zone at a time under load, `kafka/cluster: a topic with fewer copies…`. Still open: copies do not move by themselves to a new node or away from a busy one.
+- **Status now:** **Closed** in version 0.19 (not released yet). A queue or stream has 2 up to as many copies as the cluster has nodes. The cluster chooses nodes in different zones (`replication_zone`), or you name them; `rsxctl replicas place` moves copies while in use ([REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy)). Kafka clients see only the nodes that hold a topic. With three copies of everything, six nodes stored half as much each as three did (25.6 against 51.2 MB, `placement/twice as many nodes…`). Tests: `placement/…` with six nodes in three zones, which also stop a whole zone at a time under load, `kafka/cluster: a topic with fewer copies…`. Still open: copies do not move by themselves to a new node or away from a busy one.
 - **What it was:** `replicas` had to equal the number of nodes, and could not change later.
 - **Who does better:** RabbitMQ sets a group size per queue, 3 by default ([quorum queues](https://www.rabbitmq.com/docs/quorum-queues)). NATS sets replicas per [stream](https://docs.nats.io/nats-concepts/jetstream/streams) and places them by tag ([placement](https://docs.nats.io/learn/clustering/placement)). Kafka spreads replicas with `broker.rack` ([operations](https://kafka.apache.org/42/operations/basic-kafka-operations/)).
 - **Gap:** Functional. Five nodes store five copies of everything. Adding nodes adds write cost and no capacity.
@@ -247,7 +247,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 10. Login through OIDC or OAuth
 
-- **Status now:** **Closed** on the development branch for version 0.19, for JWT access tokens. A node checks RS256 and ES256 tokens of one issuer against its keys, from a file or fetched and cached, and maps claims to roles and tenant. HTTP, the native protocol, WebSocket, the cache and Kafka (`OAUTHBEARER`) take them, and connections end when the token expires ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect); tests `oidc/…`). Not there: several issuers, opaque tokens (introspection), the browser login flow of the dashboard, LDAP, Kerberos.
+- **Status now:** **Closed** in version 0.19 (not released yet), for JWT access tokens. A node checks RS256 and ES256 tokens of one issuer against its keys, from a file or fetched and cached, and maps claims to roles and tenant. HTTP, the native protocol, WebSocket, the cache and Kafka (`OAUTHBEARER`) take them, and connections end when the token expires ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect); tests `oidc/…`). Not there: several issuers, opaque tokens (introspection), the browser login flow of the dashboard, LDAP, Kerberos.
 - **Who does better:** [Kafka](https://kafka.apache.org/44/security/authentication-using-sasl/) has OAUTHBEARER. [RabbitMQ](https://www.rabbitmq.com/docs/oauth2) has OAuth 2. [Pulsar](https://pulsar.apache.org/docs/next/security-openid-connect/) validates OIDC tokens in the broker. [Redpanda](https://docs.redpanda.com/current/manage/security/authentication/) has OIDC and Kerberos with an enterprise licence. NATS can delegate through [auth callout](https://docs.nats.io/running-a-nats-service/configuration/securing_nats/auth_callout).
 - **Gap:** Functional. Companies with central login must manage a second set of accounts.
 - **Root cause:** The account system was built to work with no outside service.
@@ -301,16 +301,16 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 13. Cache that survives a restart
 
-- **Status now:** The cache is in memory on one node. `SAVE`, `BGSAVE` and `BGREWRITEAOF` return an error (`src/cache/resp.cpp:3185-3187`). There is no replication, no `REPLICAOF`, `WAIT` or `CLUSTER`.
+- **Status now:** Partly closed in version 0.19 (not released yet): steps 1 to 3 of the plan. `SAVE`, `BGSAVE`, `LASTSAVE`, a timer and a snapshot at a clean stop write all keys with their expiry to one file with checksums; a node loads it at start ([CACHE.md](CACHE.md#snapshots)). It is off by default. It is not durability: after a crash, what changed since the last snapshot began is lost, and what was deleted since is back. Tested: all data types, SIGKILL during a snapshot, damage at every byte of a small file, heavy writes during a snapshot, expiry while the node is down. The median p99 during snapshots was 1.2 to 1.7 times the normal value with small values; single runs at a moderate load varied more. **Open:** step 4. The cache is still on one node: there is no standby copy, no `REPLICAOF`, `WAIT` or `CLUSTER`, and no append-only file (`BGREWRITEAOF` returns an error).
 - **Who does better:** Redis has snapshots and an append-only file ([persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)), and asynchronous replicas ([replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/)). Redis and Valkey clusters split keys over 16,384 slots. Acknowledged writes can be lost there ([cluster spec](https://valkey.io/topics/cluster-spec/)).
-- **Gap:** Functional. A restart empties the cache, and the database behind it takes the full load. The cache is not suitable for data that exists nowhere else.
+- **Gap:** Functional. Without snapshots a restart empties the cache, and the database behind it takes the full load. When the node is down, so is its cache. The cache is not suitable for data that exists nowhere else.
 - **Root cause:** It was designed as a cache only.
 - **Improvement:** Snapshots first. Then a warm standby copy.
 - **Architecture change:** Snapshots: a per-shard writer that does not stop the shard. Replication: a change feed per shard. The broker's own streams could carry it.
 - **Plan:**
-  1. Write a snapshot file per shard with checksums.
-  2. Load at start; skip expired keys.
-  3. Support `SAVE`, `BGSAVE`, `LASTSAVE` and a timer.
+  1. Write a snapshot file per shard with checksums. (Done, as one file for all shards, so their number may change.)
+  2. Load at start; skip expired keys. (Done.)
+  3. Support `SAVE`, `BGSAVE`, `LASTSAVE` and a timer. (Done.)
   4. Add a change feed and a read-only standby.
 - **Dependencies and risks:** Memory use grows while a snapshot is written. Without `fork`, each shard needs its own consistent copy method. Users may take snapshots for durability; the docs must state the loss window.
 - **Tests:** All data types, SIGKILL during a snapshot, damaged file, a snapshot during heavy writes, expiry across a restart.

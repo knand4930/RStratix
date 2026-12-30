@@ -547,6 +547,7 @@ Recovery cuts off what it cannot read after a crash. With the wrong key it could
 | segments of streams and durable queues, with payloads written once and `held/` | names, settings, exchanges and bindings, group offsets, users' password verifiers, token hashes (`meta/`) |
 | Raft logs and snapshots of all groups, the metadata group included | `state` of a stream: names and sequence numbers of idempotent producers |
 | the transaction log (`meta/txn.wal`) | acknowledgements of a queue (`acks.wal`, numbers) and index files (offsets, times, positions) |
+| the snapshot of the cache (`cache/snapshot.rsc`) | |
 | segments on a second volume or in an object store | schemas, `tiered.json`, server logs |
 | all of these in a backup | sizes and times of files, and the length of every write |
 

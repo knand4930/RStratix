@@ -41,7 +41,7 @@ void capture_rest(storage::Capture& c) {
   auto& root = c.data_dir();
   for (auto& top : fs::directory_iterator(root)) {
     auto name = top.path().filename().string();
-    if (name.starts_with('.') || name == "TIER-OWNER" || name == "logs" || name == "crash" || name == "streams" || name == "queues") continue;
+    if (name.starts_with('.') || name == "TIER-OWNER" || name == "logs" || name == "crash" || name == "cache" || name == "streams" || name == "queues") continue;
     if (top.is_regular_file()) {
       if (!name.ends_with(".tmp")) c.file_if_exists(top.path());
       continue;

@@ -120,6 +120,7 @@ add_library(rstratix_core
   src/cache/cache.cpp
   src/cache/pubsub.cpp
   src/cache/resp.cpp
+  src/cache/snapshot.cpp
   src/cache/types.cpp
   src/auth/auth.cpp
   src/auth/token_store.cpp
@@ -232,6 +233,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_common.cpp
     tests/test_cache.cpp
     tests/test_cache_resp.cpp
+    tests/test_cache_snapshot.cpp
     tests/test_storage.cpp
     tests/test_subject.cpp
     tests/test_queue.cpp
@@ -289,7 +291,7 @@ if(RSTRATIX_BUILD_TESTS)
     add_test(NAME rstratix_tests_${shard} COMMAND rstratix_tests --shard=${shard}/4)
   endforeach()
   # What stores something again with encryption at rest.
-  foreach(suite storage/ stream/ queue/ broker/ "write once" backup tier replicated)
+  foreach(suite storage/ stream/ queue/ broker/ "write once" backup tier replicated cache-snapshot)
     add_test(NAME "rstratix_tests_encrypted_${suite}" COMMAND rstratix_tests ${suite})
     set_tests_properties("rstratix_tests_encrypted_${suite}" PROPERTIES ENVIRONMENT RSTRATIX_TEST_ENCRYPT=1)
   endforeach()

@@ -13,6 +13,10 @@
 //        RSX_SHARDS (queue shards, 1), RSX_PARTITIONS (event stream partitions, 1),
 //        RABBITMQ (host:port, guest/guest), PULSAR (pulsar://host:port), PREFETCH (500),
 //        P producers, C subscribers (events) or workers (jobs)
+//        RF (1): copies of the topic, stream or queue in a cluster of several nodes. The addresses
+//        may then be comma lists (RABBITMQ and RSTRATIX_URL: the first one that answers).
+//        RStratix: a stream with RF copies is written and read at its leader (events), a queue too
+//        (jobs). KAFKA_MIN_ISR (majority of RF)
 //
 // Every payload starts with its send time (µs since the epoch); delivery latency is
 // measured at the consumer. Prints one line: RESULT {json}.
@@ -65,6 +69,10 @@ std::uint64_t env_n(const char* k, std::uint64_t d) {
 std::string env_s(const char* k, std::string d) {
   auto* v = std::getenv(k);
   return v && *v ? std::string(v) : d;
+}
+int copies() {
+  static const int n = static_cast<int>(env_n("RF", 1));
+  return n;
 }
 
 // Delivered count + latency samples (identical recording cost for every broker).
@@ -169,7 +177,9 @@ void admin_topic(const std::string& topic, int partitions, bool create) {
   auto* rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf({}), err, sizeof err);
   auto* q = rd_kafka_queue_new(rk);
   if (create) {
-    auto* nt = rd_kafka_NewTopic_new(topic.c_str(), partitions, 1, err, sizeof err);
+    auto* nt = rd_kafka_NewTopic_new(topic.c_str(), partitions, copies(), err, sizeof err);
+    if (copies() > 1)
+      rd_kafka_NewTopic_set_config(nt, "min.insync.replicas", std::to_string(env_n("KAFKA_MIN_ISR", static_cast<std::uint64_t>(copies() / 2 + 1))).c_str());
     rd_kafka_CreateTopics(rk, &nt, 1, nullptr, q);
     rd_kafka_NewTopic_destroy(nt);
   } else {
@@ -177,7 +187,15 @@ void admin_topic(const std::string& topic, int partitions, bool create) {
     rd_kafka_DeleteTopics(rk, &dt, 1, nullptr, q);
     rd_kafka_DeleteTopic_destroy(dt);
   }
-  if (auto* ev = rd_kafka_queue_poll(q, 15000)) rd_kafka_event_destroy(ev);
+  if (auto* ev = rd_kafka_queue_poll(q, 15000)) {
+    std::size_t n = 0;
+    if (auto* res = rd_kafka_event_CreateTopics_result(ev))
+      if (auto** ts = rd_kafka_CreateTopics_result_topics(res, &n); n && rd_kafka_topic_result_error(ts[0])) {
+        std::cerr << "kafka create topic: " << rd_kafka_topic_result_error_string(ts[0]) << "\n";
+        std::exit(2);
+      }
+    rd_kafka_event_destroy(ev);
+  }
   rd_kafka_queue_destroy(q);
   rd_kafka_destroy(rk);
 }
@@ -308,6 +326,7 @@ void add_stream(jsCtx* js, const std::string& name, const std::string& subject, 
   cfg.Subjects = subs;
   cfg.SubjectsLen = 1;
   cfg.Storage = js_FileStorage;
+  cfg.Replicas = copies();
   cfg.Retention = work_queue ? js_WorkQueuePolicy : js_LimitsPolicy;
   jsStreamInfo* si = nullptr;
   jsErrCode jerr = static_cast<jsErrCode>(0);
@@ -369,9 +388,13 @@ struct PullWorkers {
 // ======================================================================= RStratix
 namespace rsx {
 using namespace rstratix;
+// Where the resource is served: with copies on several nodes the leader's address.
+std::string g_url;
+std::atomic<std::uint64_t> g_errors{0};  // refused publishes
 std::unique_ptr<client::Client> connect(const std::string& name) {
   client::Options o;
-  auto url = env_s("RSTRATIX_URL", "127.0.0.1:7420");
+  auto url = g_url.empty() ? env_s("RSTRATIX_URL", "127.0.0.1:7420") : g_url;
+  url = url.substr(0, url.find(','));
   auto colon = url.rfind(':');
   o.host = url.substr(0, colon);
   o.port = static_cast<std::uint16_t>(std::stoi(url.substr(colon + 1)));
@@ -384,12 +407,59 @@ std::unique_ptr<client::Client> connect(const std::string& name) {
   }
   return std::move(*c);
 }
-std::string encode(const Message& m) {
-  std::string b;
-  Writer w(b);
-  encode_message(w, m);
-  return b;
+// Creates a queue or stream; with several copies waits until it has a leader and connects there.
+void create(std::unique_ptr<client::Client>& admin, const std::string& kind, json::object cfg) {
+  std::string name(cfg.at("name").as_string());
+  if (copies() > 1) cfg["replicas"] = copies();
+  auto r = admin->admin({{"op", kind + ".create"}, {"config", cfg}});
+  for (int i = 0; i < 20 && !r && r.error().message.find("not_leader") != std::string::npos; ++i) {
+    // the leader of the cluster's metadata creates it; the error names that node
+    auto at = r.error().message.rfind(" at ");
+    if (at != std::string::npos) g_url = r.error().message.substr(at + 4), admin = connect("bench-admin");
+    std::this_thread::sleep_for(100ms);
+    r = admin->admin({{"op", kind + ".create"}, {"config", cfg}});
+  }
+  if (!r) {
+    std::cerr << "rstratix create: " << r.error().message << "\n";
+    std::exit(2);
+  }
+  if (copies() == 1) return;
+  for (int i = 0; i < 200; ++i, std::this_thread::sleep_for(50ms)) {
+    auto info = admin->admin({{"op", kind + ".info"}, {"name", name}});
+    if (!info) continue;
+    auto* rep = info->as_object().if_contains("replication");
+    auto* at = rep && rep->is_object() ? rep->as_object().if_contains("leader_client") : nullptr;
+    if (!at || !at->is_string() || at->as_string().empty()) continue;
+    g_url = std::string(at->as_string());
+    admin = connect("bench-admin");
+    return;
+  }
+  std::cerr << "rstratix: no leader for " << name << "\n";
+  std::exit(2);
 }
+// Reads a stream with several copies from its first message, long-polling at the leader.
+struct Reader {
+  std::unique_ptr<client::Client> c = connect("bench-sub");
+  std::atomic<bool> stop{false};
+  std::thread th;
+  Reader(const std::string& stream, Sink& sink) {
+    th = std::thread([this, stream, &sink] {
+      std::uint64_t at = 0;
+      while (!stop) {
+        auto ms = c->fetch(stream, 0, at, 10000, 1 << 20, 200);
+        if (!ms) {
+          std::this_thread::sleep_for(5ms);
+          continue;
+        }
+        for (auto& m : *ms) sink.record(m.payload.data(), m.payload.size()), at = m.offset + 1;
+      }
+    });
+  }
+  ~Reader() {
+    stop = true;
+    th.join();
+  }
+};
 }  // namespace rsx
 
 // ======================================================================= RabbitMQ
@@ -405,6 +475,7 @@ struct Conn {
   amqp_connection_state_t c = amqp_new_connection();
   Conn() {
     auto url = env_s("RABBITMQ", "127.0.0.1:5672");
+    url = url.substr(0, url.find(','));
     auto colon = url.rfind(':');
     auto* sock = amqp_tcp_socket_new(c);
     if (amqp_socket_open(sock, url.substr(0, colon).c_str(), std::stoi(url.substr(colon + 1))) != AMQP_STATUS_OK) {
@@ -423,11 +494,14 @@ struct Conn {
 };
 // Durable quorum queue (RabbitMQ's replicated, fsync-before-confirm queue type).
 void declare_queue(Conn& k, const std::string& q) {
-  amqp_table_entry_t e;
-  e.key = amqp_cstring_bytes("x-queue-type");
-  e.value.kind = AMQP_FIELD_KIND_UTF8;
-  e.value.value.bytes = amqp_cstring_bytes("quorum");
-  amqp_table_t args{1, &e};
+  amqp_table_entry_t e[2];
+  e[0].key = amqp_cstring_bytes("x-queue-type");
+  e[0].value.kind = AMQP_FIELD_KIND_UTF8;
+  e[0].value.value.bytes = amqp_cstring_bytes("quorum");
+  e[1].key = amqp_cstring_bytes("x-quorum-initial-group-size");
+  e[1].value.kind = AMQP_FIELD_KIND_I32;
+  e[1].value.value.i32 = copies();
+  amqp_table_t args{2, e};
   amqp_queue_declare(k.c, 1, amqp_cstring_bytes(q.c_str()), 0, 1, 0, 0, args);
   check(amqp_get_rpc_reply(k.c), "queue.declare");
 }
@@ -637,6 +711,7 @@ int main(int argc, char** argv) {
   std::vector<std::unique_ptr<nats::PullWorkers>> npulls;
   std::vector<std::unique_ptr<rstratix::client::Client>> rcons;
   std::vector<std::shared_ptr<rstratix::client::Client::AckBatcher>> ackers;
+  std::vector<std::unique_ptr<rsx::Reader>> rreaders;
   std::unique_ptr<rstratix::client::Client> radmin;
   std::string topic = (jobs ? "jobs-" : "ev-") + run, subject = (jobs ? "jobs." : "ev.") + run, queue = "jobs" + run;
   bool rsx_batch = env_n("RSX_BATCH", 1) != 0;
@@ -673,7 +748,7 @@ int main(int argc, char** argv) {
     radmin = rsx::connect("bench-admin");
     if (jobs) {
       // RSX_SHARDS: shards of the queue (Kafka/Redpanda use an 8-partition topic here)
-      (void)radmin->admin({{"op", "queue.create"}, {"config", {{"name", queue}, {"shards", env_n("RSX_SHARDS", 1)}}}});
+      rsx::create(radmin, "queue", {{"name", queue}, {"shards", env_n("RSX_SHARDS", 1)}});
       for (std::uint64_t i = 0; i < env_n("RSX_CONSUMERS", consumers); ++i) {
         auto c = rsx::connect("bench-worker");
         auto acker = c->ack_batcher(queue);
@@ -687,6 +762,9 @@ int main(int argc, char** argv) {
         ackers.push_back(acker);
         rcons.push_back(std::move(c));
       }
+    } else if (copies() > 1) {
+      rsx::create(radmin, "stream", {{"name", "ev" + run}, {"storage", "file"}, {"partitions", 1}});
+      for (std::uint64_t i = 0; i < consumers; ++i) rreaders.push_back(std::make_unique<rsx::Reader>("ev" + run, sink));
     } else {
       // RSX_PARTITIONS: partitions of the capturing stream (default 1, like the Kafka topic here)
       (void)radmin->admin({{"op", "stream.create"}, {"config", {{"name", "ev" + run}, {"subjects", {subject}}, {"storage", "file"}, {"partitions", env_n("RSX_PARTITIONS", 1)}}}});
@@ -764,7 +842,20 @@ int main(int argc, char** argv) {
       ts.emplace_back([&] {
         auto c = rsx::connect("bench-pub");
         Sem win(static_cast<std::ptrdiff_t>(plan.window));
-        if (!jobs && rsx_batch) {  // events: adaptive subject batching (PUB_MULTI)
+        if (!jobs && copies() > 1) {
+          auto prod = c->stream_producer("ev" + run, 1000, env_n("RSX_INFLIGHT", 4));
+          prod->linger(std::chrono::microseconds(env_n("RSX_LINGER_US", 0)));
+          paced(plan, producers, [&](std::uint64_t) {
+            win.acquire();
+            rstratix::Message m;
+            m.subject = subject;
+            m.payload = payload(plan.size);
+            prod->publish(std::move(m), [&](rstratix::Result<rstratix::proto::PubAckBody::StreamAck> r) {
+              if (!r) rsx::g_errors.fetch_add(1);
+              win.release();
+            });
+          });
+        } else if (!jobs && rsx_batch) {  // events: adaptive subject batching (PUB_MULTI)
           auto prod = c->event_producer(1000, env_n("RSX_INFLIGHT", 4));
           prod->linger(std::chrono::microseconds(env_n("RSX_LINGER_US", 0)));
           paced(plan, producers, [&](std::uint64_t) {
@@ -782,7 +873,10 @@ int main(int argc, char** argv) {
             rstratix::Message m;
             m.subject = queue;
             m.payload = payload(plan.size);
-            prod->publish(std::move(m), [&win](rstratix::Result<std::uint64_t>) { win.release(); });
+            prod->publish(std::move(m), [&win](rstratix::Result<std::uint64_t> r) {
+              if (!r) rsx::g_errors.fetch_add(1);
+              win.release();
+            });
           });
         } else {
           paced(plan, producers, [&](std::uint64_t) {
@@ -801,6 +895,7 @@ int main(int argc, char** argv) {
         for (std::size_t k = 0; k < plan.window; ++k) win.acquire();  // all acknowledged
       });
     for (auto& t : ts) t.join();
+    publish_errors = rsx::g_errors.load();
   }
   auto produce_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   bool complete = wait_for(sink.got, expect, 120);
@@ -819,6 +914,7 @@ int main(int argc, char** argv) {
                                             {"subscribers", consumers},
                                             {"payload_bytes", plan.size},
                                             {"window", plan.window},
+                                            {"copies", copies()},
                                             {"lost", [&] {
                                               std::uint64_t want = jobs ? 1 : consumers, lost = 0;
                                               for (std::uint64_t i = 0; i < plan.total; ++i) {
@@ -853,6 +949,7 @@ int main(int argc, char** argv) {
 
   // ---- tear down and delete this run's topic / stream / queue
   kcons.clear();
+  rreaders.clear();
   for (auto* s : nsubs) natsSubscription_Destroy(s);
   for (auto* nc : ncore) natsConnection_Destroy(nc);
   npull.reset();

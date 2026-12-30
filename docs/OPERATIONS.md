@@ -69,7 +69,7 @@ did not reach the disk. RStratix sets them aside, logs a warning and does not re
 
 ### Login through OpenID Connect
 
-On the development branch for 0.19. RStratix checks JWT access tokens of one issuer
+Since 0.19 (not released yet). RStratix checks JWT access tokens of one issuer
 itself, with the issuer's public keys. Tokens, users, certificates and `auth_file` keep
 working as before: only a JWT whose `iss` is `oidc_issuer` goes this way. It was tested with
 an issuer made for the tests, not yet with a particular identity product. As Kafka clients,
@@ -425,7 +425,7 @@ Metrics: `rstratix_storage_rewrite_errors_total` (it also counts failed compress
   - **A node that does not hold every queue and stream** ([fewer copies than nodes](REPLICATION.md#which-nodes-hold-a-copy))
     backs up only what it has. `rstratix backup status` and the manifest name the rest under `elsewhere`, and
     the new cluster starts without it. Back up as many nodes as it takes to have each one once; they restore as separate clusters.
-  - The cache is not in it: it lives in memory.
+  - The cache is not in it, nor its snapshot (`cache/` in the data directory).
   - **The files are as the node has them:** encrypted if [encryption](#encryption-at-rest) is on, otherwise not. Of an
     encrypted node, `rstratix backup list -o json`, `verify` and the manifest name the master keys that the backup needs. The keys are not in it.
   - Segments in a `held/` directory of a replicated queue or partition are part of it: the Raft log still needs

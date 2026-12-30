@@ -2,10 +2,12 @@
 
 RStratix includes an in-memory key-value cache. It is written from scratch inside RStratix, with no Redis, Dragonfly or other third-party cache code. It speaks the Redis protocol (RESP2 and RESP3), so existing Redis clients and tools work against it unchanged. The same keys are also reachable over the HTTP API.
 
-> **Memory only, and separate on every node.** The cache is never written to disk and never
-> replicated. A restart, a crash or a failover empties it, and each node of a cluster holds
-> different keys. This also applies in a cluster where queues and streams are replicated.
-> Keep only what can be rebuilt from elsewhere; durable data belongs in streams and queues.
+> **In memory, and separate on every node.** The cache is not replicated: each node of a
+> cluster holds different keys, also where queues and streams are replicated. By default a
+> restart, a crash or a failover empties it. [Snapshots](#snapshots) (on the development
+> branch for 0.19, off by default) let a restarted node fill its cache again, but they are not
+> durability: a crash loses what was written since the last one. Keep only what can be rebuilt
+> from elsewhere; durable data belongs in streams and queues.
 
 It needs no new port:
 
@@ -22,7 +24,7 @@ The broker port tells the two protocols apart from the first bytes a client send
 
 - Values are strings, hashes, lists, sets or sorted sets. HyperLogLogs and bit fields are strings, and geo indexes are sorted sets, as in Redis. Keys and every element are binary-safe. Keys are up to 65,535 bytes; values are up to `cache_max_value_bytes` (512 MiB by default).
 - Each node has its own cache. Cache keys are not replicated between cluster members.
-- The cache lives in memory only. `SAVE`, `BGSAVE` and `BGREWRITEAOF` return an error. Durable data belongs in streams and queues.
+- The cache lives in memory. It can be written to disk as a whole, see [Snapshots](#snapshots). There is no append-only file: `BGREWRITEAOF` returns an error. Durable data belongs in streams and queues.
 - There is one logical database: `SELECT 0` succeeds and any other index is refused.
 
 ## Commands
@@ -46,7 +48,7 @@ The broker port tells the two protocols apart from the first bytes a client send
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Blocking | `BLPOP` `BRPOP` `BLMOVE` `BRPOPLPUSH` `BLMPOP` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | Keys | `RENAME` `RENAMENX` `COPY` `OBJECT ENCODING` `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` (`NX` `XX` `GT` `LT`) `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `PERSIST` `KEYS` `SCAN` (`MATCH` `COUNT` `TYPE`) `RANDOMKEY` |
-| Server | `INFO` `DBSIZE` `TIME` `FLUSHALL` `FLUSHDB` `MEMORY USAGE` `CONFIG GET/SET` (`maxmemory`, `maxmemory-policy`, `maxmemory-samples`) `CONFIG RESETSTAT` |
+| Server | `INFO` `DBSIZE` `TIME` `FLUSHALL` `FLUSHDB` `MEMORY USAGE` `CONFIG GET/SET` (`maxmemory`, `maxmemory-policy`, `maxmemory-samples`) `CONFIG RESETSTAT` `SAVE` `BGSAVE` `LASTSAVE` |
 
 Error replies use Redis's prefixes (`ERR`, `WRONGTYPE`, `NOAUTH`, `NOPERM`, `WRONGPASS`, `OOM`, `EXECABORT`), so client libraries map them as usual. `MGET`, `MSET`, `MSETNX`, `SETBIT`, the `*STORE` commands and `EXEC` are atomic, even when their keys fall in different shards.
 
@@ -96,6 +98,63 @@ Clients publish messages to named channels; every client subscribed to the chann
 
 LRU and LFU are approximated by sampling `cache_eviction_samples` keys per eviction, as Redis does. More samples get closer to exact LRU at the cost of more CPU.
 
+## Snapshots
+
+Since 0.19 (not released yet). A snapshot is one file with every key, its value and its absolute expiry. A node that finds one at start fills its cache from it, so the database behind the cache does not take the full load after a restart.
+
+**This is not durability.** After a crash, a kill or a power failure the cache is as it was in the last complete snapshot:
+
+- What was written after that snapshot began is lost. With a timer of N seconds that is up to N seconds plus the time two snapshots take.
+- What was **deleted, overwritten or invalidated** after it is back with its old value. Give keys a TTL if a stale value would do harm. The expiry is absolute, so time that passes while the node is down counts.
+- After a clean stop with `cache_snapshot_on_shutdown = true`, nothing is lost.
+- A snapshot stays until the next one replaces it. If you take one by hand and never again, every later start loads that old one. Delete `cache/snapshot.rsc` in the data directory, or set `cache_snapshot_load = false`, to start empty. `FLUSHALL`, `FLUSHDB` and the HTTP flush remove it, so flushed keys do not come back.
+
+**Turning it on.** Everything is off by default: a node that is upgraded writes nothing to its disk and stops as fast as before.
+
+```ini
+cache_snapshot_interval_s  = 300    # one 5 minutes after the last, if anything changed
+cache_snapshot_on_shutdown = true   # and one when the node stops
+```
+
+| Command | Does |
+|---|---|
+| `BGSAVE` (also `BGSAVE SCHEDULE`) | begins a snapshot in the background; an error if one is being written |
+| `SAVE` | writes one before it answers. As in Redis this is not for production: every client on the same event loop waits, with `cache_threading = single` all of them. Refused inside `MULTI`. |
+| `LASTSAVE` | when the last one was completed, in Unix seconds; before the first, the time of the snapshot that was loaded, or of the start |
+| `INFO persistence` | the fields Redis clients and exporters read: `loading`, `rdb_changes_since_last_save` (every change of a key counts, some twice), `rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `rdb_last_bgsave_time_sec` and others; the `aof_*` fields always say "off" |
+
+All need `cache.admin`, except `INFO`.
+
+**What a snapshot contains.** Clients go on reading and writing while it is written.
+
+- Every value is one that its key had at a moment during the snapshot. This holds for large collections too: never half of an `HSET` with several fields.
+- Keys are read at different moments. When `MSET`, `EXEC`, `LMOVE` or `SMOVE` changes two keys during the snapshot, it may hold one from before and the other from after. An element that is moved between two lists may be in both or in neither. There is no snapshot of one instant across keys.
+- A key that exists the whole time is in it. A key that is renamed meanwhile is in it under the old name, the new one or both.
+- Keys that are created, deleted, evicted or that expire during the snapshot may or may not be in it.
+
+**How it is written.** One thread walks through the shards, at most 64 keys or about 64 KiB at a time (more only if a single value is larger), and pauses 50 µs in between. The shard is locked only for such a step. There is no `fork`, so memory does not double. The extra memory is one or two buffers of about 1 MiB, and up to 16 MiB for the names of keys that are renamed meanwhile. A value above 64 KiB is copied in parts. If it is changed between two parts, the copy starts again. After three failed attempts it is copied in one go under the shard's lock, which costs memory for that one value and about as much time as reading it whole once. A large collection that is written to all the time therefore holds up its shard once per snapshot (with `single`, the whole cache).
+
+**What it costs.** Measured with `rstratix-cachebench` on a shared virtual machine with 4 processors, 2 of them for the server: 1 million keys of 64 bytes, 10 reads per write, 50 connections, and one snapshot after another without a break. Medians of 4 runs or more of 10 seconds; runs disturbed by other work on the machine were left out.
+
+| Load | p99 without | p99 during snapshots | Requests per second |
+|---|---|---|---|
+| as fast as possible, `multi` | 0.21 ms | 0.28 ms | 268,000, then 240,000 |
+| as fast as possible, `single` | 0.40 ms | 0.46 ms | 133,000, then 121,000 |
+| 60,000 per second, `multi` | 0.029 ms | 0.043 ms | the same |
+| 60,000 per second, `single` | 0.026 ms | 0.043 ms | the same |
+
+At 60,000 per second the p99 varies: from 0.025 to 0.09 ms without a snapshot and from 0.04 to 0.14 ms with one. Large values and collections were not measured to the same standard. A snapshot of these keys has 82 MB. It took 2 seconds in the background and 0.2 seconds at shutdown; loading it took 0.2 seconds, with the file still in the memory of the operating system. While no snapshot is written, the speed is that of the version without this feature.
+
+**On disk.** The file is `cache/snapshot.rsc` in the data directory, readable only by the node's user. With [encryption at rest](OPERATIONS.md#encryption-at-rest) it is encrypted like the other stored data. It is written as `snapshot.rsc.tmp`, flushed and renamed, so a crash at any moment leaves the snapshot before. While both exist they need space for two. A snapshot is not begun when the disk has less free space than the cache uses in memory plus 64 MiB. Writing in the background is limited to `cache_snapshot_max_mb_per_s`.
+
+**At start.** Loading begins after streams and queues are recovered, in the background, and they are served meanwhile. Until it is done, cache commands answer `LOADING`, `PING` too, as in Redis. Client libraries know this error, and `PING` is a good readiness probe for the cache. The HTTP API answers 503. Expired keys are skipped. The memory limit applies: keys are evicted by `cache_eviction_policy` as they would be by writes, and how recently or how often they were used is part of the snapshot. With `noeviction` loading stops at the limit and a warning says how many keys were left out. Encodings are chosen again by the current limits. The number of shards and `cache_threading` may differ from the node that wrote it.
+
+**A damaged file** is refused as a whole. Every block has a checksum and its place in the file. The log says `the cache snapshot is damaged or of another version and was refused`, the file is renamed to `snapshot.rsc.refused`, and the node starts with an empty cache.
+
+**At shutdown** the snapshot is written last, after streams and queues are on disk, without pauses or rate limit, and only if something changed since the last one. A large cache makes the stop take longer. The systemd unit gives a node 60 seconds (`TimeoutStopSec`). If that is not enough, the node is killed and the snapshot before remains. A node that is stopped while it is still loading keeps the file it was loading.
+
+**Backups** (`rstratix backup`) leave the snapshot out. Next to a database that went on, the values of the day of the backup would be wrong.
+
 ## Authentication and permissions
 
 The cache follows the broker port's authentication policy (`auth_required`, or the `broker` surface policy).
@@ -107,7 +166,7 @@ The cache follows the broker port's authentication policy (`auth_required`, or t
 |---|---|
 | `cache.read` | reads (`GET`, `MGET`, `EXISTS`, `TTL`, `SCAN`, ...) |
 | `cache.write` | writes and deletes; implies `cache.read` |
-| `cache.admin` | `FLUSHALL`, `FLUSHDB`, `CONFIG SET`, `CONFIG RESETSTAT` |
+| `cache.admin` | `FLUSHALL`, `FLUSHDB`, `SAVE`, `BGSAVE`, `LASTSAVE`, `CONFIG SET`, `CONFIG RESETSTAT` |
 
 The built-in role `cache_client` grants `cache.read` and `cache.write`; `operations` and administrators have all three. Create an application token with:
 
@@ -123,7 +182,7 @@ All endpoints need the capabilities above, with the same token or dashboard sess
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/v1/cache` | statistics: keys, memory, hits, misses, hit ratio, evictions, expirations, connections |
+| `GET /api/v1/cache` | statistics: keys, memory, hits, misses, hit ratio, evictions, expirations, connections, the last snapshot |
 | `GET /api/v1/cache/keys?match=user:*&count=100&cursor=0` | scan keys; repeat with the returned `cursor` until it is `"0"` |
 | `GET /api/v1/cache/keys/<key>` | `{"key", "ttl_ms", "value"}` (`value_base64` when the value is not UTF-8); `?raw=true` returns the bytes with an `X-RStratix-TTL-Ms` header |
 | `PUT /api/v1/cache/keys/<key>` | JSON body `{"value": "...", "ttl_ms": 60000, "nx": false, "xx": false}`, or any other content type as the raw value (`?ttl_ms=`). An unmet `nx`/`xx` condition returns 409. |
@@ -153,6 +212,10 @@ Every setting has a default. Settings marked "runtime" also change with `rstrati
 | `cache_threading` | `auto` | no | `single`, `multi` or `auto`, see [Threading modes](#threading-modes) |
 | `cache_shards` | `0` | no | shards (0 = auto: a power of two, at least 64 and eight per CPU; 16 with `single`) |
 | `cache_io_threads` | `0` | no | event loops serving cache connections, one thread each (0 = one per core of the node's budget): the number with `multi`, the most with `auto`. They start with the first Redis-protocol connection; broker connections keep `io_threads` |
+| `cache_snapshot_interval_s` | `0` | yes | seconds from the end of one snapshot to the next, if anything changed (0 = no timer), see [Snapshots](#snapshots) |
+| `cache_snapshot_on_shutdown` | `false` | yes | write a snapshot when the node stops cleanly |
+| `cache_snapshot_load` | `true` | no | fill the cache from the snapshot at start, if there is one |
+| `cache_snapshot_max_mb_per_s` | `200` | yes | how fast a snapshot is written in the background, MB/s (0 = no limit); `SAVE` and the one at shutdown have none |
 
 The cache's memory is reported separately: the resource manager's `memory_pct` excludes it, and `cache_bytes` shows it. This keeps a full cache from looking like broker memory pressure.
 
@@ -202,8 +265,12 @@ The cache's memory is reported separately: the resource manager's `memory_pct` e
 | `rstratix_cache_threads` (event loops in use) | gauge |
 | `rstratix_cache_pubsub_channels`, `rstratix_cache_pubsub_patterns` | gauge |
 | `rstratix_cache_pubsub_published_total` | counter |
+| `rstratix_cache_snapshots_total`, `rstratix_cache_snapshot_failures_total` | counter |
+| `rstratix_cache_snapshot_timestamp_seconds` (when the last complete one began; 0 = there is none) | gauge |
+| `rstratix_cache_snapshot_in_progress`, `rstratix_cache_snapshot_duration_seconds`, `rstratix_cache_snapshot_bytes`, `rstratix_cache_snapshot_keys` | gauge |
+| `rstratix_cache_loading`, `rstratix_cache_loaded_keys` | gauge |
 
-`INFO` returns the usual Redis sections (`server`, `clients`, `memory`, `stats`, `keyspace`), so Redis exporters and dashboards also read it.
+`INFO` returns the usual Redis sections (`server`, `clients`, `memory`, `persistence`, `stats`, `keyspace`), so Redis exporters and dashboards also read it.
 
 
 ## Design

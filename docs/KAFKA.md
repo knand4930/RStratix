@@ -175,7 +175,7 @@ permission.
   when a password is set and at the next password login of an existing user. A verifier is
   cheaper to attack than the Argon2id hash if the user file is stolen; that is why SCRAM
   is off by default. Users of a static `auth_file` cannot use SCRAM.
-- `SASL/OAUTHBEARER` (on the development branch for 0.19): JWT access tokens of the issuer in
+- `SASL/OAUTHBEARER` (since 0.19): JWT access tokens of the issuer in
   `oidc_issuer`, see [OPERATIONS.md](OPERATIONS.md#login-through-openid-connect). Offered only
   when an issuer is configured. The answer to a login tells the client how long it lasts, and
   clients that support it (KIP-368) log in again on the open connection before that; other
