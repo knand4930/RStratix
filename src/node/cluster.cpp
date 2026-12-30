@@ -44,7 +44,7 @@ std::string hmac_hex(const std::string& key, const std::string& data) {
 }
 json::object principal_to_json(const auth::Principal& p) {
   return json::object{{"name", p.name},       {"roles", jsonu::to_array(p.roles)}, {"perms", p.perms.to_json()},
-                      {"tenant", p.tenant},   {"method", p.method},                {"token_id", p.token_id},
+                      {"tenant", p.tenant},   {"confined", p.confined},            {"method", p.method}, {"token_id", p.token_id},
                       {"clusters", jsonu::to_array(p.clusters)}, {"nodes", jsonu::to_array(p.nodes)}};
 }
 auth::Principal principal_from_json(const json::object& o) {
@@ -53,6 +53,7 @@ auth::Principal principal_from_json(const json::object& o) {
   p.roles = jsonu::strs(o, "roles");
   p.perms = auth::Permissions::from_json(jsonu::obj(o, "perms"));
   p.tenant = jsonu::str(o, "tenant");
+  p.confined = jsonu::boolean(o, "confined", false);
   p.method = jsonu::str(o, "method");
   p.token_id = jsonu::str(o, "token_id");
   p.clusters = jsonu::strs(o, "clusters");
@@ -504,6 +505,11 @@ Result<json::value> ClusterAgent::forward(const std::string& node, const auth::P
 
 Result<json::value> ClusterAgent::on_forwarded(const json::object& msg) {
   auto p = principal_from_json(jsonu::obj(msg, "principal"));
+  if (!p.confined) {  // also from a node that does not say so (up to 0.18)
+    auto c = rt_.broker().tenants().confines(p.tenant);
+    if (!c) return std::unexpected(c.error());
+    p.confined = *c;
+  }
   p.method = "cluster:" + jsonu::str(msg, "from") + "/" + p.method;
   auto c = jsonu::obj(msg, "ctx");
   AdminContext ctx{jsonu::str(c, "trace_id"), jsonu::str(c, "request_id"), jsonu::str(c, "peer_ip"), jsonu::str(c, "channel")};
