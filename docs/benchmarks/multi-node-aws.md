@@ -438,3 +438,31 @@ Speed of a queue: 465,000 messages/s published in batches; one at a time p50 2.8
 336,000/s consumed and acknowledged. The control-plane checks passed 19 of 19.
 
 **Not covered:** these runs take minutes. The new code has had no 24-hour run.
+
+## A dead machine replaced by itself, and a backup under load (0.19, 2026-12-30)
+
+With the code of 0.19 before its release (`591a2ed`): three nodes and a spare (m7a.medium, all in one zone), a fifth
+machine for the clients. All nodes had `replication_replace_after_ms = 60000`, the spare `replication_spare = true`.
+
+Each run took about four minutes, with two publishers on a replicated queue, two on a replicated stream and one worker, about
+1,700 messages a second together:
+
+1. An online backup of one node.
+2. A power cut of the machine that led the queue. Its service was switched off, so it never came back.
+3. Nobody did anything. The spare had to take its place.
+4. A second online backup, copied to the dead machine after it had started again, and restored there as a new cluster.
+5. Every message read from both clusters and compared with a list of what had been confirmed, and when.
+
+| | Result |
+|---|---|
+| Replaced without a command | 6 of 6 runs; the spare was a full member 65–70 s after the power cut, so 5–10 s after the limit |
+| Confirmed messages missing after the replacement | 0 of 2,510,187 |
+| Longest pause in writes | 2.5–3.5 s, from the power cut |
+| Backups | 12 made, up to 161 MB in under a second; the second one of each run was verified, 6 of 6 intact |
+| Restored from the second backup | 5 of 5: everything confirmed before the backup was there |
+| Doubled or damaged messages | 0 in both clusters |
+
+In one more run the restore could not be checked, and another one was not valid: the cloud provider took a machine back.
+
+**Not covered:** more than 161 MB per node, so the time to copy a large replica to the spare and what that costs the running load; machines
+in several zones; encrypted nodes.
