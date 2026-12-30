@@ -70,7 +70,7 @@ jobs:
     needs: series
     runs-on: ubuntu-24.04
     strategy:
-      fail-fast: true
+      fail-fast: false   # one failure must not hide the results of the other releases
       matrix:
         series: ${{ fromJSON(needs.series.outputs.list) }}
     container: ubuntu:${{ matrix.series }}
@@ -95,7 +95,13 @@ jobs:
         run: |
           cmake -S . -B build-test -DCMAKE_BUILD_TYPE=Release -DRSTRATIX_FETCH_BOOST=OFF -DRSTRATIX_BUILD_EXAMPLES=OFF
           cmake --build build-test --target rstratix_tests -j"$(nproc)"
-          build-test/rstratix_tests
+          # sh has no pipefail: the exit code goes through a file. Each failed test becomes an
+          # annotation, which anyone can read on the run's page without the full log.
+          echo 1 > build-test/exit
+          { build-test/rstratix_tests && echo 0 > build-test/exit; } 2>&1 | tee build-test/tests.log
+          awk '/^  FAIL  / { name = substr($0, 9); getline; sub(/^ +/, "")
+                             print "::error title=failed test::" name ": " $0 }' build-test/tests.log
+          exit "$(cat build-test/exit)"
 
   upload:
     needs: [series, test]
@@ -187,7 +193,17 @@ jobs:
             (cd "$src" && dpkg-buildpackage -S -d -us -uc)
             changes=$(ls "$RUNNER_TEMP/src-$s"/rstratix_*_source.changes)
             debsign -k "$FPR" "$changes"
-            dput "$PPA" "$changes"
+            # The transfer to Launchpad can break off. Sending again is safe: the
+            # .changes file goes last, and Launchpad ignores files without one.
+            sent=0
+            for try in 1 2 3 4 5; do
+              if timeout 180 dput -f "$PPA" "$changes" > "$RUNNER_TEMP/dput.log" 2>&1; then sent=1; fi
+              cat "$RUNNER_TEMP/dput.log"
+              [ "$sent" = 0 ] || break
+              echo "::warning::upload of $pkgver, attempt $try failed: $(tail -n 1 "$RUNNER_TEMP/dput.log")"
+              sleep $((try * 20))
+            done
+            [ "$sent" = 1 ] || { echo "::error::$pkgver could not be sent to $PPA" >&2; exit 1; }
             uploaded=$((uploaded + 1))
           done
           echo "::notice::uploaded $uploaded source package(s) to $PPA"
