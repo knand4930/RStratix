@@ -1184,6 +1184,7 @@ class Conn final : public net::SessionBase {
       if (auto r = ts.check(principal_.tenant, "storage_bytes", ts.usage(principal_.tenant).storage_bytes, bytes); !r)
         co_return slot.fail(ec::policy_violation, r.error().message);
     }
+    if (auto no = s->write_refusal()) co_return slot.fail(code_of(*no), no->message);
     for (auto& b : batches) {
       if (closed_) co_return slot.fail(ec::unknown, "closed");
       if (b.transactional) {

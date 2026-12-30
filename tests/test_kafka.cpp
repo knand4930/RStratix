@@ -706,6 +706,29 @@ TEST("kafka/offsets are shared with RStratix's own groups") {
   CHECK_EQ(c.commit("g", 5, "ghost", "s", 1), ec::unknown_member);
 }
 
+TEST("kafka/a copy of another cluster's stream takes no records until it is promoted") {
+  KServer srv;
+  Kc c(srv.port());
+  StreamConfig sc;
+  sc.name = "copy";
+  sc.mirror = "dr";
+  REQUIRE_OK(srv.broker->create_stream(sc));
+  Message m;
+  m.payload = "copied";
+  REQUIRE_OK(srv.broker->stream("copy")->mirror_append("dr", 0, 0, 0, 1, {m}));
+  CHECK_EQ(c.produce("copy", 0, batch(recs("a", 1))).code, ec::policy_violation);
+  Producer p;
+  std::tie(p.pid, p.epoch) = c.init("tx");
+  p.txn = true;
+  p.seq = 0;
+  CHECK_EQ(c.add_partition("tx", p, "copy", 0), 0);
+  CHECK_EQ(c.produce("copy", 0, batch(recs("x", 2), p), "tx").code, ec::policy_violation);
+  CHECK_EQ(c.fetch("copy", 0, 0).values(), "copied");
+  CHECK_EQ(REQUIRE_OK(srv.broker->promote_stream("copy")), 1u);
+  CHECK_EQ(c.produce("copy", 0, batch(recs("a", 1))).base, 1);
+  CHECK(!srv.broker->stream("copy")->mirror_append("dr", 0, 0, 2, 3, {}));
+}
+
 TEST("kafka/authentication: SASL/PLAIN, permissions, refused logins") {
   rtest::TempDir d;
   auto file = d.path / "users.json";

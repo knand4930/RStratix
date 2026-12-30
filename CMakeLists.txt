@@ -156,6 +156,7 @@ add_library(rstratix_server_lib
   src/node/online_backup.cpp
   src/node/transactions.cpp
   src/node/federation.cpp
+  src/node/mirror.cpp
 )
 target_link_libraries(rstratix_server_lib PUBLIC rstratix_core rstratix_client OpenSSL::SSL OpenSSL::Crypto PRIVATE rstratix_options)
 
@@ -254,6 +255,7 @@ if(RSTRATIX_BUILD_TESTS)
     tests/test_raft.cpp
     tests/test_raft_group.cpp
     tests/test_federation.cpp
+    tests/test_mirror.cpp
     tests/test_schema.cpp
     tests/test_tenants.cpp
     tests/test_replicated_stream.cpp

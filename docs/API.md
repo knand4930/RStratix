@@ -210,6 +210,8 @@ is checked against the caller's permissions and audit-logged.
 | `replication.transfer` | `name`, `to` (replica id) | manage(name); sent to the queue's leader |
 | `federation.create` / `federation.delete` | `config` / `name` | manage(destination). See [FEDERATION.md](FEDERATION.md) |
 | `federation.status` / `federation.list` | | messaging read |
+| `federation.promote` | `stream`, or `link`, or `"all": true` | manage on each stream. Ends the copying of a [mirror link](FEDERATION.md#a-standby-cluster-mirror-mode) and opens the copies for writing. Returns `promoted`, `failed` and `ms`, or `already` for a stream promoted before |
+| `federation.source` | `streams` (patterns) | consume, manage or messaging read on each stream; others are left out. Used by mirror links: settings, offsets and group positions of the streams on this node |
 | `tenant.create` / `tenant.update` / `tenant.delete` | `name`, `quotas`, `description`, `purge` | admin. See [TENANTS.md](TENANTS.md) |
 | `tenant.info` / `tenant.list` | `name` | admin, messaging read, or the tenant's own principal (`info`) |
 | `schema.register` / `schema.delete` / `schema.config` (set) | `subject`, `schema`, `version`, `permanent`, `compatibility`, `max_versions` | manage(subject). See [SCHEMAS.md](SCHEMAS.md) |

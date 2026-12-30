@@ -125,6 +125,11 @@ class Broker {
   Result<void> update_stream(const StreamConfig& cfg, bool replicated = false);
   Result<void> delete_stream(const std::string& name, bool replicated = false);
   Result<void> purge_stream(const std::string& name);
+  // A copy of another cluster's stream (StreamConfig::mirror) that only this node has: new
+  // settings from its source, and its promotion to an ordinary stream, on disk when this
+  // returns; the new epoch. Copies on several nodes: Replication.
+  Result<void> update_mirror(const StreamConfig& cfg);
+  Result<std::uint64_t> promote_stream(const std::string& name);
   std::shared_ptr<Stream> stream(const std::string& name) const;
   std::vector<std::shared_ptr<Stream>> streams() const;
   Result<PublishAck> publish_stream(const std::string& stream, Message m, std::optional<std::uint32_t> partition);
@@ -260,6 +265,7 @@ class Broker {
   storage::LogConfig log_defaults() const;
   Result<void> check_tier(const StreamConfig& cfg) const;
   Result<void> open_stream_locked(const StreamConfig& cfg);
+  Result<void> change_stream(const std::shared_ptr<Stream>& s, const StreamConfig& cfg, bool checked);
   Result<void> open_queue_locked(const QueueConfig& cfg);
   void wire_queue(const std::shared_ptr<Queue>& q);
   void add_capture_locked(const std::string& target, const std::vector<std::string>& filters);

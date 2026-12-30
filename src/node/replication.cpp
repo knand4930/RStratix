@@ -76,9 +76,9 @@ bool is_host_port(std::string_view a) {
 
 constexpr std::uint64_t kMetaGroup = 1;
 constexpr std::uint64_t kQueueGroupBase = 1000;  // queue / stream group id = metadata index + base
-enum : std::uint8_t { kToPublish = 1, kToTruncate = 2, kToPurge = 3, kToTxn = 4 };  // requests to the leader of some partitions
+enum : std::uint8_t { kToPublish = 1, kToTruncate = 2, kToPurge = 3, kToTxn = 4, kToMirror = 5, kToMirrorEnd = 6, kToPromote = 7 };  // requests to the leader of some partitions
 enum : std::uint8_t { kPublish = 1, kSettle = 2, kRetry = 3, kTxn = 4, kPurge = 5 };
-enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5, kSTxn = 6 };  // stream groups
+enum : std::uint8_t { kSPublish = 1, kSCommit = 2, kSDropGroup = 3, kSTruncate = 4, kSConfig = 5, kSTxn = 6, kSMirror = 7, kSMirrorEnd = 8 };  // stream groups
 constexpr std::uint8_t kStreamManifest = 1;
 constexpr std::uint8_t kManifest = 0xFF;  // snapshot = manifest; data is pulled in chunks
 constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kStateReq = 4, kAddress = 5, kAskReq = 6, kAskResp = 7, kPartReq = 8, kTxnAskReq = 9, kLevelReq = 10, kRebalance = 11, kDefsReq = 12, kSpare = 13;  // transport side channels
@@ -88,7 +88,8 @@ constexpr std::uint64_t kFetchReq = 1, kFetchResp = 2, kStreamFetchReq = 3, kSta
 // it, and applies it once a newer version runs. Versions before 0.19 skip.
 // 2: changing and emptying queues, shared exchanges and definitions (0.18).
 // 3: the level itself (0.19).
-constexpr std::uint64_t kEntryLevel = 3;
+// 4: copies of another cluster's streams, and the links that keep them.
+constexpr std::uint64_t kEntryLevel = 4, kMirrorLevel = 4;
 [[noreturn]] void unknown_entry(const std::string& what, const std::string& kind) {
   throw std::runtime_error(std::format("{} has an entry of a kind this version does not know ({}): install the version of the other nodes. Nothing is skipped or lost", what, kind));
 }
@@ -487,6 +488,7 @@ struct StreamSM final : raft::StateMachine {
   // ---- strand state
   std::vector<std::uint64_t> next;  // per partition: where the next publish entry goes
   TxnMark txn_mark{0, 0};
+  std::uint64_t promoted = 0;       // a copy of another cluster's stream: entries of older epochs come too late
   std::uint64_t source = 0;         // replica that took the installed snapshot
   std::atomic<bool> synced{true}, started{false}, stopping{false};
   std::map<std::uint64_t, std::vector<std::uint64_t>> results;  // raft index -> offsets, leader only
@@ -584,9 +586,33 @@ struct StreamSM final : raft::StateMachine {
       }
     } else if (op == kSConfig) {
       apply_config(r.str());
+    } else if (op == kSMirror) {
+      apply_mirror(e, r);
+    } else if (op == kSMirrorEnd) {
+      promoted = std::max(promoted, r.varint());
     } else {
       unknown_entry("stream " + name, std::to_string(op));
     }
+  }
+  // Decided from the log alone, so that every copy decides the same, also in a replay.
+  void apply_mirror(const raft::Entry& e, Reader& r) {
+    auto epoch = r.varint();
+    auto p = static_cast<std::uint32_t>(r.varint());
+    auto from = r.varint(), to = r.varint();
+    std::vector<Message> ms(r.varint());
+    for (auto& m : ms) m = decode_message(r);
+    bool ok = epoch >= promoted && from == next_of(p) && to >= from;
+    if (ok) {
+      grow(p + 1);
+      next_of(p) = to;
+      auto local = s->end_offset(p);
+      if (from > local) pull(p, from), local = from;
+      if (to > local) {  // else: stored before a restart
+        std::erase_if(ms, [&](auto& m) { return m.offset < local; });
+        s->apply_mirror(p, std::move(ms), to);
+      }
+    }
+    if (is_leader) results[e.index] = {ok ? to : Replication::kTxnApplied};
   }
   // The groups of a stream do not wait for each other: records of a new partition can come
   // before the change that added it.
@@ -608,6 +634,7 @@ struct StreamSM final : raft::StateMachine {
     // An old change replayed after a restart may ask for fewer partitions than the copy
     // already has; the later one that added them follows in the log.
     if (cfg->partitions < s->partition_count()) return;
+    if (cfg->epoch < s->config().epoch) return;  // from before a promotion
     if (auto u = broker->update_stream(*cfg, true); !u)
       log::emit(log::Level::error, "replication", "stream configuration change failed on this replica", {{"stream", name}, {"error", u.error().message}});
   }
@@ -644,6 +671,7 @@ struct StreamSM final : raft::StateMachine {
     }
     w.varint(txn_mark.first);
     w.varint(txn_mark.second);
+    w.varint(promoted);
     return out;
   }
   void restore(const std::string& data) override {
@@ -675,6 +703,7 @@ struct StreamSM final : raft::StateMachine {
       p.ts = r.svarint();
     }
     if (r.remaining()) txn_mark.first = r.varint(), txn_mark.second = r.varint();
+    if (r.remaining()) promoted = r.varint();
     s->import_producers(ps, dups);
     synced = false;
     // At startup other replicas may not be reachable yet, and the caller must not wait
@@ -1366,6 +1395,9 @@ struct Replication::Impl : std::enable_shared_from_this<Replication::Impl> {
   void on_part_request(std::uint64_t from, std::string_view bytes);
   void truncate(const std::shared_ptr<StreamReplica>& home, const std::vector<std::pair<std::uint32_t, std::uint64_t>>& upto, Replication::Done done);
   void purge_part(const std::shared_ptr<StreamReplica>& rep, Replication::Done done);
+  void propose_mirror(const std::shared_ptr<StreamReplica>& rep, std::string entry, Replication::Done done);
+  void promote(const std::shared_ptr<StreamReplica>& home, Replication::Done done);  // on its leader
+  std::map<std::string, json::object> fed_links;  // mu: metadata state
   void balance();
   void balance_all();
   std::atomic<std::int64_t> rebalance_until{0};  // replicas.rebalance was asked for
@@ -1634,6 +1666,11 @@ void MetaSM::apply(const raft::Entry& e) {
       r->outcomes.insert_or_assign(e.index, std::move(out));
       if (r->outcomes.size() > 256) r->outcomes.erase(r->outcomes.begin());  // nobody asked: the leadership moved
     }
+  } else if (op == "federation.link") {
+    auto* l = v.if_contains("link");
+    std::lock_guard lk(r->mu);
+    if (l && l->is_object()) r->fed_links[jsonu::str(v, "name")] = l->get_object();
+    else r->fed_links.erase(jsonu::str(v, "name"));
   } else if (op == "replicas") {
     r->set_members(jsonu::num<std::uint64_t>(v, "epoch", 0), jsonu::obj(v, "replicas"));
   } else if (op == "level") {
@@ -1682,12 +1719,18 @@ std::string MetaSM::snapshot() {
     for (auto& [_, x] : r->shared_exchanges) xs.push_back(json::object{{"config", x.config}, {"bindings", json::array(x.bindings.begin(), x.bindings.end())}});
     all["exchanges"] = std::move(xs);
   }
+  if (!r->fed_links.empty()) {
+    json::object ls;
+    for (auto& [n, l] : r->fed_links) ls[n] = l;
+    all["links"] = std::move(ls);
+  }
   if (r->shares_definitions) all["definitions"] = json::object{{"tenants", r->shared_tenants.definitions()}, {"schemas", r->shared_schemas.definitions()}};
   return json::serialize(all);
 }
 
 void MetaSM::restore(const std::string& data) {
   json::array a, xs;
+  json::object ls;
   std::uint64_t level = 0;
   try {
     auto v = json::parse(data);
@@ -1697,6 +1740,7 @@ void MetaSM::restore(const std::string& data) {
       if (level > r->own_level) r->set_level(level);  // throws
       r->set_members(jsonu::num<std::uint64_t>(o, "epoch", 0), jsonu::obj(o, "replicas"));
       a = o.at("resources").as_array();
+      ls = jsonu::obj(o, "links");
       if (auto* x = o.if_contains("exchanges")) xs = x->as_array();
       if (auto* x = o.if_contains("definitions")) {
         r->shared_tenants.replace(jsonu::obj(x->as_object(), "tenants"));
@@ -1732,6 +1776,9 @@ void MetaSM::restore(const std::string& data) {
       if (auto it = next.find(k); it == next.end() || it->second.group != res.group) gone.push_back(res);
     r->meta_state = next;
     r->shared_exchanges = std::move(exchanges);
+    r->fed_links.clear();
+    for (auto& [n, l] : ls)
+      if (l.is_object()) r->fed_links[std::string(n)] = l.get_object();
   }
   if (!live) return;
   for (auto& g : gone) r->close(g.stream, g.name);
@@ -2655,6 +2702,12 @@ void Replication::start() {
   std::filesystem::create_directories(I.o.dir);
   I.load_base_voters();
   I.load_sharing();
+  {  // The metadata log can hold the credentials of federation links.
+    std::error_code ec;
+    auto meta = std::filesystem::path(I.o.dir) / "meta";
+    std::filesystem::create_directories(meta, ec);
+    std::filesystem::permissions(meta, std::filesystem::perms::owner_all, ec);
+  }
   I.net = std::make_unique<Pool>(2);
   I.raftp = std::make_unique<Pool>(std::max(2, I.o.threads));
   I.metap = std::make_unique<Pool>(1);
@@ -3391,6 +3444,14 @@ void Replication::Impl::on_part_request(std::uint64_t from, std::string_view byt
         self->propose_stream(rep, std::move(d), [reply](Result<void> a) { a ? reply(std::string()) : reply(std::unexpected(a.error())); });
       } else if (op == kToPurge) {
         self->purge_part(rep, [reply](Result<void> a) { a ? reply(std::string()) : reply(std::unexpected(a.error())); });
+      } else if (op == kToMirror || op == kToMirrorEnd) {
+        std::string d(1, static_cast<char>(op == kToMirror ? kSMirror : kSMirrorEnd));
+        d += req.substr(req.size() - r.remaining());
+        auto done = [reply](Result<void> a) { a ? reply(std::string()) : reply(std::unexpected(a.error())); };
+        if (op == kToMirror) self->propose_mirror(rep, std::move(d), done);
+        else self->propose_stream(rep, std::move(d), done);
+      } else if (op == kToPromote) {
+        self->promote(home, [reply](Result<void> a) { a ? reply(std::string()) : reply(std::unexpected(a.error())); });
       } else {
         reply(err(Errc::invalid_argument, "unknown request to a partition's leader"));
       }
@@ -3740,6 +3801,7 @@ std::optional<Result<json::value>> Replication::Impl::stream_admin(const auth::P
     if (auto s = broker.stream(name)) {
       if (!find_stream(name)) return Out(err(Errc::already_exists, "stream " + name + " already exists (not replicated)"));
       c->replicas = s->config().replicas;  // made when the cluster had another size: still the same stream
+      c->mirror = s->config().mirror, c->epoch = s->config().epoch;  // not a setting
       if (s->config().to_json() == c->to_json()) return ok();
       return Out(err(Errc::already_exists, "stream " + name + " already exists with a different configuration"));
     }
@@ -3826,6 +3888,7 @@ std::optional<Result<json::value>> Replication::Impl::stream_admin(const auth::P
   }
   if (op == "stream.purge") {
     if (auto no = manage(name)) return no;
+    if (auto no = rep->sm->s->write_refusal()) return Out(std::unexpected(*no));
     if (rep->sm->s->config().deny_purge) return Out(err(Errc::forbidden, "stream has deny_purge set"));
     if (!rep->sm->serving()) return Out(std::unexpected(stream_not_leader(name, *rep)));
     for (std::uint32_t k = 0; k < rep->leaders(); ++k) {
@@ -3843,6 +3906,9 @@ std::optional<Result<json::value>> Replication::Impl::stream_admin(const auth::P
     auto c = StreamConfig::from_json(cfg);
     if (!c) return Out(std::unexpected(c.error()));
     auto cur = rep->sm->s->config();
+    if (!cur.mirror.empty())
+      return Out(err(Errc::rejected, "stream " + name + " is a copy kept by the federation link " + cur.mirror + ": its settings follow the source until it is promoted"));
+    c->mirror.clear(), c->epoch = cur.epoch;
     if (c->subjects.empty()) c->subjects = {name};
     if (!cfg.contains("replicas")) c->replicas = cur.replicas;
     if (!cfg.contains("leaders")) c->leaders = cur.leaders;
@@ -3967,6 +4033,130 @@ void Replication::apply_transactions(const TxnTarget& to, std::uint64_t log, std
 std::uint64_t Replication::stream_group(const std::string& stream) const {
   auto rep = impl_->find_stream(stream);
   return rep ? rep->group_id : 0;
+}
+
+// ------------------------------------------------------------------ copies of another cluster's streams
+void Replication::Impl::propose_mirror(const std::shared_ptr<StreamReplica>& rep, std::string entry, Replication::Done done) {
+  if (!rep->sm->serving()) return done(std::unexpected(stream_not_leader(rep->sm->name, *rep)));
+  rep->group->propose(std::move(entry), [done = std::move(done), rep, self = shared_from_this()](const raft::Result& r) {
+    auto& sm = *rep->sm;
+    auto it = r.ok() ? sm.results.find(r.index) : sm.results.end();
+    if (it == sm.results.end()) return done(std::unexpected(write_error("stream " + sm.name, r, self->client_addr(r.leader))));
+    bool stored = it->second.front() != Replication::kTxnApplied;
+    sm.results.erase(it);
+    if (stored) return done({});
+    done(err(Errc::conflict, "stream " + sm.name + ": the copy ends elsewhere, or was promoted; nothing was stored"));
+  });
+}
+
+// First every group stops taking what a link still sends, then the stream opens for writing.
+// When this fails in between, the stream stays closed for both, and the call is repeated.
+void Replication::Impl::promote(const std::shared_ptr<StreamReplica>& home, Replication::Done done) {
+  auto cfg = home->sm->s->config();
+  if (!home->sm->serving()) return done(std::unexpected(stream_not_leader(home->sm->name, *home)));
+  if (cfg.mirror.empty()) return done({});
+  cfg.mirror.clear();
+  ++cfg.epoch;
+  std::string config;
+  Writer c(config);
+  c.u8(kSConfig);
+  c.str(json::serialize(cfg.to_json()));
+  struct All {
+    std::mutex mu;
+    std::size_t left;
+    std::optional<Error> error;
+  };
+  auto all = std::make_shared<All>();
+  all->left = home->leaders();
+  auto one = [all, home, config = std::move(config), done = std::move(done), self = shared_from_this()](Result<void> r) {
+    std::unique_lock lk(all->mu);
+    if (!r && !all->error) all->error = r.error();
+    if (--all->left) return;
+    lk.unlock();
+    if (all->error) return done(std::unexpected(*all->error));
+    self->propose_stream(home, config, done);
+  };
+  for (std::uint32_t k = 0; k < home->leaders(); ++k) {
+    auto g = group_of(home, k);
+    std::string body;
+    Writer(body).varint(cfg.epoch);
+    if (g->sm->serving()) propose_stream(g, std::string(1, static_cast<char>(kSMirrorEnd)) + body, one);
+    else to_leader(g, kToMirrorEnd, [&](Writer& w) { w.raw(body); }, [one](Result<std::string> a) { a ? one({}) : one(std::unexpected(a.error())); });
+  }
+}
+
+void Replication::mirror_append(const std::string& stream, MirrorBatch b, Done done) {
+  auto home = impl_->find_stream(stream);
+  if (!home) return done(err(Errc::not_found, "unknown replicated stream " + stream));
+  if (auto r = impl_->level_reached("a mirror link", kMirrorLevel); !r) return done(std::move(r));
+  auto body = [&](Writer& w) {
+    w.varint(b.epoch);
+    w.varint(b.partition);
+    w.varint(b.from);
+    w.varint(b.to);
+    w.varint(b.ms.size());
+    for (auto& m : b.ms) encode_message(w, m);
+  };
+  auto g = group_of(home, b.partition);
+  if (g->sm->serving()) {
+    std::string d;
+    Writer w(d);
+    w.u8(kSMirror);
+    body(w);
+    return impl_->propose_mirror(g, std::move(d), std::move(done));
+  }
+  impl_->to_leader(g, kToMirror, body, [done = std::move(done)](Result<std::string> a) { a ? done({}) : done(std::unexpected(a.error())); });
+}
+
+void Replication::mirror_offset(const std::string& link, const std::string& group, const std::string& stream, std::uint32_t partition,
+                                std::uint64_t offset, Done done) {
+  auto home = impl_->find_stream(stream);
+  if (!home) return done(err(Errc::not_found, "unknown replicated stream " + stream));
+  if (!home->sm->serving()) return done(std::unexpected(impl_->stream_not_leader(stream, *home)));
+  std::string d;
+  Writer w(d);
+  w.u8(kSCommit);
+  w.str(group);
+  w.varint(partition);
+  w.varint(offset);
+  home->group->propose(std::move(d), [done = std::move(done), stream, self = impl_](const raft::Result& r) {
+    r.ok() ? done({}) : done(std::unexpected(write_error("stream " + stream, r, self->client_addr(r.leader))));
+  }, [s = home->sm->s, link] { return s->config().mirror == link; });
+}
+
+Result<void> Replication::mirror_config(const StreamConfig& cfg) {
+  auto home = impl_->find_stream(cfg.name);
+  if (!home) return err(Errc::not_found, "unknown replicated stream " + cfg.name);
+  std::string d;
+  Writer w(d);
+  w.u8(kSConfig);
+  w.str(json::serialize(cfg.to_json()));
+  return impl_->wait([&](Done done) { impl_->propose_stream(home, std::move(d), std::move(done)); });
+}
+
+Result<void> Replication::promote_stream(const std::string& stream) {
+  auto home = impl_->find_stream(stream);
+  if (!home) return err(Errc::not_found, "unknown replicated stream " + stream);
+  return impl_->wait([&](Done done) {
+    if (home->sm->serving()) return impl_->promote(home, std::move(done));
+    impl_->to_leader(home, kToPromote, [](Writer&) {}, [done = std::move(done)](Result<std::string> a) { a ? done({}) : done(std::unexpected(a.error())); });
+  });
+}
+
+Result<void> Replication::put_link(const std::string& name, const json::value& link) {
+  auto& I = *impl_;
+  if (auto r = I.level_reached("a mirror link", kMirrorLevel); !r) return r;
+  return I.wait([&](Done d) {
+    if (!I.meta_sm.is_leader) return d(std::unexpected(not_leader_error("the cluster metadata", I.meta_sm.leader, I.client_addr(I.meta_sm.leader))));
+    I.meta->propose(json::serialize(json::object{{"op", "federation.link"}, {"name", name}, {"link", link}}), [d, self = impl_](const raft::Result& r) {
+      r.ok() ? d({}) : d(std::unexpected(write_error("the cluster metadata", r, self->client_addr(r.leader))));
+    });
+  });
+}
+
+std::map<std::string, json::object> Replication::links() const {
+  std::lock_guard lk(impl_->mu);
+  return impl_->fed_links;
 }
 
 void Replication::set_request_handler(Request h, Service s) {

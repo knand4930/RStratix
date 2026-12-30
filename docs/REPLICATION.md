@@ -519,7 +519,8 @@ Since 0.19 the replicas agree on a **feature level**: the entries that all of th
 `feature_level` in `rsxctl replicas` shows it, `supported_level` what this node could do.
 
 - It rises by itself once every replica runs the newer version and has said so. It never falls.
-- A change that needs a higher level is refused until then, with the reason.
+- A change that needs a higher level is refused until then, with the reason. Level 4 brings
+  [copies of another cluster's streams](FEDERATION.md#a-standby-cluster-mirror-mode).
 - **Once it has risen, an older version cannot join.** A new replica is given data only after it has
   confirmed the level.
 - **A node never skips an entry it does not know.** It stops the group concerned, without marking the entry as

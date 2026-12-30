@@ -100,7 +100,7 @@ Result<json::value> admin_call(Broker& b, const auth::Principal& who, const json
   if (cfg.empty() == false && name.empty()) name = jsonu::str(cfg, "name");
 
   if (!b.cluster_ready()) {  // reading is allowed
-    static const std::set<std::string_view> changes{"create", "update", "delete", "purge", "declare", "register", "share", "bind", "unbind", "transfer", "add", "remove"};
+    static const std::set<std::string_view> changes{"create", "promote", "update", "delete", "purge", "declare", "register", "share", "bind", "unbind", "transfer", "add", "remove"};
     if (changes.contains(std::string_view(op).substr(op.rfind('.') + 1)) || Broker::changes_definitions(op, req)) return std::unexpected(Broker::cluster_not_ready());
   }
   for (auto& ext : b.admin_extensions())
