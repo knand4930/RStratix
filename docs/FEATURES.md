@@ -28,7 +28,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Subject mapping / transforms | ● | – | ○ WASM | ○ Functions | – | ✅ `subject_map` processor | `pipeline` |
 | – | Subscription types exclusive / shared / failover / key_shared | – | – | – | ● | ○ | ✅ `exclusive`, queues, `failover` assignor, `key_shared` dispatch | `consumer_group`, `strategies` |
 | – | Single active consumer | – | – | – | ● | ● | ✅ | `strategies` |
-| – | In-memory cache, Redis protocol (strings, bitmaps and bit fields, hashes, lists, sets, sorted sets, HyperLogLog, geospatial, SORT, Pub/Sub, MULTI/EXEC/WATCH, blocking pops, TTL, LRU/LFU/TTL eviction, memory limit) | ○ KV bucket | – | – | – | – | ✅ on the broker port and `/api/v1/cache` ([CACHE.md](CACHE.md)); on the development branch for 0.19: [snapshots](CACHE.md#snapshots) for a warm restart, not durability | `cache/cache`, `cache/snapshot`, `cache/types`, `cache/resp`, `cache/algo`, `cache/pubsub` |
+| – | In-memory cache, Redis protocol (strings, bitmaps and bit fields, hashes, lists, sets, sorted sets, HyperLogLog, geospatial, SORT, Pub/Sub, MULTI/EXEC/WATCH, blocking pops, TTL, LRU/LFU/TTL eviction, memory limit) | ○ KV bucket | – | – | – | – | ✅ on the broker port and `/api/v1/cache` ([CACHE.md](CACHE.md)); in 0.19: [snapshots](CACHE.md#snapshots) for a warm restart, not durability | `cache/cache`, `cache/snapshot`, `cache/types`, `cache/resp`, `cache/algo`, `cache/pubsub` |
 
 ## 2. Delivery semantics and reliability
 
@@ -84,9 +84,9 @@ documented feature sets in general terms, not a version-by-version audit.
 | 30 | Geo-replication | ● | ○ | ● | ● | ○ | 🟡 through federation links; a standby cluster takes over with one command (0.19); no push mode, no automatic switch to another region, queues are not mirrored | `node/federation`, `node/mirror` |
 | 31 | High availability | ● | ● | ● | ● | ● | ✅ replicated queues and streams survive the loss of a whole machine (tested on three AWS machines in three zones: kills, partitions, power loss; [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md)); node failure detection and systemd restart. For how far this has been tested, see [PRODUCTION-READINESS.md](PRODUCTION-READINESS.md) | `raft`, `node/cluster` |
 | 32 | Leader election | ● Raft | ● KRaft | ● Raft | ● ZK/oxia | ● Raft | ✅ Raft election with pre-vote, check-quorum and leader lease; leads every replicated queue and stream and the cluster metadata | `raft`, `node/replication` |
-| 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer groups ✅; leaderships shared between the nodes on request or all the time ([0.18](REPLICATION.md#share-the-leaderships-between-the-nodes)); [which nodes hold a copy](REPLICATION.md#which-nodes-hold-a-copy), with zones, is chosen when it is created and changed by command (on `main`, for 0.19); copies do not move by themselves to a new node | `consumer_group`, `node/replication` |
+| 33 | Partition rebalancing | ● | ● | ● | ● | ○ | 🟡 consumer groups ✅; leaderships shared between the nodes on request or all the time ([0.18](REPLICATION.md#share-the-leaderships-between-the-nodes)); [which nodes hold a copy](REPLICATION.md#which-nodes-hold-a-copy), with zones, is chosen when it is created and changed by command (since 0.19); copies do not move by themselves to a new node | `consumer_group`, `node/replication` |
 | 34 | Automatic failover | ● | ● | ● | ● | ● | ✅ replicated queues: about 0.8 s after a kill of the leader on one host; 1.1–1.7 s on three machines, 1.6 s after a network partition, 2.5 s when the leader's machine loses power. Replicated streams on three machines, median: 1.3 s, 1.1 s and 2.5 s. Nothing acknowledged was lost; wiped replicas resynchronize in chunks. The C++ `ClusterClient` reconnects and follows the leader | `raft`, `node/replication` |
-| 35 | Horizontal scaling | ● | ● | ● | ● | ● | ✅ leaders of a stream's partitions and of the queues can be on different nodes; with fewer copies than nodes more nodes add storage ([on `main`, for 0.19](REPLICATION.md#which-nodes-hold-a-copy)) | `node/replication` |
+| 35 | Horizontal scaling | ● | ● | ● | ● | ● | ✅ leaders of a stream's partitions and of the queues can be on different nodes; with fewer copies than nodes more nodes add storage ([since 0.19](REPLICATION.md#which-nodes-hold-a-copy)) | `node/replication` |
 | 54 | Queue mirroring / quorum queues | ● R3 | – | – | – | ● | ✅ replicated queues (Raft); change and empty them while in use, over TCP and HTTP (0.18) | `node/replication` |
 | 68 | Cluster management | ● | ● | ● | ● | ● | ✅ membership, drain, remove, forwarding, cluster-wide logs; replicas added and removed while in use (0.17); exchanges, tenants and schemas shared by the cluster (0.18) | `node/cluster`, `control_plane` |
 
@@ -111,7 +111,7 @@ documented feature sets in general terms, not a version-by-version audit.
 |---|---|---|---|
 | 40 | Multi-tenancy | ✅ registered tenants confine credentials to `<tenant>.`; soft and hard quotas; publish and delivery rate and memory per tenant; tenants [shared by the cluster](REPLICATION.md#shared-tenants-and-schemas) (0.18). Limits hold per node ([TENANTS.md](TENANTS.md)) | `broker/tenants`, `auth` |
 | 41 | Authentication | ✅ tokens (hashed, scoped, expiring, revocable, rotatable), Argon2id users with lockout, mTLS, per-service policies | `auth`, `token_store` |
-| 41a | Login through OpenID Connect | ✅ JWT access tokens (RS256, ES256) of one issuer on every protocol, `OAUTHBEARER` for Kafka clients; claims give roles and tenant; key rotation without restart (on the development branch for 0.19) ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect)) | `auth/oidc` |
+| 41a | Login through OpenID Connect | ✅ JWT access tokens (RS256, ES256) of one issuer on every protocol, `OAUTHBEARER` for Kafka clients; claims give roles and tenant; key rotation without restart (since 0.19) ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect)) | `auth/oidc` |
 | 42 | RBAC | ✅ roles, allow / deny on subjects and resources | `auth`, `admin` |
 | 43 | TLS / mutual TLS | ✅ binary protocol, HTTP, and replication between nodes (mutual TLS with per-node certificate identity) | `tcp_server`, `http_server`, `raft/transport` |
 | 45 | Schema registry | 🟡 JSON Schema: versions, ids, validation in broker and client; [shared by the cluster](REPLICATION.md#shared-tenants-and-schemas) (0.18). Avro and Protocol Buffers ⏳ ([SCHEMAS.md](SCHEMAS.md)) | `broker/schema` |
@@ -142,7 +142,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | systemd integration | ✅ units, reload via SIGHUP, CLI delegates to systemctl / journalctl | `packaging/systemd`, `rstratix_system.inc` |
 | Profiles | ✅ minimal, standard, full, cluster, production, management, custom | `config_validate.cpp` |
 | Install / uninstall / components | ✅ wizard, prefix installs, dry-run, levels, data preserved by default | `rstratix_system.inc` |
-| Backup | ✅ of the running node, incremental, verified by checksums; a replica's backup restores as a new cluster (on `main`, for 0.19) | `node/online_backup.cpp`, `ops/backup.cpp` |
+| Backup | ✅ of the running node, incremental, verified by checksums; a replica's backup restores as a new cluster (since 0.19) | `node/online_backup.cpp`, `ops/backup.cpp` |
 | Upgrades | ✅ apt/dnf delegation; a running node is restarted on package upgrade; binary update with SHA-256, config pre-check, backup, health-checked rollback; storage format guard | `rstratix_system.inc`, `runtime.cpp`, `packaging/` |
 | Service supervision | ✅ systemd for the process; in-process supervisor for worker threads | `ops/service` |
 | Windows / macOS | ❌ not supported (Linux-specific runtime) | |

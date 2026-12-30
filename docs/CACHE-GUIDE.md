@@ -429,7 +429,7 @@ element longer than `cache_compact_max_value_bytes` (64). Raise them to save mem
 many small collections; lower them if commands on mid-sized collections are slow.
 `OBJECT ENCODING <key>` shows which form a key uses.
 
-**Keeping the cache warm across restarts** (on the development branch for 0.19). By default a
+**Keeping the cache warm across restarts** (since 0.19). By default a
 restarted node starts with an empty cache, and the database behind it takes the full load.
 With these two settings the node writes its cache to disk every five minutes, and once more
 when it stops, and fills it again at start:

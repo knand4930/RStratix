@@ -176,7 +176,7 @@ Done (v0.5):
   - fix: the downloaded `.deb` did not ask for `adduser`, so it did not install on minimal systems and
     in containers that lack it;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
-- **After v0.18.0 (on `main`, not released yet):**
+- **After v0.18.0 (0.19, not released yet):**
   - fix: a broker that was stopped without ending its process kept the file of its transaction log
     open. The server ends with its process, so only programs that embed the broker were affected.
   - replicas agree on a feature level; an entry that a node does not know stops the group instead of
@@ -189,7 +189,15 @@ Done (v0.5):
     4 KiB messages where the disk is the limit ([ENGINEERING.md](ENGINEERING.md#large-messages-are-written-once));
   - queues, streams and Kafka topics with fewer copies than the cluster has nodes, spread over zones and moved while in
     use: `rsxctl replicas place`, `replication_zone`, `kafka_topic_replicas`
-    ([REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy)).
+    ([REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy));
+  - a second cluster follows the streams of the first and can take over ([FEDERATION.md](FEDERATION.md#a-standby-cluster-mirror-mode));
+  - login with OpenID Connect tokens on every protocol, `OAUTHBEARER` for Kafka clients
+    ([OPERATIONS.md](OPERATIONS.md#login-through-openid-connect));
+  - snapshots of the cache, so that it is warm after a restart ([CACHE.md](CACHE.md#snapshots));
+  - **security fix:** with one surface set to `required` but neither `auth_required` nor `auth_file`, a node accepted
+    everyone as administrator. Until 0.18.0, also set `auth_required = true`;
+  - **security fix:** on a cluster, a tenant's user with a strong role could leave the tenant by sending a request
+    through another node (`?node=`).
 
 Next:
 
@@ -220,7 +228,7 @@ Next:
   `SPUBLISH` / `SSUBSCRIBE`, `PUBSUB`; RESP3 pushes), HyperLogLog (`PFADD` / `PFCOUNT` /
   `PFMERGE`, Redis's value format), geospatial (`GEOADD`, `GEOSEARCH`, `GEORADIUS` and
   the rest), `BITOP`, `BITFIELD` / `BITFIELD_RO`, `SORT` / `SORT_RO`, `LCS`.
-- On the development branch for 0.19: snapshots for warm restarts, off by default
+- In 0.19 (not released yet): snapshots for warm restarts, off by default
   ([CACHE.md](CACHE.md#snapshots)). Next: a warm standby copy; cache Pub/Sub bridged to subjects and
   forwarded between cluster members; sparse HyperLogLogs for small sets.
 - Done (v0.12): cache connections on their own event loops (one per core,

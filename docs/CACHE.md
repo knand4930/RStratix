@@ -100,7 +100,7 @@ LRU and LFU are approximated by sampling `cache_eviction_samples` keys per evict
 
 ## Snapshots
 
-On the development branch for 0.19. A snapshot is one file with every key, its value and its absolute expiry. A node that finds one at start fills its cache from it, so the database behind the cache does not take the full load after a restart.
+Since 0.19 (not released yet). A snapshot is one file with every key, its value and its absolute expiry. A node that finds one at start fills its cache from it, so the database behind the cache does not take the full load after a restart.
 
 **This is not durability.** After a crash, a kill or a power failure the cache is as it was in the last complete snapshot:
 

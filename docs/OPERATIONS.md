@@ -69,7 +69,7 @@ did not reach the disk. RStratix sets them aside, logs a warning and does not re
 
 ### Login through OpenID Connect
 
-On the development branch for 0.19. RStratix checks JWT access tokens of one issuer
+Since 0.19 (not released yet). RStratix checks JWT access tokens of one issuer
 itself, with the issuer's public keys. Tokens, users, certificates and `auth_file` keep
 working as before: only a JWT whose `iss` is `oidc_issuer` goes this way. It was tested with
 an issuer made for the tests, not yet with a particular identity product. As Kafka clients,
