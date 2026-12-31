@@ -200,6 +200,16 @@ Main metrics (`/metrics`):
 | `rstratix_publish_backpressure_waits_total`, `rstratix_publish_backpressure_timeouts_total` | counter | publishes held back for a lagging subscriber; subscribers that did not catch up within `subscriber_backpressure_ms` |
 | `rstratix_cache_keys`, `rstratix_cache_memory_bytes`, `rstratix_cache_max_memory_bytes`, `rstratix_cache_connections` | gauge | cache size, memory against its limit, Redis-protocol connections |
 | `rstratix_cache_hits_total`, `rstratix_cache_misses_total`, `rstratix_cache_commands_total`, `rstratix_cache_evicted_total`, `rstratix_cache_expired_total`, `rstratix_cache_oom_rejections_total` | counter | cache hit ratio, load, evictions, writes refused at the memory limit ([CACHE.md](CACHE.md#metrics)) |
+| `rstratix_connections_total`, `rstratix_connections_rejected_total`, `rstratix_http_requests_total` | counter | connections accepted and refused (limits, login), HTTP requests |
+| `rstratix_messages_consumed_total`, `rstratix_messages_acked_total`, `rstratix_messages_nacked_total`, `rstratix_ack_timeouts_total`, `rstratix_messages_expired_total` | counter | messages delivered, acknowledged, returned, not acknowledged in time, expired |
+| `rstratix_delivery_latency_seconds`, `rstratix_processing_time_seconds` | histogram | queues: from publish to delivery, and from delivery to acknowledgement |
+| `rstratix_fsync_seconds`, `rstratix_disk_latency_seconds` | histogram | flushes of log segments; the second counts large flushes per 16 MiB and decides whether the disk is under pressure |
+| `rstratix_group_commit_requests_total`, `rstratix_group_commit_syncs_total` (counter), `rstratix_group_commit_sync_seconds` (histogram) | | durable writes, the flushes they shared, and how long those took |
+| `rstratix_exec_wait_seconds` | histogram | time that work waited for a thread |
+| `rstratix_cluster_transactions_total`, `rstratix_cluster_transaction_retries_total` | counter | `publish_txn` on a cluster: transactions stored at all destinations, steps that had to be repeated |
+| `rstratix_kafka_cluster_commits_total`, `rstratix_kafka_cluster_timeouts_total` | counter | Kafka transactions on a cluster: applied, aborted by their timeout |
+| `rstratix_udp_datagrams_total`, `rstratix_udp_datagrams_dropped_total`, `rstratix_udp_refused_total` | counter | UDP: received; dropped (malformed, address not allowed); refused (permission, quota, pressure, unknown destination) |
+| `rstratix_trace_spans_exported_total`, `rstratix_trace_export_failures_total` | counter | spans accepted by the collector, failed requests to it |
 
 Suggested alerts:
 - `rstratix_queue_depth` growing for more than 10 minutes;
