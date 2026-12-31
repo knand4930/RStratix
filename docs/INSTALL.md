@@ -158,6 +158,8 @@ cmake --build build && sudo cmake --install build --component core
 # archive:   cmake --build build-pkg --target binary-tarball
 # The release files are built on Ubuntu 24.04, the oldest supported system: a package built on a
 # newer one asks for newer libraries and does not install there.
+# Build them where libboost-dev is not installed: Boost is then downloaded and linked in. With the
+# system's Boost, the archive does not start on machines without that Boost version.
 ```
 
 ### Publishing to the Launchpad PPA (maintainers)
