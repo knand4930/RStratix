@@ -35,21 +35,22 @@ Audience: engineers and reviewers following the platform's maturity.
 - **Test suite.** 89 tests: unit, integration, three-node cluster, CLI binary end-to-end,
   SIGKILL crash recovery, fault injection, TLS/mTLS and installation.
 
-## Not implemented (unchanged from the roadmap)
+## Not implemented in v0.2, and what became of it
 
-- *(Since done: queue replication with Raft, leader election and failover in v0.5;
-  atomic multi-destination transactions in v0.5. Stream replication is still missing; see
-  [FEATURE-AUDIT.md](FEATURE-AUDIT.md) for the current status.)*
-- Schema registry.
-- Compression.
+The current status of every feature is in [FEATURE-AUDIT.md](FEATURE-AUDIT.md).
+
+- **Done since:** queue replication with Raft, leader election, failover and atomic transactions over several
+  destinations (v0.5); stream replication (v0.17); a schema registry for JSON Schema; compression of closed stream
+  segments (v0.19).
+- Compression between client and server.
 - Trace spans for delivery and replication (requests and publishes are exported).
 - AMQP, NATS and MQTT protocol gateways.
 - Windows and macOS builds.
 
-Not verified in this environment:
+Not verified at the time of v0.2:
 
 - RPM packages (no `rpmbuild` on the build host).
 - The Helm chart (no `helm`).
 - The Docker image build (no Docker daemon).
-- Installation from the `.deb` as root on a clean host. The package contents, metadata
-  and dependencies were inspected, and the same install logic ran under a prefix.
+- Installation from the `.deb` as root on a clean host. Since 0.17 every release is installed, upgraded and removed
+  in clean Ubuntu systems.

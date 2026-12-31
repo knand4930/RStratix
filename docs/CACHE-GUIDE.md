@@ -220,7 +220,7 @@ if job:
 
 For durable queues that survive restarts, with acknowledgements, retries and dead
 letters, use RStratix **queues** instead of cache lists (see the main README). The
-cache lives in memory only.
+cache lives in memory; [snapshots](CACHE.md#snapshots) only make it warm again after a restart.
 
 ### Unique visitors and feature flags (bitmaps)
 

@@ -1,6 +1,6 @@
 # Feature comparison and feature-to-module map
 
-State of **version 0.18.1** (2026-12-31). Legend for the RStratix column: ✅ implemented and tested · 🟡 partial (limits stated) ·
+State of **version 0.19.0** (2026-12-31). Legend for the RStratix column: ✅ implemented and tested · 🟡 partial (limits stated) ·
 ⏳ planned (see [ROADMAP.md](ROADMAP.md)).
 Reference columns show where each capability comes from (● native, ○ via plugin,
 companion product or protocol extension, – not offered). They reflect the platforms'
@@ -28,7 +28,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Subject mapping / transforms | ● | – | ○ WASM | ○ Functions | – | ✅ `subject_map` processor | `pipeline` |
 | – | Subscription types exclusive / shared / failover / key_shared | – | – | – | ● | ○ | ✅ `exclusive`, queues, `failover` assignor, `key_shared` dispatch | `consumer_group`, `strategies` |
 | – | Single active consumer | – | – | – | ● | ● | ✅ | `strategies` |
-| – | In-memory cache, Redis protocol (strings, bitmaps and bit fields, hashes, lists, sets, sorted sets, HyperLogLog, geospatial, SORT, Pub/Sub, MULTI/EXEC/WATCH, blocking pops, TTL, LRU/LFU/TTL eviction, memory limit) | ○ KV bucket | – | – | – | – | ✅ on the broker port and `/api/v1/cache` ([CACHE.md](CACHE.md)); in 0.19: [snapshots](CACHE.md#snapshots) for a warm restart, not durability | `cache/cache`, `cache/snapshot`, `cache/types`, `cache/resp`, `cache/algo`, `cache/pubsub` |
+| – | In-memory cache, Redis protocol (strings, bitmaps and bit fields, hashes, lists, sets, sorted sets, HyperLogLog, geospatial, SORT, Pub/Sub, MULTI/EXEC/WATCH, blocking pops, TTL, LRU/LFU/TTL eviction, memory limit) | ○ KV bucket | – | – | – | – | ✅ on the broker port and `/api/v1/cache` ([CACHE.md](CACHE.md)); since 0.19 [snapshots](CACHE.md#snapshots) for a warm restart, not durability | `cache/cache`, `cache/snapshot`, `cache/types`, `cache/resp`, `cache/algo`, `cache/pubsub` |
 
 ## 2. Delivery semantics and reliability
 
@@ -71,7 +71,8 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Log compaction | – | ● | ● | ● | – | ✅ | `log` |
 | – | Max-length / overflow policies | ● | – | – | ● | ● | ✅ drop_head / reject_publish / reject_publish_dlx | `queue` |
 | – | Sealed / deny-purge streams | ● | – | – | – | – | ✅ | `stream` |
-| – | Tiered / object storage | ○ | ● | ● | ● | – | 🟡 second volume or S3-compatible store (0.17) | |
+| – | Tiered / object storage | ○ | ● | ● | ● | – | 🟡 second volume or S3-compatible store (0.17) ([OPERATIONS.md](OPERATIONS.md#tiered-storage)); no long run yet | `log`, `object_store` |
+| – | Encryption at rest | ● | – | – | – | – | ✅ AES-256-GCM for stored messages, keys changed while the node runs; off by default (since 0.19) ([OPERATIONS.md](OPERATIONS.md#encryption-at-rest)) | `keyring`, `coded_file` |
 | – | KV / object store | ● | – | – | – | – | ⏳ (compacted streams cover keyed state today) | |
 
 ## 4. Distribution and scale

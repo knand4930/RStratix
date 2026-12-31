@@ -76,6 +76,9 @@ Results: [benchmarks/multi-node-aws.md](benchmarks/multi-node-aws.md) (three mac
 **Cache threading modes.** `ctest` runs the cache suites three times: with `cache_threading`
 `auto`, `single` and `multi` (`RSTRATIX_TEST_CACHE=<mode> rstratix_tests cache`).
 
+**Encrypted and compressed storage.** `ctest` runs the suites that store messages again with encryption at rest
+(`RSTRATIX_TEST_ENCRYPT=1`) and with LZ4 (`RSTRATIX_TEST_COMPRESS=1`).
+
 **Data races.** `cmake -B build-tsan -DRSTRATIX_TSAN=ON` builds with ThreadSanitizer.
 On 2026-12-24 the groups cache (each mode), queue, stream, broker, tenants, exec, partition,
 replicated, cluster, group, raft, federation and kafka ran with it. It found four faults, all

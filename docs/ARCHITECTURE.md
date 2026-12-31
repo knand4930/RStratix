@@ -1,7 +1,7 @@
 # RStratix architecture
 
 Audience: engineers operating, extending or reviewing the broker. Each section says
-whether it describes **implemented** behaviour (v0.1) or a **design** that is planned.
+what is implemented, and names what is only planned.
 
 ## 1. System overview
 
@@ -35,28 +35,27 @@ whether it describes **implemented** behaviour (v0.1) or a **design** that is pl
 
 ### Mapping to the requested engines
 
-| Requested engine | v0.1 module | Notes |
+| Requested engine | Module | Notes |
 |---|---|---|
 | Core Broker Engine | `broker/broker.*` | single routing core for all models |
 | Task Distribution Engine | `broker/queue.*`, dispatch strategies | push (prefetch) + pull |
 | Message Routing Engine | `broker/subscription_index.*`, `broker/exchange.*`, `broker/subject.*` | |
-| Stream Processing Engine | `broker/pipeline.*` + processing thread | stateless operators; stateful windows planned |
+| Stream Processing Engine | `broker/pipeline.*` + processing thread | stateless operators; windows, joins and look-ups in `rstratix-connect` ([CONNECTORS.md](CONNECTORS.md)) |
 | Persistent Storage Engine | `storage/segment.*`, `storage/log.*`, `storage/partition_store.*` | |
-| Replication Engine | *planned* (§6) | local mirroring through pipelines today |
-| Cluster Coordination Engine | *planned* (§6) | |
+| Replication Engine | `raft/*`, `node/replication.*` | one Raft group per replicated queue, one or more per stream (§6) |
+| Cluster Coordination Engine | `node/cluster.*`, metadata group in `node/replication.*` | membership, placement, feature level (§6) |
 | Consumer Management Engine | `broker/consumer_group.*`, queue consumers | |
-| Transaction Management Engine | *planned* (§6.5) | idempotent publish (dedup) implemented |
+| Transaction Management Engine | `node/transactions.*`, `kafka/cluster_transactions.*` | one node and cluster (§6.5) |
 | Authentication & Authorization Engine | `auth/auth.*` | |
-| Monitoring & Observability Engine | `common/metrics.*`, `common/log.*` (audit) | tracing planned |
+| Monitoring & Observability Engine | `common/metrics.*`, `common/log.*` (audit), `ops/trace.*` | spans for requests and publishes; none yet for delivery and replication |
 | Management API | `broker/admin.*` + HTTP routes + `ADMIN` op | |
 | CLI | `src/cli/rsxctl.cpp` | |
 | Web Dashboard | `src/http/dashboard.cpp` | |
 
-In v0.1 the engines are separate libraries/modules linked into one process
+The engines are separate libraries/modules linked into one process
 (`rstratix_core`, `rstratix_server_lib`, `rstratix_client`). They talk to each other
 only through the interfaces listed above. The broker itself has no knowledge of
-transports, so the TCP and HTTP servers can be split into separate gateway processes
-once the cluster RPC exists (§6).
+transports.
 
 ## 2. Threading and concurrency
 
@@ -136,6 +135,9 @@ the SSE4.2 instruction when the CPU has it.
   synced, read back, recorded in `tiered.json`, and only then deleted locally. Reads of
   sealed segments do not hold the partition's lock, so a slow second volume does not hold up
   writers.
+- **Compression and encryption (since 0.19, both off by default).** Closed segments of streams can be rewritten with
+  LZ4 ([how](OPERATIONS.md#compression)); stored messages can be encrypted with AES-256-GCM
+  ([how](OPERATIONS.md#encryption-at-rest)). Offsets stay the same, and files with and without them can lie side by side.
 - **Integrity checks.** `verify` (API/CLI) rescans every segment, checks CRCs and offset
   monotonicity, and reports errors.
 - **Pluggable.** Storage sits behind `storage::PartitionStore`. `memory` gives
@@ -207,7 +209,7 @@ format; see the roadmap).
 
 ## 6. Distributed clustering and replication
 
-Status in 0.18:
+Status in 0.19:
 
 - **Implemented:** cluster membership and the control plane; a Raft metadata group;
   one Raft group per replicated queue (publishes, acks, retries, expiry), and one or up to 64
@@ -228,42 +230,36 @@ Status in 0.18:
 - **Since 0.19:** [fewer copies than nodes](REPLICATION.md#which-nodes-hold-a-copy), spread over zones.
   The metadata group keeps the list of nodes per queue and stream. A node outside it opens the same objects, but empty and with
   a silent Raft group; the leaders tell it once a second who leads and who holds what.
-- **Not implemented yet:** copies that move by themselves to even out load. Pipelines are kept per node. The rest of this section is the target design.
+- **Not implemented yet:** copies that move by themselves to even out load. Pipelines are kept per node.
 
 ### 6.1 Topology
-- Nodes form a cluster with a **Raft metadata group** (3 or 5 voters) that owns
-  everything currently in `MetaStore`: streams, queues, exchanges, bindings, ACLs,
-  group offsets and partition placement. The journal format is already an ordered log
-  of idempotent entries, so it becomes the Raft state machine's log.
-- Every stream partition and every queue is a **replication group** with its own
-  leader. The design follows Redpanda and JetStream: one Raft group per partition, run
-  by a multi-Raft engine that batches heartbeats.
+- A cluster has one **Raft metadata group**. It holds the list of replicated queues and streams, the nodes that keep each
+  of them, shared exchanges, tenants and schemas, and the [feature level](REPLICATION.md#mixed-versions) that all replicas
+  understand.
+- Every replicated queue has its own Raft group. A replicated stream has one, or up to 64 (`leaders`) that
+  share its partitions.
+- Objects that are not replicated, pipelines and the cache belong to one node.
 
 ### 6.2 Data replication
-- The leader appends to its local `Log` and replicates record batches (already framed
-  and CRC'd, so they can be shipped without re-encoding) to followers.
-- **Acknowledgement levels** per publish: `leader` (fast, acks=1) or `quorum` (default,
-  acks=all for the Raft majority). This maps to Kafka `acks` and RabbitMQ quorum queues.
-- Queue state transitions (deliver, ack, nack) are replicated as small log entries, so a
-  new queue leader resumes the exact in-flight state. This is how quorum queues and
-  mirroring will work.
-- **Leader election:** Raft with pre-vote and leader leases (for local linearizable
-  reads). **Failover:** clients reconnect through a cluster-aware SDK that follows
-  `NOT_LEADER` redirects.
+- The leader writes an entry to its Raft log and sends it to the other replicas. The producer gets its answer when a
+  majority has the entry. There is no faster level that answers after the leader alone.
+- Large payloads are [written once per node](ENGINEERING.md#large-messages-are-written-once) (since 0.19), smaller ones into the
+  Raft log and the partition.
+- Acknowledgements, retries and expiry of queues are log entries too, so a new leader goes on with the same state.
+- **Leader election:** Raft with pre-vote, a quorum check and leader leases. **Failover:** the C++ `ClusterClient`
+  reconnects and follows the leader.
 
-### 6.3 Placement, rebalancing and scaling
-- A placement controller on the metadata leader spreads partition replicas across nodes
-  and racks/zones (rack awareness). When nodes join or leave it rebalances, moving
-  replicas by adding a learner, catching it up, then transferring leadership.
-- Horizontal scaling: increase the number of partitions (already supported locally) and
-  nodes. The routing core forwards publishes to the owning leader.
+### 6.3 Placement and replacement
+- The nodes of a new queue or stream are chosen by zone and by how many queues and streams each node holds, and changed
+  by command ([REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy)). A new copy is filled first and votes later.
+- A [spare node](REPLICATION.md#let-a-spare-node-replace-a-dead-one) can take the place of a replica that stays down.
+- **Planned:** copies that move by themselves when nodes are added.
 
-### 6.4 Cross-cluster and geo-replication
-- **Mirrors and sources** (JetStream-style): pipelines whose source or sink is a remote
-  cluster connection, checkpointed in metadata and deduplicated by deterministic message
-  IDs. The same mechanism already gives effectively-once local mirroring.
-- **Active-active geo-replication** (Pulsar-style): per-namespace replication policies
-  with origin-cluster headers to prevent loops.
+### 6.4 Other clusters
+- Federation links copy streams and queues from another broker or cluster. In
+  [mirror mode](FEDERATION.md#a-standby-cluster-mirror-mode) (since 0.19) a second cluster keeps streams with equal offsets and
+  the positions of their groups, and takes over with one command.
+- **Planned:** links that push, and queues in mirror mode.
 
 ### 6.5 Transactions
 - **One node** (`publish_txn`, and Kafka transactions): one record in the transaction log is

@@ -4,8 +4,8 @@ RStratix includes an in-memory key-value cache. It is written from scratch insid
 
 > **In memory, and separate on every node.** The cache is not replicated: each node of a
 > cluster holds different keys, also where queues and streams are replicated. By default a
-> restart, a crash or a failover empties it. [Snapshots](#snapshots) (on the development
-> branch for 0.19, off by default) let a restarted node fill its cache again, but they are not
+> restart, a crash or a failover empties it. [Snapshots](#snapshots) (since
+> 0.19, off by default) let a restarted node fill its cache again, but they are not
 > durability: a crash loses what was written since the last one. Keep only what can be rebuilt
 > from elsewhere; durable data belongs in streams and queues.
 
@@ -100,7 +100,7 @@ LRU and LFU are approximated by sampling `cache_eviction_samples` keys per evict
 
 ## Snapshots
 
-Since 0.19 (not released yet). A snapshot is one file with every key, its value and its absolute expiry. A node that finds one at start fills its cache from it, so the database behind the cache does not take the full load after a restart.
+Since 0.19. A snapshot is one file with every key, its value and its absolute expiry. A node that finds one at start fills its cache from it, so the database behind the cache does not take the full load after a restart.
 
 **This is not durability.** After a crash, a kill or a power failure the cache is as it was in the last complete snapshot:
 

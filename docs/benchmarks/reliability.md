@@ -22,7 +22,7 @@ nothing is extrapolated.
 | Item | Location |
 |---|---|
 | Raw output of every run | [reliability/raw/](reliability/raw/), one log per run |
-| All results, one JSON line per run with the exact command | [reliability/raw/results.jsonl](reliability/raw/results.jsonl) |
+| Output of the runs | [reliability/raw/](reliability/raw/) |
 | Soak data, one JSON line per minute | [reliability/soak/](reliability/soak/) |
 | Reproduce everything | `bench/reliability/run_reliability.sh <out-dir> [test ...]`; test names are in its header |
 
@@ -388,7 +388,7 @@ Raft peers use their own listener and were not gated by this. Node logs:
 [three-node-logs/](reliability/soak/three-node-logs/). **Result: fail.**
 
 An earlier attempt was aborted. Its single consumer could not keep up, so the queue grew by
-about 2,300 jobs a minute ([three-node-aborted-unbalanced.jsonl](reliability/soak/three-node-aborted-unbalanced.jsonl);
+about 2,300 jobs a minute (raw data not in the repository;
 only its first 30 minutes are valid).
 
 ### After the soaks

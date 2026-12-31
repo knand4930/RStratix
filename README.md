@@ -12,20 +12,40 @@ built-in web dashboard.
 | **Queues** (RabbitMQ, task queues) | individual ack/nack/term/in-progress, redelivery with backoff, DLQ, priorities, delays, TTL, max-length, competing consumers with prefetch |
 | **Exchanges** (RabbitMQ) | direct, topic, fanout, headers, consistent-hash, alternate exchanges, exchange-to-exchange bindings |
 | **Pipelines** | continuous stream processing (filter / map / route / mirror), effectively-once output |
-| **Cache** (Redis protocol) | in-memory cache on the broker port (memory only, separate on each node): strings, bitmaps, hashes, lists, sets and sorted sets, transactions (`MULTI` / `EXEC` / `WATCH`) and blocking pops; Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([guide](docs/CACHE-GUIDE.md), [reference](docs/CACHE.md)) |
+| **Cache** (Redis protocol) | in-memory cache on the broker port (in memory, separate on each node, with optional [snapshots](docs/CACHE.md#snapshots) for a warm restart): strings, bitmaps, hashes, lists, sets and sorted sets, transactions (`MULTI` / `EXEC` / `WATCH`) and blocking pops; Redis clients work unchanged (`redis-cli -p 7420`), TTLs, memory limit with LRU / LFU / TTL eviction, HTTP access ([guide](docs/CACHE-GUIDE.md), [reference](docs/CACHE.md)) |
 
 One publish can reach subscribers, streams and queues at once. A stream or queue
 declares which subjects it captures, so the same event can be fanned out live,
 persisted for replay and queued for workers.
 
-> **Status: v0.18.1 is the latest release.** Queues and streams can be replicated across three
+> **Status: v0.19.0 is the latest release.** Queues and streams can be replicated across three
 > nodes with Raft over mutual TLS. Full control plane: tokens, users
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
-> alerting; diagnostics. Native packages with systemd integration. Compression is on the
-> roadmap. 24-hour runs with queues passed on 0.18; streams and Kafka have not had one yet: read
+> alerting; diagnostics. Native packages with systemd integration.
+> 24-hour runs with queues passed on 0.18; a 24-hour run of 0.19 with streams, transactions, Kafka and the cache is under way: read
 > [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) before using it for data you cannot lose.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
+>
+> **New in v0.19:** safer upgrades, replacement of dead nodes, backups of a running node, and
+> encrypted storage. Read the [upgrade notes](docs/INSTALL.md#upgrading-to-019) first: a cluster cannot go back to 0.18.
+> - **Upgrades that protect the data.** Replicas agree on what all of them understand, and a node never skips
+>   an entry it does not know ([docs/REPLICATION.md](docs/REPLICATION.md#mixed-versions)).
+> - **A spare node takes over for a dead one**, off by default
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#let-a-spare-node-replace-a-dead-one)).
+> - **Backup of a running node**, also incremental ([docs/OPERATIONS.md](docs/OPERATIONS.md#backup-and-recovery)).
+> - **Choose how many copies** a queue or stream has, spread over zones
+>   ([docs/REPLICATION.md](docs/REPLICATION.md#which-nodes-hold-a-copy)).
+> - **Large messages written once:** about twice the speed for batches of 4 KiB messages where the disk is the limit
+>   ([docs/ENGINEERING.md](docs/ENGINEERING.md#large-messages-are-written-once)).
+> - **A standby cluster** follows the streams of the first and can take over
+>   ([docs/FEDERATION.md](docs/FEDERATION.md#a-standby-cluster-mirror-mode)).
+> - **Login with OpenID Connect tokens** on every protocol
+>   ([docs/OPERATIONS.md](docs/OPERATIONS.md#login-through-openid-connect)).
+> - **Encryption and compression of stored data**, both off by default
+>   ([encryption](docs/OPERATIONS.md#encryption-at-rest), [compression](docs/OPERATIONS.md#compression)).
+> - **Snapshots of the cache**, so that it is warm after a restart; off by default
+>   ([docs/CACHE.md](docs/CACHE.md#snapshots)).
 >
 > **v0.18.1 corrects two security faults and one memory fault of 0.18.0.** Upgrade if you use 0.18.0 or older:
 > [what was wrong and who is affected](docs/INSTALL.md#upgrading-to-0181).
@@ -381,37 +401,37 @@ There are three ways to get RStratix:
   `apt upgrade` then brings new releases.
 - **Any release, by version:** the
   [Releases page](https://github.com/knand4930/RStratix/releases). Each release has a
-  tag (`v0.18.1`), its notes and its files. The newest is always at
+  tag (`v0.19.0`), its notes and its files. The newest is always at
   [releases/latest](https://github.com/knand4930/RStratix/releases/latest).
-- **The current release, from this repository:** [`dist/v0.18.1/`](dist/v0.18.1/), the
+- **The current release, from this repository:** [`dist/v0.19.0/`](dist/v0.19.0/), the
   same files.
 
 Most users need **one file**:
 
 | File | For | Contains |
 |---|---|---|
-| [`rstratix_0.18.1_amd64.deb`](dist/v0.18.1/rstratix_0.18.1_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
-| [`rstratix-0.18.1-linux-x86_64.tar.gz`](dist/v0.18.1/rstratix-0.18.1-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
-| [`SHA256SUMS`](dist/v0.18.1/SHA256SUMS) | everyone | checksums for verifying downloads |
+| [`rstratix_0.19.0_amd64.deb`](dist/v0.19.0/rstratix_0.19.0_amd64.deb) | Debian, Ubuntu, Mint (x86-64) | **everything you need**: daemon, CLIs, web dashboard, systemd units, config |
+| [`rstratix-0.19.0-linux-x86_64.tar.gz`](dist/v0.19.0/rstratix-0.19.0-linux-x86_64.tar.gz) | any other Linux x86-64 distribution | the same binaries and dashboard, with a self-installer |
+| [`SHA256SUMS`](dist/v0.19.0/SHA256SUMS) | everyone | checksums for verifying downloads |
 
 Optional add-ons (small; install only if you want the feature):
 
 | File | Adds |
 |---|---|
-| [`rstratix-monitoring_0.18.1_all.deb`](dist/v0.18.1/rstratix-monitoring_0.18.1_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
-| [`rstratix-logging_0.18.1_all.deb`](dist/v0.18.1/rstratix-logging_0.18.1_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
-| [`rstratix-cluster-tools_0.18.1_amd64.deb`](dist/v0.18.1/rstratix-cluster-tools_0.18.1_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
-| [`rstratix-docker_0.18.1_all.deb`](dist/v0.18.1/rstratix-docker_0.18.1_all.deb) | Dockerfile and Compose stack |
-| [`rstratix-kubernetes_0.18.1_all.deb`](dist/v0.18.1/rstratix-kubernetes_0.18.1_all.deb) | Kubernetes manifests and Helm chart |
+| [`rstratix-monitoring_0.19.0_all.deb`](dist/v0.19.0/rstratix-monitoring_0.19.0_all.deb) | Prometheus `/metrics`, monitoring API, alert engine, Grafana dashboard + Prometheus config |
+| [`rstratix-logging_0.19.0_all.deb`](dist/v0.19.0/rstratix-logging_0.19.0_all.deb) | searchable log store with live tail and export (without it, logs go to journald) |
+| [`rstratix-cluster-tools_0.19.0_amd64.deb`](dist/v0.19.0/rstratix-cluster-tools_0.19.0_amd64.deb) | `rstratix-bench`, the cache benchmark `rstratix-cachebench`, the reliability tools `rstratix-crashtest`, `rstratix-scaletest`, `rstratix-repltest`, `rstratix-chaostest`, and a cluster configuration template |
+| [`rstratix-docker_0.19.0_all.deb`](dist/v0.19.0/rstratix-docker_0.19.0_all.deb) | Dockerfile and Compose stack |
+| [`rstratix-kubernetes_0.19.0_all.deb`](dist/v0.19.0/rstratix-kubernetes_0.19.0_all.deb) | Kubernetes manifests and Helm chart |
 
 Download from the command line and verify:
 
 ```bash
 cd /tmp       # a folder apt's download user can read (see Troubleshooting: _apt notice)
-BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.18.1
-curl -LO $BASE/rstratix_0.18.1_amd64.deb
+BASE=https://github.com/knand4930/RStratix/raw/main/dist/v0.19.0
+curl -LO $BASE/rstratix_0.19.0_amd64.deb
 curl -LO $BASE/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.18.1_amd64.deb: OK
+sha256sum --check --ignore-missing SHA256SUMS      # must print: rstratix_0.19.0_amd64.deb: OK
 ```
 
 **Requirements:** Linux x86-64, glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+)
@@ -434,7 +454,7 @@ files as the `.deb` below.
 ### Debian / Ubuntu (downloaded package)
 
 ```bash
-sudo apt install ./rstratix_0.18.1_amd64.deb
+sudo apt install ./rstratix_0.19.0_amd64.deb
 ```
 
 This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data in
@@ -443,8 +463,8 @@ This installs the binaries in `/usr/bin`, the config in `/etc/rstratix/`, data i
 ### Any other Linux (tarball)
 
 ```bash
-tar xzf rstratix-0.18.1-linux-x86_64.tar.gz
-cd rstratix-0.18.1
+tar xzf rstratix-0.19.0-linux-x86_64.tar.gz
+cd rstratix-0.19.0
 sudo ./bin/rstratix install                         # interactive wizard
 # or non-interactive:
 sudo ./bin/rstratix install --profile minimal --enable --start
@@ -688,7 +708,7 @@ cmake --build build-pkg --target binary-tarball
 |---|---|
 | [docs/INSTALL.md](docs/INSTALL.md) | packages, systemd, profiles, components, upgrades, uninstall, measured sizing |
 | [docs/ADMIN.md](docs/ADMIN.md) | tokens, users, RBAC, per-service auth, listeners, CLI reference, logs, alerts, diagnostics |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | configuration, security, deployment (Docker/Kubernetes), monitoring, backup, tuning |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | configuration, security, OpenID Connect login, encryption, compression, tiered storage, deployment (Docker/Kubernetes), monitoring, backup, tuning |
 | [docs/API.md](docs/API.md) | HTTP REST API, WebSocket gateway, admin operations |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | binary wire protocol specification (port 7420) |
 | [docs/CACHE-GUIDE.md](docs/CACHE-GUIDE.md) | using the cache: connecting from applications, common patterns, transactions, sizing, monitoring, troubleshooting, what is not supported |
@@ -714,9 +734,10 @@ cmake --build build-pkg --target binary-tarball
 | [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) | what is ready, what is not, gaps by risk with acceptance criteria |
 | [docs/KAFKA.md](docs/KAFKA.md) | Kafka clients: supported APIs and versions, guarantees, differences from Kafka |
 | [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | client SDK plan (C ABI for other languages) and wire compatibility |
-| [docs/FEDERATION.md](docs/FEDERATION.md) | links between brokers: stream mirroring and sourcing, queue shoveling, loop prevention, monitoring |
-| [docs/REPLICATION.md](docs/REPLICATION.md) | setting up replicated queues on three nodes, TLS between replicas, what is replicated, limits |
+| [docs/FEDERATION.md](docs/FEDERATION.md) | links between brokers: a standby cluster, stream mirroring and sourcing, queue shoveling, loop prevention, monitoring |
+| [docs/REPLICATION.md](docs/REPLICATION.md) | replicated queues and streams: setup, TLS between replicas, which nodes hold a copy, spare nodes, mixed versions, limits |
 | [docs/FEATURE-AUDIT.md](docs/FEATURE-AUDIT.md) | code-checked status of every planned feature and the milestone roadmap |
+| [docs/COMPETITIVE-GAPS.md](docs/COMPETITIVE-GAPS.md) | comparison with Kafka, Redpanda, NATS JetStream, RabbitMQ, Pulsar, Redis and Valkey: what is missing, what was closed, measured speed |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | language strategy, blocking-I/O audit, group commit, execution pools, CRC32C and Fortran kernels, measured results |
 | [docs/AUDIT.md](docs/AUDIT.md) | defects found and fixed, what v0.2 added, what is still missing |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | implementation phases |

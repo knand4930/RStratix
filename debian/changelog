@@ -1,3 +1,25 @@
+rstratix (0.19.0) UNRELEASED; urgency=medium
+
+  * RStratix 0.19.0. No data migration. Upgrade every node of a cluster; it cannot
+    go back to 0.18 afterwards (docs/INSTALL.md, "Upgrading to 0.19").
+  * Safe upgrades: replicas agree on a feature level, and a node stops a group at
+    an entry it does not know instead of skipping it.
+  * A spare node takes the place of a replica that stays down (off by default).
+  * Backup of a running node, incremental, also as the start of a new cluster
+    (rstratix backup start).
+  * Queues, streams and Kafka topics with fewer copies than the cluster has
+    nodes, spread over zones and moved while in use (rsxctl replicas place).
+  * Replicated messages from 1 KiB are written once per node instead of twice.
+  * A second cluster follows the streams of the first and can take over.
+  * Login with OpenID Connect access tokens on every protocol; OAUTHBEARER for
+    Kafka clients.
+  * Encryption of stored data with AES-256-GCM, with keys that change while the
+    node runs (off by default).
+  * Compression of closed stream segments with LZ4 (off by default).
+  * Snapshots of the cache, so that it is warm after a restart (off by default).
+
+ -- Nand Kishore <knand4930@gmail.com>  Thu, 31 Dec 2026 16:00:00 +0530
+
 rstratix (0.18.1) UNRELEASED; urgency=high
 
   * RStratix 0.18.1 corrects two security faults and one memory fault of 0.18.0.

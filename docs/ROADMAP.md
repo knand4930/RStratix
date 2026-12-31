@@ -185,7 +185,7 @@ Done (v0.5):
   - fix: the overload protection counted the pages of mapped segment files as memory of the node. Reading much
     stored data could slow producers down or refuse them, although the system can take those pages back at any time.
     Now only the node's own memory counts, shown as `own_memory_bytes` next to `rss_bytes`.
-- **After v0.18.1 (0.19, not released yet):**
+- **v0.19 (safe upgrades, replacement of dead nodes, online backup, encryption, a standby cluster):**
   - replicas agree on a feature level; an entry that a node does not know stops the group instead of
     being skipped ([REPLICATION.md](REPLICATION.md#mixed-versions));
   - a spare node takes the place of a replica that stays down: `replication_spare`,
@@ -237,7 +237,7 @@ Next:
   `SPUBLISH` / `SSUBSCRIBE`, `PUBSUB`; RESP3 pushes), HyperLogLog (`PFADD` / `PFCOUNT` /
   `PFMERGE`, Redis's value format), geospatial (`GEOADD`, `GEOSEARCH`, `GEORADIUS` and
   the rest), `BITOP`, `BITFIELD` / `BITFIELD_RO`, `SORT` / `SORT_RO`, `LCS`.
-- In 0.19 (not released yet): snapshots for warm restarts, off by default
+- Done (v0.19): snapshots for warm restarts, off by default
   ([CACHE.md](CACHE.md#snapshots)). Next: a warm standby copy; cache Pub/Sub bridged to subjects and
   forwarded between cluster members; sparse HyperLogLogs for small sets.
 - Done (v0.12): cache connections on their own event loops (one per core,

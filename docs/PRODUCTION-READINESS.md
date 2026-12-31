@@ -1,7 +1,7 @@
 # Production readiness
 
 Audience: people deciding whether to run RStratix, and engineers choosing what to build next.
-State of version 0.18.1 (2026-12-31). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
+State of version 0.19.0 (2026-12-31). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
 has the feature-by-feature evidence.
 
 ## Verdict
@@ -17,7 +17,8 @@ has the feature-by-feature evidence.
 - **Known faults in 0.18.0**, corrected in 0.18.1: a node with one surface set to `required`, but neither
   `auth_required` nor `auth_file`, lets everyone in as administrator (set `auth_required = true`); on a cluster, a
   tenant's user with a strong role can leave the tenant; reading much stored data can slow or refuse producers ([roadmap](ROADMAP.md)).
-- **0.18.1** has had the full test suite, but no 24-hour run of its own.
+- **0.19** changes how replicated messages are stored, and its 24-hour run with queues, streams, Kafka transactions, tiering and
+  the cache is not finished yet.
 - **No long run** of replicated streams, Kafka transactions, tiered storage or connectors.
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
@@ -45,7 +46,7 @@ be produced again or is backed up.
 | Queue replication | Verified | three machines |
 | Stream replication | Verified | three machines, 27 leader faults |
 | Several leaders per stream | Verified | up to 64 (`leaders`, set at creation); 17 leader faults on three machines. No faster than one leader where the disk is the limit (G5). All partitions of a stream still have the same replicas |
-| Adding, removing and replacing replicas | Verified | on four machines with 4 GiB per copy and 15 leader faults (G2); one pause of 18.5 s. Replacing a dead machine is a command; by itself from 0.19 on, with a spare node ([6 of 6 runs](benchmarks/multi-node-aws.md#a-dead-machine-replaced-by-itself-and-a-backup-under-load-019-2026-12-30)) |
+| Adding, removing and replacing replicas | Verified | on four machines with 4 GiB per copy and 15 leader faults (G2); one pause of 18.5 s. Replacing a dead machine is a command; by itself since 0.19, with a spare node ([6 of 6 runs](benchmarks/multi-node-aws.md#a-dead-machine-replaced-by-itself-and-a-backup-under-load-019-2026-12-30)) |
 | Kafka protocol | Verified | seven client libraries, Kafka Streams and Kafka's tools; throughput measured only on a busy machine |
 | Kafka SCRAM and PLAIN logins | Verified | unit tests and `tools/kafka-interop.sh` |
 | Transactions, one node | Verified | SIGKILL during commit |
@@ -62,7 +63,7 @@ be produced again or is backed up.
 | Tenant quotas | Verified | connections, consumers, storage, memory, message size, publish and delivery rate; per node, not per cluster |
 | Metrics, alerts, p50 to p99.99 | Verified | quantiles are bucket bounds, at most 25 % too high |
 | Trace export (OTLP) | Lightly tested | requests and publishes; tested against a stub, not a real collector. No delivery or replication spans |
-| Backup, verify, restore | Verified | node stopped. Online and incremental backup is in 0.19: tested under load in one process and on [separate machines](benchmarks/multi-node-aws.md#a-dead-machine-replaced-by-itself-and-a-backup-under-load-019-2026-12-30) (5 of 5 restores right, up to 161 MB) |
+| Backup, verify, restore | Verified | node stopped; since 0.19 also online and incremental: tested under load in one process and on [separate machines](benchmarks/multi-node-aws.md#a-dead-machine-replaced-by-itself-and-a-backup-under-load-019-2026-12-30) (5 of 5 restores right, up to 161 MB) |
 | Tiered storage, second volume | Lightly tested | crash at each step of a move, damaged copy, missing volume; not yet under SIGKILL or on a slow volume |
 | Tiered storage, S3-compatible store | Lightly tested | failures, outage, damage and lost objects against a small store in the tests; 100 MB in Amazon S3 with 8 kills during uploads, all read back right; no long run |
 | Stream processing | Lightly tested | stateless pipelines in the broker; windows, joins and look-ups in `rstratix-connect`, state in memory; tested on three machines with faults; no long run |
