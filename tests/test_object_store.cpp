@@ -298,7 +298,8 @@ TEST("object store/failures are tried again; an outage gives errors, never a gap
   CHECK(throws([&] { log->read(0, 1000); }));
 }
 
-TEST("object store/a slow upload holds up nothing else, and a node stops during one") {
+TEST("object store/a slow upload holds up nothing else, and a node stops during one, also with compression") {
+ for (std::string compression : {"off", "lz4"}) {
   Setup s;
   rtest::TempDir d;
   std::atomic<bool> slow{true};
@@ -309,6 +310,7 @@ TEST("object store/a slow upload holds up nothing else, and a node stops during 
   TestNode n([&](Config& c) {
     c.data_dir = d.path.string();
     c.tier_dir = "s3://bucket/slow";
+    c.storage_compression = compression;
     c.tier_s3_endpoint = s.s3.url();
     c.tier_s3_credentials_file = s.credentials().string();
     c.retention_check_ms = 50;
@@ -328,8 +330,11 @@ TEST("object store/a slow upload holds up nothing else, and a node stops during 
   auto t0 = now_ms();
   c.reset();
   n.rt->stop();
-  CHECK(now_ms() - t0 < 6000);  // the segment on its way, not all of them
+  auto took = now_ms() - t0;
+  std::printf("    stopped after %lld ms\n", static_cast<long long>(took));
+  CHECK(took < 6000);  // the segment on its way, not all of them
   slow = false;
+ }
 }
 
 TEST("object store/a copy that differs does not replace the local segment") {

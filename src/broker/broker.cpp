@@ -434,27 +434,35 @@ storage::Codec Broker::codec_for(const Stream& s) {
 void Broker::rewrite_segments(std::stop_token st) {
   auto begun = std::chrono::steady_clock::now();
   std::uint64_t done = 0;
+  std::uint64_t paced = 0;  // the limit that `done` was counted with
+  std::shared_ptr<Stream> at;
   std::mutex m;
   std::condition_variable_any cv;
   // Waits as long as the bytes so far should have taken.
   auto pace = [&](std::size_t n) {
     if (st.stop_requested()) throw std::runtime_error("the node is stopping");
     if (storage::copy_progress) storage::copy_progress();
+    std::uint64_t limit = config().storage_rewrite_mb_per_s;
+    if (limit != paced) begun = std::chrono::steady_clock::now(), done = 0, paced = limit;  // a new limit is not for what was written before
     done += n;
-    auto limit = config().storage_rewrite_mb_per_s;
     if (!limit || !n) return;
     auto due = begun + std::chrono::microseconds(done / limit);
     auto now = std::chrono::steady_clock::now();
     if (now - due > std::chrono::seconds(1)) begun = now, done = 0;  // it was idle, or the disk slower: no catching up
+    // Not longer than until somebody wants to change the stream, whose lock is held here.
     std::unique_lock lk(m);
-    if (due > now) cv.wait_until(lk, st, due, [] { return false; });
+    for (; due > now && !st.stop_requested() && !(at && at->changing()); now = std::chrono::steady_clock::now())
+      cv.wait_until(lk, st, std::min(due, now + std::chrono::milliseconds(20)), [] { return false; });
   };
   // In turns: one that is written to all the time always has another segment to give.
   for (std::size_t n = 1; n && !st.stop_requested();) {
     n = 0;
     bool keys = config().encryption_rewrite;
-    for (auto& s : streams())
+    for (auto& s : streams()) {
+      at = s;
       if (auto codec = codec_for(*s); keys || codec != storage::Codec::none) n += s->rewrite_segments({keys, codec, pace}, st);
+    }
+    at.reset();
     if (!keys) continue;
     for (auto& q : queues()) n += q->rewrite_segments(pace, st);
   }

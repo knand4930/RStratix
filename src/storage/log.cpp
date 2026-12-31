@@ -904,7 +904,10 @@ CodingInfo Log::coding_info() const {
 }
 
 bool Log::rewrite_segment(const Rewrite& what) {
-  std::lock_guard one(move_mu_);
+  // While a segment moves, later. A mover with many of them takes the lock again at once, and a node that stops
+  // ends this service before the mover: waiting here would last until all of them are uploaded.
+  std::unique_lock one(move_mu_, std::try_to_lock);
+  if (!one) return false;
   if (std::chrono::steady_clock::now() < rewrite_after_) return false;
   std::vector<std::shared_ptr<Segment>> closed;
   {

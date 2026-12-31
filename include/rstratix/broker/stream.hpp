@@ -135,6 +135,7 @@ class Stream {
   std::size_t move_segments(std::int64_t now, std::stop_token st = {}, storage::Codec codec = storage::Codec::none);
   // At most one closed segment of each partition that is not encrypted or not compressed as it should be (storage::Log::rewrite_segment).
   std::size_t rewrite_segments(const storage::Rewrite& what, std::stop_token st = {});
+  bool changing() const { return changing_ != 0; }  // somebody waits to change or delete it
   // How its closed segments are compressed, given the node's setting.
   storage::Codec compression(const std::string& node_default) const;
   Result<void> purge(std::optional<std::uint64_t> up_to = std::nullopt);

@@ -217,7 +217,8 @@ TEST("compression/a log of JSON events takes at most 40 % of the space; reads, t
   // events, those that stay, begin in a closed segment.
   CHECK(log->compact() > 10'000);
   CHECK(log->verify().ok());
-  CHECK(pack(*log) > 0);
+  // Encrypted files are longer, segments end earlier, and all of the last 1000 may be in the active one.
+  CHECK(pack(*log) > 0 || !rtest::key_file().empty());
   std::set<std::string> keys;
   for (std::uint64_t at = log->start_offset(); at < 20'600;) {
     auto ms = log->read(at, 1000);
@@ -455,11 +456,11 @@ TEST("compression/a node: per stream and by default, while it runs, with readers
     return c->admin({{"op", "stream.create"}, {"config", cfg}});
   };
   CHECK(!create("bad", "zip").has_value());
+  auto format = [&] { return slurp(n.dir.path / "FORMAT"); };
+  if (rtest::key_file().empty()) CHECK_EQ(format(), std::string("rstratix-storage 1\n"));
   REQUIRE_OK(create("on", "lz4"));
   REQUIRE_OK(create("off", "off"));
   REQUIRE_OK(create("default", ""));
-  auto format = [&] { return slurp(n.dir.path / "FORMAT"); };
-  if (rtest::key_file().empty()) CHECK_EQ(format(), std::string("rstratix-storage 1\n"));
   std::atomic<bool> stop{false};
   std::atomic<std::uint64_t> sent{0};
   std::string failed;
@@ -518,11 +519,18 @@ TEST("compression/a node: per stream and by default, while it runs, with readers
   // Changes and deletions do not wait for a rewrite that is slow on purpose.
   REQUIRE_OK(n.rt->broker().set_config("storage_rewrite_mb_per_s", "1"));
   auto t0 = std::chrono::steady_clock::now();
+  auto took = [&](const char* what) {
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("    %s after %lld ms\n", what, static_cast<long long>(ms));
+    return ms;
+  };
   REQUIRE_OK(c->admin({{"op", "stream.update"}, {"config", {{"name", "off"}, {"compression", "lz4"}}}}));
+  took("compression on");
   std::this_thread::sleep_for(300ms);
   REQUIRE_OK(c->admin({{"op", "stream.update"}, {"config", {{"name", "off"}, {"compression", "off"}}}}));
+  took("compression off");
   REQUIRE_OK(c->admin({{"op", "stream.delete"}, {"name", "default"}}));
-  CHECK(std::chrono::steady_clock::now() - t0 < 5s);
+  CHECK(took("deleted") < 2500);
   stop = true;  // the writer ends with an error for the deleted stream, or before
   load.join();
   reader.join();
@@ -589,6 +597,8 @@ TEST("compression/a cluster: nodes stop, come back and start empty while segment
       fs::create_directories(t.dirs[2].path);
     }
     t.start(down);
+    // A node that starts empty does not count before it has everything: until then the next one must not stop.
+    if (down == 2) CHECK(t.converged("s"));
     send(20);
   }
   CHECK(t.converged("s"));

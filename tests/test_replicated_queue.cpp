@@ -123,7 +123,14 @@ TEST("replicated queue/purge under load: copies stay the same and no worker lose
     while (!stop) {
       auto ds = w->get("q", 5);
       if (!ds) continue;
-      for (auto& d : *ds) w->ack("q", d.tag, false, true) ? ++done : ++lost;
+      for (auto& d : *ds) {
+        if (auto r = w->ack("q", d.tag, false, true)) {
+          ++done;
+        } else {
+          ++lost;
+          std::printf("    not acknowledged: %s\n", r.error().message.c_str());
+        }
+      }
     }
   });
   std::size_t purged = 0;
