@@ -27,6 +27,15 @@ struct Cluster : Trio {
     return change({{"op", "replicas.add"}, {"id", i + 1}, {"raft", raft_addr(i)}, {"client", client_addr(i)}});
   }
   Result<json::value> remove(int i) { return change({{"op", "replicas.remove"}, {"id", i + 1}}); }
+  // A leader that has not heard from the others yet, on a busy machine or just elected, refuses: try again.
+  Result<json::value> take_out(int i) {
+    auto r = remove(i);
+    for (int k = 0; k < 100 && !r && r.error().code == Errc::conflict; ++k) {
+      std::this_thread::sleep_for(100ms);
+      r = remove(i);
+    }
+    return r;
+  }
   json::object info(int i) { return REQUIRE_OK(direct(i)->admin({{"op", "replicas.list"}})).as_object(); }
   // `on`: a node that stays. Finished, and exactly these replicas.
   bool finished(int on, std::set<int> want, std::chrono::seconds t = 40s) {
@@ -120,7 +129,7 @@ TEST("membership/grow to four and shrink to three under load; the new replica ca
   REQUIRE_OK(t.change({{"op", "queue.create"}, {"config", {{"name", "q"}, {"durable", true}, {"replicas", 3}}}}));
   int out = t.metadata_leader();  // the hardest one to remove
   CHECK(out >= 0 && out < 3);
-  REQUIRE_OK(t.remove(out));
+  REQUIRE_OK(t.take_out(out));
   std::set<int> rest{0, 1, 2, 3};
   rest.erase(out);
   CHECK(t.finished(3, rest));
@@ -164,7 +173,7 @@ TEST("membership/a dead machine is replaced: writes go on, then another one may 
   auto before = t.client();
   REQUIRE_OK(before->publish_stream("s", msg("while-joining", "x")));
   t.start(3);
-  REQUIRE_OK(t.remove(2));
+  REQUIRE_OK(t.take_out(2));
   CHECK(t.finished(0, {0, 1, 3}));
   int lead = t.leader("s");
   int victim = lead == 3 ? 0 : lead;
@@ -197,7 +206,7 @@ TEST("membership/leaders fail in the middle of a change; it is finished by the n
     CHECK(rtest::eventually([&] { return t.metadata_leader() >= 0; }, 10s));
   }
   CHECK(t.finished(3, {0, 1, 2, 3}));
-  REQUIRE_OK(t.remove(0));
+  REQUIRE_OK(t.take_out(0));
   int lead = t.leader("s");
   if (lead != 0) {
     t.stop(lead);
@@ -225,7 +234,7 @@ TEST("membership/requests that would harm the cluster are refused; a join can be
   REQUIRE_OK(t.add(3));
   CHECK(!t.info(0)["finished"].as_bool());
   REQUIRE_OK(t.client()->publish_stream("s", msg("during", "x")));
-  REQUIRE_OK(t.remove(3));
+  REQUIRE_OK(t.take_out(3));
   CHECK(t.finished(0, {0, 1, 2}));
   // With one replica down, removing a live one would leave no majority of the rest.
   t.stop(2);
@@ -255,7 +264,7 @@ TEST("membership/a client goes on after the only node it was given has been repl
   CHECK(rtest::eventually([&] { return knows(1) && knows(2); }, 10s));
   t.start(3);
   REQUIRE_OK(t.add(3));
-  REQUIRE_OK(t.remove(1));
+  REQUIRE_OK(t.take_out(1));
   CHECK(t.finished(3, {0, 2, 3}));
   CHECK(rtest::eventually([&] { return knows(3) && !knows(1); }, 10s));
   t.stop(1);
