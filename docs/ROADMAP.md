@@ -176,12 +176,16 @@ Done (v0.5):
   - fix: the downloaded `.deb` did not ask for `adduser`, so it did not install on minimal systems and
     in containers that lack it;
   - leaderships shared between the nodes: `rsxctl replicas rebalance`, `replication_balance_leaders`.
-- **After v0.18.0 (0.19, not released yet):**
+- **v0.18.1:**
+  - security fix: a surface set to `required`, on a node without `auth_required` and `auth_file`, let everyone in as
+    administrator ([ADMIN.md](ADMIN.md));
+  - security fix: a management call that a node passed on lost the limits of its tenant;
   - fix: a broker that was stopped without ending its process kept the file of its transaction log
     open. The server ends with its process, so only programs that embed the broker were affected.
   - fix: the overload protection counted the pages of mapped segment files as memory of the node. Reading much
     stored data could slow producers down or refuse them, although the system can take those pages back at any time.
-    Now only the node's own memory counts, shown as `own_memory_bytes` next to `rss_bytes`. 0.18.0 has this fault;
+    Now only the node's own memory counts, shown as `own_memory_bytes` next to `rss_bytes`.
+- **After v0.18.1 (0.19, not released yet):**
   - replicas agree on a feature level; an entry that a node does not know stops the group instead of
     being skipped ([REPLICATION.md](REPLICATION.md#mixed-versions));
   - a spare node takes the place of a replica that stays down: `replication_spare`,
@@ -200,11 +204,7 @@ Done (v0.5):
     ([OPERATIONS.md](OPERATIONS.md#encryption-at-rest));
   - compression of closed stream segments, `storage_compression = lz4`, off by default
     ([OPERATIONS.md](OPERATIONS.md#compression));
-  - snapshots of the cache, so that it is warm after a restart ([CACHE.md](CACHE.md#snapshots));
-  - **security fix:** with one surface set to `required` but neither `auth_required` nor `auth_file`, a node accepted
-    everyone as administrator. Until 0.18.0, also set `auth_required = true`;
-  - **security fix:** on a cluster, a tenant's user with a strong role could leave the tenant by sending a request
-    through another node (`?node=`).
+  - snapshots of the cache, so that it is warm after a restart ([CACHE.md](CACHE.md#snapshots)).
 
 Next:
 

@@ -1,7 +1,7 @@
 # Production readiness
 
 Audience: people deciding whether to run RStratix, and engineers choosing what to build next.
-State of version 0.18.0 (2026-12-29). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
+State of version 0.18.1 (2026-12-31). [FEATURE-AUDIT.md](FEATURE-AUDIT.md)
 has the feature-by-feature evidence.
 
 ## Verdict
@@ -14,9 +14,10 @@ has the feature-by-feature evidence.
   of replicated queues can come back after they were acknowledged, or go to several workers
   ([details](REPLICATION.md#replicated-queues-over-http-and-websocket)). Other fixes are in the
   [roadmap](ROADMAP.md).
-- **Known faults in 0.18.0**, corrected on the way to the next version: a node with one surface set to `required`, but neither
+- **Known faults in 0.18.0**, corrected in 0.18.1: a node with one surface set to `required`, but neither
   `auth_required` nor `auth_file`, lets everyone in as administrator (set `auth_required = true`); on a cluster, a
   tenant's user with a strong role can leave the tenant; reading much stored data can slow or refuse producers ([roadmap](ROADMAP.md)).
+- **0.18.1** has had the full test suite, but no 24-hour run of its own.
 - **No long run** of replicated streams, Kafka transactions, tiered storage or connectors.
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can

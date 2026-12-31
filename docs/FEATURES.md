@@ -1,6 +1,6 @@
 # Feature comparison and feature-to-module map
 
-State of **version 0.18.0** (2026-12-30). Legend for the RStratix column: ✅ implemented and tested · 🟡 partial (limits stated) ·
+State of **version 0.18.1** (2026-12-31). Legend for the RStratix column: ✅ implemented and tested · 🟡 partial (limits stated) ·
 ⏳ planned (see [ROADMAP.md](ROADMAP.md)).
 Reference columns show where each capability comes from (● native, ○ via plugin,
 companion product or protocol extension, – not offered). They reflect the platforms'
