@@ -350,6 +350,8 @@ storage_compression = lz4         # streams that do not say `off` or `lz4` thems
   shrink. The service `segment-rewriter` does it with low priority.
 - **How:** the segment is written to a new file, forced to disk, read back and compared. Then the new file takes the place of the old one in one step.
   It needs free space for one segment.
+- **It holds nothing up:** a change or deletion of the stream, a move to the second tier and a stop of the node do not wait for it. What
+  was not finished is done later.
 - **Data that does not shrink** by a tenth, such as images or messages that the producer compressed, is left as it is.
 - **What it saves:** `stream.info` shows `compressed_bytes` and `compressed_from_bytes`. Measurements: [ENGINEERING.md](ENGINEERING.md#11-compression-of-closed-segments).
 - **`retention_bytes` counts bytes on disk,** so a stream keeps more messages when it is compressed. Replicas compress at different moments, so

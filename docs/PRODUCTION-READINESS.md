@@ -209,10 +209,11 @@ Ordered by risk to a user's data and service, highest first.
 
 ## Reproducing the evidence
 
-| Check | Command | Result on 2026-12-23 to 28 |
+| Check | Command | Result on 2026-12-23 to 31 |
 |---|---|---|
-| Unit and integration tests | `ctest --test-dir build -j4` | 337 of 337 |
-| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 337 of 337, nothing reported |
+| Unit and integration tests | `ctest --test-dir build -j4` | 465 of 465 on 0.19.0, also with encryption at rest |
+| Memory errors and leaks, all tests | AddressSanitizer and UndefinedBehaviorSanitizer, see [TESTING.md](TESTING.md) | 465 of 465 on 0.19.0, nothing reported |
+| Upgrade of a cluster from 0.18.1 to 0.19.0 under load, one machine | `rstratix-chaostest --scenario mixed --kill-every 15`, the server exchanged during the run | two runs, 36 kills, 22 of them of the leader: none lost or wrong, copies equal ([report](benchmarks/reliability.md#release-check-of-0190-2026-12-31)) |
 | Power cuts at full load, one node | `bench/reliability/run_power_cut.sh` | `fsync=always`, 39 cuts: 17.0 M confirmed messages, none lost, and none of 2.1 M confirmed jobs came back. `fsync=interval`, 13 cuts: none lost that was older than the documented window |
 | Replacing all replicas under load | `rstratix-repltest --scenario membership --rounds 20` | 9 of 9 runs: 180 replacements, 135 leader kills, 4.1 M messages and 83 k jobs: none lost or doubled, copies equal. Longest pause for a publisher 2.0 to 3.5 s |
 | Replicated stream, three machines | `rstratix-repltest --scenario stream --remote ... --faults kill,power,partition` | 27 leader faults, 3,543,280 messages: none lost or doubled, copies equal |

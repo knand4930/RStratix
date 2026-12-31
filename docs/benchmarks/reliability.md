@@ -278,6 +278,31 @@ nodes directly.
 > replica (0.14.0). The partition, ack-kill and resync scenarios pass that check, locally
 > and on three machines. The loss and duplicate counts above were always measured correctly.
 
+## Release check of 0.19.0 (2026-12-31)
+
+On one AWS machine (c7a.2xlarge, 8 processors), with packages built on Ubuntu 24.04 with GCC 13.
+
+| Check | Result |
+|---|---|
+| Full suite: release build, build with the system's Boost, AddressSanitizer, encryption at rest | 465 of 465 each |
+| Suites that store messages, with LZ4; cache suites in both fixed modes | passed |
+| Clean Ubuntu 24.04 and 26.04: install, start, remove; the archive for other systems | passed |
+| One node with 5,000 stream messages and 200 waiting jobs: 0.18.1 to 0.19.0, back, and up again | everything there after every step |
+| Three nodes, 0.18.1 to 0.19.0 one after the other under load, a node killed every 15 s | 18 kills, 12 of them of the leader; 35,623 jobs, 135,782 stream messages, 9,267 transactions, 60,020 Kafka messages: none lost, none wrong, copies equal |
+| One of three nodes to 0.19.0 with `replication_write_once = false` and back to 0.18.1 | all messages on every copy, also those written in between |
+| The same without that setting | 0.18.1 does not start on that data and names the storage format |
+
+The upgrade under load was done twice, the first time before the last two fixes: also 18 kills, nothing lost.
+
+**Found and fixed on the way,** both only with the new compression:
+
+- A node with a slow object store uploaded all waiting segments before it stopped: 22 s in the test, now 2.3 s.
+- After `storage_rewrite_mb_per_s` was lowered, a change of a stream waited up to 3.5 s, now 0.1 s.
+
+**Not explained:** in one run of the suite with compression forced on, four acknowledgements of a replicated queue were refused while it was
+emptied under load. 408 repeats passed, also on an overloaded machine. A change of the leader would explain it; the test now
+prints the reason.
+
 ## Soaks
 
 Both soaks ran at the same time as every other test in this report, on the same disk and

@@ -315,7 +315,12 @@ Check the installed version with `rstratix version`.
   replicas agree on a feature level ([REPLICATION.md](REPLICATION.md#mixed-versions)). 0.18 does not
   understand that record.
 - **A cluster node also refuses to go back by itself:** its storage format becomes 3 at the first start. To keep the
-  way back open while you try 0.19, set `replication_write_once = false` before that start.
+  way back open while you try 0.19 on the first node, set `replication_write_once = false` before that start. The way back
+  ends when all nodes run 0.19.
+- **A single node** without replication can go back to 0.18.1 by installing its package, as long as compression and encryption
+  were never on: they raise the storage format to 4.
+- Tested from 0.18.1: one node with data there and back, and a cluster of three under load
+  ([report](benchmarks/reliability.md#release-check-of-0190-2026-12-31)).
 - **Replicated queues and streams stay on every node**, as before. To give them fewer copies:
   [REPLICATION.md](REPLICATION.md#which-nodes-hold-a-copy).
 - A node that finds an entry it does not know now stops the group concerned and logs it. Before, it skipped it.
