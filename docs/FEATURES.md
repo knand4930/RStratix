@@ -71,7 +71,7 @@ documented feature sets in general terms, not a version-by-version audit.
 | – | Log compaction | – | ● | ● | ● | – | ✅ | `log` |
 | – | Max-length / overflow policies | ● | – | – | ● | ● | ✅ drop_head / reject_publish / reject_publish_dlx | `queue` |
 | – | Sealed / deny-purge streams | ● | – | – | – | – | ✅ | `stream` |
-| – | Tiered / object storage | ○ | ● | ● | ● | – | 🟡 second volume or S3-compatible store (0.17) ([OPERATIONS.md](OPERATIONS.md#tiered-storage)); no long run yet | `log`, `object_store` |
+| – | Tiered / object storage | ○ | ● | ● | ● | – | 🟡 second volume or S3-compatible store (0.17) ([OPERATIONS.md](OPERATIONS.md#tiered-storage)); [24 hours](benchmarks/reliability.md#passed-019-mixed-load) with a local tier, none with an object store | `log`, `object_store` |
 | – | Encryption at rest | ● | – | – | – | – | ✅ AES-256-GCM for stored messages, keys changed while the node runs; off by default (since 0.19) ([OPERATIONS.md](OPERATIONS.md#encryption-at-rest)) | `keyring`, `coded_file` |
 | – | KV / object store | ● | – | – | – | – | ⏳ (compacted streams cover keyed state today) | |
 

@@ -104,7 +104,7 @@ performance matters, and documentation.
 
 | # | Milestone | Depends on | Contents |
 |---|---|---|---|
-| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **passed** on 0.17.0 on 2026-12-29 and on 0.18.0 on 2026-12-30 ([report](benchmarks/reliability.md#passed-0180)) |
+| M0 | Validation | — |  24-hour single-node soak and 24-hour three-node soak: **passed** on 0.17.0 on 2026-12-29 and on 0.18.0 on 2026-12-30 ([report](benchmarks/reliability.md#passed-0180)); three nodes with streams, Kafka transactions, tiering and the cache: **passed** on 0.19 on 2026-12-31 ([report](benchmarks/reliability.md#passed-019-mixed-load)) |
 | M1 | Client failover — **done in 0.17 (C++)** | — | `ClusterClient`: endpoint list, reconnect with bounded backoff and jitter, follows `not_leader`, restores subscriptions and consumers, no silent duplicates of non-idempotent requests |
 | M2 | Dynamic membership — **done in 0.17** | M1 | `replicas.add` / `replicas.remove` through the metadata group; every group moves by itself: copy without a vote, vote, then the old replica leaves |
 | M3 | Replicated streams — **done in 0.17** | M2 | one Raft group per stream or up to 64 (`leaders`), replicated consumer-group offsets, resync of log segments; open: subject capture |

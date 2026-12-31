@@ -19,7 +19,7 @@ or **partly closed**, with the tests that show it.
 - **Operations:** the upgrade gate, the backup of a running node and the automatic replacement of a dead replica are done in 0.19 (gaps 4, 6, 7).
 - **Scale-out:** since 0.19 a queue or stream can have fewer copies than the cluster has nodes (gap 9). Copies do not move to a new node by themselves.
 - **Behind on ecosystem:** one native client library (C++), two built-in connectors, JSON schemas only.
-- **Shown for queues only:** 24 hours without a loss, on 0.17.0 and 0.18.0 ([report](benchmarks/reliability.md#passed-0180)). Streams, Kafka transactions and tiering have no long run.
+- **Shown for 24 hours, not longer:** no loss, with queues on 0.17.0 and 0.18.0 and with queues, streams, Kafka transactions, tiering and the cache on 0.19 ([report](benchmarks/reliability.md#passed-019-mixed-load)).
 
 ## Measured performance
 
@@ -121,7 +121,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 
 ### 3. A passed endurance run
 
-- **Status now:** **Closed for queues** on 0.17.0 and again on 0.18.0 (2026-12-30): one node, and three nodes with a SIGKILL every 5 minutes, 0 lost, memory within 2 % ([report](benchmarks/reliability.md#passed-0180)). Step 2 of the plan is open.
+- **Status now:** **Closed for 24 hours.** Queues passed on 0.17.0 and again on 0.18.0 (2026-12-30): one node, and three nodes with a SIGKILL every 5 minutes, 0 lost, memory within 2 % ([report](benchmarks/reliability.md#passed-0180)). With streams, Kafka transactions, tiering and the cache on three nodes it passed on 0.19 on 2026-12-31: 287 kills, 0 lost ([report](benchmarks/reliability.md#passed-019-mixed-load)). Open: a run of seven days.
 - **Who does better:** Not checked. No comparable published run was looked up for the other products.
 - **Gap:** Evidence, not a feature. Slow leaks, file growth and timer drift would not show in the short tests.
 - **Root cause:** The first runs stopped on an admission rule, and much code was added after them.
@@ -129,7 +129,7 @@ up to about two weeks, **L** is longer. These are estimates for one developer.
 - **Architecture change:** None.
 - **Plan:**
   1. ~~Repeat the runs.~~ Done on 2026-12-29.
-  2. Add Kafka transactions, streams with several leaders, tiering and the cache to the mix.
+  2. ~~Add Kafka transactions, streams with several leaders, tiering and the cache to the mix.~~ Done on 2026-12-31.
   3. Repeat before each minor release.
 - **Dependencies and risks:** Needs machines that nothing else uses. A failure late in the run costs a full day.
 - **Tests:** The existing `soak` scenarios of `rstratix-scaletest` and `rstratix-chaostest`.

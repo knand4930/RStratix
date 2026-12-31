@@ -17,6 +17,9 @@ rstratix (0.19.0) UNRELEASED; urgency=medium
     node runs (off by default).
   * Compression of closed stream segments with LZ4 (off by default).
   * Snapshots of the cache, so that it is warm after a restart (off by default).
+  * A 24-hour run on three nodes with queues, streams, Kafka transactions,
+    tiering and the cache passed: 287 kills, nothing lost. It ran on the code
+    shortly before the release (docs/benchmarks/reliability.md).
 
  -- Nand Kishore <knand4930@gmail.com>  Thu, 31 Dec 2026 16:00:00 +0530
 

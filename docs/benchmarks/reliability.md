@@ -312,6 +312,41 @@ memory. Data: [reliability/soak/](reliability/soak/) (one JSON line per minute).
 other processes.** That rule has been changed (see [After the soaks](#after-the-soaks)).
 Rerun on 0.17.0, both passed.
 
+### Passed (0.19, mixed load)
+
+2026-12-30/31, the first long run with everything at once: a replicated queue, a stream with six partitions and tiering,
+transactions, Kafka transactions and the cache. Three nodes (Standard_F2as_v7 in Azure: 2 processors, 8 GB) in one zone, the load from
+a fourth machine. Every 5 minutes one node was killed with SIGKILL and started again. The nodes were set up differently on
+purpose: node 1 plain, node 2 with LZ4 and encryption at rest, node 3 with LZ4. Final line:
+[results-0.19.0.txt](reliability/soak/results-0.19.0.txt).
+
+**The code was commit `73b3944`, not the released packages.** The server of 0.19.0 differs from it
+in two fixes, both for compression ([above](#release-check-of-0190-2026-12-31)). Those two have no long run yet.
+
+| Measure | Result |
+|---|---|
+| Length | 1,440 minutes |
+| SIGKILLs | 287, 157 of them of the queue's leader |
+| Queue | 84,221,874 messages confirmed; **0 lost, 0 confirmed acks that came back**; 9.4 million deliveries retried on purpose |
+| Stream | 103,387,859 messages sent and read; what was stored was read again from its beginning every hour, 429 million messages |
+| Transactions (one stream message and one job each) | 4,304,577, every one complete |
+| Kafka | 17,255,040 messages, each delivered once; 861,587 transactions committed, 95,683 aborted and not visible |
+| Cache | 257 million operations, 0 wrong values |
+| Wrong content, order or duplicates | 0 |
+| Copies at the end | identical |
+| Failed publishes to the queue | 314, 2 at every leader kill: the requests in flight |
+| Queue latency, p99 | median minute 4.0 ms, worst minute 4.4 ms |
+| Slowest stream request | 96 ms in the median minute; up to 5.0 s in the minutes with a kill, never over 1 s in the others |
+| Resident memory, last 6 hours against hours 2 to 8 | 483, 679 and 663 MiB; −0.6 %, −0.5 %, −8.0 %; highest reading 1,484 MiB |
+| Open files | median 115 to 117 in hours 2 to 8, 122 to 131 in the last 6 hours; at most 210 |
+
+- **Open files rose with the stored data.** A node keeps two open per stored segment, and two of the streams had not
+  yet reached their limit of 1 GiB.
+- **What the run cannot show:** each node was started again about every 15 minutes, so a leak that needs days in one process would
+  not be seen.
+- **Not covered:** three zones, a remote object store (the tier was a local directory), connectors, OpenID Connect,
+  mirroring and the replacement of dead nodes for 24 hours; higher rates.
+
 ### Passed (0.18.0)
 
 2026-12-29/30, with the released 0.18.0 packages (`1e93b1b`), the same test on the same kind of machines as
@@ -333,7 +368,7 @@ Rerun on 0.17.0, both passed.
 - **No slow minutes.** The slowest one published 447 messages/s, the median is 494. The three slow minutes of 0.17.0 did not come back.
 - **`max_replication_lag` in the final line is not a real lag.** Right after a leader is killed, the new one counts its whole
   log for a node it has not heard from. Since 0.18 this no longer slows producers.
-- **Not covered:** replicated streams, Kafka, tiered storage and the cache for 24 hours; higher rates.
+- **Not covered:** replicated streams, Kafka, tiered storage and the cache for 24 hours (done [for 0.19](#passed-019-mixed-load)); higher rates.
 
 ### Passed (0.17.0)
 

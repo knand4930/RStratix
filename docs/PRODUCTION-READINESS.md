@@ -17,20 +17,21 @@ has the feature-by-feature evidence.
 - **Known faults in 0.18.0**, corrected in 0.18.1: a node with one surface set to `required`, but neither
   `auth_required` nor `auth_file`, lets everyone in as administrator (set `auth_required = true`); on a cluster, a
   tenant's user with a strong role can leave the tenant; reading much stored data can slow or refuse producers ([roadmap](ROADMAP.md)).
-- **0.19** changes how replicated messages are stored, and its 24-hour run with queues, streams, Kafka transactions, tiering and
-  the cache is not finished yet.
-- **No long run** of replicated streams, Kafka transactions, tiered storage or connectors.
+- **0.19 is new** and changes how replicated messages are stored. 24 hours with queues, streams, Kafka transactions, tiering and the
+  cache passed with 287 kills, nothing lost ([report](benchmarks/reliability.md#passed-019-mixed-load)), on the code shortly before the release.
+- **No run longer than 24 hours**, no long run of connectors, and none in which a node runs for days without a restart under
+  the mixed load.
 
 Suitable today: development, evaluation, and single-node or three-node use where the data can
 be produced again or is backed up.
 
 | Use | Assessment |
 |---|---|
-| Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. 24 hours passed with a queue; streams have no long run |
-| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). 24 hours with 288 kills passed (0.17 and 0.18). Up to 0.17, use TCP for the workers |
-| Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). No long run |
+| Single node, durable streams and queues | Crash recovery is tested with SIGKILL and full disks. 24 hours passed with a queue; streams only on three nodes |
+| Three nodes, replicated queues | Tested on three machines with kills, partitions and power loss (0.14). 24 hours with kills passed (0.17, 0.18 and 0.19). Up to 0.17, use TCP for the workers |
+| Three nodes, replicated streams | Tested on three machines with kills, partitions and power loss (0.17). [24 hours](benchmarks/reliability.md#passed-019-mixed-load) with 287 kills passed (0.19) |
 | Kafka clients | Tested with Kafka 4.4's tools, Java client and Kafka Streams, and with librdkafka, kafka-python, franz-go, sarama, kafka-go and KafkaJS ([KAFKA.md](KAFKA.md#tested-with)). Kafka Connect is untested |
-| Kafka transactions | Tested on three separate machines with kills, cut-off nodes and power loss. No long run |
+| Kafka transactions | Tested on three separate machines with kills, cut-off nodes and power loss. [24 hours](benchmarks/reliability.md#passed-019-mixed-load) with 287 kills passed (0.19) |
 | Exactly-once processing | Shown for consume-transform-produce with Kafka's Java client, and for Kafka Streams (`exactly_once_v2`), on three machines while nodes are killed, cut off and lose power; and for the windows and joins of `rstratix-connect` ([CONNECTORS.md](CONNECTORS.md)) under the same faults |
 
 ## Classification
@@ -65,19 +66,19 @@ be produced again or is backed up.
 | Trace export (OTLP) | Lightly tested | requests and publishes; tested against a stub, not a real collector. No delivery or replication spans |
 | Backup, verify, restore | Verified | node stopped; since 0.19 also online and incremental: tested under load in one process and on [separate machines](benchmarks/multi-node-aws.md#a-dead-machine-replaced-by-itself-and-a-backup-under-load-019-2026-12-30) (5 of 5 restores right, up to 161 MB) |
 | Tiered storage, second volume | Lightly tested | crash at each step of a move, damaged copy, missing volume; not yet under SIGKILL or on a slow volume |
-| Tiered storage, S3-compatible store | Lightly tested | failures, outage, damage and lost objects against a small store in the tests; 100 MB in Amazon S3 with 8 kills during uploads, all read back right; no long run |
+| Tiered storage, S3-compatible store | Lightly tested | failures, outage, damage and lost objects against a small store in the tests; 100 MB in Amazon S3 with 8 kills during uploads, all read back right; [24 hours](benchmarks/reliability.md#passed-019-mixed-load) with a local tier, none with an object store |
 | Stream processing | Lightly tested | stateless pipelines in the broker; windows, joins and look-ups in `rstratix-connect`, state in memory; tested on three machines with faults; no long run |
 | Connectors ([CONNECTORS.md](CONNECTORS.md)) | Lightly tested | file source (exactly once) and HTTP sink (at least once), 1,034 kills on one machine and 197 on three with node faults; no other kinds, no long run |
 | Runtime CPU selection | Partial | CRC-32C only; AVX2 and AVX-512 versions of the other kernels were measured and rejected ([ENGINEERING.md](ENGINEERING.md#9-storage-and-processor-features-measured)) |
 | `io_uring`, `O_DIRECT` | Rejected | measured: no gain over the present log, which writes zeros ahead |
 | NUMA placement | Missing | no machine with several memory nodes to measure on |
-| Endurance | Lightly tested | 24 hours passed for queues, on one node and on three with 288 kills, for 0.17.0 and 0.18.0 ([report](benchmarks/reliability.md#passed-0180)); no long run of streams, Kafka, tiering or connectors |
+| Endurance | Lightly tested | 24 hours passed for queues, on one node and on three with 288 kills, for 0.17.0 and 0.18.0 ([report](benchmarks/reliability.md#passed-0180)); with streams, Kafka transactions, tiering and the cache on three nodes for 0.19 ([report](benchmarks/reliability.md#passed-019-mixed-load)); no longer run, none of connectors |
 
 ## Gap report
 
 Ordered by risk to a user's data and service, highest first.
 
-### G1. No passed endurance run: closed for queues
+### G1. No passed endurance run: closed for 24 hours
 
 - **Impact:** slow leaks, fragmentation and disk growth would show first in production.
 - **Cause:** the failed runs shared a machine whose memory other programs used up, and the
@@ -86,7 +87,9 @@ Ordered by risk to a user's data and service, highest first.
   million on three nodes with a kill every 5 minutes; nothing lost, memory within 2 %
   ([report](benchmarks/reliability.md#passed-0170)). The same again on 0.18.0 on 2026-12-30 ([report](benchmarks/reliability.md#passed-0180)).
 - **Found on the way:** a node that came back could slow all producers for 10 to 20 s; corrected in 0.18.
-- **Open:** the same with replicated streams, Kafka transactions, tiering and the cache.
+- **Met on 2026-12-31** for replicated streams, Kafka transactions, tiering and the cache together, on 0.19 ([report](benchmarks/reliability.md#passed-019-mixed-load)): nothing lost,
+  memory no higher at the end. One node's memory was 8 % lower at the end, outside the 5 % below, which is meant to find growth.
+- **Open:** seven days, with nodes that run for hours between two kills.
 - **Tests:** `rstratix-scaletest --scenario soak` and `rstratix-chaostest --scenario soak`.
 - **Accepted when:** 24 hours each; no acknowledged message lost; no publish refused
   (requests in flight when a leader is killed may fail); memory
@@ -165,7 +168,7 @@ Ordered by risk to a user's data and service, highest first.
 
 ### G7. Tiered storage needs a long run
 
-- **Impact:** implemented, but no evidence from days of use.
+- **Impact:** implemented; 24 hours passed with a tier in a local directory, 17 GB moved ([report](benchmarks/reliability.md#passed-019-mixed-load)). No evidence from days of use, or with an object store.
 - **Done:** full segments move to `tier_dir`, a volume or an S3-compatible store ([OPERATIONS.md](OPERATIONS.md#tiered-storage)).
 - **Accepted when:** every offset stays readable through the moves, and no segment is deleted
   locally before its copy has been verified. **Met** by tests that stop at each step
@@ -199,7 +202,7 @@ Ordered by risk to a user's data and service, highest first.
 
 | Order | Work | Gaps | Why here |
 |---|---|---|---|
-| 1 | 24-hour soaks with queues: **done**; with streams, Kafka and tiering: open; streams on three machines: **done** | G1, G3 | largest unknown |
+| 1 | 24-hour soaks with queues, streams, Kafka and tiering: **done**; seven days: open; streams on three machines: **done** | G1, G3 | largest unknown |
 | 2 | Dynamic membership: **done** | G2 | the cluster work below needs it |
 | 3 | Tenant memory and delivery quotas, adaptive prefetch: **done** | G6 | independent |
 | 4 | Second volume: **done**; object storage: **done** | G7 | independent |

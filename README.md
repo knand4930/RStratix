@@ -23,7 +23,7 @@ persisted for replay and queued for workers.
 > and RBAC; multi-tenancy with quotas; schema registry; federation between brokers;
 > per-service authentication; multi-node membership and management; logging; metrics;
 > alerting; diagnostics. Native packages with systemd integration.
-> 24-hour runs with queues passed on 0.18; a 24-hour run of 0.19 with streams, transactions, Kafka and the cache is under way: read
+> A 24-hour run of 0.19 with queues, streams, transactions, Kafka and the cache passed on three nodes, 287 kills, nothing lost: read
 > [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) before using it for data you cannot lose.
 > [docs/FEATURES.md](docs/FEATURES.md) gives the per-feature status.
 >
