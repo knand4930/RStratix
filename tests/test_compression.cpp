@@ -444,6 +444,7 @@ TEST("compression/a node: per stream and by default, while it runs, with readers
     c.auth_required = false;
     c.segment_bytes = 200'000;
     c.backup_dir = out.str();
+    c.storage_compression = "off";  // also with RSTRATIX_TEST_COMPRESS=1: it is turned on below
     c.retention_check_ms = 100;
   });
   CHECK(!n.rt->broker().set_config("storage_compression", "zip").has_value());
