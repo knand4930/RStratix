@@ -13,7 +13,7 @@ and macOS are **not supported**, because the node relies on Linux facilities suc
 
 ## 1. Install the package
 
-Current release: **0.18.0**. Its files are in [`dist/v0.18.0/`](../dist/v0.18.0/) and on
+Current release: **0.18.1**. Its files are in [`dist/v0.18.1/`](../dist/v0.18.1/) and on
 the [Releases page](https://github.com/knand4930/RStratix/releases), which also keeps
 every earlier tagged release. Download the
 package into a folder every user can read, such as `/tmp`; from your home folder apt
@@ -31,10 +31,10 @@ Otherwise:
 
 ```bash
 # Debian / Ubuntu / Mint
-cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.18.0/rstratix_0.18.0_amd64.deb
-sudo apt install ./rstratix_0.18.0_amd64.deb             # includes the web dashboard
+cd /tmp && curl -LO https://github.com/knand4930/RStratix/raw/main/dist/v0.18.1/rstratix_0.18.1_amd64.deb
+sudo apt install ./rstratix_0.18.1_amd64.deb             # includes the web dashboard
 # RHEL / Rocky / Alma / Fedora (packages built where rpmbuild is available)
-sudo dnf install ./rstratix-0.18.0-1.x86_64.rpm
+sudo dnf install ./rstratix-0.18.1-1.x86_64.rpm
 # Arch: build from packaging/arch/PKGBUILD with makepkg
 ```
 
@@ -196,12 +196,12 @@ One-time setup:
 Each release:
 
 ```bash
-# CMakeLists.txt: project(rstratix VERSION 0.18.0 ...)
-# debian/changelog: a new first entry "rstratix (0.18.0)" with the release notes
+# CMakeLists.txt: project(rstratix VERSION 0.18.1 ...)
+# debian/changelog: a new first entry "rstratix (0.18.1)" with the release notes
 # README.md, docs/INSTALL.md, deploy/, packaging/arch/PKGBUILD: the new version
-# dist/v0.18.0/: the release packages, the tarball and SHA256SUMS (see "Building")
-git commit -am "release: version 0.18.0" && git push       # 1. tests, then the PPA upload
-git tag -a v0.18.0 -m "RStratix 0.18.0" && git push origin v0.18.0   # 2. the GitHub Release
+# dist/v0.18.1/: the release packages, the tarball and SHA256SUMS (see "Building")
+git commit -am "release: version 0.18.1" && git push       # 1. tests, then the PPA upload
+git tag -a v0.18.1 -m "RStratix 0.18.1" && git push origin v0.18.1   # 2. the GitHub Release
 ```
 
 Push the commit first and the tag once its run has uploaded. Then the tag's run finds the
@@ -209,7 +209,7 @@ version in the PPA and skips the upload.
 
 On the tag, the workflow first builds the packages on every listed Ubuntu release,
 installs them and runs the test suite. Only then does it upload one signed source package
-per release, versioned `0.18.0~noble1`, `0.18.0~resolute1`, `0.18.0~stonking1`, with the
+per release, versioned `0.18.1~noble1`, `0.18.1~resolute1`, `0.18.1~stonking1`, with the
 notes of the matching `debian/changelog` entry (without one, a link to the tagged source).
 Launchpad mails the result and builds within minutes to hours. The upload is refused if
 the tag and the CMake version differ.
@@ -300,6 +300,26 @@ Check the installed version with `rstratix version`.
   older versions would not find the moved segments.
 - **Duplicate instances:** a `flock` on `data_dir/.lock` prevents two daemons from using
   the same data.
+
+### Upgrading to 0.18.1
+
+No data migration, no new settings. Upgrade a cluster one node at a time. You can go back to 0.18.0 by
+installing its package.
+
+0.18.1 corrects three faults that 0.18.0 has:
+
+- **A login that was not asked for.** *Affected:* a node that sets a surface (for example the broker,
+  management or the dashboard) to `required`, but has neither `auth_required = true` nor `auth_file`. It let every
+  caller in on that surface as an administrator. Now only tokens and accounts of the node open it. **Clients that came in without a
+  valid login are refused after the upgrade:** create tokens or accounts for them first.
+  On a node that cannot be upgraded yet, set `auth_required = true`.
+- **A tenant that was not confined.** *Affected:* clusters with tenants. A management call that one node passed on to
+  another lost the mark that keeps its user inside the tenant, so a tenant's user with a strong role could
+  act outside the tenant. The node that receives the call now checks this itself, so a cluster is protected
+  once all of its nodes are upgraded.
+- **Too much memory counted.** *Affected:* nodes from which much stored data is read. Pages of stored files
+  counted as the node's own memory, so the overload protection could slow producers down or refuse them. Now only the
+  node's own memory counts. The metrics and `diagnostics` show it as `own_memory_bytes`.
 
 ### Upgrading to 0.18
 

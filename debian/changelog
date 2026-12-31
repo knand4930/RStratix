@@ -1,3 +1,22 @@
+rstratix (0.18.1) UNRELEASED; urgency=high
+
+  * RStratix 0.18.1 corrects two security faults and one memory fault of 0.18.0.
+    No data migration (docs/INSTALL.md, "Upgrading to 0.18.1").
+  * Security: a node with a surface set to "required", but neither auth_required
+    nor auth_file, let every caller in on that surface as an administrator. Now
+    only tokens and accounts of the node open it. Create them before the upgrade
+    if clients came in without a valid login.
+  * Security: on a cluster with tenants, a management call passed on to another
+    node lost its tenant limits, so a tenant's user with a strong role could act
+    outside the tenant.
+  * Fix: pages of stored files counted as the node's own memory; reading much
+    stored data could slow producers down or refuse them. New: own_memory_bytes.
+  * Fix: a broker embedded in a program kept a file open after it was stopped.
+  * 24-hour runs with queues passed on 0.18.0: one node, and three nodes with 288
+    kills, nothing lost. They were not repeated for 0.18.1.
+
+ -- Nand Kishore <knand4930@gmail.com>  Thu, 31 Dec 2026 12:30:00 +0530
+
 rstratix (0.18.0) UNRELEASED; urgency=medium
 
   * RStratix 0.18.0. Upgrade every node of a cluster before you use the new
